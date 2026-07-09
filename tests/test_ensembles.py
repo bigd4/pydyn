@@ -87,6 +87,84 @@ def extend_barostat(state, conditions, config):
     return state.get_extension("mttk_barostat", required=True)
 
 
+def _strain_generator(component):
+    tensor = cp.zeros((3, 3), dtype=float)
+    i, j = {
+        "x": (0, 0),
+        "y": (1, 1),
+        "z": (2, 2),
+        "xy": (0, 1),
+        "xz": (0, 2),
+        "yz": (1, 2),
+    }[component]
+    if i == j:
+        tensor[i, i] = 1.0
+    else:
+        tensor[i, j] = 0.5
+        tensor[j, i] = 0.5
+    return tensor
+
+
+def _strained_box(box, component, amount):
+    generator = _strain_generator(component) * amount
+    eigvals, eigvecs = cp.linalg.eigh(generator)
+    exponential = (eigvecs * cp.exp(eigvals)[None, :]) @ eigvecs.T
+    return box @ exponential
+
+
+def test_static_external_work_decomposes_xy_nonhydrostatic_target(mock_state):
+    from pydyn.ensembles.barostat_work import build_static_external_work
+
+    work = build_static_external_work(
+        mock_state.box,
+        {"x": 1.0, "y": -0.5},
+        ("x", "y"),
+    )
+
+    assert work.hydrostatic_pressure == pytest.approx(0.25)
+    assert cp.allclose(
+        work.target_stress,
+        cp.asarray(
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, -0.5, 0.0],
+                [0.0, 0.0, 0.0],
+            ]
+        ),
+    )
+
+
+@pytest.mark.parametrize("component", ["x", "y", "xy"])
+def test_external_work_gradient_matches_finite_difference(mock_state, component):
+    from pydyn.ensembles.barostat_work import (
+        build_static_external_work,
+        external_work_energy,
+        external_work_gradient_tensor,
+    )
+
+    work = build_static_external_work(
+        mock_state.box,
+        {"x": 1.0, "y": -0.5, "xy": 0.2},
+        ("x", "y", "xy"),
+    )
+    eps = 1e-6
+    plus = external_work_energy(
+        work,
+        _strained_box(mock_state.box, component, eps),
+    )
+    minus = external_work_energy(
+        work,
+        _strained_box(mock_state.box, component, -eps),
+    )
+    finite_difference = (plus - minus) / (2 * eps)
+    gradient = external_work_gradient_tensor(work, mock_state.box)
+    expected = BarostatConfig(("x", "y", "xy"), "none", 1.0).component_values(
+        gradient
+    )[component]
+
+    assert float(finite_difference) == pytest.approx(float(expected), rel=1e-6)
+
+
 class TestBarostatConfig:
     @pytest.mark.parametrize(
         "components,couple,pressure_dof",
