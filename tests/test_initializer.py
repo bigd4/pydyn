@@ -6,15 +6,8 @@ particularly the Maxwell-Boltzmann distribution.
 """
 
 import pytest
-import numpy as np
 import math
-
-try:
-    import cupy as cp
-    HAS_CUPY = True
-except ImportError:
-    cp = np
-    HAS_CUPY = False
+import cupy as cp
 
 from pydyn.initializer import MaxwellBoltzmannDistribution
 from pydyn.state import State
@@ -46,7 +39,7 @@ class TestMaxwellBoltzmannInitializer:
         """Test that initialize sets momenta (not zero).
         测试初始化设置动量（不是零）。
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         initializer = MaxwellBoltzmannDistribution(target_temp=300.0)
         context = SimulationContext(target_temp=300.0)
@@ -74,7 +67,7 @@ class TestMaxwellBoltzmannInitializer:
         - 均值应接近零
         - 方差应匹配 sigma_p = sqrt(m * k_B * T * e_to_mv2)
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         # Create a large state for better statistics
         # 创建一个大的状态以获得更好的统计
@@ -102,19 +95,15 @@ class TestMaxwellBoltzmannInitializer:
         )
         variance_expected = sigma_p ** 2
 
-        # Get momenta as numpy for statistics
-        # 获取动量作为 numpy 进行统计
-        p_np = np.asarray(state.p)
-
         # Mean should be near zero (within 5% for large sample)
         # 均值应接近零（大样本为 5% 以内）
-        mean = np.mean(p_np)
+        mean = float(cp.mean(state.p))
         assert abs(mean) < 0.05 * sigma_p, \
             f"Mean momentum {mean} far from zero (sigma_p={sigma_p})"
 
         # Variance should match expected (within 10%)
         # 方差应匹配预期（10% 以内）
-        variance_actual = np.var(p_np)
+        variance_actual = float(cp.var(state.p))
         relative_error = abs(variance_actual - variance_expected) / variance_expected
         assert relative_error < 0.1, \
             f"Variance mismatch: expected {variance_expected}, got {variance_actual}"
@@ -123,7 +112,7 @@ class TestMaxwellBoltzmannInitializer:
         """Test that higher temperature gives larger momenta.
         测试更高的温度给出更大的动量。
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         N = 100
         r = array_module.zeros((N, 3), dtype=float)
@@ -150,11 +139,8 @@ class TestMaxwellBoltzmannInitializer:
 
         # Higher temperature should give larger momentum magnitudes (on average)
         # 更高的温度应该给出更大的动量大小（平均）
-        p_low_np = np.asarray(state_low.p)
-        p_high_np = np.asarray(state_high.p)
-
-        rms_low = np.sqrt(np.mean(p_low_np ** 2))
-        rms_high = np.sqrt(np.mean(p_high_np ** 2))
+        rms_low = float(cp.sqrt(cp.mean(state_low.p ** 2)))
+        rms_high = float(cp.sqrt(cp.mean(state_high.p ** 2)))
 
         assert rms_high > rms_low, \
             f"Higher temp should give larger momenta: {rms_high} vs {rms_low}"
@@ -166,7 +152,7 @@ class TestMaxwellBoltzmannInitializer:
         sigma_p ∝ sqrt(m * T), so heavier atoms have larger momentum variance.
         / sigma_p ∝ sqrt(m * T)，所以较重的原子有更大的动量方差。
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         N = 100
         r = array_module.zeros((N, 3), dtype=float)
@@ -197,11 +183,8 @@ class TestMaxwellBoltzmannInitializer:
 
         # Heavy atoms should have ~sqrt(10) times larger momentum variance
         # 重原子应该有 ~sqrt(10) 倍的动量方差
-        p_light_np = np.asarray(state_light.p)
-        p_heavy_np = np.asarray(state_heavy.p)
-
-        var_light = np.var(p_light_np)
-        var_heavy = np.var(p_heavy_np)
+        var_light = float(cp.var(state_light.p))
+        var_heavy = float(cp.var(state_heavy.p))
 
         expected_ratio = math.sqrt(10.0)
         actual_ratio = math.sqrt(var_heavy / var_light)
@@ -224,7 +207,7 @@ class TestMaxwellBoltzmannInitializer:
 
         # Momenta should be set
         # 动量应该被设置
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
         assert not array_module.allclose(mock_state.p, array_module.zeros((3, 3)))
 
     def test_kinetic_energy_matches_target_temperature(self):
@@ -234,7 +217,7 @@ class TestMaxwellBoltzmannInitializer:
         Using equipartition: KE ≈ 0.5 * (3*N) * k_B * T
         / 使用等分配：KE ≈ 0.5 * (3*N) * k_B * T
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         N = 100
         r = array_module.zeros((N, 3), dtype=float)
