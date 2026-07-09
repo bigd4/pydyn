@@ -527,6 +527,7 @@ class MTTKBarostatExtension(Extension):
         xi: Optional[cp.ndarray] = None,
         p_xi: Optional[cp.ndarray] = None,
         components=(),
+        component_taus=(),
         pressure_dof: int = 0,
     ) -> None:
         """Initialize MTTK barostat extension.
@@ -545,6 +546,7 @@ class MTTKBarostatExtension(Extension):
         self.xi: Optional[cp.ndarray] = xi
         self.p_xi: Optional[cp.ndarray] = p_xi
         self.components = tuple(components)
+        self.component_taus = tuple(float(value) for value in component_taus)
         self.pressure_dof = int(pressure_dof)
 
     def copy(self) -> "MTTKBarostatExtension":
@@ -561,6 +563,7 @@ class MTTKBarostatExtension(Extension):
             xi=self.xi.copy() if self.xi is not None else None,
             p_xi=self.p_xi.copy() if self.p_xi is not None else None,
             components=self.components,
+            component_taus=self.component_taus,
             pressure_dof=self.pressure_dof,
         )
         return new
@@ -580,6 +583,7 @@ class MTTKBarostatExtension(Extension):
         """
         return (
             self.components == other.components
+            and self.component_taus == other.component_taus
             and self.pressure_dof == other.pressure_dof
         )
 

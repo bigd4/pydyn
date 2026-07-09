@@ -227,6 +227,32 @@ class TestThermostatAndBarostatDof:
             * 0.1**2
         )
 
+    @pytest.mark.parametrize(
+        "second",
+        [
+            BarostatConfig(("x", "y"), "none", p_tau=1.0),
+            BarostatConfig(("x",), "none", p_tau=2.0),
+        ],
+    )
+    def test_existing_barostat_extension_must_match_configuration(
+        self,
+        mock_state,
+        second,
+    ):
+        first = BarostatConfig(("x",), "none", p_tau=1.0)
+        MTTKNPTBarostatOp(first).extend_state(
+            mock_state,
+            resolved_conditions(stress={"x": 0.0}),
+        )
+
+        with pytest.raises(ValueError, match="does not match"):
+            MTTKNPTBarostatOp(second).extend_state(
+                mock_state,
+                resolved_conditions(
+                    stress={name: 0.0 for name in second.components}
+                ),
+            )
+
 
 class TestDirectionalNptOperators:
     def test_x_only_box_update_keeps_y_and_z_columns_fixed(self, mock_state):

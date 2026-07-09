@@ -59,7 +59,17 @@ class MTTKNPTBarostatOp(Operator):
             - kB
         """
         if state.has_extension("mttk_barostat"):
-            return  # already extended
+            barostat = state.get_extension("mttk_barostat", required=True)
+            if (
+                barostat.components != self.config.components
+                or barostat.component_taus != self.config.component_taus
+                or barostat.pressure_dof != self.config.pressure_dof
+            ):
+                raise ValueError(
+                    "Existing barostat extension does not match "
+                    "BarostatConfig"
+                )
+            return
 
         self.config.validate(state, context)
         kT = Constants.kB * context.target_temp  # eV
@@ -80,6 +90,7 @@ class MTTKNPTBarostatOp(Operator):
             xi=xi,
             p_xi=p_xi,
             components=self.config.components,
+            component_taus=self.config.component_taus,
             pressure_dof=self.config.pressure_dof,
         )
         state.register_extension(barostat)

@@ -335,6 +335,7 @@ class TestStateCopy:
             xi=cp.zeros(2),
             p_xi=cp.zeros(2),
             components=("x", "z"),
+            component_taus=(1.0, 2.0),
             pressure_dof=2,
         )
         mock_state.register_extension(extension)
@@ -345,6 +346,7 @@ class TestStateCopy:
         )
 
         assert copied.components == ("x", "z")
+        assert copied.component_taus == (1.0, 2.0)
         assert copied.pressure_dof == 2
         assert cp.array_equal(copied.W, extension.W)
         assert copied.W is not extension.W
