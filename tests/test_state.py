@@ -10,6 +10,8 @@ import cupy as cp
 
 from pydyn.state import State, SpinExtension, NHThermostatExtension, MTTKBarostatExtension
 from pydyn.constants import Constants
+from pydyn.constraints import RemoveCOMMomentum
+from pydyn.context import SimulationContext
 
 
 class TestStateInitialization:
@@ -346,6 +348,24 @@ class TestStateCopy:
         assert copied.pressure_dof == 2
         assert cp.array_equal(copied.W, extension.W)
         assert copied.W is not extension.W
+
+
+class TestThermostatExtension:
+    def test_energy_uses_particle_dof_after_constraints(self, mock_state):
+        extension = NHThermostatExtension(
+            Q=cp.ones(2),
+            eta=cp.asarray([1.0, 0.0]),
+            p_eta=cp.zeros(2),
+        )
+        context = SimulationContext(
+            target_temp=300.0,
+            constraints=[RemoveCOMMomentum()],
+        ).resolve(step=0, time=0.0)
+
+        energy = extension.get_thermostat_energy(mock_state, context)
+
+        expected = (3 * mock_state.N - 3) * Constants.kB * 300.0
+        assert energy == pytest.approx(expected)
 
 
 class TestStateAtomsConversion:

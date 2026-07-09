@@ -536,6 +536,30 @@ class TestNVTNoseHoover:
 
         assert bool(cp.isfinite(ensemble.get_conserved_energy(state, mock_context)))
 
+    def test_conserved_energy_uses_particle_dof_after_constraints(
+        self,
+        mock_state,
+    ):
+        context = resolved_conditions(
+            constraints=(RemoveCOMMomentum(),),
+        )
+        ensemble = NVTNoseHoover(
+            t_tau=0.1,
+            force_evaluator=force_evaluator(MockForceModel()),
+        )
+        for op, _ in ensemble.op_list:
+            if hasattr(op, "extend_state"):
+                op.extend_state(mock_state, context)
+        thermostat = mock_state.get_extension("nh_thermostat", required=True)
+        thermostat.eta[:] = 0.0
+        thermostat.eta[0] = 1.0
+        thermostat.p_eta[:] = 0.0
+
+        energy = ensemble.get_conserved_energy(mock_state, context)
+
+        expected = (3 * mock_state.N - 3) * Constants.kB * 300.0
+        assert energy == pytest.approx(expected)
+
 
 class TestMTTKNPT:
     """Test MTTK NPT integration.

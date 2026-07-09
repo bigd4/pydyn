@@ -672,8 +672,11 @@ class NHThermostatExtension(Extension):
             / 恒温器能量贡献（eV）。
         """
         kT = Constants.kB * context.target_temp
+        tdof = 3 * state.N - sum(
+            constraint.removed_dof for constraint in context.constraints
+        )
         energy = (
-            3 * state.N * kT * self.eta[0]
+            tdof * kT * self.eta[0]
             + kT * cp.sum(self.eta[1:])
             + cp.sum(0.5 * self.p_eta**2 / self.Q)
         )
