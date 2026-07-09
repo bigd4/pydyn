@@ -22,10 +22,12 @@ from pydyn.ensembles.npt import (
     MTTKNPT,
 )
 from pydyn.ensembles.spin import SpinLLG
+from pydyn.ensembles.spin_npt import SpinMTTKNPT
 from pydyn.state import State
 from pydyn.constants import Constants
 from pydyn.constraints import RemoveCOMMomentum
 from pydyn.context import SimulationContext, TargetStress
+from pydyn.context import pressure_from_eVA3
 from pydyn.schedules import LinearRamp
 from pydyn.forces.base import ForceModel
 from pydyn.forces.evaluator import ForceEvaluator
@@ -632,6 +634,51 @@ class TestMTTKNPT:
             ensemble.get_conserved_energy(mock_state_with_momentum, context)
             is None
         )
+
+    def test_get_stress_reports_full_tensor_in_requested_unit(self, mock_state):
+        mock_state.p[:] = 0.0
+        virial = cp.diag(cp.asarray([1.0, 2.0, 3.0]))
+        ensemble = MTTKNPT(
+            t_tau=0.1,
+            barostat=BarostatConfig.iso(1.0),
+            force_evaluator=force_evaluator(FixedVirialModel(virial)),
+        )
+        context = resolved_conditions(
+            stress={"x": 0.0, "y": 0.0, "z": 0.0}
+        )
+
+        stress = ensemble.get_stress(mock_state, context, unit="GPa")
+
+        factor = pressure_from_eVA3(1.0, "GPa")
+        expected = virial / mock_state.volume * factor
+        assert cp.allclose(stress, expected)
+        assert ensemble.get_pressure(mock_state, context) == pytest.approx(
+            float(cp.trace(expected) / 3)
+        )
+
+
+class TestSpinMTTKNPT:
+    def test_get_stress_uses_same_tensor_convention_as_atomic_npt(
+        self,
+        mock_state,
+    ):
+        mock_state.p[:] = 0.0
+        virial = cp.diag(cp.asarray([3.0, 2.0, 1.0]))
+        ensemble = SpinMTTKNPT(
+            t_tau=0.1,
+            barostat=BarostatConfig(("x", "y"), "xy", 1.0),
+            force_evaluator=force_evaluator(FixedVirialModel(virial)),
+        )
+        context = resolved_conditions(stress={"x": 0.0, "y": 0.0})
+
+        stress = ensemble.get_stress(mock_state, context, unit="GPa")
+
+        expected = (
+            virial
+            / mock_state.volume
+            * pressure_from_eVA3(1.0, "GPa")
+        )
+        assert cp.allclose(stress, expected)
 
 
 class TestPositionOperator:

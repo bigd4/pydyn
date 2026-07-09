@@ -246,11 +246,12 @@ class MTTKNPT(Ensemble):
         Returns pressure in GPa for reporting.
         / 返回 GPa 单位的压力用于输出。
         """
+        stress = self.get_stress(state, context, unit="GPa")
+        return float(cp.trace(stress) / 3)
+
+    def get_stress(self, state, context, unit="GPa"):
+        """Return the full pressure tensor, positive in compression."""
         results = self.force_evaluator.compute(state, context, properties=[VIRIAL])
-        virial = results[VIRIAL]
-        kinetic_virial = (
-            state.p.T @ (state.p / state.m[:, None]) * Constants.mv2_to_e
-        )  # eV
-        total_virial = virial + kinetic_virial
-        pressure = cp.trace(total_virial) / (3 * state.volume)  # eV/Ang^3
-        return float(pressure_from_eVA3(pressure, "GPa"))
+        total_virial = results[VIRIAL] + state.kinetic_virial
+        conversion = pressure_from_eVA3(1.0, unit)
+        return total_virial / state.volume * conversion

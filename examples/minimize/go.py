@@ -6,6 +6,17 @@ positions and cell vectors simultaneously, then verifies the result is
 diamond.
 """
 
+import argparse
+from pathlib import Path
+
+
+EXAMPLE_DIR = Path(__file__).resolve().parent
+parser = argparse.ArgumentParser()
+parser.add_argument("--steps", type=int, default=2000)
+parser.add_argument("--fmax", type=float, default=0.01)
+parser.add_argument("--outdir", type=Path, default=EXAMPLE_DIR / "outputs")
+args = parser.parse_args()
+
 import numpy as np
 import cupy as cp
 from ase.build import bulk
@@ -15,12 +26,16 @@ from ase.neighborlist import neighbor_list
 from pydyn.state import State
 from pydyn.context import SimulationContext
 from pydyn.forces.hotpp_force import MiaoForceModel
+from pydyn.forces import ForceEvaluator
+from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY
 from pydyn.neighbors.small_cell_neighbor import SmallCellNeighborList
-from pydyn.minimize import AtomFilter, CellFilter, CompositeFilter, FIRE, Minimization
+from pydyn.minimize import AtomDOF, CellDOF, CompositeDOF, FIRE, Minimization
 from pydyn.observers import AtomsDump
 
 
-context = SimulationContext(target_temp=0.0, target_pressure=0.0, constraints=[])
+args.outdir.mkdir(parents=True, exist_ok=True)
+
+context = SimulationContext(target_temp=0.0, constraints=[])
 
 # ── 1. Build reference diamond ──────────────────────────────────────────────
 print("=" * 60)
@@ -30,9 +45,12 @@ print("=" * 60)
 ref = bulk('C', 'diamond', a=3.567, cubic=True)
 state_ref = State().from_atoms(ref)
 nb = SmallCellNeighborList(cutoff=3.0)
-force_model = MiaoForceModel(nb, "model.pt")
-force_model.compute(state_ref, context, properties=["forces", "energy"])
-f_ref = float(cp.max(cp.abs(force_model.results["forces"])))
+force_model = MiaoForceModel(nb, str(EXAMPLE_DIR / "model.pt"))
+force_evaluator = ForceEvaluator.from_model(force_model)
+results = force_evaluator.compute(
+    state_ref, context, properties=[FORCES, POTENTIAL_ENERGY]
+)
+f_ref = float(cp.max(cp.abs(results[FORCES])))
 
 print(f"  N atoms: {len(ref)}")
 print(f"  Cell   : {ref.cell[0,0]:.4f} Ang (cubic)")
@@ -66,24 +84,25 @@ print("=" * 60)
 
 state = State().from_atoms(atoms)
 nb = SmallCellNeighborList(cutoff=3.0)
-force_model = MiaoForceModel(nb, "model.pt")
+force_model = MiaoForceModel(nb, str(EXAMPLE_DIR / "model.pt"))
+force_evaluator = ForceEvaluator.from_model(force_model)
 
-filt = CompositeFilter(state, [AtomFilter(state), CellFilter(state)])
-opt = FIRE(filt, dt_start=0.005, dt_max=0.05)
+dof = CompositeDOF(state, [AtomDOF(state), CellDOF(state)])
+opt = FIRE(dt_start=0.005, dt_max=0.05)
 
 print(f"  {'step':>6}  {'fmax (eV/Ang)':>14}  {'volume (Ang^3)':>14}")
 
 def log(mini):
     if mini.step_count % 20 == 0 or mini.step_count == 1:
-        fmax = float(cp.max(cp.abs(opt._last_forces)))
+        fmax = float(cp.max(cp.abs(mini.current_forces)))
         vol = float(state.volume)
         print(f"  {mini.step_count:6d}  {fmax:14.5f}  {vol:14.4f}")
 
 driver = Minimization(
-    opt, force_model, context,
-    observers=[log, AtomsDump("trajectory.xyz", interval=10)],
+    dof, opt, force_evaluator, context,
+    observers=[log, AtomsDump(str(args.outdir / "trajectory.xyz"), interval=10)],
 )
-n = driver.run(max_steps=2000, fmax=0.01)
+n = driver.run(max_steps=args.steps, fmax=args.fmax)
 print(f"\n  Done in {n} steps.")
 
 # ── 4. Verify: is it diamond? ────────────────────────────────────────────────
@@ -93,7 +112,7 @@ print("Step 4: Verify relaxed structure")
 print("=" * 60)
 
 result = state.to_atoms()
-write("relaxed.xyz", result)
+write(args.outdir / "relaxed.xyz", result)
 
 vol_final = result.get_volume()
 print(f"  Volume (relaxed) : {vol_final:.4f} Ang^3")

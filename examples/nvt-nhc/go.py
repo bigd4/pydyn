@@ -1,61 +1,68 @@
-import sys
-import pydyn
-from pydyn.state import State
-from pydyn.context import SimulationContext
-from pydyn.ensembles.nvt import NVTNoseHoover
-from pydyn.simulation import Simulation
-from datetime import datetime
-from ase.lattice.cubic import FaceCenteredCubic as LatticeFCC
-from pydyn.initializer import MaxwellBoltzmannDistribution
-from pydyn.constraints import RemoveCOMMomentum
-from pydyn.forces.hotpp_force import MiaoForceModel
-from pydyn.neighbors.cuda_neighbor import CudaNeighborList
-from pydyn.observers import LogThermol, AtomsDump
-from pydyn.constants import Constants
-import cupy as cp
+import argparse
+from pathlib import Path
+
+
+EXAMPLE_DIR = Path(__file__).resolve().parent
+DEFAULT_TEMPERATURE = 300
+DT = 0.001
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--steps", type=int, default=10000)
+parser.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
+parser.add_argument("--outdir", type=Path, default=EXAMPLE_DIR / "outputs")
+args = parser.parse_args()
+
 from ase.io import read
 
-T = 300
-dt = 0.001
+from pydyn.constraints import RemoveCOMMomentum
+from pydyn.context import SimulationContext
+from pydyn.ensembles.nvt import NVTNoseHoover
+from pydyn.forces import ForceEvaluator
+from pydyn.forces.hotpp_force import MiaoForceModel
+from pydyn.initializer import MaxwellBoltzmannDistribution
+from pydyn.neighbors.cuda_neighbor import CudaNeighborList
+from pydyn.observers import AtomsDump, LogThermol
+from pydyn.simulation import Simulation
+from pydyn.state import State
 
-atoms = read("carbon.xyz")
+
+args.outdir.mkdir(parents=True, exist_ok=True)
+
+atoms = read(EXAMPLE_DIR / "carbon.xyz")
 print(atoms)
 state = State().from_atoms(atoms)
 
 context = SimulationContext(
-    target_temp=T,
-    target_pressure=0.0,
+    target_temp=args.temperature,
     constraints=[RemoveCOMMomentum()],
 )
 
 nb = CudaNeighborList(len(atoms), 30, 3.0)
-force_model = MiaoForceModel(nb, "model.pt")
+force_model = MiaoForceModel(nb, str(EXAMPLE_DIR / "model.pt"))
+force_evaluator = ForceEvaluator.from_model(force_model)
 
-# ensemble = MTTKNPT(t_tau=100 * dt, p_tau=1000 * dt, force_model=force_model)
-ensemble = NVTNoseHoover(t_tau=100 * dt, force_model=force_model)
+ensemble = NVTNoseHoover(t_tau=100 * DT, force_evaluator=force_evaluator)
 
 log_observer = LogThermol(
-    "log.txt",
+    str(args.outdir / "log.txt"),
     {
-        "Temp": lambda sim: sim.context.get_temperature(sim.state),
+        "Temp": lambda sim: sim.conditions.get_temperature(sim.state),
         "conserveE": lambda sim: sim.ensemble.get_conserved_energy(
-            sim.state, sim.context
+            sim.state, sim.conditions
         ),
-        # "pressure": lambda sim: sim.ensemble.get_pressure(sim.state, sim.context),
     },
     interval=100,
 )
-atoms_dump = AtomsDump("trajectory.xyz", interval=1000)
-
+atoms_dump = AtomsDump(str(args.outdir / "trajectory.xyz"), interval=1000)
 
 sim = Simulation(
     state=state,
     ensemble=ensemble,
     context=context,
-    initializer=[MaxwellBoltzmannDistribution(target_temp=T)],
+    initializer=[MaxwellBoltzmannDistribution(target_temp=args.temperature)],
     observers=[log_observer, atoms_dump],
-    # observers=[log_observer],
-    dt=dt,
+    dt=DT,
 )
 
-sim.run(10000)
+sim.run(args.steps)
+sim.finalize()

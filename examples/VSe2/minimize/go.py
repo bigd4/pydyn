@@ -9,40 +9,56 @@ ferromagnetic order.
 从 V 位随机自旋方向出发，优化器应恢复面内铁磁序。
 """
 
+import argparse
+from pathlib import Path
+
+
+EXAMPLE_DIR = Path(__file__).resolve().parent
+DATA_DIR = EXAMPLE_DIR.parent
+parser = argparse.ArgumentParser()
+parser.add_argument("--steps", type=int, default=200)
+parser.add_argument("--fmax", type=float, default=0.01)
+parser.add_argument("--log-interval", type=int, default=50)
+parser.add_argument("--dump-interval", type=int, default=25)
+parser.add_argument("--outdir", type=Path, default=EXAMPLE_DIR / "outputs")
+args = parser.parse_args()
+
 import numpy as np
 import cupy as cp
 from ase.io import read
 
 from pydyn.state import State, SpinExtension
 from pydyn.context import SimulationContext
+from pydyn.forces import ForceEvaluator
 from pydyn.forces.hotpp_force import MiaoForceModel
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
-from pydyn.minimize import SpinFilter, FIRE, Minimization
+from pydyn.minimize import SpinDOF, FIRE, Minimization
 from pydyn.observers import AtomsDump
 
+args.outdir.mkdir(parents=True, exist_ok=True)
 
-context = SimulationContext(target_temp=0.0, target_pressure=0.0, constraints=[])
+context = SimulationContext(target_temp=0.0, constraints=[])
 
 # ── 1. Load structure and randomize V spins ──────────────────────────────────
 print("=" * 60)
 print("Step 1: Load VSe2 and randomize V spin directions")
 print("=" * 60)
 
-atoms = read("../VSe2.traj")
+atoms = read(DATA_DIR / "VSe2.traj")
 symbols = atoms.get_chemical_symbols()
-v_mask = np.array([s == 'V' for s in symbols])
+v_mask = np.array([s == "V" for s in symbols])
 N_V = v_mask.sum()
 
 print(f"  N atoms: {len(atoms)} ({N_V} V + {len(atoms)-N_V} Se)")
 
 # Randomize V spin directions on unit sphere, keep Se at zero
 rng = np.random.default_rng(42)
-spins = np.array(atoms.info['spin'], dtype=np.float64)
+spins = np.array(atoms.info["spin"], dtype=np.float64)
 random_dirs = rng.standard_normal((N_V, 3))
 random_dirs /= np.linalg.norm(random_dirs, axis=1, keepdims=True)
 spins[v_mask] = random_dirs  # magnitude=1, random direction
 
-atoms.info['spin'] = spins
+atoms.info["spin"] = spins
 state = State(extensions=[SpinExtension()]).from_atoms(atoms)
 
 # Initial magnetic moment (should be ~0 for random spins)
@@ -53,29 +69,38 @@ print(f"  |m|/N_V = {np.linalg.norm(m_init):.4f}  (0 = random, 1 = ferromagnetic
 # ── 2. FIRE spin relaxation ──────────────────────────────────────────────────
 print()
 print("=" * 60)
-print("Step 2: FIRE spin relaxation (SpinFilter only)")
+print("Step 2: FIRE spin relaxation (SpinDOF only)")
 print("=" * 60)
 
 nb = CudaNeighborList(len(atoms), 60, 6.0)
-force_model = MiaoForceModel(nb, "../model.pt", spin=True)
+force_model = MiaoForceModel(nb, str(DATA_DIR / "model.pt"), spin=True)
+force_evaluator = ForceEvaluator.from_model(force_model)
 
-filt = SpinFilter(state)
-opt = FIRE(filt, dt_start=0.1, dt_max=1.0)
+dof = SpinDOF(state)
+opt = FIRE(dt_start=0.1, dt_max=1.0)
 
 print(f"  {'step':>6}  {'fmax':>12}  {'|m|/N_V':>10}  {'mz/N_V':>10}")
 
+
 def log(mini):
-    if mini.step_count % 10 == 0 or mini.step_count == 1:
-        fmax = float(cp.max(cp.abs(opt._last_forces)))
+    if mini.step_count % args.log_interval == 0 or mini.step_count == 1:
+        fmax = float(cp.max(cp.abs(mini.current_forces)))
         m = cp.asnumpy(state.spin.magnetic_moment)
         m_norm = np.linalg.norm(m)
         print(f"  {mini.step_count:6d}  {fmax:12.5f}  {m_norm:10.4f}  {m[2]:10.4f}")
 
+
 driver = Minimization(
-    opt, force_model, context,
-    observers=[log, AtomsDump("trajectory.xyz", interval=5)],
+    dof,
+    opt,
+    force_evaluator,
+    context,
+    observers=[
+        log,
+        AtomsDump(str(args.outdir / "trajectory.xyz"), interval=args.dump_interval),
+    ],
 )
-n = driver.run(max_steps=100, fmax=0.01)
+n = driver.run(max_steps=args.steps, fmax=args.fmax)
 print(f"\n  Done in {n} steps.")
 
 # ── 3. Verify: in-plane ferromagnetic order? ─────────────────────────────────
@@ -101,8 +126,6 @@ print(f"  |m_z|/N_V    : {abs(m_final[2]):.4f}  (out-of-plane component)")
 print(f"  Mean alignment: {alignment.mean():.4f}  (1.0 = all parallel)")
 
 is_inplane_ferro = (
-    m_norm > 0.9
-    and m_xy / max(m_norm, 1e-10) > 0.9
-    and alignment.mean() > 0.9
+    m_norm > 0.9 and m_xy / max(m_norm, 1e-10) > 0.9 and alignment.mean() > 0.9
 )
 print(f"\n  In-plane ferromagnetic: {is_inplane_ferro}")
