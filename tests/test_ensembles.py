@@ -16,7 +16,11 @@ from pydyn.ensembles.nhc import (
     NoseHooverChainThermostatOp,
 )
 from pydyn.ensembles.nvt import NVTNoseHoover
-from pydyn.ensembles.npt import MTTKNPT
+from pydyn.ensembles.npt import (
+    BoxMomentumOp,
+    BoxOp,
+    MTTKNPT,
+)
 from pydyn.ensembles.spin import SpinLLG
 from pydyn.state import State
 from pydyn.constants import Constants
@@ -47,6 +51,18 @@ class MockForceModel(ForceModel):
         self.state = state.copy()
 
 
+class FixedVirialModel(ForceModel):
+    implemented_properties = [VIRIAL]
+
+    def __init__(self, virial):
+        super().__init__()
+        self.virial = cp.asarray(virial, dtype=float)
+
+    def compute(self, state, context, properties=None):
+        self.results[VIRIAL] = self.virial.copy()
+        self.state = state.copy()
+
+
 def force_evaluator(model):
     return ForceEvaluator.from_model(model)
 
@@ -62,6 +78,11 @@ def resolved_conditions(temp=300.0, stress=None, constraints=()):
         constraints=list(constraints),
     )
     return context.resolve(step=0, time=0.0)
+
+
+def extend_barostat(state, conditions, config):
+    MTTKNPTBarostatOp(config).extend_state(state, conditions)
+    return state.get_extension("mttk_barostat", required=True)
 
 
 class TestBarostatConfig:
@@ -205,6 +226,77 @@ class TestThermostatAndBarostatDof:
         )
 
 
+class TestDirectionalNptOperators:
+    def test_x_only_box_update_keeps_y_and_z_columns_fixed(self, mock_state):
+        config = BarostatConfig(("x",), "none", p_tau=1.0)
+        conditions = resolved_conditions(stress={"x": 0.0})
+        extension = extend_barostat(mock_state, conditions, config)
+        extension.box_p[0] = 0.25 * extension.W[0]
+        before = mock_state.box.copy()
+
+        BoxOp(config).apply(mock_state, conditions, dt=0.1)
+
+        assert not cp.array_equal(mock_state.box[:, 0], before[:, 0])
+        assert cp.array_equal(mock_state.box[:, 1:], before[:, 1:])
+
+    def test_xy_coupling_uses_average_drive_and_ignores_z(self, mock_state):
+        config = BarostatConfig(("x", "y"), "xy", p_tau=1.0)
+        conditions = resolved_conditions(stress={"x": 0.0, "y": 0.0})
+        extension = extend_barostat(mock_state, conditions, config)
+        evaluator = force_evaluator(
+            FixedVirialModel(cp.diag(cp.asarray([6.0, 2.0, 99.0])))
+        )
+
+        BoxMomentumOp(evaluator, config).apply(
+            mock_state,
+            conditions,
+            dt=0.01,
+        )
+
+        assert float(extension.box_p[0]) == pytest.approx(0.04)
+        assert float(extension.box_p[1]) == pytest.approx(0.04)
+
+    def test_partial_normal_control_uses_active_mtk_count(self, mock_state):
+        config = BarostatConfig(("x", "y"), "none", p_tau=1.0)
+        conditions = resolved_conditions(stress={"x": 0.0, "y": 0.0})
+        extension = extend_barostat(mock_state, conditions, config)
+        mock_state.p[:] = 0.0
+        mock_state.p[0] = cp.asarray([1.0, 2.0, 3.0])
+        kinetic = mock_state.kinetic_virial.copy()
+        correction = (
+            kinetic[0, 0] + kinetic[1, 1]
+        ) / (2 * mock_state.N)
+        evaluator = force_evaluator(FixedVirialModel(cp.zeros((3, 3))))
+
+        BoxMomentumOp(evaluator, config).apply(
+            mock_state,
+            conditions,
+            dt=0.01,
+        )
+
+        assert float(extension.box_p[0]) == pytest.approx(
+            float(0.01 * (kinetic[0, 0] + correction))
+        )
+        assert float(extension.box_p[1]) == pytest.approx(
+            float(0.01 * (kinetic[1, 1] + correction))
+        )
+
+    def test_xy_shear_changes_shape_without_changing_volume(self, mock_state):
+        config = BarostatConfig(("xy",), "none", p_tau=1.0)
+        conditions = resolved_conditions(stress={"xy": 0.0})
+        extension = extend_barostat(mock_state, conditions, config)
+        extension.box_p[0] = 0.1 * extension.W[0]
+        volume_before = float(mock_state.volume)
+
+        BoxOp(config).apply(mock_state, conditions, dt=1e-3)
+
+        assert float(mock_state.box[0, 1]) != 0.0
+        assert float(mock_state.volume) == pytest.approx(
+            volume_before,
+            rel=1e-10,
+        )
+
+
 class TestOperatorMetadata:
     """Test operator metadata aggregation and validation.
     测试操作符元数据聚合和验证。
@@ -226,7 +318,7 @@ class TestOperatorMetadata:
         """
         ensemble = MTTKNPT(
             t_tau=0.1,
-            p_tau=1.0,
+            barostat=BarostatConfig.iso(1.0),
             force_evaluator=force_evaluator(MockForceModel()),
         )
 
@@ -455,9 +547,15 @@ class TestMTTKNPT:
         测试注册扩展变量后 MTTK-NPT 可以步进。
         """
         state = mock_state_with_momentum
-        context = SimulationContext(target_temp=300.0, target_pressure=0.0)
+        context = resolved_conditions(
+            stress={"x": 0.0, "y": 0.0, "z": 0.0}
+        )
         force_model = MockForceModel()
-        ensemble = MTTKNPT(t_tau=0.1, p_tau=1.0, force_evaluator=force_evaluator(force_model))
+        ensemble = MTTKNPT(
+            t_tau=0.1,
+            barostat=BarostatConfig.iso(1.0),
+            force_evaluator=force_evaluator(force_model),
+        )
 
         for op, _ in ensemble.op_list:
             if hasattr(op, "extend_state"):
@@ -474,15 +572,66 @@ class TestMTTKNPT:
         测试 MTTK-NPT 守恒能量读取已注册的扩展。
         """
         state = mock_state_with_momentum
-        context = SimulationContext(target_temp=300.0, target_pressure=0.0)
+        context = resolved_conditions(
+            stress={"x": 0.0, "y": 0.0, "z": 0.0}
+        )
         force_model = MockForceModel()
-        ensemble = MTTKNPT(t_tau=0.1, p_tau=1.0, force_evaluator=force_evaluator(force_model))
+        ensemble = MTTKNPT(
+            t_tau=0.1,
+            barostat=BarostatConfig.iso(1.0),
+            force_evaluator=force_evaluator(force_model),
+        )
 
         for op, _ in ensemble.op_list:
             if hasattr(op, "extend_state"):
                 op.extend_state(state, context)
 
         assert bool(cp.isfinite(ensemble.get_conserved_energy(state, context)))
+
+    def test_conserved_energy_is_unavailable_for_anisotropic_control(
+        self,
+        mock_state_with_momentum,
+    ):
+        context = resolved_conditions(stress={"x": 0.0, "y": 0.0})
+        ensemble = MTTKNPT(
+            t_tau=0.1,
+            barostat=BarostatConfig(("x", "y"), "none", 1.0),
+            force_evaluator=force_evaluator(MockForceModel()),
+        )
+        for op, _ in ensemble.op_list:
+            if hasattr(op, "extend_state"):
+                op.extend_state(mock_state_with_momentum, context)
+
+        assert (
+            ensemble.get_conserved_energy(mock_state_with_momentum, context)
+            is None
+        )
+
+    def test_conserved_energy_is_unavailable_for_scheduled_pressure(
+        self,
+        mock_state_with_momentum,
+    ):
+        ramp = LinearRamp(0.0, 1.0, 0.0, 1.0)
+        context = SimulationContext(
+            target_temp=300.0,
+            target_stress=TargetStress(
+                {"x": ramp, "y": ramp, "z": ramp},
+                unit="GPa",
+            ),
+        ).resolve(step=0, time=0.0)
+        ensemble = MTTKNPT(
+            t_tau=0.1,
+            barostat=BarostatConfig.iso(1.0),
+            force_evaluator=force_evaluator(MockForceModel()),
+        )
+        for op, _ in ensemble.op_list:
+            if hasattr(op, "extend_state"):
+                op.extend_state(mock_state_with_momentum, context)
+
+        assert (
+            ensemble.get_conserved_energy(mock_state_with_momentum, context)
+            is None
+        )
 
 
 class TestPositionOperator:

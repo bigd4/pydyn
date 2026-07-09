@@ -92,6 +92,10 @@ class Simulation:
         if self._initialized:
             return
 
+        validate_context = getattr(self.ensemble, "validate_context", None)
+        if validate_context is not None:
+            validate_context(self.context)
+
         conditions = self._resolve_conditions()
 
         for init in self.initializer:

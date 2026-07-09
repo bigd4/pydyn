@@ -14,6 +14,7 @@ from pydyn.context import ResolvedSimulationContext, SimulationContext, TargetSt
 from pydyn.schedules import LinearRamp
 from pydyn.initializer import MaxwellBoltzmannDistribution
 from pydyn.ensembles.verlet import VelocityVerlet
+from pydyn.ensembles.barostat import BarostatConfig
 from pydyn.ensembles.npt import MTTKNPT
 from pydyn.ensembles.spin import SpinLLG
 from pydyn.forces.base import ForceModel
@@ -284,7 +285,7 @@ class TestSimulationInitialize:
         )
         ensemble = MTTKNPT(
             t_tau=0.1,
-            p_tau=1.0,
+            barostat=BarostatConfig.iso(1.0),
             force_evaluator=force_evaluator(MockForceModel()),
         )
         sim = Simulation(
@@ -332,6 +333,36 @@ class TestSimulationInitialize:
         )
 
         with pytest.raises(ValueError, match="spin_torques"):
+            sim.initialize()
+
+    def test_initialize_validates_coupled_target_schedules(
+        self,
+        mock_state_with_momentum,
+    ):
+        context = SimulationContext(
+            target_temp=300.0,
+            target_stress=TargetStress(
+                {
+                    "x": LinearRamp(0.0, 1.0, 0.0, 1.0),
+                    "y": LinearRamp(0.0, 2.0, 0.0, 1.0),
+                },
+                unit="GPa",
+            ),
+        )
+        ensemble = MTTKNPT(
+            t_tau=0.1,
+            barostat=BarostatConfig(("x", "y"), "xy", 1.0),
+            force_evaluator=force_evaluator(MockForceModel()),
+        )
+        sim = Simulation(
+            state=mock_state_with_momentum,
+            context=context,
+            dt=0.001,
+            initializer=[],
+            ensemble=ensemble,
+        )
+
+        with pytest.raises(ValueError, match="identical target schedules"):
             sim.initialize()
 
 

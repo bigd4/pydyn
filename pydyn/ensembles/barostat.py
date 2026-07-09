@@ -3,6 +3,8 @@
 from numbers import Real
 from typing import Mapping
 
+import cupy as cp
+
 
 CELL_COMPONENTS = ("x", "y", "z", "xy", "xz", "yz")
 NORMAL_COMPONENTS = ("x", "y", "z")
@@ -17,6 +19,14 @@ COMPONENT_AXES = {
     "x": (0,),
     "y": (1,),
     "z": (2,),
+    "xy": (0, 1),
+    "xz": (0, 2),
+    "yz": (1, 2),
+}
+COMPONENT_INDICES = {
+    "x": (0, 0),
+    "y": (1, 1),
+    "z": (2, 2),
     "xy": (0, 1),
     "xz": (0, 2),
     "yz": (1, 2),
@@ -97,6 +107,45 @@ class BarostatConfig:
         if self.components == ("x", "y", "z") and self.couple == "xyz":
             return 1
         return len(self.components)
+
+    @property
+    def active_normal_components(self):
+        return tuple(
+            name for name in self.components if name in NORMAL_COMPONENTS
+        )
+
+    def rate_tensor(self, rates):
+        """Build a symmetric Cartesian strain-rate tensor."""
+        tensor = cp.zeros((3, 3), dtype=cp.asarray(rates).dtype)
+        for component, rate in zip(self.components, rates):
+            i, j = COMPONENT_INDICES[component]
+            if i == j:
+                tensor[i, i] = rate
+            else:
+                tensor[i, j] = 0.5 * rate
+                tensor[j, i] = 0.5 * rate
+        return tensor
+
+    def component_values(self, tensor):
+        """Extract named symmetric tensor components."""
+        values = {}
+        for component in self.components:
+            i, j = COMPONENT_INDICES[component]
+            if i == j:
+                values[component] = tensor[i, i]
+            else:
+                values[component] = 0.5 * (tensor[i, j] + tensor[j, i])
+        return values
+
+    def coupled_values(self, values):
+        """Average diagonal values selected by the coupling mode."""
+        values = dict(values)
+        coupled = COUPLING_COMPONENTS[self.couple]
+        if coupled:
+            average = sum(values[name] for name in coupled) / len(coupled)
+            for name in coupled:
+                values[name] = average
+        return values
 
     def validate_specification(self, context):
         """Validate schedule-level requirements unavailable after resolution."""
