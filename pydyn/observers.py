@@ -72,6 +72,8 @@ class LogThermol(Observer):
                 val = func(sim)
                 if isinstance(val, cp.ndarray):
                     val = float(val)
+                if val is None:
+                    val = float("nan")
                 values.append(val)
             time = datetime.now().strftime("%H:%M:%S")
             line = f"{time}\t {sim.step_count}\t" + "\t".join(f"{v:.6e}" for v in values) + "\n"

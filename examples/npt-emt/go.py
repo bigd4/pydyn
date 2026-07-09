@@ -112,6 +112,10 @@ def stress_component(sim, component):
 
 quantities = {
     "Temp": lambda sim: sim.conditions.get_temperature(sim.state),
+    "conserveE": lambda sim: sim.ensemble.get_conserved_energy(
+        sim.state,
+        sim.conditions,
+    ),
     "Lx": lambda sim: float(sim.state.box[0, 0]),
     "Ly": lambda sim: float(sim.state.box[1, 1]),
     "Lz": lambda sim: float(sim.state.box[2, 2]),

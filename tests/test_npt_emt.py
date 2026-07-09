@@ -134,6 +134,38 @@ def test_emt_uncoupled_xy_can_change_aspect_ratio():
     )
 
 
+def test_emt_static_xy_nonhydrostatic_reports_conserved_energy():
+    sim = make_copper_simulation(
+        target_stress=TargetStress.constant(
+            {"x": 10.0, "y": -2.0},
+            unit="GPa",
+        ),
+        barostat=BarostatConfig(("x", "y"), "none", p_tau=0.05),
+    )
+    sim.initialize()
+
+    initial = sim.ensemble.get_conserved_energy(sim.state, sim.conditions)
+    sim.run(20)
+    final = sim.ensemble.get_conserved_energy(sim.state, sim.conditions)
+
+    assert initial is not None
+    assert final is not None
+    assert math.isfinite(initial)
+    assert math.isfinite(final)
+
+
+def test_emt_scheduled_pressure_ramp_has_no_conserved_energy():
+    ramp = LinearRamp(0.0, 20.0, 0.0, 0.1)
+    sim = make_copper_simulation(
+        target_stress=TargetStress({"x": ramp, "y": ramp}, unit="GPa"),
+        barostat=BarostatConfig(("x", "y"), "xy", p_tau=0.05),
+        slab=True,
+    )
+    sim.initialize()
+
+    assert sim.ensemble.get_conserved_energy(sim.state, sim.conditions) is None
+
+
 def test_emt_xy_shear_changes_shape_without_vacuum_collapse():
     sim = make_copper_simulation(
         target_stress=TargetStress.constant({"xy": 5.0}, unit="GPa"),
