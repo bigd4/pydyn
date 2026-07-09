@@ -402,6 +402,23 @@ class TestDirectionalNptOperators:
             float(0.01 * (kinetic[1, 1] + correction))
         )
 
+    def test_box_momentum_uses_static_external_work_gradient(self, mock_state):
+        config = BarostatConfig(("x", "y"), "none", p_tau=1.0)
+        conditions = resolved_conditions(stress={"x": 1.0, "y": -0.5})
+        extension = extend_barostat(mock_state, conditions, config)
+        mock_state.p[:] = 0.0
+        mock_state.box[0, 0] = 11.0
+        evaluator = force_evaluator(FixedVirialModel(cp.zeros((3, 3))))
+
+        BoxMomentumOp(evaluator, config).apply(
+            mock_state,
+            conditions,
+            dt=0.01,
+        )
+
+        assert float(extension.box_p[0]) == pytest.approx(-11.825)
+        assert float(extension.box_p[1]) == pytest.approx(4.75)
+
     def test_xy_shear_changes_shape_without_changing_volume(self, mock_state):
         config = BarostatConfig(("xy",), "none", p_tau=1.0)
         conditions = resolved_conditions(stress={"xy": 0.0})
@@ -733,11 +750,11 @@ class TestMTTKNPT:
 
         assert bool(cp.isfinite(ensemble.get_conserved_energy(state, context)))
 
-    def test_conserved_energy_is_unavailable_for_anisotropic_control(
+    def test_conserved_energy_available_for_static_xy_nonhydrostatic(
         self,
         mock_state_with_momentum,
     ):
-        context = resolved_conditions(stress={"x": 0.0, "y": 0.0})
+        context = resolved_conditions(stress={"x": 1.0, "y": -0.5})
         ensemble = MTTKNPT(
             t_tau=0.1,
             barostat=BarostatConfig(("x", "y"), "none", 1.0),
@@ -747,10 +764,10 @@ class TestMTTKNPT:
             if hasattr(op, "extend_state"):
                 op.extend_state(mock_state_with_momentum, context)
 
-        assert (
-            ensemble.get_conserved_energy(mock_state_with_momentum, context)
-            is None
-        )
+        energy = ensemble.get_conserved_energy(mock_state_with_momentum, context)
+
+        assert energy is not None
+        assert bool(cp.isfinite(energy))
 
     def test_conserved_energy_is_unavailable_for_scheduled_pressure(
         self,

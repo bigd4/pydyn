@@ -7,6 +7,7 @@ import cupy as cp
 from ..constants import Constants
 from ..context import pressure_from_eVA3
 from ..forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+from .barostat_work import external_work_energy, external_work_gradient_tensor
 from .nhc import (
     NoseHooverChainThermostatOp,
     MTTKNPTBarostatOp,
@@ -107,9 +108,18 @@ class BoxMomentumOp(Operator):
         kinetic_virial = state.kinetic_virial
         total_virial = results[VIRIAL] + kinetic_virial
         drives = self.config.component_values(total_virial)
-        volume = state.volume
-        for component in self.config.components:
-            drives[component] -= volume * context.target_stress[component]
+        barostat = state.get_extension("mttk_barostat", required=True)
+        work = barostat.static_external_work()
+        if context.target_stress_is_static and work is not None:
+            external_gradient = self.config.component_values(
+                external_work_gradient_tensor(work, state.box)
+            )
+            for component in self.config.components:
+                drives[component] -= external_gradient[component]
+        else:
+            volume = state.volume
+            for component in self.config.components:
+                drives[component] -= volume * context.target_stress[component]
 
         active_normals = self.config.active_normal_components
         if active_normals:
@@ -122,7 +132,6 @@ class BoxMomentumOp(Operator):
                 drives[component] += correction
 
         drives = self.config.coupled_values(drives)
-        barostat = state.get_extension("mttk_barostat", required=True)
         drive_vector = cp.asarray(
             [drives[name] for name in self.config.components]
         )
@@ -210,15 +219,10 @@ class MTTKNPT(Ensemble):
         barostat = state.get_extension("mttk_barostat", required=True)
         thermostat = state.get_extension("nh_thermostat", required=True)
         tdof = 3 * state.N - sum(c.removed_dof for c in context.constraints)
-        if not (
-            self.barostat.components == ("x", "y", "z")
-            and self.barostat.couple == "xyz"
-            and context.target_stress_is_static
-        ):
+        work = barostat.static_external_work()
+        if not context.target_stress_is_static or work is None:
             return None
-        targets = tuple(context.target_stress[name] for name in ("x", "y", "z"))
-        if not all(cp.isclose(targets[0], value) for value in targets[1:]):
-            return None
+        external_energy = external_work_energy(work, state.box)
         barostat_energy = (
             cp.sum(barostat.p_xi**2 / barostat.R) / 2
             + barostat.pressure_dof * kT * barostat.xi[0]
@@ -235,7 +239,7 @@ class MTTKNPT(Ensemble):
             + barostat_energy
             + thermostat_energy
             + cp.sum(barostat.box_p**2 / barostat.W) / 2
-            + targets[0] * state.volume
+            + external_energy
         )
         return float(conserved_energy)
 
