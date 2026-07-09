@@ -6,37 +6,259 @@ for various thermodynamic ensembles.
 """
 
 import pytest
-import numpy as np
-
-try:
-    import cupy as cp
-    HAS_CUPY = True
-except ImportError:
-    cp = np
-    HAS_CUPY = False
+import cupy as cp
 
 from pydyn.ensembles.verlet import VelocityVerlet
 from pydyn.ensembles.base import PositionOp, MomentumOp, Ensemble
+from pydyn.ensembles.barostat import BarostatConfig
+from pydyn.ensembles.nhc import (
+    MTTKNPTBarostatOp,
+    NoseHooverChainThermostatOp,
+)
+from pydyn.ensembles.nvt import NVTNoseHoover
+from pydyn.ensembles.npt import MTTKNPT
+from pydyn.ensembles.spin import SpinLLG
 from pydyn.state import State
-from pydyn.context import SimulationContext
+from pydyn.constants import Constants
+from pydyn.constraints import RemoveCOMMomentum
+from pydyn.context import SimulationContext, TargetStress
+from pydyn.schedules import LinearRamp
 from pydyn.forces.base import ForceModel
+from pydyn.forces.evaluator import ForceEvaluator
+from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, SPIN_TORQUES, VIRIAL
 
 
 class MockForceModel(ForceModel):
     """Mock force model for testing.
     用于测试的模拟力模型。
     """
-    implemented_properties = ["forces"]
+    implemented_properties = [FORCES, VIRIAL, POTENTIAL_ENERGY]
 
     def compute(self, state, context, properties=None):
         """Return small dummy forces.
         返回小的虚拟力。
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
         # Small constant force for testing
         # 小的恒定力用于测试
-        self.results["forces"] = array_module.ones_like(state.r) * 0.001
+        self.results[FORCES] = array_module.ones_like(state.r) * 0.001
+        self.results[POTENTIAL_ENERGY] = array_module.asarray(0.0)
+        self.results[VIRIAL] = array_module.zeros((3, 3), dtype=float)
         self.state = state.copy()
+
+
+def force_evaluator(model):
+    return ForceEvaluator.from_model(model)
+
+
+def resolved_conditions(temp=300.0, stress=None, constraints=()):
+    context = SimulationContext(
+        target_temp=temp,
+        target_stress=(
+            TargetStress.constant(stress, unit="eV/A^3")
+            if stress is not None
+            else None
+        ),
+        constraints=list(constraints),
+    )
+    return context.resolve(step=0, time=0.0)
+
+
+class TestBarostatConfig:
+    @pytest.mark.parametrize(
+        "components,couple,pressure_dof",
+        [
+            (("x", "y", "z"), "xyz", 1),
+            (("x", "y", "z"), "none", 3),
+            (("x", "y"), "xy", 2),
+            (("x",), "none", 1),
+            (("x", "y", "z", "xy", "xz", "yz"), "none", 6),
+        ],
+    )
+    def test_pressure_dof_matches_lammps_semantics(
+        self,
+        components,
+        couple,
+        pressure_dof,
+    ):
+        config = BarostatConfig(
+            components=components,
+            couple=couple,
+            p_tau=1.0,
+        )
+
+        assert config.pressure_dof == pressure_dof
+
+    def test_coupling_requires_active_members(self):
+        with pytest.raises(ValueError, match="requires active components"):
+            BarostatConfig(components=("x",), couple="xy", p_tau=1.0)
+
+    def test_component_specific_damping_requires_equal_coupled_values(self):
+        with pytest.raises(ValueError, match="same p_tau"):
+            BarostatConfig(
+                components=("x", "y"),
+                couple="xy",
+                p_tau={"x": 1.0, "y": 2.0},
+            )
+
+    def test_shortcuts_expand_to_lammps_component_sets(self):
+        assert BarostatConfig.iso(1.0) == BarostatConfig(
+            ("x", "y", "z"),
+            "xyz",
+            1.0,
+        )
+        assert BarostatConfig.aniso(1.0).components == ("x", "y", "z")
+        assert BarostatConfig.tri(1.0).components == (
+            "x",
+            "y",
+            "z",
+            "xy",
+            "xz",
+            "yz",
+        )
+
+    def test_validation_rejects_missing_target_and_nonperiodic_direction(
+        self,
+        mock_state,
+    ):
+        config = BarostatConfig(("x", "z"), "none", p_tau=1.0)
+        mock_state.pbc[2] = False
+
+        with pytest.raises(ValueError, match="target.*z"):
+            config.validate(
+                mock_state,
+                resolved_conditions(stress={"x": 0.0}),
+            )
+
+        with pytest.raises(ValueError, match="periodic.*z"):
+            config.validate(
+                mock_state,
+                resolved_conditions(stress={"x": 0.0, "z": 0.0}),
+            )
+
+    def test_validation_rejects_different_coupled_schedules(self, mock_state):
+        context = SimulationContext(
+            target_temp=300.0,
+            target_stress=TargetStress(
+                {
+                    "x": LinearRamp(0.0, 1.0, 0.0, 1.0),
+                    "y": LinearRamp(0.0, 2.0, 0.0, 1.0),
+                },
+                unit="GPa",
+            ),
+        )
+        config = BarostatConfig(("x", "y"), "xy", 1.0)
+
+        with pytest.raises(ValueError, match="identical target schedules"):
+            config.validate_specification(context)
+
+
+class TestThermostatAndBarostatDof:
+    def test_barostat_extension_uses_active_component_masses(self, mock_state):
+        config = BarostatConfig(
+            components=("x", "y"),
+            couple="xy",
+            p_tau={"x": 2.0, "y": 2.0},
+        )
+        conditions = resolved_conditions(stress={"x": 0.0, "y": 0.0})
+
+        MTTKNPTBarostatOp(config).extend_state(mock_state, conditions)
+
+        extension = mock_state.get_extension("mttk_barostat", required=True)
+        kT = Constants.kB * 300.0
+        assert extension.components == ("x", "y")
+        assert extension.pressure_dof == 2
+        assert cp.allclose(
+            extension.W,
+            cp.full(2, (mock_state.N + 1) * kT * 4.0),
+        )
+        assert float(extension.R[0]) == pytest.approx(kT * 4.0)
+
+    def test_barostat_chain_mass_uses_fastest_active_damping(self, mock_state):
+        config = BarostatConfig(
+            components=("x", "z"),
+            couple="none",
+            p_tau={"x": 2.0, "z": 0.5},
+        )
+        conditions = resolved_conditions(stress={"x": 0.0, "z": 0.0})
+
+        MTTKNPTBarostatOp(config).extend_state(mock_state, conditions)
+
+        extension = mock_state.get_extension("mttk_barostat", required=True)
+        assert float(extension.R[0]) == pytest.approx(
+            Constants.kB * 300.0 * 0.5**2
+        )
+
+    def test_atomic_thermostat_dof_accounts_for_constraints(self, mock_state):
+        conditions = resolved_conditions(
+            constraints=(RemoveCOMMomentum(),),
+        )
+
+        NoseHooverChainThermostatOp(0.1).extend_state(mock_state, conditions)
+
+        extension = mock_state.get_extension("nh_thermostat", required=True)
+        assert float(extension.Q[0]) == pytest.approx(
+            (3 * mock_state.N - 3)
+            * Constants.kB
+            * 300.0
+            * 0.1**2
+        )
+
+
+class TestOperatorMetadata:
+    """Test operator metadata aggregation and validation.
+    测试操作符元数据聚合和验证。
+    """
+
+    def test_velocity_verlet_metadata(self):
+        """Velocity Verlet declares force needs and modified coordinates.
+        Velocity Verlet 声明力需求和修改的坐标。
+        """
+        ensemble = VelocityVerlet(force_evaluator(MockForceModel()))
+
+        assert ensemble.required_properties == (FORCES,)
+        assert ensemble.required_extensions == ()
+        assert ensemble.modifies == ("p", "r")
+
+    def test_npt_metadata_aggregates_unique_requirements(self):
+        """MTTK-NPT metadata deduplicates properties and extensions.
+        MTTK-NPT 元数据去重 property 和 extension 需求。
+        """
+        ensemble = MTTKNPT(
+            t_tau=0.1,
+            p_tau=1.0,
+            force_evaluator=force_evaluator(MockForceModel()),
+        )
+
+        assert ensemble.required_properties == (VIRIAL, FORCES)
+        assert ensemble.required_extensions == ("mttk_barostat", "nh_thermostat")
+        assert ensemble.modifies == (
+            "mttk_barostat",
+            "p",
+            "nh_thermostat",
+            "mttk_barostat.box_p",
+            "r",
+            "box",
+        )
+
+    def test_spin_metadata_requires_spin_extension(self):
+        """Spin LLG declares spin torque and spin extension requirements.
+        Spin LLG 声明自旋力矩和 spin extension 需求。
+        """
+        ensemble = SpinLLG(force_evaluator(MockForceModel()))
+
+        assert ensemble.required_properties == (SPIN_TORQUES,)
+        assert ensemble.required_extensions == ("spin",)
+        assert ensemble.modifies == ("spin.vector",)
+
+    def test_validate_state_reports_missing_extensions(self, mock_state):
+        """State validation reports missing operator extensions.
+        state 验证会报告缺失的操作符 extension。
+        """
+        ensemble = SpinLLG(force_evaluator(MockForceModel()))
+
+        with pytest.raises(ValueError, match="Missing required state extensions"):
+            ensemble.validate_state(mock_state)
 
 
 class TestVelocityVerletStructure:
@@ -52,7 +274,7 @@ class TestVelocityVerletStructure:
         / 应该是：[(MomentumOp, 0.5), (PositionOp, 1.0), (MomentumOp, 0.5)]
         """
         force_model = MockForceModel()
-        ensemble = VelocityVerlet(force_model)
+        ensemble = VelocityVerlet(force_evaluator(force_model))
 
         assert hasattr(ensemble, 'op_list')
         assert len(ensemble.op_list) == 3
@@ -68,7 +290,7 @@ class TestVelocityVerletStructure:
         测试 op_list 包含正确的操作符类型。
         """
         force_model = MockForceModel()
-        ensemble = VelocityVerlet(force_model)
+        ensemble = VelocityVerlet(force_evaluator(force_model))
 
         op0, ts0 = ensemble.op_list[0]
         op1, ts1 = ensemble.op_list[1]
@@ -83,25 +305,26 @@ class TestVelocityVerletStructure:
         测试 op_list 具有正确的时间步分数。
         """
         force_model = MockForceModel()
-        ensemble = VelocityVerlet(force_model)
+        ensemble = VelocityVerlet(force_evaluator(force_model))
 
         timesteps = [ts for _, ts in ensemble.op_list]
         expected = [0.5, 1.0, 0.5]
 
         assert timesteps == expected
 
-    def test_force_model_stored(self):
-        """Test that force model is accessible in operators.
-        测试力模型在操作符中是可访问的。
+    def test_force_evaluator_stored(self):
+        """Test that force evaluator is accessible in operators.
+        测试力评估器在操作符中是可访问的。
         """
         force_model = MockForceModel()
-        ensemble = VelocityVerlet(force_model)
+        evaluator = force_evaluator(force_model)
+        ensemble = VelocityVerlet(evaluator)
 
         momentum_ops = [op for op, _ in ensemble.op_list if isinstance(op, MomentumOp)]
         assert len(momentum_ops) == 2
 
         for op in momentum_ops:
-            assert op.force_model is force_model
+            assert op.force_evaluator is evaluator
 
 
 class TestEnsembleStep:
@@ -114,7 +337,7 @@ class TestEnsembleStep:
         测试 step() 运行不会抛出异常。
         """
         force_model = MockForceModel()
-        ensemble = VelocityVerlet(force_model)
+        ensemble = VelocityVerlet(force_evaluator(force_model))
 
         # Should not raise
         # 不应该抛出
@@ -125,9 +348,9 @@ class TestEnsembleStep:
         测试没有约束列表的步。
         """
         force_model = MockForceModel()
-        ensemble = VelocityVerlet(force_model)
+        ensemble = VelocityVerlet(force_evaluator(force_model))
 
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
         r_before = mock_state.r.copy()
 
         ensemble.step(mock_state, mock_context, dt=0.001)
@@ -142,9 +365,9 @@ class TestEnsembleStep:
         """
         state = mock_state_with_momentum
         force_model = MockForceModel()
-        ensemble = VelocityVerlet(force_model)
+        ensemble = VelocityVerlet(force_evaluator(force_model))
 
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
         p_before = state.p.copy()
 
         ensemble.step(state, mock_context, dt=0.001)
@@ -166,11 +389,11 @@ class TestEnsembleStep:
         )
 
         force_model = MockForceModel()
-        ensemble = VelocityVerlet(force_model)
+        ensemble = VelocityVerlet(force_evaluator(force_model))
 
         # Apply initial momentum
         # 应用初始动量
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
         state.p[:] = array_module.array([
             [0.1, 0.0, 0.0],
             [0.0, 0.0, 0.0],
@@ -183,6 +406,83 @@ class TestEnsembleStep:
         # 应用 RemoveCOMMomentum 约束的步后，总动量应该为零
         total_p = array_module.sum(state.p, axis=0)
         assert array_module.allclose(total_p, array_module.zeros(3), atol=1e-10)
+
+
+class TestNVTNoseHoover:
+    """Test Nose-Hoover NVT integration.
+    测试 Nose-Hoover NVT 积分。
+    """
+
+    def test_step_runs_after_thermostat_extension(self, mock_state_with_momentum, mock_context):
+        """Test that NVT-NHC can step after registering thermostat variables.
+        测试注册恒温器变量后 NVT-NHC 可以步进。
+        """
+        state = mock_state_with_momentum
+        force_model = MockForceModel()
+        ensemble = NVTNoseHoover(t_tau=0.1, force_evaluator=force_evaluator(force_model))
+
+        for op, _ in ensemble.op_list:
+            if hasattr(op, "extend_state"):
+                op.extend_state(state, mock_context)
+
+        assert state.has_extension("nh_thermostat")
+        ensemble.step(state, mock_context, dt=0.001)
+
+    def test_conserved_energy_uses_registered_thermostat(self, mock_state_with_momentum, mock_context):
+        """Test that NVT-NHC conserved energy reads registered thermostat state.
+        测试 NVT-NHC 守恒能量读取已注册的恒温器状态。
+        """
+        state = mock_state_with_momentum
+        force_model = MockForceModel()
+        ensemble = NVTNoseHoover(t_tau=0.1, force_evaluator=force_evaluator(force_model))
+
+        for op, _ in ensemble.op_list:
+            if hasattr(op, "extend_state"):
+                op.extend_state(state, mock_context)
+
+        assert bool(cp.isfinite(ensemble.get_conserved_energy(state, mock_context)))
+
+
+class TestMTTKNPT:
+    """Test MTTK NPT integration.
+    测试 MTTK NPT 积分。
+    """
+
+    def test_step_runs_after_thermostat_and_barostat_extension(
+        self, mock_state_with_momentum
+    ):
+        """Test that MTTK-NPT can step after registering extension variables.
+        测试注册扩展变量后 MTTK-NPT 可以步进。
+        """
+        state = mock_state_with_momentum
+        context = SimulationContext(target_temp=300.0, target_pressure=0.0)
+        force_model = MockForceModel()
+        ensemble = MTTKNPT(t_tau=0.1, p_tau=1.0, force_evaluator=force_evaluator(force_model))
+
+        for op, _ in ensemble.op_list:
+            if hasattr(op, "extend_state"):
+                op.extend_state(state, context)
+
+        assert state.has_extension("nh_thermostat")
+        assert state.has_extension("mttk_barostat")
+        ensemble.step(state, context, dt=0.001)
+
+    def test_conserved_energy_uses_registered_extensions(
+        self, mock_state_with_momentum
+    ):
+        """Test that MTTK-NPT conserved energy reads registered extensions.
+        测试 MTTK-NPT 守恒能量读取已注册的扩展。
+        """
+        state = mock_state_with_momentum
+        context = SimulationContext(target_temp=300.0, target_pressure=0.0)
+        force_model = MockForceModel()
+        ensemble = MTTKNPT(t_tau=0.1, p_tau=1.0, force_evaluator=force_evaluator(force_model))
+
+        for op, _ in ensemble.op_list:
+            if hasattr(op, "extend_state"):
+                op.extend_state(state, context)
+
+        assert bool(cp.isfinite(ensemble.get_conserved_energy(state, context)))
 
 
 class TestPositionOperator:
@@ -198,7 +498,7 @@ class TestPositionOperator:
         / r' = r + dt * (p / m)
         """
         state = mock_state_with_momentum
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         r_before = state.r.copy()
         p = state.p
@@ -217,7 +517,7 @@ class TestPositionOperator:
         测试零动量不改变位置。
         """
         state = mock_state
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         r_before = state.r.copy()
 
@@ -244,7 +544,7 @@ class TestMomentumOperator:
         from pydyn.constants import Constants
 
         state = mock_state
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         # Set specific initial momentum
         # 设置特定的初始动量
@@ -257,7 +557,7 @@ class TestMomentumOperator:
         p_before = state.p.copy()
 
         force_model = MockForceModel()
-        op = MomentumOp(force_model)
+        op = MomentumOp(force_evaluator(force_model))
 
         dt = 0.001
         op.apply(state, None, dt=dt)
@@ -276,12 +576,12 @@ class TestMomentumOperator:
         """
         class ZeroForceModel(ForceModel):
             def compute(self, state, context, properties=None):
-                array_module = cp if HAS_CUPY else np
-                self.results["forces"] = array_module.zeros_like(state.r)
+                array_module = cp
+                self.results[FORCES] = array_module.zeros_like(state.r)
                 self.state = state.copy()
 
         state = mock_state
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         state.p[:] = array_module.array([
             [0.01, 0.0, 0.0],
@@ -292,7 +592,7 @@ class TestMomentumOperator:
         p_before = state.p.copy()
 
         force_model = ZeroForceModel()
-        op = MomentumOp(force_model)
+        op = MomentumOp(force_evaluator(force_model))
         op.apply(state, None, dt=0.001)
 
         # Momentum should be unchanged
@@ -310,7 +610,7 @@ class TestEnsembleConservedEnergy:
         测试默认系综对守恒能量返回 None。
         """
         force_model = MockForceModel()
-        ensemble = VelocityVerlet(force_model)
+        ensemble = VelocityVerlet(force_evaluator(force_model))
 
         energy = ensemble.get_conserved_energy(None, None)
         assert energy is None
@@ -320,7 +620,7 @@ class TestEnsembleConservedEnergy:
         测试默认系综对压力返回 None。
         """
         force_model = MockForceModel()
-        ensemble = VelocityVerlet(force_model)
+        ensemble = VelocityVerlet(force_evaluator(force_model))
 
         pressure = ensemble.get_pressure(None, None)
         assert pressure is None

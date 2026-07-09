@@ -22,12 +22,10 @@ sum(p^2/m)                 sum(box_p^2)/W
 dof * kT (3NkT)            cell_dof * kT (9kT)
 """
 
-FOURTH_ORDER_COEFFS = cp.array(
-    [
-        1 / (2 - 2 ** (1 / 3)),
-        -(2 ** (1 / 3)) / (2 - 2 ** (1 / 3)),
-        1 / (2 - 2 ** (1 / 3)),
-    ]
+FOURTH_ORDER_COEFFS = (
+    1 / (2 - 2 ** (1 / 3)),
+    -(2 ** (1 / 3)) / (2 - 2 ** (1 / 3)),
+    1 / (2 - 2 ** (1 / 3)),
 )
 
 
@@ -35,9 +33,11 @@ class MTTKNPTBarostatOp(Operator):
     """MTTK (Martyna-Tobias-Tuckerman-Klein) anisotropic barostat.
     MTTK各向异性气压调节器。
     """
+    required_extensions = ("mttk_barostat",)
+    modifies = ("mttk_barostat",)
 
-    def __init__(self, t_tau, pchain=3, ploop=1):
-        self.t_tau = t_tau  # barostat relaxation time
+    def __init__(self, config, pchain=3, ploop=1):
+        self.config = config
         self.pchain = pchain  # Nosé-Hoover chain length
         self.ploop = ploop  # number of subloops for 4th-order integrator
 
@@ -51,29 +51,38 @@ class MTTKNPTBarostatOp(Operator):
             - xi: barostat chain positions, (pchain,)          [unitless]
             - p_xi: barostat chain momenta, (pchain,)          [eV*ps]
             - R: barostat chain masses, (pchain,)              [eV*ps^2]
-            - box_p: barostat box momenta, (3,3)               [eV*ps]
-            - W: barostat mass                                 [eV*ps^2]
+            - box_p: active component momenta, (P,)            [eV*ps]
+            - W: active component masses, (P,)                 [eV*ps^2]
             -------------------------------------------
         context: provides
-            - target_pressure
+            - target stress components in eV/Angstrom^3
             - kB
         """
-        if "mttk_barostat" in state.components:
+        if state.has_extension("mttk_barostat"):
             return  # already extended
 
+        self.config.validate(state, context)
         kT = Constants.kB * context.target_temp  # eV
-        W = (state.N + 1) * kT * self.t_tau**2  # barostat mass
-        box_p = cp.zeros((3, 3))  # barostat box momenta
+        component_taus = cp.asarray(self.config.component_taus, dtype=float)
+        W = (state.N + 1) * kT * component_taus**2
+        box_p = cp.zeros(len(self.config.components))
         R = cp.zeros(self.pchain + 1)  # barostat chain masses
-        cell_dof = 9
-        R[0] = cell_dof * kT * self.t_tau**2  # barostat mass for first chain
-        R[1:-1] = kT * self.t_tau**2  # barostat mass for other chains
+        chain_tau = float(cp.min(component_taus))
+        R[:-1] = kT * chain_tau**2
         R[-1] = 1.0  # dummy mass for last chain
         xi = cp.zeros(self.pchain + 1)  # barostat chain positions
         p_xi = cp.zeros(self.pchain + 1)  # barostat chain momenta
 
-        barostat = MTTKBarostatExtension(W=W, box_p=box_p, R=R, xi=xi, p_xi=p_xi)
-        state.add_component(barostat)
+        barostat = MTTKBarostatExtension(
+            W=W,
+            box_p=box_p,
+            R=R,
+            xi=xi,
+            p_xi=p_xi,
+            components=self.config.components,
+            pressure_dof=self.config.pressure_dof,
+        )
+        state.register_extension(barostat)
 
     def apply(self, state, context, dt):
         """Apply barostat update with 4th-order integration.
@@ -91,18 +100,17 @@ class MTTKNPTBarostatOp(Operator):
         """
         dt2 = dt / 2
         dt4 = dt / 4
+        barostat = state.get_extension("mttk_barostat", required=True)
 
         # ---- backward half (reverse order) ----
         for j in reversed(range(self.pchain)):
             self._integrate_p_xi_j(state, context, j, dt2, dt4)
 
         # ---- update xi ----
-        state.mttk_barostat.xi += dt * state.mttk_barostat.p_xi / state.mttk_barostat.R
+        barostat.xi += dt * barostat.p_xi / barostat.R
 
         # ---- scale momenta ----
-        state.mttk_barostat.box_p *= cp.exp(
-            -dt * state.mttk_barostat.p_xi[0] / state.mttk_barostat.R[0]
-        )
+        barostat.box_p *= cp.exp(-dt * barostat.p_xi[0] / barostat.R[0])
 
         # ---- forward half ----
         for j in range(self.pchain):
@@ -112,20 +120,23 @@ class MTTKNPTBarostatOp(Operator):
         """Integrate barostat chain momentum at position j.
         在位置j积分气压调节器链的动量。
         """
+        barostat = state.get_extension("mttk_barostat", required=True)
         kT = Constants.kB * context.target_temp  # eV
-        state.mttk_barostat.p_xi[j] *= cp.exp(
-            -dt4 * state.mttk_barostat.p_xi[j + 1] / state.mttk_barostat.R[j + 1]
+        barostat.p_xi[j] *= cp.exp(
+            -dt4 * barostat.p_xi[j + 1] / barostat.R[j + 1]
         )
         if j == 0:
-            # TODO: do we need to substitute 9 with cell_dof?
-            g_j = cp.sum(state.mttk_barostat.box_p**2) / state.mttk_barostat.W - 9 * kT
+            g_j = (
+                cp.sum(barostat.box_p**2 / barostat.W)
+                - barostat.pressure_dof * kT
+            )
         else:
             g_j = (
-                state.mttk_barostat.p_xi[j - 1] ** 2 / state.mttk_barostat.R[j - 1] - kT
+                barostat.p_xi[j - 1] ** 2 / barostat.R[j - 1] - kT
             )
-        state.mttk_barostat.p_xi[j] += dt2 * g_j
-        state.mttk_barostat.p_xi[j] *= cp.exp(
-            -dt4 * state.mttk_barostat.p_xi[j + 1] / state.mttk_barostat.R[j + 1]
+        barostat.p_xi[j] += dt2 * g_j
+        barostat.p_xi[j] *= cp.exp(
+            -dt4 * barostat.p_xi[j + 1] / barostat.R[j + 1]
         )
 
 
@@ -133,6 +144,8 @@ class NoseHooverChainThermostatOp(Operator):
     """Nosé-Hoover chain thermostat for constant temperature.
     用于恒定温度的Nosé-Hoover链温控器。
     """
+    required_extensions = ("nh_thermostat",)
+    modifies = ("p", "nh_thermostat")
 
     def __init__(self, t_tau, tchain=3, tloop=1):
         self.t_tau = t_tau
@@ -151,7 +164,7 @@ class NoseHooverChainThermostatOp(Operator):
             - p_eta: thermostat chain momenta, (tchain,)         # [eV*ps]
             - Q: thermostat chain masses, (tchain,)              # [eV*ps^2]
         """
-        if "nh_thermostat" in state.components:
+        if state.has_extension("nh_thermostat"):
             return  # already extended
         kT = Constants.kB * context.target_temp
 
@@ -167,7 +180,7 @@ class NoseHooverChainThermostatOp(Operator):
         p_eta = cp.zeros(self.tchain + 1)
 
         thermostat = NHThermostatExtension(Q=Q, eta=eta, p_eta=p_eta)
-        state.add_component(thermostat)
+        state.register_extension(thermostat)
 
     def apply(self, state, context, dt):
         """Apply thermostat update with 4th-order integration.
@@ -190,10 +203,11 @@ class NoseHooverChainThermostatOp(Operator):
             self._integrate_p_eta_j(state, context, ke_current, j, dt2, dt4)
 
         # ---- update eta ----
-        state.thermostat.eta += dt * state.thermostat.p_eta / state.thermostat.Q
+        thermostat = state.get_extension("nh_thermostat", required=True)
+        thermostat.eta += dt * thermostat.p_eta / thermostat.Q
 
         # ---- scale atomic momenta, and so kinetic energy changed ----
-        exp_factor = cp.exp(-dt * state.thermostat.p_eta[0] / state.thermostat.Q[0])
+        exp_factor = cp.exp(-dt * thermostat.p_eta[0] / thermostat.Q[0])
         ke_current *= exp_factor**2
         state.p *= exp_factor
 
@@ -206,8 +220,9 @@ class NoseHooverChainThermostatOp(Operator):
         在位置j积分温控器链的动量。
         """
         kT = Constants.kB * context.target_temp
-        state.thermostat.p_eta[j] *= cp.exp(
-            -dt4 * state.thermostat.p_eta[j + 1] / state.thermostat.Q[j + 1]
+        thermostat = state.get_extension("nh_thermostat", required=True)
+        thermostat.p_eta[j] *= cp.exp(
+            -dt4 * thermostat.p_eta[j + 1] / thermostat.Q[j + 1]
         )
         # j=0: coupled to atomic momentum; j>0: coupled to previous chain level
         if j == 0:
@@ -216,10 +231,10 @@ class NoseHooverChainThermostatOp(Operator):
             g_j = ke_current - tdof * kT
         else:
             g_j = (
-                state.thermostat.p_eta[j - 1] ** 2 / state.thermostat.Q[j - 1] - kT
+                thermostat.p_eta[j - 1] ** 2 / thermostat.Q[j - 1] - kT
             )  # eV
 
-        state.thermostat.p_eta[j] += dt2 * g_j  # eV*ps
-        state.thermostat.p_eta[j] *= cp.exp(
-            -dt4 * state.thermostat.p_eta[j + 1] / state.thermostat.Q[j + 1]
+        thermostat.p_eta[j] += dt2 * g_j  # eV*ps
+        thermostat.p_eta[j] *= cp.exp(
+            -dt4 * thermostat.p_eta[j + 1] / thermostat.Q[j + 1]
         )

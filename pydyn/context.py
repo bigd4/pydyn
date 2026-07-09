@@ -109,6 +109,18 @@ class TargetStress:
     def components(self):
         return tuple(self._schedules)
 
+    def same_schedule(self, left: str, right: str) -> bool:
+        """Return whether two components share an equivalent schedule."""
+        try:
+            left_schedule = self._schedules[left].source
+            right_schedule = self._schedules[right].source
+        except KeyError:
+            return False
+        return (
+            left_schedule is right_schedule
+            or left_schedule == right_schedule
+        )
+
     def resolve(self, *, step: int, time: float) -> Mapping[str, float]:
         return MappingProxyType(
             {

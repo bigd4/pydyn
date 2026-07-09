@@ -33,8 +33,6 @@ class State:
             / 每个原子的原子序数，形状 (N,)。
         pbc: Periodic boundary conditions, shape (3,).
             / 周期性边界条件，形状 (3,)。
-        components: Dictionary of extension components.
-            / 扩展组件的字典。
         _extensions: Internal registry for tracking registered extensions.
             / 用于跟踪已注册扩展的内部注册表。
     """
@@ -69,54 +67,60 @@ class State:
         self.box: Optional[cp.ndarray] = box
         self.atomic_number: Optional[cp.ndarray] = atomic_number
         self.pbc: Optional[cp.ndarray] = pbc
-        self.components: Dict[str, Any] = {}
         self._extensions: Dict[str, Any] = {}
         if extensions is not None:
             for ext in extensions:
-                self.add_component(ext)
+                self.register_extension(ext)
 
-    def register_extension(self, name: str, extension: Any) -> None:
+    def register_extension(self, extension: Any, name: Optional[str] = None) -> None:
         """Register an extension with validation.
         通过验证注册扩展。
 
-        Validates the extension and stores it in the extension registry.
-        Also sets it as an attribute for backward compatibility.
+        The extension name defaults to extension.descriptor. Registered
+        extensions are also exposed as attributes for concise physics code.
         / 验证扩展并将其存储在扩展注册表中。
-        还将其设置为属性以实现向后兼容性。
+        扩展名称默认为 extension.descriptor，并同时作为属性暴露，
+        方便物理代码简洁访问。
 
         Args:
-            name: Unique identifier for the extension. / 扩展的唯一标识符。
             extension: Extension object to register. / 要注册的扩展对象。
+            name: Optional custom extension name. / 可选的自定义扩展名称。
 
         Raises:
-            ValueError: If extension is None or name is empty.
-                / 如果扩展为 None 或名称为空，则引发 ValueError。
+            ValueError: If extension is None or the resolved name is empty.
+                / 如果扩展为 None 或解析出的名称为空，则引发 ValueError。
         """
-        if not name or name.strip() == "":
-            raise ValueError("Extension name cannot be empty")
         if extension is None:
             raise ValueError("Extension cannot be None")
+        if name is None:
+            name = getattr(extension, "descriptor", None)
+        if not name or name.strip() == "":
+            raise ValueError("Extension descriptor cannot be empty")
         self._extensions[name] = extension
-        self.components[name] = extension
         setattr(self, name, extension)
 
-    def get_extension(self, name: str) -> Any:
+    def get_extension(self, name: str, required: bool = False) -> Any:
         """Get a registered extension by name.
         按名称获取已注册的扩展。
 
         Args:
             name: Identifier of the extension. / 扩展的标识符。
+            required: Raise ValueError if missing instead of returning None.
+                / 如果缺失则引发 ValueError，而不是返回 None。
 
         Returns:
-            The registered extension object. / 已注册的扩展对象。
+            The registered extension object, or None if missing and optional.
+            / 已注册的扩展对象；如果缺失且非必需，则返回 None。
 
         Raises:
-            KeyError: If extension is not found.
-                / 如果未找到扩展，则引发 KeyError。
+            ValueError: If required is True and extension is not found.
+                / 如果 required 为 True 且未找到扩展，则引发 ValueError。
         """
         if name not in self._extensions:
-            raise KeyError(
-                f"Extension '{name}' not found. "
+            if not required:
+                return None
+            raise ValueError(
+                f"State requires extension '{name}'. "
                 f"Available extensions: {list(self._extensions.keys())}"
             )
         return self._extensions[name]
@@ -134,35 +138,23 @@ class State:
         """
         return name in self._extensions
 
-    def add_component(self, component: Any, descriptor: Optional[str] = None) -> None:
-        """Add an extension component to the state.
-        向状态添加扩展组件。
+    def iter_extensions(self):
+        """Iterate over registered extensions as (name, extension) pairs.
+        以 (名称, extension) 对遍历已注册扩展。
+        """
+        return iter(self._extensions.items())
 
-        This method is deprecated. Use register_extension() instead.
-        / 此方法已弃用。改用 register_extension()。
+    def remove_extension(self, name: str) -> None:
+        """Remove an extension from the state.
+        从状态移除扩展。
 
         Args:
-            component: Extension object to add. / 要添加的扩展对象。
-            descriptor: Component identifier; defaults to component.descriptor.
-                / 组件标识符；默认为 component.descriptor。
+            name: Extension identifier. / 扩展标识符。
         """
-        if descriptor is None:
-            descriptor = component.descriptor
-        self.register_extension(descriptor, component)
-
-    def remove_component(self, descriptor: str) -> None:
-        """Remove an extension component from the state.
-        从状态移除扩展组件。
-
-        Args:
-            descriptor: Component identifier. / 组件标识符。
-        """
-        if descriptor in self._extensions:
-            del self._extensions[descriptor]
-        if descriptor in self.components:
-            del self.components[descriptor]
-        if hasattr(self, descriptor):
-            delattr(self, descriptor)
+        if name in self._extensions:
+            del self._extensions[name]
+        if hasattr(self, name):
+            delattr(self, name)
 
     @property
     def kinetic_energy(self) -> float:
@@ -218,7 +210,7 @@ class State:
         self.box = cp.array(atoms.get_cell())
         self.atomic_number = cp.array(atoms.get_atomic_numbers())
         self.pbc = atoms.get_pbc()
-        for ext in self.components.values():
+        for _, ext in self.iter_extensions():
             ext.from_atoms(atoms)
         return self
 
@@ -230,13 +222,13 @@ class State:
             ASE Atoms object. / ASE Atoms 对象。
         """
         atoms = Atoms(
-            symbols=self.atomic_number,
+            numbers=cp.asnumpy(self.atomic_number),
             positions=cp.asnumpy(self.r),
             masses=cp.asnumpy(self.m),
             cell=cp.asnumpy(self.box),
-            pbc=self.pbc,
+            pbc=cp.asnumpy(self.pbc) if self.pbc is not None else None,
         )
-        for ext in self.components.values():
+        for _, ext in self.iter_extensions():
             ext.to_atoms(atoms)
         return atoms
 
@@ -244,9 +236,9 @@ class State:
         """Check if this state has the same configuration as another state.
         检查此状态是否与另一状态具有相同的配置。
 
-        Verifies atom count, positions, cell parameters, and all components
+        Verifies atom count, positions, cell parameters, and all extensions
         match within numerical tolerance.
-        / 验证原子数、位置、盒参数和所有组件在数值容差范围内匹配。
+        / 验证原子数、位置、盒参数和所有扩展在数值容差范围内匹配。
 
         Args:
             state2: State to compare with. / 要比较的状态。
@@ -258,16 +250,30 @@ class State:
             return False
         if self.N != state2.N:
             return False
+        if not self._array_equal(self.atomic_number, state2.atomic_number):
+            return False
+        if not self._array_equal(self.pbc, state2.pbc):
+            return False
         if not cp.allclose(self.r, state2.r, atol=1e-7):
             return False
         if not cp.allclose(self.box, state2.box, atol=1e-7):
             return False
-        for ext_name, ext in self.components.items():
-            if ext_name not in state2.components:
+        if set(self._extensions) != set(state2._extensions):
+            return False
+        for ext_name, ext in self.iter_extensions():
+            other = state2.get_extension(ext_name)
+            if other is None:
                 return False
-            if not ext.configure_same_as(state2.components[ext_name]):
+            if not ext.configure_same_as(other):
                 return False
         return True
+
+    @staticmethod
+    def _array_equal(left: Optional[Any], right: Optional[Any]) -> bool:
+        """Compare optional array-like values exactly."""
+        if left is None or right is None:
+            return left is right
+        return bool(cp.array_equal(cp.asarray(left), cp.asarray(right)))
 
     def copy(self) -> "State":
         """Create a deep copy of the state.
@@ -286,8 +292,8 @@ class State:
             ),
             pbc=self.pbc.copy() if self.pbc is not None else None,
         )
-        for ext_name, ext in self.components.items():
-            new_state.add_component(ext.copy(), descriptor=ext_name)
+        for ext_name, ext in self.iter_extensions():
+            new_state.register_extension(ext.copy(), name=ext_name)
         return new_state
 
 
@@ -455,7 +461,7 @@ class SpinExtension(Extension):
         return new
 
     def get_spin_temperature(
-        self, state: State, context: Any, force_model: Any
+        self, state: State, context: Any, force_evaluator: Any
     ) -> float:
         """Compute effective spin temperature from torques.
         从扭矩计算有效自旋温度。
@@ -468,14 +474,18 @@ class SpinExtension(Extension):
         Args:
             state: Simulation state. / 模拟状态。
             context: Simulation context. / 模拟环境。
-            force_model: Force model with spin_torques property.
-                / 具有 spin_torques 属性的力模型。
+            force_evaluator: ForceEvaluator with spin_torques provider.
+                / 具有 spin_torques provider 的 ForceEvaluator。
 
         Returns:
             Effective spin temperature in Kelvin. / 有效自旋温度（开尔文）。
         """
-        force_model.compute(state, context, properties=["spin_torques"])
-        B_eff = force_model.results["spin_torques"]
+        from .forces.properties import SPIN_TORQUES
+
+        results = force_evaluator.compute(
+            state, context, properties=[SPIN_TORQUES]
+        )
+        B_eff = results[SPIN_TORQUES]
         numerator = cp.sum(cp.linalg.norm(cp.cross(self.vector, B_eff), axis=1) ** 2)
         denominator = cp.sum(self.vector * B_eff)
 
@@ -516,6 +526,8 @@ class MTTKBarostatExtension(Extension):
         R: Optional[cp.ndarray] = None,
         xi: Optional[cp.ndarray] = None,
         p_xi: Optional[cp.ndarray] = None,
+        components=(),
+        pressure_dof: int = 0,
     ) -> None:
         """Initialize MTTK barostat extension.
         初始化 MTTK 恒压器扩展。
@@ -532,6 +544,8 @@ class MTTKBarostatExtension(Extension):
         self.R: Optional[cp.ndarray] = R
         self.xi: Optional[cp.ndarray] = xi
         self.p_xi: Optional[cp.ndarray] = p_xi
+        self.components = tuple(components)
+        self.pressure_dof = int(pressure_dof)
 
     def copy(self) -> "MTTKBarostatExtension":
         """Create a copy of this extension.
@@ -541,11 +555,13 @@ class MTTKBarostatExtension(Extension):
             New MTTKBarostatExtension object. / 新 MTTKBarostatExtension 对象。
         """
         new = self.__class__(
-            W=self.W.copy() if self.W is not None else None,
+            W=self.W.copy() if hasattr(self.W, "copy") else self.W,
             box_p=self.box_p.copy() if self.box_p is not None else None,
             R=self.R.copy() if self.R is not None else None,
             xi=self.xi.copy() if self.xi is not None else None,
             p_xi=self.p_xi.copy() if self.p_xi is not None else None,
+            components=self.components,
+            pressure_dof=self.pressure_dof,
         )
         return new
 
@@ -562,7 +578,10 @@ class MTTKBarostatExtension(Extension):
         Returns:
             Always True for barostat compatibility. / 对于恒压器兼容性始终为真。
         """
-        return True
+        return (
+            self.components == other.components
+            and self.pressure_dof == other.pressure_dof
+        )
 
 
 class NHThermostatExtension(Extension):
