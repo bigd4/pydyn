@@ -165,6 +165,21 @@ def test_external_work_gradient_matches_finite_difference(mock_state, component)
     assert float(finite_difference) == pytest.approx(float(expected), rel=1e-6)
 
 
+def test_existing_static_barostat_rejects_changed_target(mock_state):
+    config = BarostatConfig(("x", "y"), "none", p_tau=1.0)
+    extend_barostat(
+        mock_state,
+        resolved_conditions(stress={"x": 1.0, "y": -1.0}),
+        config,
+    )
+
+    with pytest.raises(ValueError, match="static target stress"):
+        MTTKNPTBarostatOp(config).extend_state(
+            mock_state,
+            resolved_conditions(stress={"x": 2.0, "y": -1.0}),
+        )
+
+
 class TestBarostatConfig:
     @pytest.mark.parametrize(
         "components,couple,pressure_dof",

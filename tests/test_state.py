@@ -351,6 +351,38 @@ class TestStateCopy:
         assert cp.array_equal(copied.W, extension.W)
         assert copied.W is not extension.W
 
+    def test_copy_preserves_barostat_reference_work(self, mock_state):
+        extension = MTTKBarostatExtension(
+            W=cp.asarray([1.0, 2.0]),
+            box_p=cp.asarray([0.0, 0.0]),
+            R=cp.ones(2),
+            xi=cp.zeros(2),
+            p_xi=cp.zeros(2),
+            components=("x", "y"),
+            component_taus=(1.0, 1.0),
+            pressure_dof=2,
+            reference_box=cp.eye(3) * 10.0,
+            reference_volume=cp.asarray(1000.0),
+            reference_target_stress=cp.diag(cp.asarray([1.0, -1.0, 0.0])),
+            reference_hydrostatic_pressure=0.0,
+            reference_deviatoric_sigma=cp.diag(
+                cp.asarray([10.0, -10.0, 0.0])
+            ),
+        )
+        mock_state.register_extension(extension)
+
+        copied = mock_state.copy().get_extension(
+            "mttk_barostat",
+            required=True,
+        )
+
+        assert cp.array_equal(copied.reference_box, extension.reference_box)
+        assert copied.reference_box is not extension.reference_box
+        assert cp.array_equal(
+            copied.reference_target_stress,
+            extension.reference_target_stress,
+        )
+
 
 class TestThermostatExtension:
     def test_energy_uses_particle_dof_after_constraints(self, mock_state):

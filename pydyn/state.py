@@ -529,6 +529,11 @@ class MTTKBarostatExtension(Extension):
         components=(),
         component_taus=(),
         pressure_dof: int = 0,
+        reference_box: Optional[cp.ndarray] = None,
+        reference_volume: Optional[cp.ndarray] = None,
+        reference_target_stress: Optional[cp.ndarray] = None,
+        reference_hydrostatic_pressure: Optional[float] = None,
+        reference_deviatoric_sigma: Optional[cp.ndarray] = None,
     ) -> None:
         """Initialize MTTK barostat extension.
         初始化 MTTK 恒压器扩展。
@@ -548,6 +553,11 @@ class MTTKBarostatExtension(Extension):
         self.components = tuple(components)
         self.component_taus = tuple(float(value) for value in component_taus)
         self.pressure_dof = int(pressure_dof)
+        self.reference_box = reference_box
+        self.reference_volume = reference_volume
+        self.reference_target_stress = reference_target_stress
+        self.reference_hydrostatic_pressure = reference_hydrostatic_pressure
+        self.reference_deviatoric_sigma = reference_deviatoric_sigma
 
     def copy(self) -> "MTTKBarostatExtension":
         """Create a copy of this extension.
@@ -565,8 +575,43 @@ class MTTKBarostatExtension(Extension):
             components=self.components,
             component_taus=self.component_taus,
             pressure_dof=self.pressure_dof,
+            reference_box=(
+                self.reference_box.copy()
+                if self.reference_box is not None
+                else None
+            ),
+            reference_volume=(
+                self.reference_volume.copy()
+                if hasattr(self.reference_volume, "copy")
+                else self.reference_volume
+            ),
+            reference_target_stress=(
+                self.reference_target_stress.copy()
+                if self.reference_target_stress is not None
+                else None
+            ),
+            reference_hydrostatic_pressure=self.reference_hydrostatic_pressure,
+            reference_deviatoric_sigma=(
+                self.reference_deviatoric_sigma.copy()
+                if self.reference_deviatoric_sigma is not None
+                else None
+            ),
         )
         return new
+
+    def static_external_work(self):
+        """Return static external-work data, or None for scheduled targets."""
+        if self.reference_box is None:
+            return None
+        from .ensembles.barostat_work import StaticExternalWork
+
+        return StaticExternalWork(
+            reference_box=self.reference_box,
+            reference_volume=self.reference_volume,
+            target_stress=self.reference_target_stress,
+            hydrostatic_pressure=self.reference_hydrostatic_pressure,
+            deviatoric_sigma=self.reference_deviatoric_sigma,
+        )
 
     def configure_same_as(self, other: "MTTKBarostatExtension") -> bool:
         """Check if barostat configuration matches another extension.
@@ -585,7 +630,29 @@ class MTTKBarostatExtension(Extension):
             self.components == other.components
             and self.component_taus == other.component_taus
             and self.pressure_dof == other.pressure_dof
+            and self._optional_allclose(self.reference_box, other.reference_box)
+            and self._optional_allclose(
+                self.reference_volume,
+                other.reference_volume,
+            )
+            and self._optional_allclose(
+                self.reference_target_stress,
+                other.reference_target_stress,
+            )
+            and self.reference_hydrostatic_pressure
+            == other.reference_hydrostatic_pressure
+            and self._optional_allclose(
+                self.reference_deviatoric_sigma,
+                other.reference_deviatoric_sigma,
+            )
         )
+
+    @staticmethod
+    def _optional_allclose(left, right) -> bool:
+        """Compare optional numeric arrays or scalars."""
+        if left is None or right is None:
+            return left is right
+        return bool(cp.allclose(cp.asarray(left), cp.asarray(right)))
 
 
 class NHThermostatExtension(Extension):

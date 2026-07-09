@@ -10,6 +10,7 @@ from .base import Ensemble, Operator
 import cupy as cp
 from ..constants import Constants
 from ..state import MTTKBarostatExtension, NHThermostatExtension
+from .barostat_work import build_static_external_work, build_target_stress_tensor
 
 """
 Nosé-Hoover chain update:
@@ -69,6 +70,27 @@ class MTTKNPTBarostatOp(Operator):
                     "Existing barostat extension does not match "
                     "BarostatConfig"
                 )
+            if context.target_stress_is_static:
+                expected_target = build_target_stress_tensor(
+                    context.target_stress,
+                    self.config.components,
+                )
+                if (
+                    barostat.reference_target_stress is None
+                    or not cp.allclose(
+                        barostat.reference_target_stress,
+                        expected_target,
+                    )
+                ):
+                    raise ValueError(
+                        "Existing barostat extension has incompatible "
+                        "static target stress"
+                    )
+            elif barostat.reference_target_stress is not None:
+                raise ValueError(
+                    "Existing barostat extension has incompatible "
+                    "scheduled target stress"
+                )
             return
 
         self.config.validate(state, context)
@@ -82,6 +104,13 @@ class MTTKNPTBarostatOp(Operator):
         R[-1] = 1.0  # dummy mass for last chain
         xi = cp.zeros(self.pchain + 1)  # barostat chain positions
         p_xi = cp.zeros(self.pchain + 1)  # barostat chain momenta
+        work = None
+        if context.target_stress_is_static:
+            work = build_static_external_work(
+                state.box,
+                context.target_stress,
+                self.config.components,
+            )
 
         barostat = MTTKBarostatExtension(
             W=W,
@@ -92,6 +121,17 @@ class MTTKNPTBarostatOp(Operator):
             components=self.config.components,
             component_taus=self.config.component_taus,
             pressure_dof=self.config.pressure_dof,
+            reference_box=work.reference_box if work is not None else None,
+            reference_volume=work.reference_volume if work is not None else None,
+            reference_target_stress=(
+                work.target_stress if work is not None else None
+            ),
+            reference_hydrostatic_pressure=(
+                work.hydrostatic_pressure if work is not None else None
+            ),
+            reference_deviatoric_sigma=(
+                work.deviatoric_sigma if work is not None else None
+            ),
         )
         state.register_extension(barostat)
 
