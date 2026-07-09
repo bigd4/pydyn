@@ -265,7 +265,7 @@ The suite includes unit conversion, schedule resolution, pressure and particle
 DOF accounting, operator-level tensor projection, runtime examples, and the
 EMT physical trend matrix above.
 
-Current verification: `267 passed` on the CuPy/CUDA test environment.
+Current verification: `269 passed` on the CuPy/CUDA test environment.
 
 ## Development Notes
 
