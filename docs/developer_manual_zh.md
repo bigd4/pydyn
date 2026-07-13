@@ -1,0 +1,300 @@
+# PyDyn 开发者手册
+
+[English](developer_manual.md) | 中文
+
+本手册介绍 PyDyn 的架构与扩展约定。
+适用于添加力模型、系综、状态扩展、最小化器、观察器或示例的贡献者。
+
+## 设计原则
+
+- 运行时数组数据存放在 CuPy 中。仅在 ASE I/O 等边界 API 处转换为 NumPy。
+- 使用 [`pydyn/forces/properties.py`](../pydyn/forces/properties.py) 中的规范力属性名称。
+- 在输入/输出边界明确标示单位，并在算子和力模型内部使用 PyDyn 内部单位。
+- 优先使用精简协议，避免全局类型耦合。公共结构协议位于
+  [`pydyn/protocols.py`](../pydyn/protocols.py)。
+- 状态扩展必须通过描述符注册，并应携带足够的元数据，以拒绝不兼容的复用。
+- 示例是 API 接口的一部分。当功能引入新工作流时，应添加或更新示例。
+
+## 包结构
+
+| 领域 | 文件 | 职责 |
+| --- | --- | --- |
+| 状态与扩展 | [`pydyn/state.py`](../pydyn/state.py) | 原子数组、ASE 转换、扩展注册表 |
+| 模拟上下文与调度 | [`pydyn/context.py`](../pydyn/context.py), [`pydyn/schedules.py`](../pydyn/schedules.py) | 热力学目标、压力转换、调度值 |
+| 模拟驱动器 | [`pydyn/simulation.py`](../pydyn/simulation.py) | 初始化、步进、观察器生命周期 |
+| 系综与算子 | [`pydyn/ensembles`](../pydyn/ensembles) | 算子分裂动力学 |
+| 力模型与路由 | [`pydyn/forces`](../pydyn/forces) | 力属性提供器与求值器 |
+| 最小化 | [`pydyn/minimize`](../pydyn/minimize) | 自由度适配器、FIRE、优化驱动器 |
+| 邻居表 | [`pydyn/neighbors`](../pydyn/neighbors) | CUDA 和小晶胞邻居表 |
+| 观察器 | [`pydyn/observers.py`](../pydyn/observers.py) | 日志记录、验证、轨迹、检查点 |
+| 插件 | [`pydyn/plugins.py`](../pydyn/plugins.py) | 可选的运行时注册辅助工具 |
+| 示例 | [`examples`](../examples/README.md) | 可执行的工作流文档 |
+| 测试 | [`tests`](../tests) | 回归测试与协议矩阵 |
+
+## 模拟生命周期
+
+`Simulation.initialize()` 按以下顺序执行：
+
+1. 如果系综提供 `validate_context`，则验证系综的模拟上下文。
+2. 将调度解析为 `ResolvedSimulationContext`。
+3. 运行初始化器。
+4. 让每个算子扩展状态。
+5. 验证必需的状态扩展。
+6. 验证必需的力属性。
+7. 应用约束。
+8. 初始化观察器。
+
+`Simulation.step()` 会针对当前时钟再次解析模拟上下文，调用
+`ensemble.step(state, conditions, dt)`，推进时间与步数计数，然后通知观察器。
+
+这意味着调度的目标应力会在每一步求值，而状态扩展在每个 `Simulation` 实例中只初始化一次。
+
+## 力属性协议
+
+力提供器可以是 `ForceModel` 的子类，也可以是任何满足 `ForceProviderLike` 的对象。
+
+规则：
+
+- 当能力验证应采用严格模式时，声明 `implemented_properties`。
+- 在 `compute(state, context, properties)` 中，使用相同的规范键将每个明确请求的结果写入
+  `self.results`。
+- 如需缓存行为，请使用 `begin_compute()`；它适用于 `ForceModel` 子类。
+- 不要返回诸如 `"energy"` 的临时属性名称；应使用 `POTENTIAL_ENERGY` 或
+  `MAGNETIC_ENERGY`。
+
+最小力模型：
+
+```python
+import cupy as cp
+from pydyn import ForceModel
+from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+
+
+class HarmonicForce(ForceModel):
+    implemented_properties = [FORCES, POTENTIAL_ENERGY, VIRIAL]
+
+    def __init__(self, k):
+        super().__init__()
+        self.k = k
+
+    def compute(self, state, context, properties=None):
+        properties, should_compute = self.begin_compute(state, context, properties)
+        if not should_compute:
+            return
+
+        if FORCES in properties:
+            self.results[FORCES] = -self.k * state.r
+        if POTENTIAL_ENERGY in properties:
+            self.results[POTENTIAL_ENERGY] = 0.5 * self.k * cp.sum(state.r**2)
+        if VIRIAL in properties:
+            self.results[VIRIAL] = cp.zeros((3, 3), dtype=float)
+```
+
+通过 `ForceEvaluator` 使用：
+
+```python
+from pydyn import ForceEvaluator
+
+force_evaluator = ForceEvaluator.from_model(HarmonicForce(k=1.0))
+```
+
+对于混合提供器，请使用 `ForceRegistry.register(properties, model)`。
+
+## 系综与算子协议
+
+一个 `Ensemble` 通常是 `(operator, timestep_fraction)` 的有序列表。
+算子声明以下元数据：
+
+- `required_properties`：`ForceEvaluator` 所需的力属性。
+- `required_extensions`：步进前所需的状态扩展。
+- `modifies`：算子修改的状态字段或扩展。
+
+最小算子：
+
+```python
+from pydyn import Operator
+from pydyn.forces.properties import FORCES
+
+
+class MyMomentumOp(Operator):
+    required_properties = (FORCES,)
+    modifies = ("p",)
+
+    def __init__(self, force_evaluator):
+        self.force_evaluator = force_evaluator
+
+    def apply(self, state, context, dt):
+        results = self.force_evaluator.compute(state, context, properties=[FORCES])
+        state.p += dt * results[FORCES]
+```
+
+最小系综：
+
+```python
+from pydyn import Ensemble, PositionOp
+
+
+class MyEnsemble(Ensemble):
+    def __init__(self, force_evaluator):
+        self.force_evaluator = force_evaluator
+        self.op_list = [
+            (MyMomentumOp(force_evaluator), 0.5),
+            (PositionOp(), 1.0),
+            (MyMomentumOp(force_evaluator), 0.5),
+        ]
+```
+
+`Simulation.initialize()` 会验证 `ensemble.required_properties` 和
+`ensemble.required_extensions`，因此元数据并非仅用于文档说明。
+
+## 状态扩展
+
+扩展可添加自旋、恒温器变量或恒压器变量等可选状态域。
+
+规则：
+
+- 定义稳定的 `descriptor`，例如 `"spin"` 或 `"nh_thermostat"`。
+- 通过 `state.register_extension(extension)` 注册。
+- 实现 `copy()`，使缓存状态与复制状态相互独立。
+- 实现 `configure_same_as(other)`，使缓存和复用的模拟能够检测不兼容配置。
+- 对于动态辅助变量，将配置元数据与动态变量分开存储。例如，
+  `NHThermostatExtension` 会存储恒温器质量，以及创建这些质量时使用的 `t_tau`、
+  `tchain`、目标温度和粒子自由度。
+
+用法：
+
+```python
+spin = state.get_extension("spin", required=True)
+```
+
+若扩展不存在，`required=True` 会抛出包含有用信息的异常。
+
+## 最小化架构
+
+最小化分为三个部分：
+
+- `DOFAdapter`：将状态变量的一个子集映射到优化器坐标。
+- `FIRE`：根据广义力更新坐标。
+- `Minimization`：管理循环、力求值、收敛检查和观察器。
+
+适配器声明 `required_properties`，然后将力求值器的结果投影到自身的自由度空间。
+这样，原子、晶胞、自旋和复合优化就可以统一使用同一个驱动器。
+
+参考示例：
+
+- [atomic-fire](../examples/minimize/atomic-fire/README.md)
+- [spin-fire-vse2](../examples/minimize/spin-fire-vse2/README.md)
+
+## 观察器
+
+观察器是可调用对象，其参数为具备模拟驱动器接口的对象。可选的 `initialize()` 和
+`finalize()` 钩子由驱动器管理。
+
+应尽可能使用内置观察器：
+
+- `TableLogger`：用于标量文本日志。
+- `ConsoleLogger`：用于终端诊断。
+- `HistoryRecorder`：用于测试。
+- `StateValidator`：用于 NaN/Inf 检查。
+- `TrajectoryWriter`：用于 ASE 轨迹输出。
+- `CheckpointWriter`：用于最新状态的检查点输出。
+
+自定义观察器：
+
+```python
+class MaxForcePrinter:
+    def __call__(self, driver):
+        if driver.step_count % 100 == 0:
+            print(driver.step_count, driver.current_forces)
+```
+
+除非观察器有意用作诊断/控制工具，否则不应修改模拟状态。
+
+## 分方向 NPT 开发说明
+
+`BarostatConfig` 定义启用的晶胞分量及其耦合。修改 NPT 行为时，请遵循以下规则：
+
+- 启用的分量必须有与之匹配的目标应力条目。
+- 需要某个轴的分量也要求该轴具有周期性边界条件。
+- 耦合的法向分量必须使用相同的调度。
+- 静态目标应力可以报告守恒能量；调度的目标应力对守恒能量返回 `None`。
+- 薄层压力仍是以完整晶胞体积归一化的三维应力。
+
+示例与检查：
+
+- [npt-emt-3d-hydro](../examples/dynamics/npt-emt-3d-hydro/README.md)
+- [npt-hotpp-2d-nonhydro-graphite](../examples/dynamics/npt-hotpp-2d-nonhydro-graphite/README.md)
+- [`tests/test_npt_emt.py`](../tests/test_npt_emt.py)
+
+## 插件注册表
+
+当外部包希望按名称注册力类或系综类时，
+[`pydyn/plugins.py`](../pydyn/plugins.py) 中的插件注册表非常有用。
+
+```python
+from pydyn.plugins import ForcePlugin, register_plugin, create_force_model
+
+
+class MyPluginForce(ForcePlugin):
+    name = "my_force"
+    version = "0.1"
+    implemented_properties = []
+
+    def compute(self, state, context, properties=None):
+        ...
+
+
+register_plugin(MyPluginForce, plugin_type="force")
+model = create_force_model("my_force")
+```
+
+插件类必须继承匹配的插件基类、声明 `name`，并通过运行时 `validate()`。
+
+## 示例规范
+
+添加面向用户的能力时，应添加或更新示例。
+
+使用当前布局：
+
+- `examples/minimize/...`
+- `examples/dynamics/...`
+- `examples/spin/...`
+- 共享输入放在 `examples/assets/...` 下
+
+入口点应命名为 `run.py`，接受 `--steps`，默认将输出写入 `outputs/` 目录，
+并在本地 README 中说明启用的自由度。
+
+## 测试矩阵
+
+开发过程中运行针对性测试，然后运行完整测试套件：
+
+```bash
+python -m pytest tests/test_forces.py -q
+python -m pytest tests/test_ensembles.py -q
+python -m pytest tests/test_examples.py -q
+python -m pytest -q
+```
+
+有关当前测试套件的组织方式，请参阅 [TESTING.md](../TESTING.md)。
+
+为以下内容添加测试：
+
+- 新的规范力属性和结果验证。
+- 新的算子元数据和必需的力属性。
+- 状态扩展的复制/配置兼容性。
+- 模拟或最小化的初始化失败。
+- 新系综的物理趋势冒烟测试。
+- 当示例属于公共工作流时，对其执行冒烟测试。
+
+## 贡献检查清单
+
+交付变更前：
+
+- 在适当情况下，从 [`pydyn/__init__.py`](../pydyn/__init__.py) 导出公共 API 名称。
+- 运行时数组保留在 CuPy 上。
+- 单位要么采用内部单位，要么在边界处显式转换。
+- 力属性使用规范常量。
+- 算子声明必需的属性、必需的扩展以及修改的状态字段。
+- 状态扩展实现 `copy()` 和有意义的配置比较。
+- 示例和文档链接到新工作流。
+- 已在 CUDA/CuPy 环境中运行针对性测试和完整的 `python -m pytest -q`。

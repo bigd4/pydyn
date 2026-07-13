@@ -63,4 +63,7 @@ void Box::update_bins(float rc, int& nx, int& ny, int& nz) {
     nx = floor(thickness_x / rc);
     ny = floor(thickness_y / rc);
     nz = floor(thickness_z / rc);
+    if (nx < 1) nx = 1;
+    if (ny < 1) ny = 1;
+    if (nz < 1) nz = 1;
 }

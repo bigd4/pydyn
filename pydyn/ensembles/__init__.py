@@ -1,20 +1,44 @@
 """Ensemble classes for molecular dynamics simulations.
 
-This module provides various ensemble implementations including NVT (constant
-temperature), NPT (constant temperature and pressure), and spin dynamics ensembles.
+The base operator/ensemble classes are lightweight and exported eagerly.
+Concrete ensemble implementations are loaded on demand to avoid importing
+CuPy-backed state and thermostat modules during lightweight package imports.
 
 系综类模块。
 
-该模块提供了各种系综实现，包括 NVT（恒温）、NPT（恒温恒压）和自旋动力学系综。
+基础 operator/ensemble 类是轻量的，会立即导出。具体系综实现按需加载，
+避免轻量导入时加载依赖 CuPy 的状态和恒温器模块。
 """
 
+from importlib import import_module
+
 from .base import Ensemble, Operator, PositionOp, MomentumOp
-from .nvt import NVTBerendsen, NVTNoseHoover, BerendsenTemperatureOp
-from .npt import MTTKNPT, BoxOp, BoxMomentumOp
-from .nhc import NoseHooverChainThermostatOp, MTTKNPTBarostatOp
-from .spin import SpinLLG, SIBSpinOp
-from .spin_npt import SpinMTTKNPT
-from .verlet import VelocityVerlet
+
+_LAZY_EXPORTS = {
+    "NVTBerendsen": ".nvt",
+    "NVTNoseHoover": ".nvt",
+    "BerendsenTemperatureOp": ".nvt",
+    "MTTKNPT": ".npt",
+    "BarostatConfig": ".barostat",
+    "BoxOp": ".npt",
+    "BoxMomentumOp": ".npt",
+    "NoseHooverChainThermostatOp": ".nhc",
+    "MTTKNPTBarostatOp": ".nhc",
+    "SpinLLG": ".spin",
+    "SIBSpinOp": ".spin",
+    "SpinMTTKNPT": ".spin_npt",
+    "VelocityVerlet": ".verlet",
+}
+
+
+def __getattr__(name):
+    """Load concrete ensemble implementations only when requested."""
+    if name in _LAZY_EXPORTS:
+        module = import_module(_LAZY_EXPORTS[name], __name__)
+        value = getattr(module, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "Ensemble",
@@ -25,6 +49,7 @@ __all__ = [
     "NVTNoseHoover",
     "BerendsenTemperatureOp",
     "MTTKNPT",
+    "BarostatConfig",
     "BoxOp",
     "BoxMomentumOp",
     "NoseHooverChainThermostatOp",

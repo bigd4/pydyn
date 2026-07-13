@@ -7,6 +7,7 @@ Reference: https://www.lammps.org/workshops/Aug17/pdf/tranchida.pdf
 import cupy as cp
 from .base import Ensemble, Operator
 from ..constants import Constants
+from ..forces.properties import SPIN_TORQUES
 
 
 def sib_transform(spins, omegas):
@@ -43,13 +44,16 @@ class SIBSpinOp(Operator):
     """Spin update operator using Landau-Lifshitz-Gilbert equation.
     使用Landau-Lifshitz-Gilbert方程的自旋更新算子。
     """
+    required_properties = (SPIN_TORQUES,)
+    required_extensions = ("spin",)
+    modifies = ("spin.vector",)
 
     def __init__(
         self,
-        force_model,
+        force_evaluator,
         alpha_t: float = 0.1,
     ):
-        self.force_model = force_model
+        self.force_evaluator = force_evaluator
         self.alpha_t = alpha_t
         llg_damping_norm = 1 + self.alpha_t**2
         e_to_omega = Constants.gamma / Constants.mu_B  # [(rad/ps) / eV]
@@ -69,29 +73,34 @@ class SIBSpinOp(Operator):
         s_t+1 - s_t = (s_t + s_t+1) / 2 * omega
         omega = dt * (B_eff + alpha * s x B_eff) + sqrt(dt) * noise
         """
+        spin = state.get_extension("spin", required=True)
         kT = Constants.kB * context.target_temp
-        self.drift_prefactor = self.drift_base * state.spin.inv_magnitude * dt
+        self.drift_prefactor = self.drift_base * spin.inv_magnitude * dt
         self.noise_prefactor = self.noise_base * cp.sqrt(
-            state.spin.inv_magnitude * kT * dt
+            spin.inv_magnitude * kT * dt
         )
 
         noise = cp.random.randn(state.N, 3)
         omega = self.calc_omega(state, context, noise)
-        spins_predict = sib_transform(state.spin.vector, omega)
+        spins_predict = sib_transform(spin.vector, omega)
         state_p = state.copy()
-        state_p.spin.vector = (spins_predict + state.spin.vector) / 2
+        spin_p = state_p.get_extension("spin", required=True)
+        spin_p.vector = (spins_predict + spin.vector) / 2
         omega = self.calc_omega(state_p, context, noise)
-        state.spin.vector = sib_transform(state.spin.vector, omega)
+        spin.vector = sib_transform(spin.vector, omega)
 
     def calc_omega(self, state, context, noise):
         """Calculate effective magnetic field and precession frequency.
         计算有效磁场和进动频率。
         """
-        self.force_model.compute(state, context, properties=["spin_torques"])
-        B_eff = self.force_model.results["spin_torques"]
+        results = self.force_evaluator.compute(
+            state, context, properties=[SPIN_TORQUES]
+        )
+        spin = state.get_extension("spin", required=True)
+        B_eff = results[SPIN_TORQUES]
         omega = (
             self.drift_prefactor[:, None]
-            * (B_eff + cp.cross(state.spin.vector, B_eff) * self.alpha_t)
+            * (B_eff + cp.cross(spin.vector, B_eff) * self.alpha_t)
             + self.noise_prefactor[:, None] * noise
         )
         return omega
@@ -102,8 +111,8 @@ class SpinLLG(Ensemble):
     使用Landau-Lifshitz-Gilbert方程的自旋动力学系综。
     """
 
-    def __init__(self, force_model, alpha_t=0.1):
-        self.force_model = force_model
+    def __init__(self, force_evaluator, alpha_t=0.1):
+        self.force_evaluator = force_evaluator
         self.op_list = [
-            (SIBSpinOp(force_model, alpha_t), 1.0),
+            (SIBSpinOp(force_evaluator, alpha_t), 1.0),
         ]

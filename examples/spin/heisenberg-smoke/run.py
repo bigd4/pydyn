@@ -16,26 +16,38 @@ System parameters / 系统参数:
     - Time step: 1 fs
 """
 
-import sys
-import numpy as np
-import cupy as cp
+import argparse
+from pathlib import Path
 
-# Add pydyn to path if needed
-from pydyn.state import State, SpinExtension
+
+EXAMPLE_DIR = Path(__file__).resolve().parent
+parser = argparse.ArgumentParser()
+parser.add_argument("--L", type=int, default=30)
+parser.add_argument("--steps", type=int, default=500000)
+parser.add_argument("--temperature", type=float, default=20.0)
+parser.add_argument("--outdir", type=Path, default=EXAMPLE_DIR / "outputs")
+args = parser.parse_args()
+
+import cupy as cp
+import numpy as np
+
 from pydyn.context import SimulationContext
 from pydyn.ensembles.spin import SpinLLG
-from pydyn.simulation import Simulation
+from pydyn.forces import ForceEvaluator
 from pydyn.forces.heisenberg_force import HeisenbergForceModel
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
-from pydyn.observers import LogThermol, AtomsDump 
-from pydyn.constants import Constants
+from pydyn.observers import TableLogger, TrajectoryWriter
+from pydyn.simulation import Simulation
+from pydyn.state import SpinExtension, State
 
+
+args.outdir.mkdir(parents=True, exist_ok=True)
 
 # Simulation parameters / 模拟参数
-L = 30  # Lattice size / 晶格尺寸 (30x30x30)
-T = 20.0  # Temperature in K / 温度（K）
+L = args.L  # Lattice size / 晶格尺寸 (LxLxL)
+T = args.temperature  # Temperature in K / 温度（K）
 dt = 0.001  # Time step in ps / 时间步长（ps）
-n_steps = 500000  # Number of steps / 步数
+n_steps = args.steps  # Number of steps / 步数
 
 # Model parameters / 模型参数
 J = 0.001  # Exchange coupling in eV (positive = ferromagnetic) / 交换耦合（eV）
@@ -81,14 +93,15 @@ state = State(
 print(f"System volume: {float(state.volume):.2f} Å³")
 
 # Create simulation context / 创建模拟环境
-context = SimulationContext(target_temp=T, target_pressure=None, constraints=[])
+context = SimulationContext(target_temp=T, constraints=[])
 
 # Create Heisenberg force model / 创建海森堡力模型
 nb = CudaNeighborList(N, 10, 2.6)
 force_model = HeisenbergForceModel(J=J, cutoff=cutoff, neighbor_list=nb)
+force_evaluator = ForceEvaluator.from_model(force_model)
 
 # Create LLG ensemble / 创建 LLG 系综
-ensemble = SpinLLG(force_model=force_model, alpha_t=alpha_t)
+ensemble = SpinLLG(force_evaluator=force_evaluator, alpha_t=alpha_t)
 
 
 # Set up observers / 设置观测器
@@ -102,20 +115,22 @@ def get_magnetization(sim):
 
 def get_spin_temperature(sim):
     """Calculate effective spin temperature. / 计算有效自旋温度。"""
-    return float(sim.state.spin.get_spin_temperature(
-        sim.state, sim.context, sim.ensemble.force_model
-    ))
+    return float(
+        sim.state.spin.get_spin_temperature(
+            sim.state, sim.context, sim.ensemble.force_evaluator
+        )
+    )
 
 
-log_observer = LogThermol(
-    "log.txt",
+log_observer = TableLogger(
+    args.outdir / "log.txt",
     {
         "Magnetization": get_magnetization,
         "SpinTemp": get_spin_temperature,
     },
     interval=1000,
 )
-atoms_dump = AtomsDump("trajectory.xyz", interval=2000)
+atoms_dump = TrajectoryWriter(args.outdir / "trajectory.xyz", interval=2000)
 
 # Create and run simulation / 创建并运行模拟
 print("\nStarting simulation...")
@@ -125,10 +140,11 @@ sim = Simulation(
     context=context,
     observers=[log_observer, atoms_dump],
     dt=dt,
-    initializer=[]
+    initializer=[],
 )
 
 sim.run(n_steps)
+sim.finalize()
 
 print(f"\nSimulation completed after {n_steps} steps.")
 print(f"Final magnetization: {get_magnetization(sim):.6f}")

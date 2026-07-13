@@ -16,5 +16,8 @@ dependencies = [
     "scipy>=1.5",
 ]
 
-[tool.setuptools]
-packages = ["pydyn"]
+[tool.setuptools.packages.find]
+include = ["pydyn*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

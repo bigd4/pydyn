@@ -44,6 +44,7 @@ from pydyn.ensembles.nvt import NVTNoseHoover
 from pydyn.simulation import Simulation
 from pydyn.initializer import MaxwellBoltzmannDistribution
 from pydyn.constraints import RemoveCOMMomentum
+from pydyn.forces import ForceEvaluator
 from pydyn.forces.hotpp_force import MiaoForceModel
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
 from ase.io import read
@@ -61,9 +62,10 @@ context = SimulationContext(
 # Create neighbor list and force model
 nb = CudaNeighborList(len(atoms), 30, 3.0)
 force_model = MiaoForceModel(nb, "model.pt")
+force_evaluator = ForceEvaluator.from_model(force_model)
 
 # Create ensemble and run simulation
-ensemble = NVTNoseHoover(t_tau=0.1, force_model=force_model)
+ensemble = NVTNoseHoover(t_tau=0.1, force_evaluator=force_evaluator)
 sim = Simulation(
     state=state,
     ensemble=ensemble,
@@ -75,5 +77,46 @@ sim = Simulation(
 sim.run(10000)
 ```
 
-See `examples/nvt-nhc/go.py` for a complete working example.
+See `examples/dynamics/nvt-nhc-hotpp-carbon/run.py` for a complete working
+example.
 
+## Documentation
+
+- User manual: [English](docs/user_manual.md) |
+  [中文](docs/user_manual_zh.md) — installation, concepts, common workflows,
+  outputs, units, and troubleshooting.
+- Developer manual: [English](docs/developer_manual.md) |
+  [中文](docs/developer_manual_zh.md) — architecture, extension points,
+  force/ensemble/minimization protocols, examples policy, and testing checklist.
+- [Examples index](examples/README.md): runnable minimization, dynamics, NPT,
+  and spin examples.
+- [Testing guide](TESTING.md): test-suite organization and verification commands.
+
+### Directional NPT
+
+Cell stress control follows LAMMPS-style component names. Components that are
+not listed remain fixed. For a slab, control the average in-plane pressure
+while keeping the vacuum direction fixed:
+
+```python
+from pydyn import BarostatConfig, MTTKNPT, SimulationContext, TargetStress
+
+context = SimulationContext(
+    target_temp=300.0,
+    target_stress=TargetStress.constant(
+        {"x": 0.0, "y": 0.0},
+        unit="GPa",
+    ),
+)
+ensemble = MTTKNPT(
+    t_tau=0.1,
+    barostat=BarostatConfig(
+        components=("x", "y"),
+        couple="xy",
+        p_tau=1.0,
+    ),
+    force_evaluator=force_evaluator,
+)
+```
+
+Here `z`, `xz`, and `yz` are fixed, so the vacuum layer cannot collapse.

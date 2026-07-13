@@ -41,7 +41,7 @@ class CMakeExtension(Extension):
 # Define the extension module
 ext_modules = [
     CMakeExtension(
-        "pydyn.neighbors",  # Python module name
+        "pydyn.neighbors.libneighbor",  # Python module name
         cmake_source_dir=os.path.abspath("pydyn/neighbors")  # CMakeLists.txt所在目录
     )
 ]

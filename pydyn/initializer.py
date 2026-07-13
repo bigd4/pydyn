@@ -85,3 +85,7 @@ class MaxwellBoltzmannDistribution(VelocityInitializer):
             state.m[:, None] * Constants.kB * target_temp * Constants.e_to_mv2
         )
         state.p = cp.random.standard_normal((state.N, 3)) * sigma_p
+        target_ke = 1.5 * state.N * Constants.kB * target_temp
+        current_ke = state.kinetic_energy
+        if current_ke > 0:
+            state.p *= cp.sqrt(target_ke / current_ke)

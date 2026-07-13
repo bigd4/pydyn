@@ -1,0 +1,34 @@
+# PyDyn Examples
+
+Examples are grouped by capability first, with the simulated material or
+model in the directory name. Primary entrypoints are always named `run.py`.
+Auxiliary scripts keep purpose-specific names such as `convert.py`.
+
+## Minimize
+
+- [minimize/atomic-fire](minimize/atomic-fire/README.md): variable-cell
+  atomic relaxation of diamond carbon.
+- [minimize/spin-fire-vse2](minimize/spin-fire-vse2/README.md): spin-only
+  FIRE relaxation of VSe2.
+
+## Dynamics
+
+- [dynamics/nvt-nhc-hotpp-carbon](dynamics/nvt-nhc-hotpp-carbon/README.md):
+  NVT Nose-Hoover-chain dynamics with a HOTPP carbon model.
+- [dynamics/npt-emt-3d-hydro](dynamics/npt-emt-3d-hydro/README.md):
+  lightweight EMT directional NPT examples, defaulting to 3D hydrostatic
+  pressure.
+- [dynamics/npt-hotpp-2d-nonhydro-graphite](dynamics/npt-hotpp-2d-nonhydro-graphite/README.md):
+  HOTPP graphite slab under nonhydrostatic in-plane pressure with the vacuum
+  direction fixed.
+
+## Spin
+
+- [spin/llg-vse2](spin/llg-vse2/README.md): VSe2 spin dynamics with LLG.
+- [spin/heisenberg-smoke](spin/heisenberg-smoke/README.md): small
+  Heisenberg/LLG smoke example for fast magnetic interface checks.
+
+## Assets
+
+Shared input files live under `assets/` so examples do not duplicate model
+weights or material structures.
