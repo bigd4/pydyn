@@ -9,10 +9,25 @@ being tightened.
 
 ## Start Here
 
-Install the package in editable mode from the repository root:
+Install one CuPy package matching your CUDA runtime, then install PyDyn in
+editable mode from the repository root. For CUDA 12.x:
 
 ```bash
+pip install cupy-cuda12x
 pip install -e .
+```
+
+Or use the matching optional extra:
+
+```bash
+pip install -e ".[cuda12]"
+```
+
+Check that only one CuPy package is installed:
+
+```bash
+pip freeze | grep -i cupy
+python -c "import cupy as cp; print(cp.__version__); print(cp.cuda.runtime.runtimeGetVersion())"
 ```
 
 Build the CUDA neighbor extension when needed:
@@ -277,8 +292,9 @@ input boundary when convenient.
 
 - `ImportError` for the CUDA neighbor extension: run
   `python setup.py build_ext --inplace`.
-- CuPy cannot find CUDA: install a CuPy package matching the local CUDA runtime.
-  PyDyn expects CuPy arrays during runtime and does not fall back to NumPy.
+- CuPy cannot find CUDA: install exactly one CuPy package matching the local
+  CUDA runtime, for example `cupy-cuda12x` for CUDA 12.x. PyDyn expects CuPy
+  arrays during runtime and does not fall back to NumPy.
 - NPT rejects a component: the corresponding axis must be periodic. For a 2D
   slab with nonperiodic `z`, only use in-plane components such as `x`, `y`, and
   optionally `xy`.
