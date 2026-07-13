@@ -1,0 +1,287 @@
+# PyDyn User Manual
+
+English | [中文](user_manual_zh.md)
+
+PyDyn is a CuPy/CUDA molecular dynamics and minimization framework for atomic,
+cell, and spin degrees of freedom. It is currently a research-code style
+project: examples are the best starting point, and the public API is still
+being tightened.
+
+## Start Here
+
+Install the package in editable mode from the repository root:
+
+```bash
+pip install -e .
+```
+
+Build the CUDA neighbor extension when needed:
+
+```bash
+python setup.py build_ext --inplace
+```
+
+Run the test suite on a machine with a working CuPy/CUDA environment:
+
+```bash
+python -m pytest -q
+```
+
+PyDyn does not use a NumPy fallback for runtime arrays. State arrays are CuPy
+arrays; conversion to NumPy is reserved for boundary APIs such as ASE I/O.
+
+## Example Map
+
+Examples are grouped by capability. Each directory has a `run.py` entrypoint
+and a short local README.
+
+| Goal | Example | What It Exercises |
+| --- | --- | --- |
+| Atomic and cell minimization | [atomic-fire](../examples/minimize/atomic-fire/README.md) | FIRE relaxation of atomic positions plus cell vectors |
+| Spin-only minimization | [spin-fire-vse2](../examples/minimize/spin-fire-vse2/README.md) | FIRE relaxation of VSe2 spin directions |
+| NVT dynamics | [nvt-nhc-hotpp-carbon](../examples/dynamics/nvt-nhc-hotpp-carbon/README.md) | Nose-Hoover-chain thermostat with HOTPP carbon |
+| 3D NPT checks | [npt-emt-3d-hydro](../examples/dynamics/npt-emt-3d-hydro/README.md) | EMT directional NPT, including hydrostatic and anisotropic modes |
+| 2D nonhydrostatic NPT | [npt-hotpp-2d-nonhydro-graphite](../examples/dynamics/npt-hotpp-2d-nonhydro-graphite/README.md) | In-plane graphite pressure with fixed vacuum direction |
+| Spin dynamics | [llg-vse2](../examples/spin/llg-vse2/README.md) | LLG spin dynamics with the bundled VSe2 magnetic model |
+| Magnetic smoke test | [heisenberg-smoke](../examples/spin/heisenberg-smoke/README.md) | Small Heisenberg/LLG interface check |
+
+Short smoke commands:
+
+```bash
+python examples/minimize/atomic-fire/run.py --steps 20
+python examples/minimize/spin-fire-vse2/run.py --steps 20
+python examples/dynamics/nvt-nhc-hotpp-carbon/run.py --steps 20
+python examples/dynamics/npt-emt-3d-hydro/run.py --mode iso --steps 20
+python examples/dynamics/npt-hotpp-2d-nonhydro-graphite/run.py --steps 20
+python examples/spin/heisenberg-smoke/run.py --L 4 --steps 20
+python examples/spin/llg-vse2/run.py 300 --steps 20
+```
+
+## Core Concepts
+
+### State
+
+`State` stores atomic data on the GPU:
+
+- `r`: positions in Angstrom
+- `p`: momenta in `amu * Angstrom / ps`
+- `m`: masses in `amu`
+- `box`: cell vectors in Angstrom
+- `atomic_number`: element numbers
+- `pbc`: periodic boundary flags
+- extensions such as `spin`, `nh_thermostat`, and `mttk_barostat`
+
+Typical construction uses ASE:
+
+```python
+from ase.io import read
+from pydyn import State
+
+atoms = read("structure.xyz")
+state = State().from_atoms(atoms)
+```
+
+### Context
+
+`SimulationContext` stores thermodynamic targets and constraints. Pressure and
+stress inputs may be supplied in `bar`, `GPa`, or `eV/A^3`; internally PyDyn
+uses `eV/A^3`.
+
+```python
+from pydyn import SimulationContext, TargetStress
+from pydyn.constraints import RemoveCOMMomentum
+
+context = SimulationContext(
+    target_temp=300.0,
+    target_stress=TargetStress.constant({"x": 1.0, "y": -1.0}, unit="GPa"),
+    constraints=[RemoveCOMMomentum()],
+)
+```
+
+The resolved context computes particle thermal degrees of freedom after
+constraints. This matters for temperature and Nose-Hoover thermostat masses.
+
+### Force Evaluation
+
+PyDyn routes force properties through `ForceEvaluator`. A single force model can
+provide all properties:
+
+```python
+from pydyn import ForceEvaluator
+from pydyn.forces.emt_force import EMTForceModel
+
+force_evaluator = ForceEvaluator.from_model(EMTForceModel())
+```
+
+More advanced setups can route different properties to different providers via
+`ForceRegistry`, for example atomic forces from an ML potential and spin torques
+from a magnetic model. Canonical property names live in
+[`pydyn/forces/properties.py`](../pydyn/forces/properties.py).
+
+### Ensembles
+
+An ensemble advances a `State` by one time step. Common choices:
+
+- `VelocityVerlet`: NVE-like atomic dynamics.
+- `NVTNoseHoover`: atomic NVT with a Nose-Hoover chain thermostat.
+- `MTTKNPT`: LAMMPS-style directional NPT with selected cell components.
+- `SpinLLG`: spin dynamics through LLG.
+
+The `Simulation` driver owns initialization, stepping, time, step count, and
+observer notification:
+
+```python
+from pydyn import Simulation, SimulationContext, NVTNoseHoover
+from pydyn.initializer import MaxwellBoltzmannDistribution
+
+ensemble = NVTNoseHoover(t_tau=0.1, force_evaluator=force_evaluator)
+sim = Simulation(
+    state=state,
+    context=SimulationContext(target_temp=300.0),
+    dt=0.001,
+    initializer=[MaxwellBoltzmannDistribution(300.0)],
+    ensemble=ensemble,
+)
+sim.run(10000)
+sim.finalize()
+```
+
+### Minimization
+
+Minimization uses degree-of-freedom adapters instead of ensembles. Choose the
+active variables explicitly:
+
+- `AtomDOF`: atomic positions.
+- `CellDOF`: cell vectors.
+- `SpinDOF`: spin directions.
+- `CompositeDOF`: multiple adapters in one optimization.
+
+```python
+from pydyn import AtomDOF, CellDOF, CompositeDOF, FIRE, Minimization
+
+dof = CompositeDOF(state, [AtomDOF(state), CellDOF(state)])
+optimizer = FIRE(dt_start=0.005, dt_max=0.05)
+driver = Minimization(dof, optimizer, force_evaluator, context)
+driver.run(max_steps=2000, fmax=0.01)
+```
+
+See [atomic-fire](../examples/minimize/atomic-fire/README.md) and
+[spin-fire-vse2](../examples/minimize/spin-fire-vse2/README.md).
+
+## Directional NPT
+
+NPT uses LAMMPS-style component names:
+
+- normal components: `x`, `y`, `z`
+- shear components: `xy`, `xz`, `yz`
+- coupling modes: `none`, `xy`, `xz`, `yz`, `xyz`
+
+Unlisted components remain fixed. This is important for 2D slabs: leave the
+vacuum direction inactive so it cannot collapse.
+
+Hydrostatic 3D NPT:
+
+```python
+from pydyn import BarostatConfig, MTTKNPT, SimulationContext, TargetStress
+
+context = SimulationContext(
+    target_temp=300.0,
+    target_stress=TargetStress.constant(
+        {"x": 1.0, "y": 1.0, "z": 1.0},
+        unit="GPa",
+    ),
+)
+ensemble = MTTKNPT(
+    t_tau=0.1,
+    barostat=BarostatConfig.iso(p_tau=1.0),
+    force_evaluator=force_evaluator,
+)
+```
+
+2D in-plane NPT with fixed vacuum:
+
+```python
+context = SimulationContext(
+    target_temp=300.0,
+    target_stress=TargetStress.constant({"x": 2.0, "y": -2.0}, unit="GPa"),
+)
+ensemble = MTTKNPT(
+    t_tau=0.1,
+    barostat=BarostatConfig(("x", "y"), "none", p_tau=0.5),
+    force_evaluator=force_evaluator,
+)
+```
+
+Examples:
+
+- [npt-emt-3d-hydro](../examples/dynamics/npt-emt-3d-hydro/README.md)
+- [npt-hotpp-2d-nonhydro-graphite](../examples/dynamics/npt-hotpp-2d-nonhydro-graphite/README.md)
+
+For slab systems, reported pressure is still normalized by the full 3D cell
+volume, including the fixed vacuum thickness.
+
+## Observers And Outputs
+
+Observers receive either a `Simulation` or a `Minimization` driver.
+
+Common observers:
+
+- `TableLogger`: tab-separated scalar log file.
+- `ConsoleLogger`: scalar log to stdout.
+- `HistoryRecorder`: in-memory scalar history for diagnostics and tests.
+- `StateValidator`: raises on NaN or Inf in selected state fields.
+- `TrajectoryWriter`: append atomic configurations to an ASE-supported file.
+- `CheckpointWriter`: overwrite a single-frame checkpoint.
+
+Example:
+
+```python
+from pydyn import TableLogger, TrajectoryWriter, StateValidator
+
+observers = [
+    StateValidator(fields=("r", "p", "box"), interval=1),
+    TableLogger(
+        "outputs/log.txt",
+        {
+            "Temp": lambda sim: sim.conditions.get_temperature(sim.state),
+            "conserveE": lambda sim: sim.ensemble.get_conserved_energy(
+                sim.state, sim.conditions
+            ),
+        },
+        interval=100,
+    ),
+    TrajectoryWriter("outputs/trajectory.xyz", interval=1000),
+]
+```
+
+## Units
+
+PyDyn keeps one internal convention and converts at boundaries.
+
+| Quantity | Internal Unit |
+| --- | --- |
+| length | Angstrom |
+| time | ps |
+| energy | eV |
+| mass | amu |
+| momentum | `amu * Angstrom / ps` |
+| force | `eV / Angstrom` |
+| virial | eV |
+| pressure/stress | `eV / Angstrom^3` |
+| temperature | K |
+
+Use `TargetStress(..., unit="GPa")` or `TargetStress(..., unit="bar")` at the
+input boundary when convenient.
+
+## Troubleshooting
+
+- `ImportError` for the CUDA neighbor extension: run
+  `python setup.py build_ext --inplace`.
+- CuPy cannot find CUDA: install a CuPy package matching the local CUDA runtime.
+  PyDyn expects CuPy arrays during runtime and does not fall back to NumPy.
+- NPT rejects a component: the corresponding axis must be periodic. For a 2D
+  slab with nonperiodic `z`, only use in-plane components such as `x`, `y`, and
+  optionally `xy`.
+- Reusing a `State` with a different thermostat or barostat configuration can
+  raise a `ValueError`. Remove or recreate the relevant state extension before
+  starting a physically different run.

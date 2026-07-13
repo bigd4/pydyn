@@ -6,17 +6,12 @@ extension registry, and roundtrip conversions with ASE Atoms objects.
 """
 
 import pytest
-import numpy as np
-
-try:
-    import cupy as cp
-    HAS_CUPY = True
-except ImportError:
-    cp = np
-    HAS_CUPY = False
+import cupy as cp
 
 from pydyn.state import State, SpinExtension, NHThermostatExtension, MTTKBarostatExtension
 from pydyn.constants import Constants
+from pydyn.constraints import RemoveCOMMomentum
+from pydyn.context import SimulationContext
 
 
 class TestStateInitialization:
@@ -76,7 +71,7 @@ class TestKineticEnergy:
         # KE = 0.5 * 3 atoms * (0.01^2 + 0.01^2 + 0.01^2) / 1.0 * mv2_to_e
         # KE = 0.5 * 3 * 0.0003 * mv2_to_e
 
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
         expected_ke_raw = 0.5 * 3 * (0.01**2 + 0.01**2 + 0.01**2) / 1.0
         expected_ke = expected_ke_raw * Constants.mv2_to_e
 
@@ -94,7 +89,7 @@ class TestKineticEnergy:
         """Test that heavier atoms contribute more to KE.
         测试较重的原子对 KE 贡献更多。
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         # Create two states with same momentum but different masses
         # 创建两个状态，相同动量但不同质量
@@ -150,7 +145,7 @@ class TestVolume:
         """Test volume for identity box matrix.
         测试单位矩阵盒的体积。
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
         state = State(
             r=array_module.array([[0.0, 0.0, 0.0]], dtype=float),
             p=array_module.zeros((1, 3), dtype=float),
@@ -172,39 +167,65 @@ class TestExtensionRegistry:
         测试可以注册扩展。
         """
         extension = SpinExtension()
-        mock_state.register_extension("test_ext", extension)
-        assert mock_state.has_extension("test_ext")
+        mock_state.register_extension(extension)
+        assert mock_state.has_extension("spin")
+        assert mock_state.spin is extension
+
+    def test_register_extension_with_custom_name(self, mock_state):
+        """Test that extensions can be registered with a custom name.
+        测试可以用自定义名称注册扩展。
+        """
+        extension = SpinExtension()
+        mock_state.register_extension(extension, name="custom_spin")
+        assert mock_state.has_extension("custom_spin")
+        assert mock_state.custom_spin is extension
 
     def test_get_extension(self, mock_state):
         """Test that registered extensions can be retrieved.
         测试可以检索已注册的扩展。
         """
         extension = SpinExtension()
-        mock_state.register_extension("spin", extension)
+        mock_state.register_extension(extension)
         retrieved = mock_state.get_extension("spin")
         assert retrieved is extension
 
-    def test_get_missing_extension_raises(self, mock_state):
-        """Test that retrieving missing extension raises KeyError.
-        测试检索缺失的扩展会引发 KeyError。
+    def test_get_missing_extension_returns_none_by_default(self, mock_state):
+        """Test that optional missing extensions return None.
+        测试可选缺失扩展默认返回 None。
         """
-        with pytest.raises(KeyError):
-            mock_state.get_extension("nonexistent")
+        assert mock_state.get_extension("nonexistent") is None
 
-    def test_extension_empty_name_raises(self, mock_state):
-        """Test that registering with empty name raises ValueError.
-        测试使用空名称注册会引发 ValueError。
+    def test_get_required_missing_extension_raises(self, mock_state):
+        """Test that required missing extensions raise ValueError.
+        测试必需缺失扩展会引发 ValueError。
+        """
+        with pytest.raises(ValueError, match="State requires extension 'nonexistent'"):
+            mock_state.get_extension("nonexistent", required=True)
+
+    def test_extension_empty_custom_name_raises(self, mock_state):
+        """Test that registering with an empty custom name raises ValueError.
+        测试使用空自定义名称注册会引发 ValueError。
         """
         extension = SpinExtension()
         with pytest.raises(ValueError):
-            mock_state.register_extension("", extension)
+            mock_state.register_extension(extension, name="")
 
     def test_extension_none_raises(self, mock_state):
         """Test that registering None extension raises ValueError.
         测试注册 None 扩展会引发 ValueError。
         """
         with pytest.raises(ValueError):
-            mock_state.register_extension("bad", None)
+            mock_state.register_extension(None)
+
+    def test_extension_missing_descriptor_raises(self, mock_state):
+        """Test that extensions need a descriptor unless name is provided.
+        测试没有自定义名称时 extension 必须声明 descriptor。
+        """
+        class MissingDescriptor:
+            descriptor = None
+
+        with pytest.raises(ValueError, match="Extension descriptor cannot be empty"):
+            mock_state.register_extension(MissingDescriptor())
 
     def test_has_extension_false_for_unregistered(self, mock_state):
         """Test that has_extension returns False for unregistered.
@@ -220,13 +241,48 @@ class TestExtensionRegistry:
         nh_ext = NHThermostatExtension()
         mttk_ext = MTTKBarostatExtension()
 
-        mock_state.register_extension("spin", spin_ext)
-        mock_state.register_extension("nh", nh_ext)
-        mock_state.register_extension("mttk", mttk_ext)
+        mock_state.register_extension(spin_ext)
+        mock_state.register_extension(nh_ext)
+        mock_state.register_extension(mttk_ext)
 
         assert mock_state.has_extension("spin")
-        assert mock_state.has_extension("nh")
-        assert mock_state.has_extension("mttk")
+        assert mock_state.has_extension("nh_thermostat")
+        assert mock_state.has_extension("mttk_barostat")
+
+    def test_iter_extensions(self, mock_state):
+        """Test that extensions can be iterated in registration order.
+        测试 extension 可以按注册顺序遍历。
+        """
+        spin_ext = SpinExtension()
+        nh_ext = NHThermostatExtension()
+        mock_state.register_extension(spin_ext)
+        mock_state.register_extension(nh_ext)
+
+        assert list(mock_state.iter_extensions()) == [
+            ("spin", spin_ext),
+            ("nh_thermostat", nh_ext),
+        ]
+
+    def test_remove_extension(self, mock_state):
+        """Test that an extension can be removed through the public API.
+        测试可以通过公开 API 移除 extension。
+        """
+        extension = SpinExtension()
+        mock_state.register_extension(extension)
+
+        mock_state.remove_extension("spin")
+
+        assert not mock_state.has_extension("spin")
+        assert mock_state.get_extension("spin") is None
+        assert not hasattr(mock_state, "spin")
+
+    def test_legacy_component_api_is_not_exposed(self, mock_state):
+        """Test that legacy component management API is not exposed.
+        测试旧 component 管理 API 不再暴露。
+        """
+        assert not hasattr(mock_state, "components")
+        assert not hasattr(mock_state, "add_component")
+        assert not hasattr(mock_state, "remove_component")
 
 
 class TestStateCopy:
@@ -242,7 +298,7 @@ class TestStateCopy:
 
         # Modify the copy's momentum
         # 修改副本的动量
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
         state_copy.p[0, 0] = 999.0
 
         # Original should be unchanged
@@ -256,7 +312,7 @@ class TestStateCopy:
         """
         state_copy = mock_state_with_momentum.copy()
 
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
         assert array_module.allclose(state_copy.r, mock_state_with_momentum.r)
         assert array_module.allclose(state_copy.p, mock_state_with_momentum.p)
         assert array_module.allclose(state_copy.m, mock_state_with_momentum.m)
@@ -266,10 +322,95 @@ class TestStateCopy:
         测试复制保留已注册的扩展。
         """
         extension = SpinExtension()
-        mock_state.register_extension("spin", extension)
+        mock_state.register_extension(extension)
 
         state_copy = mock_state.copy()
         assert state_copy.has_extension("spin")
+
+    def test_copy_preserves_directional_barostat_configuration(self, mock_state):
+        extension = MTTKBarostatExtension(
+            W=cp.asarray([1.0, 2.0]),
+            box_p=cp.asarray([0.1, 0.2]),
+            R=cp.asarray([3.0, 1.0]),
+            xi=cp.zeros(2),
+            p_xi=cp.zeros(2),
+            components=("x", "z"),
+            component_taus=(1.0, 2.0),
+            pressure_dof=2,
+        )
+        mock_state.register_extension(extension)
+
+        copied = mock_state.copy().get_extension(
+            "mttk_barostat",
+            required=True,
+        )
+
+        assert copied.components == ("x", "z")
+        assert copied.component_taus == (1.0, 2.0)
+        assert copied.pressure_dof == 2
+        assert cp.array_equal(copied.W, extension.W)
+        assert copied.W is not extension.W
+
+    def test_copy_preserves_barostat_reference_work(self, mock_state):
+        extension = MTTKBarostatExtension(
+            W=cp.asarray([1.0, 2.0]),
+            box_p=cp.asarray([0.0, 0.0]),
+            R=cp.ones(2),
+            xi=cp.zeros(2),
+            p_xi=cp.zeros(2),
+            components=("x", "y"),
+            component_taus=(1.0, 1.0),
+            pressure_dof=2,
+            reference_box=cp.eye(3) * 10.0,
+            reference_volume=cp.asarray(1000.0),
+            reference_target_stress=cp.diag(cp.asarray([1.0, -1.0, 0.0])),
+            reference_hydrostatic_pressure=0.0,
+            reference_deviatoric_sigma=cp.diag(
+                cp.asarray([10.0, -10.0, 0.0])
+            ),
+        )
+        mock_state.register_extension(extension)
+
+        copied = mock_state.copy().get_extension(
+            "mttk_barostat",
+            required=True,
+        )
+
+        assert cp.array_equal(copied.reference_box, extension.reference_box)
+        assert copied.reference_box is not extension.reference_box
+        assert cp.array_equal(
+            copied.reference_target_stress,
+            extension.reference_target_stress,
+        )
+
+
+class TestThermostatExtension:
+    def test_energy_uses_particle_dof_after_constraints(self, mock_state):
+        extension = NHThermostatExtension(
+            Q=cp.ones(2),
+            eta=cp.asarray([1.0, 0.0]),
+            p_eta=cp.zeros(2),
+        )
+        context = SimulationContext(
+            target_temp=300.0,
+            constraints=[RemoveCOMMomentum()],
+        ).resolve(step=0, time=0.0)
+
+        energy = extension.get_thermostat_energy(mock_state, context)
+
+        expected = (3 * mock_state.N - 3) * Constants.kB * 300.0
+        assert energy == pytest.approx(expected)
+
+
+class TestStateAtomsConversion:
+    """Test conversion between State and ASE Atoms."""
+
+    def test_to_atoms_converts_cupy_metadata_for_ase(self, mock_state):
+        """Test that CuPy-backed atomic numbers and PBC convert to ASE values."""
+        atoms = mock_state.to_atoms()
+
+        assert atoms.get_atomic_numbers().tolist() == [18, 18, 18]
+        assert atoms.get_pbc().tolist() == [True, True, True]
 
 
 class TestConfigureSameAs:
@@ -287,7 +428,7 @@ class TestConfigureSameAs:
         """Test that states with different N don't match.
         测试不同 N 的状态不匹配。
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
         state2 = State(
             r=array_module.array([[0.0, 0.0, 0.0]], dtype=float),
             p=array_module.zeros((1, 3), dtype=float),
@@ -302,9 +443,23 @@ class TestConfigureSameAs:
         """Test that states with different positions don't match.
         测试具有不同位置的状态不匹配。
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
         state_copy = mock_state.copy()
         state_copy.r[0, 0] += 1.0
+        assert not mock_state.configure_same_as(state_copy)
+
+    def test_different_atomic_numbers_dont_match(self, mock_state):
+        """Test that species changes invalidate the force configuration."""
+        state_copy = mock_state.copy()
+        state_copy.atomic_number[0] = 29
+
+        assert not mock_state.configure_same_as(state_copy)
+
+    def test_different_pbc_dont_match(self, mock_state):
+        """Test that PBC changes invalidate the force configuration."""
+        state_copy = mock_state.copy()
+        state_copy.pbc[0] = False
+
         assert not mock_state.configure_same_as(state_copy)
 
 
@@ -324,6 +479,6 @@ class TestKineticVirial:
         """Test that kinetic virial is zero for zero momentum.
         测试零动量时动能维里为零。
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
         virial = mock_state.kinetic_virial
         assert array_module.allclose(virial, array_module.zeros((3, 3)))

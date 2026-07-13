@@ -5,11 +5,18 @@ NPT（等温等压）系综实现。
 from .base import Ensemble, Operator
 import cupy as cp
 from ..constants import Constants
+from ..context import pressure_from_eVA3
+from ..forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+from .barostat_work import external_work_energy, external_work_gradient_tensor
 from .nhc import (
     NoseHooverChainThermostatOp,
     MTTKNPTBarostatOp,
 )
-from scipy.special import exprel
+
+
+def exprel(x):
+    """Compute (exp(x) - 1) / x with a stable zero limit on CuPy arrays."""
+    return cp.where(cp.abs(x) < 1e-12, 1 + x / 2 + x**2 / 6, cp.expm1(x) / x)
 
 
 def solve_linear_evolution(A, X, dt, b=None):
@@ -31,27 +38,52 @@ class BoxOp(Operator):
     """Box (cell) update operator for NPT ensemble.
     用于NPT系综的晶胞更新算子。
     """
+    required_extensions = ("mttk_barostat",)
+    modifies = ("box",)
+
+    def __init__(self, config):
+        self.config = config
 
     def apply(self, state, context, dt):
         """Update cell vectors according to box momentum.
         根据晶胞动量更新晶胞矢量。
         d_box/dt = box_p / W · box
         """
-        state.box = solve_linear_evolution(state.box_p / state.W, state.box, dt)
+        barostat = state.get_extension("mttk_barostat", required=True)
+        rate_tensor = self.config.rate_tensor(
+            barostat.box_p / barostat.W
+        )
+        state.box = solve_linear_evolution(
+            rate_tensor,
+            state.box,
+            dt,
+        )
 
 
 class PositionOp(Operator):
     """Position update with box deformation in NPT ensemble.
     NPT系综中带有晶胞变形的位置更新算子。
     """
+    required_extensions = ("mttk_barostat",)
+    modifies = ("r",)
+
+    def __init__(self, config):
+        self.config = config
 
     def apply(self, state, context, dt):
         """Update positions with box scaling effects.
         更新位置并考虑晶胞缩放效应。
         dr/dt = p/m + box_p / W · r
         """
+        barostat = state.get_extension("mttk_barostat", required=True)
+        rate_tensor = self.config.rate_tensor(
+            barostat.box_p / barostat.W
+        )
         state.r = solve_linear_evolution(
-            state.box_p / state.W, state.r, dt, state.p / state.m[:, None]
+            rate_tensor,
+            state.r,
+            dt,
+            state.p / state.m[:, None],
         )
 
 
@@ -59,49 +91,89 @@ class BoxMomentumOp(Operator):
     """Box momentum update operator for barostat.
     气压调节器的晶胞动量更新算子。
     """
+    required_properties = (VIRIAL,)
+    required_extensions = ("mttk_barostat",)
+    modifies = ("mttk_barostat.box_p",)
 
-    def __init__(self, force_model):
-        self.force_model = force_model
+    def __init__(self, force_evaluator, config):
+        self.force_evaluator = force_evaluator
+        self.config = config
 
     def apply(self, state, context, dt):
         """Update box momentum from stress and kinetic contributions.
         从应力和动能贡献更新晶胞动量。
         d_box_p/dt = G_stress + G_kin
         """
-        self.force_model.compute(state, context)
-        virial = self.force_model.results["virial"] + state.kinetic_virial
+        results = self.force_evaluator.compute(state, context, properties=[VIRIAL])
+        kinetic_virial = state.kinetic_virial
+        total_virial = results[VIRIAL] + kinetic_virial
+        drives = self.config.component_values(total_virial)
+        barostat = state.get_extension("mttk_barostat", required=True)
+        work = barostat.static_external_work()
+        if context.target_stress_is_static and work is not None:
+            external_gradient = self.config.component_values(
+                external_work_gradient_tensor(work, state.box)
+            )
+            for component in self.config.components:
+                drives[component] -= external_gradient[component]
+        else:
+            volume = state.volume
+            for component in self.config.components:
+                drives[component] -= volume * context.target_stress[component]
 
-        # G_stress = V (σ − P I)
-        # G_kin    = (2K / 3N) I
-        # 1. virial-like stress term
-        target_pV = state.volume * context.target_pressure * Constants.pV_to_e
-        G_stress = virial - target_pV * cp.eye(3)  # eV
+        active_normals = self.config.active_normal_components
+        if active_normals:
+            normal_kinetic = self.config.component_values(kinetic_virial)
+            correction = (
+                sum(normal_kinetic[name] for name in active_normals)
+                / (len(active_normals) * state.N)
+            )
+            for component in active_normals:
+                drives[component] += correction
 
-        # 2. kinetic energy term
-        G_kin = 2 * state.kinetic_energy / (3 * state.N) * cp.eye(3)  # eV
-        # total virial-like matrix for barostat
-        state.box_p += dt * (G_stress + G_kin)  # [eV*ps]
+        drives = self.config.coupled_values(drives)
+        drive_vector = cp.asarray(
+            [drives[name] for name in self.config.components]
+        )
+        barostat.box_p += dt * drive_vector
 
 
 class MomentumOp(Operator):
     """Atomic momentum update operator for NPT ensemble.
     NPT系综的原子动量更新算子。
     """
+    required_properties = (FORCES,)
+    required_extensions = ("mttk_barostat",)
+    modifies = ("p",)
 
-    def __init__(self, force_model):
-        self.force_model = force_model
+    def __init__(self, force_evaluator, config):
+        self.force_evaluator = force_evaluator
+        self.config = config
 
     def apply(self, state, context, dt):
         """Update atomic momenta with box deformation coupling.
         更新原子动量并考虑晶胞变形耦合。
         dp/dt = F - (box_p + Tr(box_p)*I/3N)/W · p
         """
-        self.force_model.compute(state, context)
-        forces = self.force_model.results["forces"]
+        results = self.force_evaluator.compute(state, context, properties=[FORCES])
+        forces = results[FORCES]
+        barostat = state.get_extension("mttk_barostat", required=True)
+        rates = barostat.box_p / barostat.W
+        rate_tensor = self.config.rate_tensor(rates)
+        active_normals = self.config.active_normal_components
+        if active_normals:
+            normal_rates = {
+                name: rates[self.config.components.index(name)]
+                for name in active_normals
+            }
+            mtk_rate = (
+                sum(normal_rates.values())
+                / (len(active_normals) * state.N)
+            )
+            rate_tensor = rate_tensor + mtk_rate * cp.eye(3)
 
         state.p = solve_linear_evolution(
-            -(state.box_p + cp.trace(state.box_p) / (3 * state.N) * cp.eye(3))
-            / state.W,
+            -rate_tensor,
             state.p,
             dt,
             Constants.e_to_mv2 * forces,
@@ -113,22 +185,26 @@ class MTTKNPT(Ensemble):
     使用MTTK算法的NPT系综。
     """
 
-    def __init__(self, t_tau, p_tau, force_model):
-        self.force_model = force_model
+    def __init__(self, t_tau, barostat, force_evaluator):
+        self.force_evaluator = force_evaluator
         self.t_tau = t_tau
-        self.p_tau = p_tau
+        self.barostat = barostat
         self.op_list = [
-            (MTTKNPTBarostatOp(p_tau), 0.5),
+            (MTTKNPTBarostatOp(barostat), 0.5),
             (NoseHooverChainThermostatOp(t_tau), 0.5),
-            (BoxMomentumOp(force_model), 0.5),
-            (MomentumOp(force_model), 0.5),
-            (PositionOp(), 1.0),
-            (BoxOp(), 1.0),
-            (MomentumOp(force_model), 0.5),
-            (BoxMomentumOp(force_model), 0.5),
+            (BoxMomentumOp(force_evaluator, barostat), 0.5),
+            (MomentumOp(force_evaluator, barostat), 0.5),
+            (PositionOp(barostat), 1.0),
+            (BoxOp(barostat), 1.0),
+            (MomentumOp(force_evaluator, barostat), 0.5),
+            (BoxMomentumOp(force_evaluator, barostat), 0.5),
             (NoseHooverChainThermostatOp(t_tau), 0.5),
-            (MTTKNPTBarostatOp(p_tau), 0.5),
+            (MTTKNPTBarostatOp(barostat), 0.5),
         ]
+
+    def validate_context(self, context):
+        """Validate schedule-level barostat requirements."""
+        self.barostat.validate_specification(context)
 
     def get_conserved_energy(self, state, context):
         """Calculate conserved quantity for MTTK NPT ensemble.
@@ -136,39 +212,50 @@ class MTTKNPT(Ensemble):
         """
 
         kT = Constants.kB * context.target_temp  # eV
-        self.force_model.compute(state, context)
-        potential_energy = self.force_model.results["potential_energy"]
+        results = self.force_evaluator.compute(
+            state, context, properties=[POTENTIAL_ENERGY]
+        )
+        potential_energy = results[POTENTIAL_ENERGY]
+        barostat = state.get_extension("mttk_barostat", required=True)
+        thermostat = state.get_extension("nh_thermostat", required=True)
+        tdof = context.particle_dof(state)
+        work = barostat.static_external_work()
+        if not context.target_stress_is_static or work is None:
+            return None
+        external_energy = external_work_energy(work, state.box)
         barostat_energy = (
-            cp.sum(state.p_xi**2 / state.R) / 2
-            + 9 * kT * state.xi[0]
-            + kT * cp.sum(state.xi[1:])
+            cp.sum(barostat.p_xi**2 / barostat.R) / 2
+            + barostat.pressure_dof * kT * barostat.xi[0]
+            + kT * cp.sum(barostat.xi[1:])
         )
         thermostat_energy = (
-            3 * state.N * kT * state.eta[0]
-            + kT * cp.sum(state.eta[1:])
-            + cp.sum(0.5 * state.p_eta**2 / state.Q)
+            tdof * kT * thermostat.eta[0]
+            + kT * cp.sum(thermostat.eta[1:])
+            + cp.sum(0.5 * thermostat.p_eta**2 / thermostat.Q)
         )
         conserved_energy = (
             potential_energy
             + state.kinetic_energy
             + barostat_energy
             + thermostat_energy
-            + cp.trace(state.box_p.T @ state.box_p) / (2 * state.W)
-            + context.target_pressure * state.volume * Constants.pV_to_e
+            + cp.sum(barostat.box_p**2 / barostat.W) / 2
+            + external_energy
         )
         return float(conserved_energy)
 
     def get_pressure(self, state, context):
         """Calculate instantaneous pressure from virial.
         从维里定理计算瞬时压力。
+
+        Returns pressure in GPa for reporting.
+        / 返回 GPa 单位的压力用于输出。
         """
-        self.force_model.compute(state, context)
-        virial = self.force_model.results["virial"]
-        kinetic_virial = (
-            state.p.T @ (state.p / state.m[:, None]) * Constants.mv2_to_e
-        )  # eV
-        total_virial = virial + kinetic_virial
-        pressure = (
-            cp.trace(total_virial) / (3 * state.volume * Constants.pV_to_e) / 10000
-        )  # in GPa
-        return float(pressure)
+        stress = self.get_stress(state, context, unit="GPa")
+        return float(cp.trace(stress) / 3)
+
+    def get_stress(self, state, context, unit="GPa"):
+        """Return the full pressure tensor, positive in compression."""
+        results = self.force_evaluator.compute(state, context, properties=[VIRIAL])
+        total_virial = results[VIRIAL] + state.kinetic_virial
+        conversion = pressure_from_eVA3(1.0, unit)
+        return total_virial / state.volume * conversion

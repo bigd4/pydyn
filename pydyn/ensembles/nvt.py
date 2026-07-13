@@ -5,12 +5,15 @@ from .base import Ensemble, MomentumOp, PositionOp, Operator
 import cupy as cp
 from .nhc import NoseHooverChainThermostatOp
 from ..constants import Constants
+from ..forces.properties import POTENTIAL_ENERGY
 
 
 class BerendsenTemperatureOp(Operator):
     """Berendsen velocity rescaling thermostat.
     Berendsen速度缩放温控器。
     """
+    modifies = ("p",)
+
     def __init__(self, t_tau):
         self.t_tau = t_tau
 
@@ -26,12 +29,13 @@ class NVTBerendsen(Ensemble):
     """NVT ensemble with Berendsen weak coupling thermostat.
     具有Berendsen弱耦合温控器的NVT系综。
     """
-    def __init__(self, t_tau, force_model):
+    def __init__(self, t_tau, force_evaluator):
+        self.force_evaluator = force_evaluator
         self.op_list = [
             (BerendsenTemperatureOp(t_tau), 1.0),
-            (MomentumOp(force_model), 0.5),
+            (MomentumOp(force_evaluator), 0.5),
             (PositionOp(), 1.0),
-            (MomentumOp(force_model), 0.5),
+            (MomentumOp(force_evaluator), 0.5),
         ]
 
 
@@ -39,14 +43,14 @@ class NVTNoseHoover(Ensemble):
     """NVT ensemble with Nosé-Hoover chain thermostat.
     具有Nosé-Hoover链温控器的NVT系综。
     """
-    def __init__(self, t_tau, force_model):
+    def __init__(self, t_tau, force_evaluator):
         self.t_tau = t_tau
-        self.force_model = force_model
+        self.force_evaluator = force_evaluator
         self.op_list = [
             (NoseHooverChainThermostatOp(t_tau), 0.5),
-            (MomentumOp(force_model), 0.5),
+            (MomentumOp(force_evaluator), 0.5),
             (PositionOp(), 1.0),
-            (MomentumOp(force_model), 0.5),
+            (MomentumOp(force_evaluator), 0.5),
             (NoseHooverChainThermostatOp(t_tau), 0.5),
         ]
 
@@ -55,12 +59,16 @@ class NVTNoseHoover(Ensemble):
         计算Nosé-Hoover温控器的守恒量。
         """
         kT = Constants.kB * context.target_temp  # eV
-        self.force_model.compute(state, context)
-        potential_energy = self.force_model.results["potential_energy"]
+        results = self.force_evaluator.compute(
+            state, context, properties=[POTENTIAL_ENERGY]
+        )
+        potential_energy = results[POTENTIAL_ENERGY]
+        thermostat = state.get_extension("nh_thermostat", required=True)
+        tdof = context.particle_dof(state)
         thermostat_energy = (
-            3 * state.N * kT * state.eta[0]
-            + kT * cp.sum(state.eta[1:])
-            + cp.sum(0.5 * state.p_eta**2 / state.Q)
+            tdof * kT * thermostat.eta[0]
+            + kT * cp.sum(thermostat.eta[1:])
+            + cp.sum(0.5 * thermostat.p_eta**2 / thermostat.Q)
         )
         conserved_energy = potential_energy + state.kinetic_energy + thermostat_energy
         return float(conserved_energy)

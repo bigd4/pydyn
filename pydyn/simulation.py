@@ -7,6 +7,9 @@ with configurable ensembles, initializers, and observers.
 
 from typing import List, Optional, Any
 
+from .observers import finalize_observers, initialize_observers, notify_observers
+from .protocols import EnsembleLike, InitializerLike, ObserverCallable
+
 
 class Simulation:
     """Main simulation driver for molecular dynamics.
@@ -36,9 +39,9 @@ class Simulation:
         state: Any,
         context: Any,
         dt: float,
-        initializer: List[Any],
-        ensemble: Any,
-        observers: Optional[List[Any]] = None,
+        initializer: List[InitializerLike],
+        ensemble: EnsembleLike,
+        observers: Optional[List[ObserverCallable]] = None,
     ) -> None:
         """Initialize a molecular dynamics simulation.
         初始化分子动力学模拟。
@@ -63,9 +66,18 @@ class Simulation:
 
         self.time: float = 0.0
         self.step_count: int = 0
-        self.observers: List[Any] = observers or []
+        self.conditions: Any = None
+        self.observers: List[ObserverCallable] = observers or []
 
         self._initialized: bool = False
+
+    def _resolve_conditions(self):
+        """Resolve numeric thermodynamic targets at the current clock."""
+        self.conditions = self.context.resolve(
+            step=self.step_count,
+            time=self.time,
+        )
+        return self.conditions
 
     def initialize(self) -> None:
         """Initialize the simulation.
@@ -80,18 +92,33 @@ class Simulation:
         if self._initialized:
             return
 
+        validate_context = getattr(self.ensemble, "validate_context", None)
+        if validate_context is not None:
+            validate_context(self.context)
+
+        conditions = self._resolve_conditions()
+
         for init in self.initializer:
-            init.initialize(self.state, self.context)
+            init.initialize(self.state, conditions)
 
         for op, _ in self.ensemble.op_list:
             if hasattr(op, "extend_state"):
-                op.extend_state(self.state, self.context)
+                op.extend_state(self.state, conditions)
 
-        for constraint in self.context.constraints:
-            constraint.apply(self.state, self.context)
+        if hasattr(self.ensemble, "validate_state"):
+            self.ensemble.validate_state(self.state)
 
-        for obs in self.observers:
-            obs.initialize()
+        if hasattr(self.ensemble, "required_properties") and hasattr(
+            self.ensemble, "force_evaluator"
+        ):
+            self.ensemble.force_evaluator.validate_properties(
+                self.ensemble.required_properties
+            )
+
+        for constraint in conditions.constraints:
+            constraint.apply(self.state, conditions)
+
+        initialize_observers(self.observers)
 
         self._initialized = True
 
@@ -107,13 +134,13 @@ class Simulation:
         if not self._initialized:
             self.initialize()
 
-        self.ensemble.step(self.state, self.context, self.dt)
+        conditions = self._resolve_conditions()
+        self.ensemble.step(self.state, conditions, self.dt)
 
         self.time += self.dt
         self.step_count += 1
 
-        for obs in self.observers:
-            obs(self)
+        notify_observers(self.observers, self)
 
     def run(self, nsteps: int) -> None:
         """Run the simulation for a specified number of steps.
@@ -132,5 +159,4 @@ class Simulation:
         Calls finalize() on all observers to perform cleanup and final output.
         / 调用所有观察者的 finalize()，以执行清理和最终输出。
         """
-        for obs in self.observers:
-            obs.finalize()
+        finalize_observers(self.observers)

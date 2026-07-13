@@ -79,8 +79,10 @@ target_include_directories(libneighbor PRIVATE
 )
 
 # ------------------------------
-# 6. 放到 neighbors 路径下
+# 6. Let setuptools decide where the extension is emitted
 # ------------------------------
-set_target_properties(libneighbor PROPERTIES
-    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
+if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
+    set_target_properties(libneighbor PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
+    )
+endif()

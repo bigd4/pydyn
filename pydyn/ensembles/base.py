@@ -2,8 +2,8 @@
 分子动力学积分方案的基础类。
 """
 from typing import Optional, Any
-import cupy as cp
 from ..constants import Constants
+from ..forces.properties import FORCES
 
 
 class Ensemble:
@@ -16,6 +16,43 @@ class Ensemble:
     / 使用算子分裂将基本算子（位置更新、力/动量更新、
     恒温器/恒压器操作）组成完整的积分方案。
     """
+    @staticmethod
+    def _ordered_union(op_list, attribute):
+        """Return a tuple of unique metadata entries in operator order."""
+        entries = []
+        seen = set()
+        for op, _ in op_list:
+            for entry in getattr(op, attribute, ()):
+                if entry not in seen:
+                    entries.append(entry)
+                    seen.add(entry)
+        return tuple(entries)
+
+    @property
+    def required_properties(self):
+        """Force properties required by this ensemble's operators."""
+        return self._ordered_union(self.op_list, "required_properties")
+
+    @property
+    def required_extensions(self):
+        """State extensions required by this ensemble's operators."""
+        return self._ordered_union(self.op_list, "required_extensions")
+
+    @property
+    def modifies(self):
+        """State fields modified by this ensemble's operators."""
+        return self._ordered_union(self.op_list, "modifies")
+
+    def validate_state(self, state):
+        """Validate that the state provides all required extensions."""
+        missing = [
+            name for name in self.required_extensions
+            if not state.has_extension(name)
+        ]
+        if missing:
+            missing_text = ", ".join(missing)
+            raise ValueError(f"Missing required state extensions: {missing_text}")
+
     def step(self, state, context, dt):
         """Execute one integration step using operator splitting.
         使用算子分裂执行一个积分步。
@@ -79,6 +116,10 @@ class Operator:
     / 算子是积分方案的构建块，每个都执行单一类型的更新
     （位置、动量、恒温器、恒压器等）。
     """
+    required_properties = ()
+    required_extensions = ()
+    modifies = ()
+
     def apply(self, state, context, dt):
         """Apply operation to system state for timestep dt.
         在时间步dt内对系统状态应用操作。
@@ -103,6 +144,8 @@ class PositionOp(Operator):
     velocity Verlet integration.
     / 使用速度 Verlet 积分根据当前动量更新原子位置。
     """
+    modifies = ("r",)
+
     def apply(self, state, context, dt):
         """Update positions by dt.
         按 dt 更新位置。
@@ -119,18 +162,21 @@ class MomentumOp(Operator):
     """Momentum update operator from forces: p' = p + dt * F.
     来自力的动量更新算子：p' = p + dt * F。
 
-    Computes forces and updates atomic momenta using the force model.
-    / 使用力模型计算力并更新原子动量。
+    Computes forces and updates atomic momenta using a ForceEvaluator.
+    / 使用 ForceEvaluator 计算力并更新原子动量。
     """
-    def __init__(self, force_model):
-        """Initialize with force model.
-        使用力模型初始化。
+    required_properties = (FORCES,)
+    modifies = ("p",)
+
+    def __init__(self, force_evaluator):
+        """Initialize with a force evaluator.
+        使用力评估器初始化。
 
         Args:
-            force_model: ForceModel instance to compute forces.
-                / ForceModel 实例以计算力。
+            force_evaluator: ForceEvaluator instance.
+                / ForceEvaluator 实例。
         """
-        self.force_model = force_model
+        self.force_evaluator = force_evaluator
 
     def apply(self, state, context, dt):
         """Compute forces and update momenta by dt.
@@ -141,6 +187,6 @@ class MomentumOp(Operator):
             context: Simulation context. / 模拟环境。
             dt: Timestep duration. / 时间步长。
         """
-        self.force_model.compute(state, context)
-        forces = self.force_model.results["forces"]
+        results = self.force_evaluator.compute(state, context, properties=[FORCES])
+        forces = results[FORCES]
         state.p += dt * forces * Constants.e_to_mv2

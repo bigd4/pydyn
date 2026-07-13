@@ -1,0 +1,322 @@
+# PyDyn Developer Manual
+
+English | [中文](developer_manual_zh.md)
+
+This manual describes the architecture and extension conventions for PyDyn.
+It is written for contributors adding force models, ensembles, state
+extensions, minimizers, observers, or examples.
+
+## Design Principles
+
+- Runtime array data lives in CuPy. Convert to NumPy only at boundary APIs such
+  as ASE I/O.
+- Use canonical force property names from
+  [`pydyn/forces/properties.py`](../pydyn/forces/properties.py).
+- Keep units explicit at input/output boundaries and use PyDyn internal units
+  inside operators and force models.
+- Prefer narrow protocols over global type coupling. The public structural
+  protocols are in [`pydyn/protocols.py`](../pydyn/protocols.py).
+- State extensions must be registered by descriptor and should carry enough
+  metadata to reject incompatible reuse.
+- Examples are part of the API surface. Add or update an example when a feature
+  introduces a new workflow.
+
+## Package Map
+
+| Area | Files | Responsibility |
+| --- | --- | --- |
+| State and extensions | [`pydyn/state.py`](../pydyn/state.py) | Atomic arrays, ASE conversion, extension registry |
+| Context and schedules | [`pydyn/context.py`](../pydyn/context.py), [`pydyn/schedules.py`](../pydyn/schedules.py) | Thermodynamic targets, pressure conversion, scheduled values |
+| Simulation driver | [`pydyn/simulation.py`](../pydyn/simulation.py) | Initialization, stepping, observer lifecycle |
+| Ensembles and operators | [`pydyn/ensembles`](../pydyn/ensembles) | Operator-splitting dynamics |
+| Force models and routing | [`pydyn/forces`](../pydyn/forces) | Force property providers and evaluators |
+| Minimization | [`pydyn/minimize`](../pydyn/minimize) | DOF adapters, FIRE, optimization driver |
+| Neighbors | [`pydyn/neighbors`](../pydyn/neighbors) | CUDA and small-cell neighbor lists |
+| Observers | [`pydyn/observers.py`](../pydyn/observers.py) | Logging, validation, trajectories, checkpoints |
+| Plugins | [`pydyn/plugins.py`](../pydyn/plugins.py) | Optional runtime registration helpers |
+| Examples | [`examples`](../examples/README.md) | Executable workflow documentation |
+| Tests | [`tests`](../tests) | Regression and protocol matrix |
+
+## Simulation Lifecycle
+
+`Simulation.initialize()` follows this order:
+
+1. Validate ensemble context if the ensemble provides `validate_context`.
+2. Resolve schedules into a `ResolvedSimulationContext`.
+3. Run initializers.
+4. Let each operator extend the state.
+5. Validate required state extensions.
+6. Validate required force properties.
+7. Apply constraints.
+8. Initialize observers.
+
+`Simulation.step()` resolves the context again for the current clock, calls
+`ensemble.step(state, conditions, dt)`, advances time and step count, then
+notifies observers.
+
+This means scheduled target stress is evaluated at each step, while state
+extensions are initialized once per `Simulation` instance.
+
+## Force Property Protocol
+
+A force provider can be a `ForceModel` subclass or any object satisfying
+`ForceProviderLike`.
+
+Rules:
+
+- Declare `implemented_properties` when capability validation should be strict.
+- In `compute(state, context, properties)`, write every explicitly requested
+  result into `self.results` using the same canonical key.
+- Use `begin_compute()` in `ForceModel` subclasses when you want cache behavior.
+- Do not return ad hoc property names such as `"energy"`; use
+  `POTENTIAL_ENERGY` or `MAGNETIC_ENERGY`.
+
+Minimal force model:
+
+```python
+import cupy as cp
+from pydyn import ForceModel
+from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+
+
+class HarmonicForce(ForceModel):
+    implemented_properties = [FORCES, POTENTIAL_ENERGY, VIRIAL]
+
+    def __init__(self, k):
+        super().__init__()
+        self.k = k
+
+    def compute(self, state, context, properties=None):
+        properties, should_compute = self.begin_compute(state, context, properties)
+        if not should_compute:
+            return
+
+        if FORCES in properties:
+            self.results[FORCES] = -self.k * state.r
+        if POTENTIAL_ENERGY in properties:
+            self.results[POTENTIAL_ENERGY] = 0.5 * self.k * cp.sum(state.r**2)
+        if VIRIAL in properties:
+            self.results[VIRIAL] = cp.zeros((3, 3), dtype=float)
+```
+
+Use through `ForceEvaluator`:
+
+```python
+from pydyn import ForceEvaluator
+
+force_evaluator = ForceEvaluator.from_model(HarmonicForce(k=1.0))
+```
+
+For mixed providers, use `ForceRegistry.register(properties, model)`.
+
+## Ensemble And Operator Protocol
+
+An `Ensemble` is usually an ordered list of `(operator, timestep_fraction)`.
+Operators declare metadata:
+
+- `required_properties`: force properties needed from `ForceEvaluator`.
+- `required_extensions`: state extensions required before stepping.
+- `modifies`: state fields or extensions modified by the operator.
+
+Minimal operator:
+
+```python
+from pydyn import Operator
+from pydyn.forces.properties import FORCES
+
+
+class MyMomentumOp(Operator):
+    required_properties = (FORCES,)
+    modifies = ("p",)
+
+    def __init__(self, force_evaluator):
+        self.force_evaluator = force_evaluator
+
+    def apply(self, state, context, dt):
+        results = self.force_evaluator.compute(state, context, properties=[FORCES])
+        state.p += dt * results[FORCES]
+```
+
+Minimal ensemble:
+
+```python
+from pydyn import Ensemble, PositionOp
+
+
+class MyEnsemble(Ensemble):
+    def __init__(self, force_evaluator):
+        self.force_evaluator = force_evaluator
+        self.op_list = [
+            (MyMomentumOp(force_evaluator), 0.5),
+            (PositionOp(), 1.0),
+            (MyMomentumOp(force_evaluator), 0.5),
+        ]
+```
+
+`Simulation.initialize()` validates `ensemble.required_properties` and
+`ensemble.required_extensions`, so metadata is not just documentation.
+
+## State Extensions
+
+Extensions add optional state domains such as spins, thermostat variables, or
+barostat variables.
+
+Rules:
+
+- Define a stable `descriptor`, for example `"spin"` or `"nh_thermostat"`.
+- Register through `state.register_extension(extension)`.
+- Implement `copy()` so cached states and copied states are independent.
+- Implement `configure_same_as(other)` so caches and reused simulations can
+  detect incompatible configurations.
+- For dynamic auxiliary variables, store configuration metadata separately from
+  dynamic variables. For example, `NHThermostatExtension` stores thermostat
+  masses and also the `t_tau`, `tchain`, target temperature, and particle DOF
+  used to create those masses.
+
+Use:
+
+```python
+spin = state.get_extension("spin", required=True)
+```
+
+`required=True` raises with a useful message if the extension is absent.
+
+## Minimization Architecture
+
+Minimization is split into three parts:
+
+- `DOFAdapter`: maps a subset of state variables into optimizer coordinates.
+- `FIRE`: updates coordinates from generalized forces.
+- `Minimization`: owns the loop, force evaluation, convergence check, and
+  observers.
+
+Adapters declare `required_properties`, then project force-evaluator results
+into their own DOF space. This keeps atomic, cell, spin, and composite
+optimization under one driver.
+
+Reference examples:
+
+- [atomic-fire](../examples/minimize/atomic-fire/README.md)
+- [spin-fire-vse2](../examples/minimize/spin-fire-vse2/README.md)
+
+## Observers
+
+Observers are callables that accept a simulation-like driver. Optional
+`initialize()` and `finalize()` hooks are managed by the drivers.
+
+Use built-ins when possible:
+
+- `TableLogger` for scalar text logs.
+- `ConsoleLogger` for terminal diagnostics.
+- `HistoryRecorder` for tests.
+- `StateValidator` for NaN/Inf checks.
+- `TrajectoryWriter` for ASE trajectory output.
+- `CheckpointWriter` for latest-state checkpoint output.
+
+Custom observer:
+
+```python
+class MaxForcePrinter:
+    def __call__(self, driver):
+        if driver.step_count % 100 == 0:
+            print(driver.step_count, driver.current_forces)
+```
+
+Observers should not mutate simulation state unless they are deliberately
+diagnostic/control tools.
+
+## Directional NPT Development Notes
+
+`BarostatConfig` defines active cell components and coupling. Follow these
+rules when changing NPT behavior:
+
+- Active components must have matching target stress entries.
+- A component requiring an axis also requires that axis to be periodic.
+- Coupled normal components must use identical schedules.
+- Static target stress can report a conserved energy; scheduled target stress
+  returns `None` for conserved energy.
+- Slab pressure is still a 3D stress normalized by full cell volume.
+
+Examples and checks:
+
+- [npt-emt-3d-hydro](../examples/dynamics/npt-emt-3d-hydro/README.md)
+- [npt-hotpp-2d-nonhydro-graphite](../examples/dynamics/npt-hotpp-2d-nonhydro-graphite/README.md)
+- [`tests/test_npt_emt.py`](../tests/test_npt_emt.py)
+
+## Plugin Registry
+
+The plugin registry in [`pydyn/plugins.py`](../pydyn/plugins.py) is useful when
+external packages want to register force or ensemble classes by name.
+
+```python
+from pydyn.plugins import ForcePlugin, register_plugin, create_force_model
+
+
+class MyPluginForce(ForcePlugin):
+    name = "my_force"
+    version = "0.1"
+    implemented_properties = []
+
+    def compute(self, state, context, properties=None):
+        ...
+
+
+register_plugin(MyPluginForce, plugin_type="force")
+model = create_force_model("my_force")
+```
+
+Plugin classes must inherit the matching plugin base, declare `name`, and pass
+runtime `validate()`.
+
+## Examples Policy
+
+When adding a user-facing capability, add or update an example.
+
+Use the current layout:
+
+- `examples/minimize/...`
+- `examples/dynamics/...`
+- `examples/spin/...`
+- shared inputs under `examples/assets/...`
+
+Entrypoints should be named `run.py`, accept `--steps`, write outputs under an
+`outputs/` directory by default, and document active degrees of freedom in the
+local README.
+
+## Testing Matrix
+
+Run targeted tests while developing, then the full suite:
+
+```bash
+python -m pytest tests/test_forces.py -q
+python -m pytest tests/test_ensembles.py -q
+python -m pytest tests/test_examples.py -q
+python -m pytest -q
+```
+
+Use [TESTING.md](../TESTING.md) for the current test-suite organization.
+
+Add tests for:
+
+- New canonical force properties and result validation.
+- New operator metadata and required force properties.
+- State extension copy/configuration compatibility.
+- Simulation or minimization initialization failures.
+- Physical trend smoke tests for new ensembles.
+- Example smoke execution when the example is part of the public workflow.
+
+## Contribution Checklist
+
+Before handing off a change:
+
+- Public API names are exported from [`pydyn/__init__.py`](../pydyn/__init__.py)
+  when appropriate.
+- Runtime arrays stay on CuPy.
+- Units are either internal units or explicitly converted at the boundary.
+- Force properties use canonical constants.
+- Operators declare required properties, required extensions, and modified
+  state fields.
+- State extensions implement `copy()` and meaningful configuration comparison.
+- Examples and docs link to the new workflow.
+- Targeted tests and full `python -m pytest -q` have been run in a CUDA/CuPy
+  environment.
