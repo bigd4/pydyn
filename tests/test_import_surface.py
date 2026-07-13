@@ -140,3 +140,18 @@ def test_top_level_npt_configuration_exports_remain_accessible():
         assert pydyn.BarostatConfig is not None
         """
     )
+
+
+def test_top_level_observer_exports_remain_accessible():
+    run_import_check(
+        """
+        import pydyn
+
+        assert pydyn.TableLogger is not None
+        assert pydyn.ConsoleLogger is not None
+        assert pydyn.HistoryRecorder is not None
+        assert pydyn.StateValidator is not None
+        assert pydyn.TrajectoryWriter is not None
+        assert pydyn.CheckpointWriter is not None
+        """
+    )

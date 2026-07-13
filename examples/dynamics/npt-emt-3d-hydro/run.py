@@ -11,7 +11,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument(
     "--mode",
     choices=("iso", "slab", "aniso", "shear", "ramp"),
-    default="slab",
+    default="iso",
 )
 parser.add_argument("--steps", type=int, default=200)
 parser.add_argument("--temperature", type=float, default=300.0)
@@ -28,7 +28,7 @@ from pydyn.ensembles.npt import MTTKNPT
 from pydyn.forces.emt_force import EMTForceModel
 from pydyn.forces.evaluator import ForceEvaluator
 from pydyn.initializer import MaxwellBoltzmannDistribution
-from pydyn.observers import AtomsDump, LogThermol
+from pydyn.observers import TableLogger, TrajectoryWriter
 from pydyn.schedules import LinearRamp
 from pydyn.simulation import Simulation
 from pydyn.state import State
@@ -139,8 +139,8 @@ sim = Simulation(
     initializer=[MaxwellBoltzmannDistribution(args.temperature)],
     ensemble=ensemble,
     observers=[
-        LogThermol(args.outdir / "log.txt", quantities, interval=interval),
-        AtomsDump(args.outdir / "trajectory.xyz", interval=interval),
+        TableLogger(args.outdir / "log.txt", quantities, interval=interval),
+        TrajectoryWriter(args.outdir / "trajectory.xyz", interval=interval),
     ],
 )
 

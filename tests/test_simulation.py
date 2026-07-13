@@ -20,7 +20,7 @@ from pydyn.ensembles.spin import SpinLLG
 from pydyn.forces.base import ForceModel
 from pydyn.forces.evaluator import ForceEvaluator
 from pydyn.forces.properties import FORCES, VIRIAL
-from pydyn.observers import LogThermol
+from pydyn.observers import TableLogger
 
 
 class MockForceModel(ForceModel):
@@ -85,12 +85,12 @@ class RecordingEnsemble:
         self.contexts.append(context)
 
 
-class TestLogThermol:
-    def test_log_thermol_writes_none_quantities_as_nan(self, tmp_path):
+class TestTableLogger:
+    def test_table_logger_writes_none_quantities_as_nan(self, tmp_path):
         class DummySimulation:
             step_count = 1
 
-        log = LogThermol(
+        log = TableLogger(
             tmp_path / "thermo.log",
             {
                 "conserveE": lambda sim: None,

@@ -116,7 +116,8 @@ __global__ void gpu_find_neighbor_ON1(
     const int nz,
     const float rc_inv,
     const float cutoff_square,
-    const int MN)
+    const int MN,
+    int* required_capacity)
 {
     int n1 = blockIdx.x * blockDim.x + threadIdx.x;
     if (n1 >= N) return;
@@ -125,16 +126,25 @@ __global__ void gpu_find_neighbor_ON1(
     CellIndex idx = find_cell_id(box, r1, rc_inv, nx, ny, nz);
     int count = 0;
 
-    int xl = box.pbc_x ? 1 : 0;
-    int yl = box.pbc_y ? 1 : 0;
-    int zl = box.pbc_z ? 1 : 0;
+    int x_begin = -1, x_end = 1;
+    int y_begin = -1, y_end = 1;
+    int z_begin = -1, z_end = 1;
+    if (box.pbc_x && nx == 1) x_begin = x_end = 0;
+    else if (box.pbc_x && nx == 2) { x_begin = 0; x_end = 1; }
+    if (box.pbc_y && ny == 1) y_begin = y_end = 0;
+    else if (box.pbc_y && ny == 2) { y_begin = 0; y_end = 1; }
+    if (box.pbc_z && nz == 1) z_begin = z_end = 0;
+    else if (box.pbc_z && nz == 2) { z_begin = 0; z_end = 1; }
 
-    for (int k = -zl; k <= zl; ++k) {
-        for (int j = -yl; j <= yl; ++j) {
-            for (int i = -xl; i <= xl; ++i) {
-                int ix = wrap(idx.ix + i, nx);
-                int iy = wrap(idx.iy + j, ny);
-                int iz = wrap(idx.iz + k, nz);
+    for (int k = z_begin; k <= z_end; ++k) {
+        int iz = neighbor_cell(idx.iz + k, nz, box.pbc_z);
+        if (iz < 0) continue;
+        for (int j = y_begin; j <= y_end; ++j) {
+            int iy = neighbor_cell(idx.iy + j, ny, box.pbc_y);
+            if (iy < 0) continue;
+            for (int i = x_begin; i <= x_end; ++i) {
+                int ix = neighbor_cell(idx.ix + i, nx, box.pbc_x);
+                if (ix < 0) continue;
                 int cell = ix + nx * (iy + ny * iz);
 
                 int start = cell_count_sum[cell];
@@ -146,18 +156,21 @@ __global__ void gpu_find_neighbor_ON1(
                     float3 dr = {x[n2] - r1.x, y[n2] - r1.y, z[n2] - r1.z};
                     float3 dr_ = box.apply_mic(dr);
                     float d2 = dr_.x * dr_.x + dr_.y * dr_.y + dr_.z * dr_.z;
-                    if (d2 < cutoff_square && count < MN) {
-                        NL[n1 * MN + count] = n2;
-                        Noffset[(n1 * MN + count) * 3] = dr_.x - dr.x;
-                        Noffset[(n1 * MN + count) * 3 + 1] = dr_.y - dr.y;
-                        Noffset[(n1 * MN + count) * 3 + 2] = dr_.z - dr.z;
+                    if (d2 < cutoff_square) {
+                        if (count < MN) {
+                            NL[n1 * MN + count] = n2;
+                            Noffset[(n1 * MN + count) * 3] = dr_.x - dr.x;
+                            Noffset[(n1 * MN + count) * 3 + 1] = dr_.y - dr.y;
+                            Noffset[(n1 * MN + count) * 3 + 2] = dr_.z - dr.z;
+                        }
                         count++;
                     }
                 }
             }
         }
     }
-    NN[n1] = count;
+    NN[n1] = count < MN ? count : MN;
+    atomicMax(required_capacity, count);
 }
 
 
@@ -167,9 +180,11 @@ NeighborList::NeighborList(int _N, int _MN, float _rc)
     CHECK(cudaMalloc((void**)&d_cell_contents, N * sizeof(int)));
     CHECK(cudaMalloc((void**)&d_NN, N * sizeof(int)));
     CHECK(cudaMalloc((void**)&d_NN_sum, N * sizeof(int)));
+    CHECK(cudaMalloc((void**)&d_required_capacity, sizeof(int)));
     CHECK(cudaMalloc((void**)&d_NL, N * MN * sizeof(int)));
     CHECK(cudaMalloc((void**)&d_Noffset, N * MN * 3 * sizeof(float)));
     N_neighbor = 0;
+    required_capacity = 0;
     //cudaMalloc((void**)&d_idx_i, N * MN * sizeof(int));
     //cudaMalloc((void**)&d_idx_j, N * MN * sizeof(int));
     //cudaMalloc((void**)&d_offset, N * MN * 3 * sizeof(float));
@@ -182,6 +197,7 @@ NeighborList::~NeighborList() {
     cudaFree(d_cell_contents);
     cudaFree(d_NN);
     cudaFree(d_NN_sum);
+    cudaFree(d_required_capacity);
     cudaFree(d_NL);
     cudaFree(d_Noffset);
     cudaFree(d_cell_count);
@@ -287,6 +303,7 @@ int NeighborList::find_neighbor(uintptr_t x_ptr, uintptr_t y_ptr, uintptr_t z_pt
     // 清零
     CHECK(cudaMemset(d_NN, 0, sizeof(int) * N));
     CHECK(cudaMemset(d_NN_sum, 0, sizeof(int) * N));
+    CHECK(cudaMemset(d_required_capacity, 0, sizeof(int)));
     CHECK(cudaMemset(d_NL, 0, sizeof(int) * N * MN));
     gpu_find_neighbor_ON1<<<grid_size, block_size>>>(
         box,
@@ -299,8 +316,14 @@ int NeighborList::find_neighbor(uintptr_t x_ptr, uintptr_t y_ptr, uintptr_t z_pt
         nx, ny, nz,
         1.0f / rc,
         rc * rc,
-        MN);
+        MN,
+        d_required_capacity);
     CHECK(cudaGetLastError());
+    CHECK(cudaMemcpy(
+        &required_capacity,
+        d_required_capacity,
+        sizeof(int),
+        cudaMemcpyDeviceToHost));
     N_neighbor = thrust::reduce(thrust::device, d_NN, d_NN + N, 0, thrust::plus<int>());
     return N_neighbor;
     //return 0;

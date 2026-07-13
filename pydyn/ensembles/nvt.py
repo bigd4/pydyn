@@ -64,9 +64,7 @@ class NVTNoseHoover(Ensemble):
         )
         potential_energy = results[POTENTIAL_ENERGY]
         thermostat = state.get_extension("nh_thermostat", required=True)
-        tdof = 3 * state.N - sum(
-            constraint.removed_dof for constraint in context.constraints
-        )
+        tdof = context.particle_dof(state)
         thermostat_energy = (
             tdof * kT * thermostat.eta[0]
             + kT * cp.sum(thermostat.eta[1:])

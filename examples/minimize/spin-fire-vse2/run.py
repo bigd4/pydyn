@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 EXAMPLE_DIR = Path(__file__).resolve().parent
-DATA_DIR = EXAMPLE_DIR.parent
+ASSETS_DIR = EXAMPLE_DIR.parents[1] / "assets" / "vse2"
 parser = argparse.ArgumentParser()
 parser.add_argument("--steps", type=int, default=200)
 parser.add_argument("--fmax", type=float, default=0.01)
@@ -33,7 +33,7 @@ from pydyn.forces import ForceEvaluator
 from pydyn.forces.hotpp_force import MiaoForceModel
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
 from pydyn.minimize import SpinDOF, FIRE, Minimization
-from pydyn.observers import AtomsDump
+from pydyn.observers import TrajectoryWriter
 
 args.outdir.mkdir(parents=True, exist_ok=True)
 
@@ -44,7 +44,7 @@ print("=" * 60)
 print("Step 1: Load VSe2 and randomize V spin directions")
 print("=" * 60)
 
-atoms = read(DATA_DIR / "VSe2.traj")
+atoms = read(ASSETS_DIR / "VSe2.traj")
 symbols = atoms.get_chemical_symbols()
 v_mask = np.array([s == "V" for s in symbols])
 N_V = v_mask.sum()
@@ -73,7 +73,7 @@ print("Step 2: FIRE spin relaxation (SpinDOF only)")
 print("=" * 60)
 
 nb = CudaNeighborList(len(atoms), 60, 6.0)
-force_model = MiaoForceModel(nb, str(DATA_DIR / "model.pt"), spin=True)
+force_model = MiaoForceModel(nb, str(ASSETS_DIR / "model.pt"), spin=True)
 force_evaluator = ForceEvaluator.from_model(force_model)
 
 dof = SpinDOF(state)
@@ -97,7 +97,7 @@ driver = Minimization(
     context,
     observers=[
         log,
-        AtomsDump(str(args.outdir / "trajectory.xyz"), interval=args.dump_interval),
+        TrajectoryWriter(args.outdir / "trajectory.xyz", interval=args.dump_interval),
     ],
 )
 n = driver.run(max_steps=args.steps, fmax=args.fmax)

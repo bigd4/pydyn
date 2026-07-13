@@ -17,13 +17,14 @@ from pydyn.forces.evaluator import ForceEvaluator
 from pydyn.forces.hotpp_force import MiaoForceModel
 from pydyn.initializer import MaxwellBoltzmannDistribution
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
-from pydyn.observers import LogThermol
+from pydyn.observers import TableLogger
 from pydyn.state import State
 
 
 EXAMPLE_DIR = Path(__file__).resolve().parent
-REPO_ROOT = EXAMPLE_DIR.parents[1]
+ASSETS_DIR = EXAMPLE_DIR.parents[1] / "assets" / "hotpp-carbon"
 DT = 0.0005
+DEFAULT_P_TAU = 1000.0 * DT
 
 
 def build_orthorhombic_sp2_carbon(
@@ -78,14 +79,14 @@ def main():
     parser.add_argument("--interlayer", type=float, default=3.35)
     parser.add_argument("--px", type=float, default=1.0)
     parser.add_argument("--py", type=float, default=-1.0)
-    parser.add_argument("--p-tau", type=float, default=0.05)
+    parser.add_argument("--p-tau", type=float, default=DEFAULT_P_TAU)
     parser.add_argument("--t-tau", type=float, default=0.1)
     parser.add_argument("--cutoff", type=float, default=3.0)
     parser.add_argument("--max-neighbors", type=int, default=30)
     parser.add_argument(
         "--model",
         type=Path,
-        default=REPO_ROOT / "examples" / "nvt-nhc" / "model.pt",
+        default=ASSETS_DIR / "model.pt",
     )
     parser.add_argument("--outdir", type=Path, default=EXAMPLE_DIR / "outputs")
     args = parser.parse_args()
@@ -144,7 +145,7 @@ def main():
         initializer=[MaxwellBoltzmannDistribution(args.temperature)],
         ensemble=ensemble,
         observers=[
-            LogThermol(args.outdir / "log.txt", quantities, interval=interval),
+            TableLogger(args.outdir / "log.txt", quantities, interval=interval),
         ],
     )
 

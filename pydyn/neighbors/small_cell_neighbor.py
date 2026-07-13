@@ -45,8 +45,9 @@ class SmallCellNeighborList:
             (idx_i, idx_j, offsets):
                 idx_i: Atom index i for each pair. / 每对的原子索引 i。
                 idx_j: Atom index j for each pair. / 每对的原子索引 j。
-                offsets: Displacement vectors r_j - r_i + image, shape (n_pairs, 3).
-                    / 位移矢量 r_j - r_i + 镜像，形状 (n_pairs, 3)。
+                offsets: PBC image shift vectors to add to r_j - r_i,
+                    shape (n_pairs, 3).
+                    / 加到 r_j - r_i 上的 PBC 镜像平移量，形状 (n_pairs, 3)。
         """
         r = state.r           # (N, 3)
         box = state.box       # (3, 3) — row vectors

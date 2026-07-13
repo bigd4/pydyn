@@ -50,6 +50,18 @@ __device__ __forceinline__ int wrap(int a, int n) {
     return a < 0 ? a + n : a;
 };
 
+__device__ __forceinline__ int clamp_cell(int a, int n) {
+    if (a < 0) return 0;
+    if (a >= n) return n - 1;
+    return a;
+};
+
+__device__ __forceinline__ int neighbor_cell(int a, int n, bool pbc) {
+    if (pbc) return wrap(a, n);
+    if (a < 0 || a >= n) return -1;
+    return a;
+};
+
 static __device__ CellIndex find_cell_id(
     const Box& box,
     const float3& r,
@@ -58,9 +70,12 @@ static __device__ CellIndex find_cell_id(
 {
     CellIndex idx;
     float3 s = box.to_scaled(r);
-    idx.ix = wrap(static_cast<int>(floorf(s.x * box.thickness_x * rc_inv)), nx);
-    idx.iy = wrap(static_cast<int>(floorf(s.y * box.thickness_y * rc_inv)), ny);
-    idx.iz = wrap(static_cast<int>(floorf(s.z * box.thickness_z * rc_inv)), nz);
+    int ix = static_cast<int>(floorf(s.x * box.thickness_x * rc_inv));
+    int iy = static_cast<int>(floorf(s.y * box.thickness_y * rc_inv));
+    int iz = static_cast<int>(floorf(s.z * box.thickness_z * rc_inv));
+    idx.ix = box.pbc_x ? wrap(ix, nx) : clamp_cell(ix, nx);
+    idx.iy = box.pbc_y ? wrap(iy, ny) : clamp_cell(iy, ny);
+    idx.iz = box.pbc_z ? wrap(iz, nz) : clamp_cell(iz, nz);
     idx.id = idx.ix + nx * (idx.iy + ny * idx.iz);
     return idx;
 };
@@ -75,6 +90,7 @@ public:
     void find_cell_list(const float* d_x, const float* d_y, const float* d_z);
     void convert_ijS(uintptr_t idx_i_ptr, uintptr_t idx_j_ptr, uintptr_t offset_ptr);
     int N_neighbor;
+    int required_capacity;
     //float *d_offset;
     //int *d_idx_i, *d_idx_j;
 private:
@@ -86,6 +102,7 @@ private:
     int *d_cell_contents;
     int *d_cell_count, *d_cell_count_sum;
     int *d_NN, *d_NN_sum;
+    int *d_required_capacity;
     int *d_NL;
     float *d_Noffset;
 };

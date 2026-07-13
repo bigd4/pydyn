@@ -679,6 +679,10 @@ class NHThermostatExtension(Extension):
         Q: Optional[cp.ndarray] = None,
         eta: Optional[cp.ndarray] = None,
         p_eta: Optional[cp.ndarray] = None,
+        t_tau: Optional[float] = None,
+        tchain: Optional[int] = None,
+        reference_target_temp: Optional[float] = None,
+        particle_dof: Optional[int] = None,
     ) -> None:
         """Initialize Nose-Hoover thermostat extension.
         初始化 Nose-Hoover 恒温器扩展。
@@ -691,6 +695,14 @@ class NHThermostatExtension(Extension):
         self.Q: Optional[cp.ndarray] = Q
         self.eta: Optional[cp.ndarray] = eta
         self.p_eta: Optional[cp.ndarray] = p_eta
+        self.t_tau: Optional[float] = None if t_tau is None else float(t_tau)
+        self.tchain: Optional[int] = None if tchain is None else int(tchain)
+        self.reference_target_temp: Optional[float] = (
+            None if reference_target_temp is None else float(reference_target_temp)
+        )
+        self.particle_dof: Optional[int] = (
+            None if particle_dof is None else int(particle_dof)
+        )
 
     def copy(self) -> "NHThermostatExtension":
         """Create a copy of this extension.
@@ -703,6 +715,10 @@ class NHThermostatExtension(Extension):
             Q=self.Q.copy() if self.Q is not None else None,
             eta=self.eta.copy() if self.eta is not None else None,
             p_eta=self.p_eta.copy() if self.p_eta is not None else None,
+            t_tau=self.t_tau,
+            tchain=self.tchain,
+            reference_target_temp=self.reference_target_temp,
+            particle_dof=self.particle_dof,
         )
         return new
 
@@ -710,16 +726,22 @@ class NHThermostatExtension(Extension):
         """Check if thermostat configuration matches another extension.
         检查恒温器配置是否与另一个扩展匹配。
 
-        For thermostats, exact matching is not required as they equilibrate.
-        / 对于恒温器，不需要精确匹配，因为它们会平衡。
+        Thermostat masses depend on target temperature, particle degrees of
+        freedom, chain length, and coupling time, so these parameters must
+        match before an existing extension can be reused.
 
         Args:
             other: Extension to compare with. / 要比较的扩展。
 
         Returns:
-            Always True for thermostat compatibility. / 对于恒温器兼容性始终为真。
+            True if the thermostat configuration metadata matches.
         """
-        return True
+        return (
+            self.t_tau == other.t_tau
+            and self.tchain == other.tchain
+            and self.reference_target_temp == other.reference_target_temp
+            and self.particle_dof == other.particle_dof
+        )
 
     def get_thermostat_energy(self, state: State, context: Any) -> float:
         """Compute thermostat chain energy contribution.
@@ -743,9 +765,7 @@ class NHThermostatExtension(Extension):
             / 恒温器能量贡献（eV）。
         """
         kT = Constants.kB * context.target_temp
-        tdof = 3 * state.N - sum(
-            constraint.removed_dof for constraint in context.constraints
-        )
+        tdof = context.particle_dof(state)
         energy = (
             tdof * kT * self.eta[0]
             + kT * cp.sum(self.eta[1:])

@@ -3,6 +3,7 @@
 import pytest
 
 from pydyn.constants import Constants
+from pydyn.constraints import RemoveCOMMomentum
 from pydyn.context import (
     ResolvedSimulationContext,
     SimulationContext,
@@ -71,6 +72,19 @@ def test_context_resolves_numeric_conditions_without_mutating_specification():
     assert last.get_target_stress("x", "bar") == pytest.approx(4.0)
     assert context.target_stress is target
     assert not first.target_stress_is_static
+
+
+def test_context_reports_particle_dof_after_constraints(mock_state):
+    context = SimulationContext(
+        target_temp=300.0,
+        constraints=[RemoveCOMMomentum()],
+    )
+    expected_dof = 3 * mock_state.N - 3
+
+    assert context.particle_dof(mock_state) == expected_dof
+
+    resolved = context.resolve(step=0, time=0.0)
+    assert resolved.particle_dof(mock_state) == expected_dof
 
 
 def test_target_stress_rejects_unknown_components():

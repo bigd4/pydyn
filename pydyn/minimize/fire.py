@@ -8,13 +8,14 @@ import cupy as cp
 
 
 class FIRE:
-    """FIRE optimizer operating on a Filter's unified DOF space.
-    在 Filter 统一自由度空间上运行的 FIRE 优化器。
+    """FIRE optimizer operating on flat DOF arrays.
+    在平坦自由度数组上运行的 FIRE 优化器。
 
-    Works with any Filter or CompositeFilter without modification:
-    the optimizer sees only a flat position vector and a flat force vector.
-    / 无需修改即可与任何 Filter 或 CompositeFilter 配合使用：
-    优化器只看到平坦的位置向量和平坦的力向量。
+    FIRE does not know about states, force models, or contexts. A
+    Minimization driver evaluates forces through a DOFAdapter and calls
+    update(x, forces).
+    / FIRE 不知道状态、力模型或环境。Minimization 驱动器通过
+    DOFAdapter 评估力，然后调用 update(x, forces)。
 
     The internal velocity (self._v) is a fictitious velocity in DOF space
     with unit effective mass. For cell DOF and spin DOF this has no physical
@@ -25,22 +26,23 @@ class FIRE:
     Example:
         # Relax atoms only
         # 仅弛豫原子
-        opt = FIRE(AtomFilter(state))
-        min_driver = Minimization(opt, force_model, context)
+        dof = AtomDOF(state)
+        opt = FIRE()
+        min_driver = Minimization(dof, opt, force_evaluator, context)
         min_driver.run(max_steps=500, fmax=0.05)
 
         # Relax atoms + cell + spins
         # 弛豫原子、晶胞和自旋
-        opt = FIRE(CompositeFilter(state, [
-            AtomFilter(state),
-            CellFilter(state),
-            SpinFilter(state),
-        ]))
+        dof = CompositeDOF(state, [
+            AtomDOF(state),
+            CellDOF(state),
+            SpinDOF(state),
+        ])
+        opt = FIRE()
     """
 
     def __init__(
         self,
-        filter,
         dt_start: float = 0.01,
         dt_max: float = 0.1,
         N_min: int = 5,
@@ -51,8 +53,6 @@ class FIRE:
     ):
         """
         Args:
-            filter: Filter or CompositeFilter instance.
-                / Filter 或 CompositeFilter 实例。
             dt_start: Initial timestep (fictitious time units).
                 / 初始时间步（虚拟时间单位）。
             dt_max: Maximum allowed timestep. / 最大允许时间步。
@@ -64,7 +64,6 @@ class FIRE:
                 / 初始速度混合参数。
             f_alpha: Factor to decrease alpha. / 减小 alpha 的因子。
         """
-        self.filter = filter
         self.dt = dt_start
         self.dt_max = dt_max
         self.N_min = N_min
@@ -75,20 +74,20 @@ class FIRE:
         self.f_alpha = f_alpha
 
         self._N_pos: int = 0
-        self._v: cp.ndarray = cp.zeros(filter.n_dof())
-        self._last_forces: cp.ndarray = None
+        self._v: cp.ndarray = None
 
-    def step(self, force_model, context) -> None:
-        """Perform one FIRE step.
-        执行一个 FIRE 步骤。
+    def update(self, x: cp.ndarray, forces: cp.ndarray) -> cp.ndarray:
+        """Return the next DOF vector from current positions and forces.
+        根据当前位置和力返回下一步自由度向量。
 
-        Args:
-            force_model: Force model instance. / 力场模型实例。
-            context: Simulation context. / 模拟环境。
+        This is the pure optimizer operation: it does not know about force
+        models, contexts, or state objects.
+        / 这是纯优化器操作：它不知道力模型、环境或状态对象。
         """
-        f = self.filter.get_forces(force_model, context)
-        self._last_forces = f
-        x = self.filter.get_positions()
+        f = forces
+
+        if self._v is None or self._v.shape != x.shape:
+            self._v = cp.zeros_like(x)
 
         # --- velocity update (unit-mass semi-implicit Euler) ---
         self._v += self.dt * f
@@ -119,33 +118,16 @@ class FIRE:
             self.alpha = self.alpha_start
 
         # --- position update ---
-        self.filter.set_positions(x + self.dt * self._v)
-
-    def converged(self, fmax: float) -> bool:
-        """Check convergence using forces from the last step.
-        使用上一步的力检查收敛性。
-
-        Returns False before any step has been taken.
-        / 在执行任何步骤之前返回 False。
-
-        Args:
-            fmax: Force convergence threshold. / 力收敛阈值。
-
-        Returns:
-            True if max |force| < fmax. / 如果 max |force| < fmax 则为 True。
-        """
-        if self._last_forces is None:
-            return False
-        return bool(cp.max(cp.abs(self._last_forces)) < fmax)
+        return x + self.dt * self._v
 
     def reset(self) -> None:
         """Reset optimizer state (velocity, dt, alpha).
         重置优化器状态（速度、dt、alpha）。
 
-        Call this if the filter's positions are externally modified between runs.
-        / 如果过滤器的位置在运行之间被外部修改，请调用此方法。
+        Call this if coordinates are externally modified between runs.
+        / 如果坐标在运行之间被外部修改，请调用此方法。
         """
-        self._v = cp.zeros_like(self._v)
+        if self._v is not None:
+            self._v = cp.zeros_like(self._v)
         self._N_pos = 0
-        self._last_forces = None
         self.alpha = self.alpha_start

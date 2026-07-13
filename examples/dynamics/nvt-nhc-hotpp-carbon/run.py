@@ -2,65 +2,59 @@ import argparse
 from pathlib import Path
 
 
-dt = 0.001
 EXAMPLE_DIR = Path(__file__).resolve().parent
-DATA_DIR = EXAMPLE_DIR.parent
+ASSETS_DIR = EXAMPLE_DIR.parents[1] / "assets" / "hotpp-carbon"
+DEFAULT_TEMPERATURE = 300
+DT = 0.001
+
 parser = argparse.ArgumentParser()
-parser.add_argument("temperature", nargs="?", type=float, default=300.0)
-parser.add_argument("--steps", type=int, default=50000)
+parser.add_argument("--steps", type=int, default=10000)
+parser.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
 parser.add_argument("--outdir", type=Path, default=EXAMPLE_DIR / "outputs")
 args = parser.parse_args()
 
-import cupy as cp
 from ase.io import read
 
 from pydyn.constraints import RemoveCOMMomentum
 from pydyn.context import SimulationContext
-from pydyn.ensembles.spin import SpinLLG
+from pydyn.ensembles.nvt import NVTNoseHoover
 from pydyn.forces import ForceEvaluator
 from pydyn.forces.hotpp_force import MiaoForceModel
 from pydyn.initializer import MaxwellBoltzmannDistribution
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
-from pydyn.observers import AtomsDump, LogThermol
+from pydyn.observers import TableLogger, TrajectoryWriter
 from pydyn.simulation import Simulation
-from pydyn.state import SpinExtension, State
+from pydyn.state import State
 
 
 args.outdir.mkdir(parents=True, exist_ok=True)
 
-atoms = read(DATA_DIR / "VSe2.traj")
+atoms = read(EXAMPLE_DIR / "carbon.xyz")
 print(atoms)
-state = State(extensions=[SpinExtension()]).from_atoms(atoms)
+state = State().from_atoms(atoms)
 
 context = SimulationContext(
     target_temp=args.temperature,
     constraints=[RemoveCOMMomentum()],
 )
 
-nb = CudaNeighborList(len(atoms), 60, 6.0)
-force_model = MiaoForceModel(nb, str(DATA_DIR / "model.pt"), spin=True)
+nb = CudaNeighborList(len(atoms), 30, 3.0)
+force_model = MiaoForceModel(nb, str(ASSETS_DIR / "model.pt"))
 force_evaluator = ForceEvaluator.from_model(force_model)
 
-ensemble = SpinLLG(force_evaluator=force_evaluator)
+ensemble = NVTNoseHoover(t_tau=100 * DT, force_evaluator=force_evaluator)
 
-
-def mu_B(state):
-    n = cp.linalg.norm(state.spin.magnetic_moment)
-    return float(n)
-
-
-log_observer = LogThermol(
-    str(args.outdir / "log.txt"),
+log_observer = TableLogger(
+    args.outdir / "log.txt",
     {
-        "targetTemp": lambda sim: sim.conditions.target_temp,
-        "SpinTemp": lambda sim: sim.state.spin.get_spin_temperature(
-            sim.state, sim.conditions, sim.ensemble.force_evaluator
+        "Temp": lambda sim: sim.conditions.get_temperature(sim.state),
+        "conserveE": lambda sim: sim.ensemble.get_conserved_energy(
+            sim.state, sim.conditions
         ),
-        "mu_B": lambda sim: mu_B(sim.state),
     },
     interval=100,
 )
-atoms_dump = AtomsDump(str(args.outdir / "trajectory.xyz"), interval=100)
+atoms_dump = TrajectoryWriter(args.outdir / "trajectory.xyz", interval=1000)
 
 sim = Simulation(
     state=state,
@@ -68,7 +62,7 @@ sim = Simulation(
     context=context,
     initializer=[MaxwellBoltzmannDistribution(target_temp=args.temperature)],
     observers=[log_observer, atoms_dump],
-    dt=dt,
+    dt=DT,
 )
 
 sim.run(args.steps)

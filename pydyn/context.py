@@ -130,8 +130,13 @@ class TargetStress:
         )
 
 
+def particle_dof(state: StateLike, constraints: Sequence[ConstraintLike]) -> int:
+    """Return particle thermal degrees of freedom after constraints."""
+    return 3 * state.N - sum(item.removed_dof for item in constraints)
+
+
 def _temperature(state: StateLike, constraints: Sequence[ConstraintLike]) -> float:
-    dof = 3 * state.N - sum(item.removed_dof for item in constraints)
+    dof = particle_dof(state, constraints)
     if dof <= 0:
         return 0.0
     return float(2 * state.kinetic_energy / (dof * Constants.kB))
@@ -153,6 +158,10 @@ class ResolvedSimulationContext:
     def get_temperature(self, state: StateLike) -> float:
         """Compute instantaneous temperature using active particle DOF."""
         return _temperature(state, self.constraints)
+
+    def particle_dof(self, state: StateLike) -> int:
+        """Return particle thermal degrees of freedom after constraints."""
+        return particle_dof(state, self.constraints)
 
 
 class SimulationContext:
@@ -191,3 +200,7 @@ class SimulationContext:
     def get_temperature(self, state: StateLike) -> float:
         """Compute instantaneous temperature using active particle DOF."""
         return _temperature(state, self.constraints)
+
+    def particle_dof(self, state: StateLike) -> int:
+        """Return particle thermal degrees of freedom after constraints."""
+        return particle_dof(state, self.constraints)

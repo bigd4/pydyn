@@ -215,12 +215,24 @@ class NoseHooverChainThermostatOp(Operator):
             - p_eta: thermostat chain momenta, (tchain,)         # [eV*ps]
             - Q: thermostat chain masses, (tchain,)              # [eV*ps^2]
         """
+        tdof = context.particle_dof(state)
+        expected = self._make_extension(
+            Q=None,
+            eta=None,
+            p_eta=None,
+            context=context,
+            particle_dof=tdof,
+        )
         if state.has_extension("nh_thermostat"):
-            return  # already extended
-        kT = Constants.kB * context.target_temp
+            thermostat = state.get_extension("nh_thermostat", required=True)
+            if not thermostat.configure_same_as(expected):
+                raise ValueError(
+                    "Existing thermostat extension does not match "
+                    "NoseHooverChainThermostatOp configuration"
+                )
+            return
 
-        # Calculate degrees of freedom accounting for constraints
-        tdof = 3 * state.N - sum(c.removed_dof for c in context.constraints)
+        kT = Constants.kB * context.target_temp
 
         Q = cp.zeros(self.tchain + 1)
         Q[0] = tdof * kT * self.t_tau**2
@@ -230,8 +242,25 @@ class NoseHooverChainThermostatOp(Operator):
         eta = cp.zeros(self.tchain + 1)
         p_eta = cp.zeros(self.tchain + 1)
 
-        thermostat = NHThermostatExtension(Q=Q, eta=eta, p_eta=p_eta)
+        thermostat = self._make_extension(
+            Q=Q,
+            eta=eta,
+            p_eta=p_eta,
+            context=context,
+            particle_dof=tdof,
+        )
         state.register_extension(thermostat)
+
+    def _make_extension(self, Q, eta, p_eta, context, particle_dof):
+        return NHThermostatExtension(
+            Q=Q,
+            eta=eta,
+            p_eta=p_eta,
+            t_tau=self.t_tau,
+            tchain=self.tchain,
+            reference_target_temp=context.target_temp,
+            particle_dof=particle_dof,
+        )
 
     def apply(self, state, context, dt):
         """Apply thermostat update with 4th-order integration.
@@ -277,8 +306,7 @@ class NoseHooverChainThermostatOp(Operator):
         )
         # j=0: coupled to atomic momentum; j>0: coupled to previous chain level
         if j == 0:
-            # Calculate degrees of freedom accounting for constraints
-            tdof = 3 * state.N - sum(c.removed_dof for c in context.constraints)
+            tdof = context.particle_dof(state)
             g_j = ke_current - tdof * kT
         else:
             g_j = (

@@ -9,9 +9,17 @@ examples/*/trajectory.xyz
 pydyn/neighbors/build
 # tex info
 /docs/**/*
+!/docs/*.md
 !/docs/requirements.txt
 !/docs/source/
 /docs/source/auto_examples/
+
+# Local planning and review artifacts
+/docs/superpowers/
+/ARCHITECTURE_REFACTOR_LOG.md
+/HOTPP_2D_NPT_VERIFICATION.md
+/architecture_review.html
+/code-review-report.html
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

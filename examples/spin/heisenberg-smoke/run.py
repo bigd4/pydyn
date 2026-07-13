@@ -36,7 +36,7 @@ from pydyn.ensembles.spin import SpinLLG
 from pydyn.forces import ForceEvaluator
 from pydyn.forces.heisenberg_force import HeisenbergForceModel
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
-from pydyn.observers import AtomsDump, LogThermol
+from pydyn.observers import TableLogger, TrajectoryWriter
 from pydyn.simulation import Simulation
 from pydyn.state import SpinExtension, State
 
@@ -122,15 +122,15 @@ def get_spin_temperature(sim):
     )
 
 
-log_observer = LogThermol(
-    str(args.outdir / "log.txt"),
+log_observer = TableLogger(
+    args.outdir / "log.txt",
     {
         "Magnetization": get_magnetization,
         "SpinTemp": get_spin_temperature,
     },
     interval=1000,
 )
-atoms_dump = AtomsDump(str(args.outdir / "trajectory.xyz"), interval=2000)
+atoms_dump = TrajectoryWriter(args.outdir / "trajectory.xyz", interval=2000)
 
 # Create and run simulation / 创建并运行模拟
 print("\nStarting simulation...")

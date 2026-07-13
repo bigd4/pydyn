@@ -77,7 +77,20 @@ sim = Simulation(
 sim.run(10000)
 ```
 
-See `examples/nvt-nhc/go.py` for a complete working example.
+See `examples/dynamics/nvt-nhc-hotpp-carbon/run.py` for a complete working
+example.
+
+## Documentation
+
+- User manual: [English](docs/user_manual.md) |
+  [中文](docs/user_manual_zh.md) — installation, concepts, common workflows,
+  outputs, units, and troubleshooting.
+- Developer manual: [English](docs/developer_manual.md) |
+  [中文](docs/developer_manual_zh.md) — architecture, extension points,
+  force/ensemble/minimization protocols, examples policy, and testing checklist.
+- [Examples index](examples/README.md): runnable minimization, dynamics, NPT,
+  and spin examples.
+- [Testing guide](TESTING.md): test-suite organization and verification commands.
 
 ### Directional NPT
 

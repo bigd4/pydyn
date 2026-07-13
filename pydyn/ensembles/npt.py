@@ -218,7 +218,7 @@ class MTTKNPT(Ensemble):
         potential_energy = results[POTENTIAL_ENERGY]
         barostat = state.get_extension("mttk_barostat", required=True)
         thermostat = state.get_extension("nh_thermostat", required=True)
-        tdof = 3 * state.N - sum(c.removed_dof for c in context.constraints)
+        tdof = context.particle_dof(state)
         work = barostat.static_external_work()
         if not context.target_stress_is_static or work is None:
             return None

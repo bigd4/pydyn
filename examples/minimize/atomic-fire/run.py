@@ -11,6 +11,7 @@ from pathlib import Path
 
 
 EXAMPLE_DIR = Path(__file__).resolve().parent
+ASSETS_DIR = EXAMPLE_DIR.parents[1] / "assets" / "hotpp-carbon"
 parser = argparse.ArgumentParser()
 parser.add_argument("--steps", type=int, default=2000)
 parser.add_argument("--fmax", type=float, default=0.01)
@@ -30,7 +31,7 @@ from pydyn.forces import ForceEvaluator
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY
 from pydyn.neighbors.small_cell_neighbor import SmallCellNeighborList
 from pydyn.minimize import AtomDOF, CellDOF, CompositeDOF, FIRE, Minimization
-from pydyn.observers import AtomsDump
+from pydyn.observers import TrajectoryWriter
 
 
 args.outdir.mkdir(parents=True, exist_ok=True)
@@ -45,7 +46,7 @@ print("=" * 60)
 ref = bulk('C', 'diamond', a=3.567, cubic=True)
 state_ref = State().from_atoms(ref)
 nb = SmallCellNeighborList(cutoff=3.0)
-force_model = MiaoForceModel(nb, str(EXAMPLE_DIR / "model.pt"))
+force_model = MiaoForceModel(nb, str(ASSETS_DIR / "model.pt"))
 force_evaluator = ForceEvaluator.from_model(force_model)
 results = force_evaluator.compute(
     state_ref, context, properties=[FORCES, POTENTIAL_ENERGY]
@@ -84,7 +85,7 @@ print("=" * 60)
 
 state = State().from_atoms(atoms)
 nb = SmallCellNeighborList(cutoff=3.0)
-force_model = MiaoForceModel(nb, str(EXAMPLE_DIR / "model.pt"))
+force_model = MiaoForceModel(nb, str(ASSETS_DIR / "model.pt"))
 force_evaluator = ForceEvaluator.from_model(force_model)
 
 dof = CompositeDOF(state, [AtomDOF(state), CellDOF(state)])
@@ -100,7 +101,10 @@ def log(mini):
 
 driver = Minimization(
     dof, opt, force_evaluator, context,
-    observers=[log, AtomsDump(str(args.outdir / "trajectory.xyz"), interval=10)],
+    observers=[
+        log,
+        TrajectoryWriter(args.outdir / "trajectory.xyz", interval=10),
+    ],
 )
 n = driver.run(max_steps=args.steps, fmax=args.fmax)
 print(f"\n  Done in {n} steps.")

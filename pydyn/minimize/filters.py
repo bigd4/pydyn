@@ -1,32 +1,34 @@
-"""Filters that expose degrees of freedom as flat position/force arrays.
-将自由度暴露为平坦位置/力数组的过滤器。
+"""DOF adapters for exposing minimization coordinates and generalized forces.
+用于暴露最小化坐标和广义力的自由度适配器。
 
-Each Filter wraps a State and projects a subset of its DOF into a
-unified (positions, forces) interface that optimizers can operate on.
-/ 每个 Filter 封装一个 State，将其部分自由度投影到统一的
-（位置，力）接口，供优化器操作。
+Each DOFAdapter wraps a State and projects a subset of its degrees of freedom
+into a unified (x, force) interface. Optimizers operate only on these flat
+arrays; drivers own force evaluation and run-loop coordination.
+/ 每个 DOFAdapter 封装一个 State，将其部分自由度投影到统一的
+(x, force) 接口。优化器只操作这些平坦数组；驱动器负责力评估和运行循环。
 
-Reference for UnitCellFilter: Knuth et al., J. Chem. Phys. 143, 102601 (2015)
+Reference for cell DOF: Knuth et al., J. Chem. Phys. 143, 102601 (2015)
 Reference for spin tangent-space projection: same convention as SIBSpinOp
 """
 
 import cupy as cp
 from typing import List
+from ..forces.properties import FORCES, SPIN_TORQUES, VIRIAL
 
 
-class Filter:
+class DOFAdapter:
     """Base class exposing a subset of state DOF to an optimizer.
     向优化器暴露状态部分自由度的基类。
 
-    Subclasses must implement get_positions, set_positions, extract_forces,
+    Subclasses must implement get_x, set_x, project_forces,
     and n_dof. The state attribute must be set by the subclass.
-    / 子类必须实现 get_positions、set_positions、extract_forces 和 n_dof。
+    / 子类必须实现 get_x、set_x、project_forces 和 n_dof。
     子类必须设置 state 属性。
     """
 
     required_properties: List[str] = []
 
-    def get_positions(self) -> cp.ndarray:
+    def get_x(self) -> cp.ndarray:
         """Return current DOF values as a flat array.
         将当前自由度值作为平坦数组返回。
 
@@ -35,7 +37,7 @@ class Filter:
         """
         raise NotImplementedError
 
-    def set_positions(self, x: cp.ndarray) -> None:
+    def set_x(self, x: cp.ndarray) -> None:
         """Write a flat array back into the state's DOF.
         将平坦数组写回状态的自由度。
 
@@ -44,64 +46,30 @@ class Filter:
         """
         raise NotImplementedError
 
-    def extract_forces(self, results: dict) -> cp.ndarray:
+    def project_forces(self, results: dict) -> cp.ndarray:
         """Extract and transform the relevant forces from computed results.
         从计算结果中提取并变换相关力。
 
-        Called by get_forces / CompositeFilter after force_model.compute().
-        / 在 force_model.compute() 之后由 get_forces / CompositeFilter 调用。
+        Called by ForceEvaluator after force_model.compute().
+        / 在 force_model.compute() 之后由 ForceEvaluator 调用。
 
         Args:
             results: force_model.results dict. / 力场模型结果字典。
 
         Returns:
-            1D force array matching the DOF layout of get_positions.
-            / 与 get_positions 自由度布局匹配的一维力数组。
+            1D force array matching the DOF layout of get_x.
+            / 与 get_x 自由度布局匹配的一维力数组。
         """
         raise NotImplementedError
 
     def n_dof(self) -> int:
-        """Number of degrees of freedom exposed by this filter.
-        此过滤器暴露的自由度数量。
+        """Number of degrees of freedom exposed by this adapter.
+        此适配器暴露的自由度数量。
         """
         raise NotImplementedError
 
-    def get_forces(self, force_model, context) -> cp.ndarray:
-        """Compute forces for this filter's DOF.
-        计算此过滤器自由度的力。
 
-        Calls force_model.compute then extract_forces. For simultaneous
-        optimization of multiple DOF types, prefer CompositeFilter which
-        calls compute only once.
-        / 调用 force_model.compute 然后调用 extract_forces。对于同时优化
-        多种自由度类型，推荐使用 CompositeFilter，它只调用一次 compute。
-
-        Args:
-            force_model: Force model instance. / 力场模型实例。
-            context: Simulation context. / 模拟环境。
-
-        Returns:
-            1D force array. / 一维力数组。
-        """
-        force_model.compute(self.state, context, properties=self.required_properties)
-        return self.extract_forces(force_model.results)
-
-    def converged(self, force_model, context, fmax: float) -> bool:
-        """Check if maximum force component is below fmax.
-        检查最大力分量是否低于 fmax。
-
-        Args:
-            force_model: Force model instance. / 力场模型实例。
-            context: Simulation context. / 模拟环境。
-            fmax: Force convergence threshold. / 力收敛阈值。
-
-        Returns:
-            True if converged. / 如果收敛则为 True。
-        """
-        return bool(cp.max(cp.abs(self.get_forces(force_model, context))) < fmax)
-
-
-class AtomFilter(Filter):
+class AtomDOF(DOFAdapter):
     """Exposes Cartesian atomic positions as DOF.
     将笛卡尔原子位置作为自由度暴露。
 
@@ -111,25 +79,25 @@ class AtomFilter(Filter):
     / 力：force_model.results["forces"].ravel()（eV/Å），形状 (3N,)。
     """
 
-    required_properties = ["forces"]
+    required_properties = [FORCES]
 
     def __init__(self, state):
         self.state = state
 
-    def get_positions(self) -> cp.ndarray:
+    def get_x(self) -> cp.ndarray:
         return self.state.r.ravel()
 
-    def set_positions(self, x: cp.ndarray) -> None:
+    def set_x(self, x: cp.ndarray) -> None:
         self.state.r = x.reshape(-1, 3)
 
-    def extract_forces(self, results: dict) -> cp.ndarray:
-        return results["forces"].ravel()
+    def project_forces(self, results: dict) -> cp.ndarray:
+        return results[FORCES].ravel()
 
     def n_dof(self) -> int:
         return self.state.N * 3
 
 
-class CellFilter(Filter):
+class CellDOF(DOFAdapter):
     """Exposes cell vectors as DOF with forces derived from the virial tensor.
     将晶胞矢量作为自由度暴露，力由维里张量推导。
 
@@ -144,24 +112,24 @@ class CellFilter(Filter):
     / 因此力（负梯度）为 virial @ inv(box).T。
 
     Note: atomic positions are kept fixed in Cartesian space. Pair this with
-    AtomFilter in a CompositeFilter to relax both simultaneously.
-    / 注意：原子位置保持笛卡尔坐标不变。与 CompositeFilter 中的
-    AtomFilter 配合使用可同时弛豫两者。
+    AtomDOF in a CompositeDOF to relax both simultaneously.
+    / 注意：原子位置保持笛卡尔坐标不变。与 CompositeDOF 中的
+    AtomDOF 配合使用可同时弛豫两者。
     """
 
-    required_properties = ["virial"]
+    required_properties = [VIRIAL]
 
     def __init__(self, state):
         self.state = state
 
-    def get_positions(self) -> cp.ndarray:
+    def get_x(self) -> cp.ndarray:
         return self.state.box.ravel()
 
-    def set_positions(self, x: cp.ndarray) -> None:
+    def set_x(self, x: cp.ndarray) -> None:
         self.state.box = x.reshape(3, 3)
 
-    def extract_forces(self, results: dict) -> cp.ndarray:
-        virial = results["virial"]             # (3,3) eV
+    def project_forces(self, results: dict) -> cp.ndarray:
+        virial = results[VIRIAL]               # (3,3) eV
         inv_box = cp.linalg.inv(self.state.box)  # (3,3) Ang^{-1}
         # Force = virial @ inv(box).T  →  units: eV/Ang, matching atomic forces
         return (virial @ inv_box.T).ravel()
@@ -170,7 +138,7 @@ class CellFilter(Filter):
         return 9
 
 
-class SpinFilter(Filter):
+class SpinDOF(DOFAdapter):
     """Exposes spin orientations as DOF with tangent-space projected forces.
     将自旋取向作为自由度暴露，力经切空间投影。
 
@@ -178,15 +146,15 @@ class SpinFilter(Filter):
     Forces   : tangent projection of B_eff onto the sphere: B - (S·B)S,
                scaled by mu, shape (3N,).
 
-    The spin magnitude is preserved: set_positions renormalises vectors
+    The spin magnitude is preserved: set_x renormalises vectors
     so |S| stays constant throughout optimisation.
     / 位置：spin.vector.ravel()（单位向量），形状 (3N,)。
     / 力：B_eff 在球面切空间的投影：B - (S·B)S，乘以 mu，形状 (3N,)。
-    / 自旋大小保持不变：set_positions 重新归一化向量，
+    / 自旋大小保持不变：set_x 重新归一化向量，
     / 使 |S| 在整个优化过程中保持恒定。
     """
 
-    required_properties = ["spin_torques"]
+    required_properties = [SPIN_TORQUES]
 
     def __init__(self, state, mu: float = 1.0):
         """
@@ -198,19 +166,20 @@ class SpinFilter(Filter):
                 / 调整此参数以平衡不同自由度类型之间的收敛速率。
         """
         self.state = state
+        self.spin = state.get_extension("spin", required=True)
         self.mu = mu
 
-    def get_positions(self) -> cp.ndarray:
-        return self.state.spin.vector.ravel()
+    def get_x(self) -> cp.ndarray:
+        return self.spin.vector.ravel()
 
-    def set_positions(self, x: cp.ndarray) -> None:
+    def set_x(self, x: cp.ndarray) -> None:
         vecs = x.reshape(self.state.N, 3)
         norms = cp.linalg.norm(vecs, axis=1, keepdims=True)
-        self.state.spin.vector = vecs / cp.maximum(norms, 1e-10)
+        self.spin.vector = vecs / cp.maximum(norms, 1e-10)
 
-    def extract_forces(self, results: dict) -> cp.ndarray:
-        B_eff = results["spin_torques"]    # (N,3) eV
-        s = self.state.spin.vector         # (N,3) unit vectors
+    def project_forces(self, results: dict) -> cp.ndarray:
+        B_eff = results[SPIN_TORQUES]      # (N,3) eV
+        s = self.spin.vector               # (N,3) unit vectors
         # Tangent-space projection: remove the component along s
         s_dot_B = cp.sum(s * B_eff, axis=1, keepdims=True)
         return ((B_eff - s_dot_B * s) * self.mu).ravel()
@@ -219,96 +188,83 @@ class SpinFilter(Filter):
         return self.state.N * 3
 
 
-class CompositeFilter:
-    """Combines multiple filters into a single unified DOF space.
-    将多个过滤器合并为单一统一的自由度空间。
+class CompositeDOF(DOFAdapter):
+    """Combines multiple adapters into a single unified DOF space.
+    将多个适配器合并为单一统一的自由度空间。
 
-    force_model.compute is called exactly once per get_forces call,
-    collecting all required properties in a single pass.
-    / 每次调用 get_forces 时恰好调用一次 force_model.compute，
-    在单次传递中收集所有所需属性。
+    ForceEvaluator calls force_model.compute once and then asks the composite
+    adapter to project each required force chunk.
+    / ForceEvaluator 调用一次 force_model.compute，然后让组合适配器投影
+    每个需要的力块。
 
     Example:
         # Relax atoms + cell + spins simultaneously
         # 同时弛豫原子、晶胞和自旋
-        opt = FIRE(CompositeFilter(state, [
-            AtomFilter(state),
-            CellFilter(state),
-            SpinFilter(state),
-        ]))
+        dof = CompositeDOF(state, [
+            AtomDOF(state),
+            CellDOF(state),
+            SpinDOF(state),
+        ])
+        opt = FIRE()
+        driver = Minimization(dof, opt, force_evaluator, context)
     """
 
-    def __init__(self, state, filters: List[Filter]):
+    def __init__(self, state, adapters: List[DOFAdapter]):
         """
         Args:
-            state: Simulation state shared by all filters.
-                / 所有过滤器共享的模拟状态。
-            filters: List of Filter instances. Each must reference the same state.
-                / Filter 实例列表。每个实例必须引用相同的状态。
+            state: Simulation state shared by all adapters.
+                / 所有适配器共享的模拟状态。
+            adapters: List of DOFAdapter instances. Each must reference the same state.
+                / DOFAdapter 实例列表。每个实例必须引用相同的状态。
         """
+        if not adapters:
+            raise ValueError("CompositeDOF requires at least one adapter")
+        for f in adapters:
+            if f.state is not state:
+                raise ValueError(
+                    "All adapters in CompositeDOF must reference the same state"
+                )
         self.state = state
-        self.filters = filters
+        self.adapters = adapters
 
     @property
     def required_properties(self) -> List[str]:
-        """Union of required_properties from all child filters.
-        所有子过滤器的 required_properties 的并集。
+        """Ordered union of required_properties from all child adapters.
+        所有子适配器的 required_properties 的有序并集。
         """
-        return list({p for f in self.filters for p in f.required_properties})
+        properties = []
+        seen = set()
+        for adapter in self.adapters:
+            for prop in adapter.required_properties:
+                if prop not in seen:
+                    seen.add(prop)
+                    properties.append(prop)
+        return properties
 
-    def get_positions(self) -> cp.ndarray:
-        """Concatenate positions from all filters.
-        连接所有过滤器的位置。
+    def get_x(self) -> cp.ndarray:
+        """Concatenate coordinates from all adapters.
+        连接所有适配器的坐标。
         """
-        return cp.concatenate([f.get_positions() for f in self.filters])
+        return cp.concatenate([f.get_x() for f in self.adapters])
 
-    def set_positions(self, x: cp.ndarray) -> None:
-        """Dispatch position chunks to each filter.
-        将位置块分发给每个过滤器。
+    def set_x(self, x: cp.ndarray) -> None:
+        """Dispatch coordinate chunks to each adapter.
+        将坐标块分发给每个适配器。
         """
         offset = 0
-        for f in self.filters:
+        for f in self.adapters:
             n = f.n_dof()
-            f.set_positions(x[offset:offset + n])
+            f.set_x(x[offset:offset + n])
             offset += n
 
-    def get_forces(self, force_model, context) -> cp.ndarray:
-        """Compute forces with a single force_model.compute call.
-        通过单次 force_model.compute 调用计算力。
-
-        Args:
-            force_model: Force model instance. / 力场模型实例。
-            context: Simulation context. / 模拟环境。
-
-        Returns:
-            Concatenated 1D force array from all filters.
-            / 所有过滤器的连接一维力数组。
+    def project_forces(self, results: dict) -> cp.ndarray:
+        """Concatenate force chunks from all child adapters.
+        连接所有子适配器的力块。
         """
-        force_model.compute(
-            self.state, context, properties=self.required_properties
-        )
-        return cp.concatenate(
-            [f.extract_forces(force_model.results) for f in self.filters]
-        )
-
-    def converged(self, force_model, context, fmax: float) -> bool:
-        """Check if max force component across all DOF is below fmax.
-        检查所有自由度中的最大力分量是否低于 fmax。
-
-        Args:
-            force_model: Force model instance. / 力场模型实例。
-            context: Simulation context. / 模拟环境。
-            fmax: Convergence threshold. / 收敛阈值。
-
-        Returns:
-            True if all DOF are converged. / 如果所有自由度都收敛则为 True。
-        """
-        return bool(
-            cp.max(cp.abs(self.get_forces(force_model, context))) < fmax
-        )
+        return cp.concatenate([f.project_forces(results) for f in self.adapters])
 
     def n_dof(self) -> int:
-        """Total number of degrees of freedom across all filters.
-        所有过滤器的自由度总数。
+        """Total number of degrees of freedom across all adapters.
+        所有适配器的自由度总数。
         """
-        return sum(f.n_dof() for f in self.filters)
+        return sum(f.n_dof() for f in self.adapters)

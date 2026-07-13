@@ -320,6 +320,45 @@ class TestThermostatAndBarostatDof:
             * 0.1**2
         )
 
+    def test_existing_thermostat_extension_can_be_reused_for_same_configuration(
+        self,
+        mock_state,
+    ):
+        conditions = resolved_conditions()
+        op = NoseHooverChainThermostatOp(0.1, tchain=3)
+
+        op.extend_state(mock_state, conditions)
+        extension = mock_state.get_extension("nh_thermostat", required=True)
+        op.extend_state(mock_state, conditions)
+
+        assert mock_state.get_extension("nh_thermostat", required=True) is extension
+
+    @pytest.mark.parametrize(
+        "second_op,second_conditions",
+        [
+            (NoseHooverChainThermostatOp(0.2, tchain=3), resolved_conditions()),
+            (NoseHooverChainThermostatOp(0.1, tchain=4), resolved_conditions()),
+            (NoseHooverChainThermostatOp(0.1, tchain=3), resolved_conditions(temp=500.0)),
+            (
+                NoseHooverChainThermostatOp(0.1, tchain=3),
+                resolved_conditions(constraints=(RemoveCOMMomentum(),)),
+            ),
+        ],
+    )
+    def test_existing_thermostat_extension_must_match_configuration(
+        self,
+        mock_state,
+        second_op,
+        second_conditions,
+    ):
+        NoseHooverChainThermostatOp(0.1, tchain=3).extend_state(
+            mock_state,
+            resolved_conditions(),
+        )
+
+        with pytest.raises(ValueError, match="thermostat extension"):
+            second_op.extend_state(mock_state, second_conditions)
+
     @pytest.mark.parametrize(
         "second",
         [
