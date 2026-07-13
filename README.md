@@ -8,15 +8,19 @@ PyDyn is a GPU-accelerated molecular dynamics simulation framework leveraging CU
 - CUDA Toolkit 11.0 or later
 - NVIDIA GPU with compute capability 8.0 or higher (Ampere architecture and newer)
 - CMake 3.15 or later
+- One CuPy package matching your CUDA runtime, for example `cupy-cuda12x`
 
 ## Dependencies
 
 The project requires the following Python packages:
 
 - `ase>=3.20` - Atomic simulation environment
-- `cupy>=11.0` - GPU array computing library
 - `torch>=1.9` - PyTorch deep learning framework
 - `scipy>=1.5` - Scientific computing utilities
+
+CuPy is intentionally not part of the base dependency list because CUDA wheel
+names differ by runtime version (`cupy-cuda11x`, `cupy-cuda12x`, etc.). Install
+exactly one CuPy package for your environment before running PyDyn.
 
 ## Installation
 
@@ -30,7 +34,22 @@ cd pydyn
 Install in development mode:
 
 ```bash
+# CUDA 12.x example
+pip install cupy-cuda12x
 pip install -e .
+```
+
+Alternatively, use the matching optional extra:
+
+```bash
+pip install -e ".[cuda12]"
+```
+
+Check that the environment contains a single CuPy package:
+
+```bash
+pip freeze | grep -i cupy
+python -c "import cupy as cp; print(cp.__version__); print(cp.cuda.runtime.runtimeGetVersion())"
 ```
 
 ## Quick Start

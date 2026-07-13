@@ -11,10 +11,13 @@ readme = "README.md"
 
 dependencies = [
     "ase>=3.20",
-    "cupy>=11.0",
     "torch>=1.9",
     "scipy>=1.5",
 ]
+
+[project.optional-dependencies]
+cuda11 = ["cupy-cuda11x>=11.0"]
+cuda12 = ["cupy-cuda12x>=11.0"]
 
 [tool.setuptools.packages.find]
 include = ["pydyn*"]
