@@ -8,10 +8,25 @@ PyDyn 是一个基于 CuPy/CUDA 的分子动力学与最小化框架，支持原
 
 ## 快速开始
 
-在仓库根目录以可编辑模式安装软件包：
+先安装与本地 CUDA 运行时匹配的 CuPy 包，然后在仓库根目录以可编辑模式
+安装 PyDyn。以 CUDA 12.x 为例：
 
 ```bash
+pip install cupy-cuda12x
 pip install -e .
+```
+
+也可以使用对应的可选 extra：
+
+```bash
+pip install -e ".[cuda12]"
+```
+
+检查环境中只安装了一个 CuPy 包：
+
+```bash
+pip freeze | grep -i cupy
+python -c "import cupy as cp; print(cp.__version__); print(cp.cuda.runtime.runtimeGetVersion())"
 ```
 
 需要时构建 CUDA 邻居表扩展：
@@ -270,8 +285,9 @@ PyDyn 内部保持一套统一的单位约定，并在边界处进行转换。
 
 - CUDA 邻居表扩展出现 `ImportError`：运行
   `python setup.py build_ext --inplace`。
-- CuPy 找不到 CUDA：安装与本地 CUDA 运行时匹配的 CuPy 软件包。
-  PyDyn 在运行时要求使用 CuPy 数组，不会回退到 NumPy。
+- CuPy 找不到 CUDA：只安装一个与本地 CUDA 运行时匹配的 CuPy 软件包，
+  例如 CUDA 12.x 使用 `cupy-cuda12x`。PyDyn 在运行时要求使用 CuPy
+  数组，不会回退到 NumPy。
 - NPT 拒绝某个分量：对应轴必须采用周期性边界条件。对于 `z` 方向非周期的
   2D 薄层，只能使用 `x`、`y` 等面内分量，并可选择使用 `xy`。
 - 以不同的恒温器或恒压器配置复用 `State` 可能引发 `ValueError`。
