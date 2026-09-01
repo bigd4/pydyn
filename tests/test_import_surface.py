@@ -142,6 +142,18 @@ def test_top_level_npt_configuration_exports_remain_accessible():
     )
 
 
+def test_spin_nvt_export_is_available_from_public_namespaces():
+    run_import_check(
+        """
+        import pydyn
+        import pydyn.ensembles
+
+        assert pydyn.SpinNVTNoseHoover is not None
+        assert pydyn.ensembles.SpinNVTNoseHoover is pydyn.SpinNVTNoseHoover
+        """
+    )
+
+
 def test_top_level_observer_exports_remain_accessible():
     run_import_check(
         """

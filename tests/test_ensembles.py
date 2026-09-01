@@ -5,6 +5,8 @@ Tests verify ensemble structure, operator composition, and integration steps
 for various thermodynamic ensembles.
 """
 
+import importlib
+
 import pytest
 import cupy as cp
 
@@ -21,9 +23,9 @@ from pydyn.ensembles.npt import (
     BoxOp,
     MTTKNPT,
 )
-from pydyn.ensembles.spin import SpinLLG
+from pydyn.ensembles.spin import SIBSpinOp, SpinLLG
 from pydyn.ensembles.spin_npt import SpinMTTKNPT
-from pydyn.state import State
+from pydyn.state import SpinExtension, State
 from pydyn.constants import Constants
 from pydyn.constraints import RemoveCOMMomentum
 from pydyn.context import SimulationContext, TargetStress
@@ -32,6 +34,7 @@ from pydyn.schedules import LinearRamp
 from pydyn.forces.base import ForceModel
 from pydyn.forces.evaluator import ForceEvaluator
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, SPIN_TORQUES, VIRIAL
+from pydyn.simulation import Simulation
 
 
 class MockForceModel(ForceModel):
@@ -62,6 +65,21 @@ class FixedVirialModel(ForceModel):
 
     def compute(self, state, context, properties=None):
         self.results[VIRIAL] = self.virial.copy()
+        self.state = state.copy()
+
+
+class CoupledSpinLatticeModel(ForceModel):
+    """Deterministic force/torque provider for coupled integrator tests."""
+
+    implemented_properties = [FORCES, POTENTIAL_ENERGY, SPIN_TORQUES]
+
+    def compute(self, state, context, properties=None):
+        self.results[FORCES] = cp.ones_like(state.r) * 0.001
+        self.results[POTENTIAL_ENERGY] = cp.asarray(0.0)
+        self.results[SPIN_TORQUES] = cp.tile(
+            cp.asarray([0.0, 1.0, 0.0]),
+            (state.N, 1),
+        )
         self.state = state.copy()
 
 
@@ -734,6 +752,73 @@ class TestNVTNoseHoover:
 
         expected = (3 * mock_state.N - 3) * Constants.kB * 300.0
         assert energy == pytest.approx(expected)
+
+
+class TestSpinNVTNoseHoover:
+    def test_uses_symmetric_spin_lattice_splitting(self):
+        module = importlib.import_module("pydyn.ensembles.spin_nvt")
+        ensemble = module.SpinNVTNoseHoover(
+            t_tau=0.1,
+            force_evaluator=force_evaluator(CoupledSpinLatticeModel()),
+        )
+
+        assert [
+            (type(operator), fraction)
+            for operator, fraction in ensemble.op_list
+        ] == [
+            (NoseHooverChainThermostatOp, 0.5),
+            (MomentumOp, 0.5),
+            (SIBSpinOp, 0.5),
+            (PositionOp, 1.0),
+            (SIBSpinOp, 0.5),
+            (MomentumOp, 0.5),
+            (NoseHooverChainThermostatOp, 0.5),
+        ]
+
+    def test_declares_coupled_force_and_state_requirements(self):
+        module = importlib.import_module("pydyn.ensembles.spin_nvt")
+        ensemble = module.SpinNVTNoseHoover(
+            t_tau=0.1,
+            force_evaluator=force_evaluator(CoupledSpinLatticeModel()),
+        )
+
+        assert ensemble.required_properties == (FORCES, SPIN_TORQUES)
+        assert ensemble.required_extensions == ("nh_thermostat", "spin")
+        assert set(ensemble.modifies) == {"r", "p", "spin.vector", "nh_thermostat"}
+
+    def test_step_advances_atomic_and_spin_degrees_of_freedom(
+        self,
+        mock_state_with_momentum,
+        mock_context,
+    ):
+        module = importlib.import_module("pydyn.ensembles.spin_nvt")
+        state = mock_state_with_momentum
+        state.register_extension(
+            SpinExtension(cp.tile(cp.asarray([1.0, 0.0, 0.0]), (state.N, 1)))
+        )
+        ensemble = module.SpinNVTNoseHoover(
+            t_tau=0.1,
+            alpha_t=0.0,
+            force_evaluator=force_evaluator(CoupledSpinLatticeModel()),
+        )
+        sim = Simulation(
+            state=state,
+            context=mock_context,
+            dt=0.001,
+            initializer=[],
+            ensemble=ensemble,
+        )
+        r_before = state.r.copy()
+        p_before = state.p.copy()
+        spin_before = state.spin.vector.copy()
+
+        sim.step()
+
+        assert state.has_extension("nh_thermostat")
+        assert not cp.allclose(state.r, r_before)
+        assert not cp.allclose(state.p, p_before)
+        assert not cp.allclose(state.spin.vector, spin_before)
+        assert cp.allclose(cp.linalg.norm(state.spin.vector, axis=1), 1.0)
 
 
 class TestMTTKNPT:

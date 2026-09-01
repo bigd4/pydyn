@@ -26,6 +26,7 @@ _LAZY_EXPORTS = {
     "MTTKNPTBarostatOp": ".nhc",
     "SpinLLG": ".spin",
     "SIBSpinOp": ".spin",
+    "SpinNVTNoseHoover": ".spin_nvt",
     "SpinMTTKNPT": ".spin_npt",
     "VelocityVerlet": ".verlet",
 }
@@ -56,6 +57,7 @@ __all__ = [
     "MTTKNPTBarostatOp",
     "SpinLLG",
     "SIBSpinOp",
+    "SpinNVTNoseHoover",
     "SpinMTTKNPT",
     "VelocityVerlet",
 ]

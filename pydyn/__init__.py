@@ -36,6 +36,7 @@ _LAZY_EXPORTS = {
     "NoseHooverChainThermostatOp": ".ensembles.nhc",
     "MTTKNPTBarostatOp": ".ensembles.nhc",
     "SpinLLG": ".ensembles.spin",
+    "SpinNVTNoseHoover": ".ensembles.spin_nvt",
     "SpinMTTKNPT": ".ensembles.spin_npt",
     "VelocityVerlet": ".ensembles.verlet",
     # Force routing and model classes
@@ -101,6 +102,7 @@ __all__ = [
     "NoseHooverChainThermostatOp",
     "MTTKNPTBarostatOp",
     "SpinLLG",
+    "SpinNVTNoseHoover",
     "SpinMTTKNPT",
     "VelocityVerlet",
     "ForceModel",
