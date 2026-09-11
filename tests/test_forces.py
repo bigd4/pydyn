@@ -1251,6 +1251,44 @@ class TestLandauHeisenbergForceModel:
 
 
 class TestForceEvaluator:
+    @pytest.mark.parametrize("properties", [None, [FORCES]])
+    def test_fresh_falls_back_to_ordinary_provider(self, mock_state, properties):
+        model = PropertyForceModel({FORCES: lambda state: cp.ones_like(state.r)})
+        model.implemented_properties = [FORCES]
+        evaluator = ForceEvaluator.from_model(model)
+        results = evaluator.compute_fresh(mock_state, SimulationContext(), properties)
+        assert FORCES in results
+        assert len(model.calls) == 1
+
+    def test_fresh_preserves_grouping_and_result_validation(self, mock_state):
+        class FreshModel(IncompleteForceModel):
+            def compute_fresh(self, state, context, properties=None):
+                self.requested = properties
+                self.results = {FORCES: cp.ones_like(state.r)}
+
+        model = FreshModel()
+        evaluator = ForceEvaluator(ForceRegistry({FORCES: model, VIRIAL: model}))
+        with pytest.raises(ValueError, match="missing requested results.*virial"):
+            evaluator.compute_fresh(mock_state, SimulationContext(), [FORCES, VIRIAL])
+        assert model.requested == [FORCES, VIRIAL]
+
+    def test_batch_notifies_shared_provider_once(self):
+        class BatchModel:
+            def __init__(self):
+                self.events = []
+
+            def begin_batch(self):
+                self.events.append("begin")
+
+            def end_batch(self):
+                self.events.append("end")
+
+        model = BatchModel()
+        evaluator = ForceEvaluator(ForceRegistry({FORCES: model, VIRIAL: model}, default_model=model))
+        evaluator.begin_batch()
+        evaluator.end_batch()
+        assert model.events == ["begin", "end"]
+
     """Test routing force properties to one or more providers."""
 
     def test_from_model_creates_default_registry(self, mock_state):

@@ -26,9 +26,10 @@ class CMakeBuild(build_ext):
 
         cmake_args = [
             f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={extdir}",
-            f"-DPYTHON_EXECUTABLE={sys.executable}",
-            f"-DPYBIND11_INCLUDE_DIR={os.path.abspath('pybind11/include')}"
+            f"-DPython_EXECUTABLE={sys.executable}",
         ]
+        if os.environ.get("CUDA_ARCHES"):
+            cmake_args.append(f"-DCUDA_ARCHES={os.environ['CUDA_ARCHES']}")
 
         subprocess.check_call(["cmake", ext.cmake_source_dir] + cmake_args, cwd=build_temp)
         subprocess.check_call(["cmake", "--build", "."] , cwd=build_temp)

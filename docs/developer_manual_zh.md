@@ -2,6 +2,9 @@
 
 [English](developer_manual.md) | 中文
 
+可选 fresh/batch 加速接口、最小差异与实测证据见 [fast 开发报告](FAST_DEVELOPMENT_REPORT_CN.md)。
+新 skin 的整数镜像、变胞判据与 API 见 [邻居服务](VERLET_NEIGHBOR_SERVICE_CN.md)。
+
 本手册介绍 PyDyn 的架构与扩展约定。
 适用于添加力模型、系综、状态扩展、最小化器、观察器或示例的贡献者。
 

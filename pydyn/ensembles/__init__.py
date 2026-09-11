@@ -34,6 +34,7 @@ _LAZY_EXPORTS = {
     "TSPINNVE": ".tspin",
     "TSPINNVT": ".tspin",
     "VelocityVerlet": ".verlet",
+    "OptimizedVelocityVerlet": ".optimized_verlet",
 }
 
 
@@ -70,4 +71,5 @@ __all__ = [
     "TSPINNVE",
     "TSPINNVT",
     "VelocityVerlet",
+    "OptimizedVelocityVerlet",
 ]

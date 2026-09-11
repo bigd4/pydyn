@@ -14,3 +14,5 @@ Useful entry points:
 - [Project README](../README.md)
 - [Examples index](../examples/README.md)
 - [Testing guide](../TESTING.md)
+- [Fast branch development report / 速度优化总报告](FAST_DEVELOPMENT_REPORT_CN.md)
+- Verlet neighbor service: [English](VERLET_NEIGHBOR_SERVICE.md) | [中文](VERLET_NEIGHBOR_SERVICE_CN.md)

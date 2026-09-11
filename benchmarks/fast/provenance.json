@@ -1,0 +1,47 @@
+[
+  {
+    "file": "hotpp_initial.csv",
+    "original_path": "benchmarks/hotpp_integration_20260905/formal_final/benchmark_summary.csv",
+    "sha256": "74259064c7a1997fd7885ac7783a120034bd23569c8704234df16c3722e97534"
+  },
+  {
+    "file": "hotpp_review.csv",
+    "original_path": "benchmarks/hotpp_review_20260908/final_summary.csv",
+    "sha256": "56fb1dcffb5a5893f7565bd71cea5b7f4cd2a68ac6bab57047132ddc4eb41d79"
+  },
+  {
+    "file": "hotpp_review_precision.json",
+    "original_path": "benchmarks/hotpp_review_20260908/precision_summary.json",
+    "sha256": "3caaef42b4c077a4762c30fba670d5e8213aeb6ece137f1446a9a131375abef8"
+  },
+  {
+    "file": "dpa4c_original.json",
+    "original_path": "benchmarks/dpa4c_engine_optimization_20260906/original_scaling_summary.json",
+    "sha256": "56f60f77a2f670501bfcec6b5d82e4e76ff4ac383c9a7fe71d53e0b03325ecd3"
+  },
+  {
+    "file": "dpa4c_optimized.csv",
+    "original_path": "benchmarks/dpa4c_engine_optimization_20260906/full_scaling_summary.csv",
+    "sha256": "c6793d7fa7461c9c155ab3d7918b887202332480e2dc9212103a2be846940920"
+  },
+  {
+    "file": "dpa4c_moving_validation.json",
+    "original_path": "benchmarks/dpa4c_engine_optimization_20260906/fast_path_real_md_validation.json",
+    "sha256": "4bb6e1eae215960d4324db34049123aaaeb554326d2dbcec2b0cd2085c13e7e3"
+  },
+  {
+    "file": "hotpp_2l32_n1000_exploratory.json",
+    "original_path": "benchmarks/hotpp_gan_2l32_long_20260908/speed/optimized_n1000.json",
+    "sha256": "4107ce16db56ef74bfebc85f9c71330381031b3094b2a5e05647c84ae9d5ba92"
+  },
+  {
+    "file": "skin_carbon_historical.json",
+    "original_path": "benchmarks/verlet_lammps_20260910/carbon64_efv_final.json",
+    "sha256": "84cd7c896f4d4ece6bfe2f566fb94d68fb756e3f127961839a6d9858d24ddeaa"
+  },
+  {
+    "file": "skin_gan_historical.json",
+    "original_path": "benchmarks/verlet_lammps_20260910/gan1000_efv_ensembles.json",
+    "sha256": "90f81eb988cced7476ccb0a37a066d05594b1429965b654e7aa36c6d2088170d"
+  }
+]

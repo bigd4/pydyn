@@ -1,0 +1,215 @@
+"""Single-GPU Verlet lists with LAMMPS-style skin and explicit image topology."""
+
+from __future__ import annotations
+
+import math
+import numbers
+
+import cupy as cp
+import numpy as np
+
+from ._cell_list import build_candidates, smallest_stretch
+from ._image_kernels import image_geometry
+
+
+class VerletCudaNeighborList:
+    """Cache a full ``cutoff + skin`` graph, filter current FP64 geometry.
+
+    Supports general right-handed cells, mixed PBC, periodic self images,
+    wrapped/unwrapped input, and changing cells or atom counts. Integer images
+    produce Cartesian offsets from the *current* cell.
+
+    ``every/delay/check`` control scheduled rebuilds. ``safety_check=True`` also
+    checks otherwise ineligible steps and overrides delays before interactions
+    can be missed. False explicitly selects unchecked LAMMPS-like intervals.
+    Without explicit ``step``, the schedule counts neighbor queries.
+
+    ``cell_policy='deformation'`` uses a conservative affine stretch/nonaffine
+    displacement bound; ``'rebuild'`` rebuilds on any cell change. These options
+    do not change integrator restrictions. MN is never a truncation limit.
+    """
+
+    def __init__(self, N, MN, cutoff, skin=0.15, *, every=1, delay=0,
+                 check=True, safety_check=True, cell_policy="deformation",
+                 list_type="full"):
+        for name, value, minimum in (("N", N, 1), ("MN", MN, 1),
+                                     ("every", every, 1), ("delay", delay, 0)):
+            if isinstance(value, bool) or not isinstance(value, numbers.Integral) or value < minimum:
+                raise ValueError(f"{name} must be an integer >= {minimum}")
+        cutoff, skin = float(cutoff), float(skin)
+        if not math.isfinite(cutoff) or cutoff <= 0:
+            raise ValueError("cutoff must be a positive finite number")
+        if not math.isfinite(skin) or skin < 0 or not math.isfinite(cutoff + skin):
+            raise ValueError("skin must be finite and nonnegative; cutoff + skin must be finite")
+        if delay % every:
+            raise ValueError("delay must be zero or a multiple of every")
+        if not isinstance(check, bool) or not isinstance(safety_check, bool):
+            raise ValueError("check and safety_check must be bool")
+        if cell_policy not in ("deformation", "rebuild"):
+            raise ValueError("cell_policy must be 'deformation' or 'rebuild'")
+        if list_type not in ("full", "half"):
+            raise ValueError("list_type must be 'full' or 'half'")
+        self.N, self._capacity = int(N), int(MN)
+        self._cutoff, self._skin = cutoff, skin
+        self.every, self.delay = int(every), int(delay)
+        self.check, self.safety_check = check, safety_check
+        self.cell_policy, self.list_type = cell_policy, list_type
+        self._reference_r = None
+        self._reference_box = None
+        self._reference_numbers = None
+        self._reference_pbc = None
+        self._idx_i = self._idx_j = self._images = None
+        self._device = None
+        self._last_step = self._build_step = None
+        self._pending_reason = "initial"
+        self.rebuild_count = self.reuse_count = 0
+        self.safety_rebuild_count = 0
+        self.last_edge_count = self.candidate_edge_count = 0
+        self.last_rebuild_reason = None
+        self.rebuild_reasons = {}
+        self.last_image_shifts = None
+
+    @property
+    def cutoff(self):
+        return self._cutoff
+
+    @property
+    def skin(self):
+        return self._skin
+
+    @property
+    def capacity(self):
+        """High-water per-atom candidate count, at least the initial MN."""
+        return self._capacity
+
+    def invalidate(self, reason="explicit"):
+        """Force a rebuild on the next query, e.g. after a restart or sorting."""
+        self._reference_r = None
+        self._pending_reason = str(reason)
+
+    def _validate_state(self, state):
+        if not isinstance(state.N, numbers.Integral) or state.N < 1 or state.N > np.iinfo(np.int32).max:
+            raise ValueError("state.N must be a positive int32-sized atom count")
+        for value, shape, name in ((state.r, (state.N, 3), "r"),
+                                   (state.box, (3, 3), "box"),
+                                   (state.atomic_number, (state.N,), "atomic_number")):
+            if not isinstance(value, cp.ndarray) or value.shape != shape:
+                raise ValueError(f"state.{name} must be a CuPy array with shape {shape}")
+            if value.device.id != cp.cuda.runtime.getDevice():
+                raise ValueError("State arrays must share the current CUDA device")
+        if state.r.dtype.kind != "f" or state.box.dtype.kind != "f":
+            raise ValueError("Positions and cell must have floating dtype")
+        if state.atomic_number.dtype.kind not in "iu":
+            raise ValueError("Atomic numbers must have integer dtype")
+        if not bool(cp.isfinite(state.r).all() & cp.isfinite(state.box).all()):
+            raise ValueError("Geometry must be finite")
+        pbc = np.asarray(cp.asnumpy(cp.asarray(state.pbc)), dtype=bool)
+        if pbc.shape != (3,):
+            raise ValueError("state.pbc must have shape (3,)")
+        box = np.asarray(cp.asnumpy(state.box), dtype=np.float64)
+        det = np.linalg.det(box)
+        if not np.isfinite(det) or det <= 0 or np.linalg.cond(box) > 1e12:
+            raise ValueError("Cell must be finite, right-handed and well-conditioned")
+        r = cp.ascontiguousarray(state.r, dtype=cp.float64)
+        h = cp.ascontiguousarray(state.box, dtype=cp.float64)
+        return r, h, box, pbc
+
+    def _reason(self, state, r, box, pbc, step):
+        if self._reference_r is None:
+            return self._pending_reason
+        if self._device != r.device.id:
+            return "device"
+        if state.N != self.N:
+            return "atom_count"
+        if not np.array_equal(pbc, self._reference_pbc):
+            return "pbc"
+        if not bool(cp.array_equal(state.atomic_number, self._reference_numbers)):
+            return "species"
+        changed_box = not np.array_equal(box, self._reference_box)
+        if changed_box and self.cell_policy == "rebuild":
+            return "cell"
+        if self.skin == 0:
+            return "zero_skin"
+        age = step - self._build_step
+        eligible = age >= self.delay and age % self.every == 0
+        if eligible and not self.check:
+            return "scheduled"
+        if not eligible and not self.safety_check:
+            return None
+        stretch = 1.
+        reference = self._reference_r
+        if changed_box:
+            stretch, deformation = smallest_stretch(self._reference_box, box)
+            reference = reference @ cp.asarray(deformation)
+        # |vF| >= sigma_min(F)|v|. Two nonaffine displacements can shorten a
+        # vector by at most 2*dmax; all omitted vectors originally exceed Rn.
+        remaining = stretch * (self.cutoff + self.skin) - self.cutoff
+        guard = 64 * np.finfo(float).eps * max(self.cutoff + self.skin, np.abs(box).max(), 1.)
+        if remaining <= guard:
+            expired = True
+        else:
+            dr = r - reference
+            expired = bool(cp.any(cp.sum(dr * dr, axis=1) >= ((remaining - guard) / 2) ** 2))
+        if expired:
+            if not eligible:
+                self.safety_rebuild_count += 1
+            return "deformation" if changed_box else "displacement"
+        return None
+
+    def _rebuild(self, state, r, h, box, pbc, step, reason):
+        scale = max(float(cp.max(cp.abs(r))), float(np.abs(box).max()), self.cutoff + self.skin, 1.)
+        guard = 64 * np.finfo(float).eps * scale
+        radius = np.nextafter(self.cutoff + self.skin + guard, np.inf)
+        if not math.isfinite(radius * radius):
+            raise ValueError("Neighbor radius squared is not representable in float64")
+        i, j, images, maximum = build_candidates(r, h, box, pbc, radius)
+        self._idx_i, self._idx_j, self._images = i, j, images
+        self._reference_r = r.copy()
+        self._reference_box, self._reference_pbc = box.copy(), pbc.copy()
+        self._reference_numbers = state.atomic_number.copy()
+        self._device, self.N = r.device.id, int(state.N)
+        self._capacity = max(self._capacity, int(maximum))
+        self._build_step = step
+        self.candidate_edge_count = int(i.size)
+        self.rebuild_count += 1
+        self.last_rebuild_reason = reason
+        self.rebuild_reasons[reason] = self.rebuild_reasons.get(reason, 0) + 1
+
+    def find_neighbor(self, state, *, step=None, cutoff=None, list_type=None):
+        """Return independent int32 i/j and FP64 Cartesian offsets.
+
+        A smaller cutoff or half list selects a view of the master graph.
+        Half-list consumers must accumulate both endpoints; HotPP and pyGAS
+        require full lists. ``last_image_shifts`` holds int64 shifts of this view.
+        """
+        view_cutoff = self.cutoff if cutoff is None else float(cutoff)
+        view_type = self.list_type if list_type is None else list_type
+        if not math.isfinite(view_cutoff) or not 0 < view_cutoff <= self.cutoff:
+            raise ValueError("View cutoff must be positive and <= master cutoff")
+        if view_type not in ("full", "half"):
+            raise ValueError("list_type must be 'full' or 'half'")
+        if step is None:
+            step = 0 if self._last_step is None else self._last_step + 1
+        if isinstance(step, bool) or not isinstance(step, numbers.Integral) or step < 0:
+            raise ValueError("step must be a nonnegative integer")
+        if self._last_step is not None and step < self._last_step:
+            self.invalidate("step_reset")
+        r, h, box, pbc = self._validate_state(state)
+        reason = self._reason(state, r, box, pbc, step)
+        if reason is not None:
+            self._rebuild(state, r, h, box, pbc, step, reason)
+        else:
+            self.reuse_count += 1
+        self._last_step = int(step)
+        active, x, y, z = image_geometry(
+            r, h, self._idx_i, self._idx_j, self._images,
+            view_cutoff ** 2, view_type == "half", size=self._idx_i.size)
+        selected = cp.flatnonzero(active)
+        self.last_image_shifts = self._images[selected]
+        result = (self._idx_i[selected], self._idx_j[selected],
+                  cp.stack((x[selected], y[selected], z[selected]), axis=1))
+        self.last_edge_count = int(selected.size)
+        return result
+
+
+__all__ = ["VerletCudaNeighborList"]

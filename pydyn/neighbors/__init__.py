@@ -13,6 +13,7 @@ from importlib import import_module
 
 _LAZY_EXPORTS = {
     "CudaNeighborList": ".cuda_neighbor",
+    "VerletCudaNeighborList": ".verlet_cuda_neighbor",
     "SmallCellNeighborList": ".small_cell_neighbor",
 }
 
@@ -29,5 +30,6 @@ def __getattr__(name):
 
 __all__ = [
     "CudaNeighborList",
+    "VerletCudaNeighborList",
     "SmallCellNeighborList",
 ]

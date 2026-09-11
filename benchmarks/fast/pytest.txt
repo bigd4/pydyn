@@ -1,0 +1,15 @@
+........................................................................ [ 19%]
+........................................................................ [ 39%]
+........................................................................ [ 59%]
+........................................................................ [ 79%]
+........................................................................ [ 99%]
+.                                                                        [100%]
+=============================== warnings summary ===============================
+tests/test_npt_emt.py: 1429 warnings
+tests/test_observers.py: 4 warnings
+  /home/tensor/pydyn-pygas-dpa4c-cu128/lib/python3.12/site-packages/ase/atoms.py:585: DeprecationWarning: Setting the shape on a NumPy array has been deprecated in NumPy 2.5.
+  As an alternative, you can create a new view using np.reshape (with copy=False if needed).
+    a.shape = (-1,) + shape
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+361 passed, 1433 warnings in 60.67s (0:01:00)

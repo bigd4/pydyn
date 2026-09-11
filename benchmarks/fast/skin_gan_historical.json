@@ -1,0 +1,202 @@
+{
+  "model": "gan1",
+  "n_atoms": 1000,
+  "rows": [
+    {
+      "frame": "initial",
+      "errors": {
+        "energy_eV_per_atom": 3.865366955324134e-06,
+        "force_max_eV_per_A": 3.0495955696818733e-05,
+        "virial_max_eV_per_atom": 6.937051875411271e-06
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 1,
+      "reuses": 1,
+      "max_box_change_A": 0.0,
+      "steps": 0,
+      "reason": "initial",
+      "passed": true
+    },
+    {
+      "frame": "reuse",
+      "errors": {
+        "energy_eV_per_atom": 6.986151793171303e-07,
+        "force_max_eV_per_A": 2.961392141032082e-05,
+        "virial_max_eV_per_atom": 3.478229048141657e-06
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 1,
+      "reuses": 3,
+      "max_box_change_A": 0.0,
+      "steps": 0,
+      "reason": "initial",
+      "passed": true
+    },
+    {
+      "frame": "triclinic_reuse",
+      "errors": {
+        "energy_eV_per_atom": 6.173953452162096e-07,
+        "force_max_eV_per_A": 3.505912857298954e-05,
+        "virial_max_eV_per_atom": 1.188209217678704e-06
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 1,
+      "reuses": 5,
+      "max_box_change_A": 0.09567,
+      "steps": 0,
+      "reason": "initial",
+      "passed": true
+    },
+    {
+      "frame": "rebuild",
+      "errors": {
+        "energy_eV_per_atom": 6.351575248118025e-07,
+        "force_max_eV_per_A": 3.3755276966362935e-05,
+        "virial_max_eV_per_atom": 1.5492846130200632e-06
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 2,
+      "reuses": 6,
+      "max_box_change_A": 0.09567,
+      "steps": 0,
+      "reason": "deformation",
+      "passed": true
+    },
+    {
+      "frame": "wrapped",
+      "errors": {
+        "energy_eV_per_atom": 6.37899345747428e-07,
+        "force_max_eV_per_A": 3.0782495305942126e-05,
+        "virial_max_eV_per_atom": 1.2090393440757908e-06
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 3,
+      "reuses": 7,
+      "max_box_change_A": 0.09567,
+      "steps": 0,
+      "reason": "displacement",
+      "passed": true
+    },
+    {
+      "frame": "nve",
+      "errors": {
+        "energy_eV_per_atom": 5.895937683817465e-07,
+        "force_max_eV_per_A": 3.198597643377932e-05,
+        "virial_max_eV_per_atom": 1.947624171634743e-06
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 4,
+      "reuses": 39,
+      "max_box_change_A": 0.0,
+      "steps": 30,
+      "reason": "deformation",
+      "passed": true
+    },
+    {
+      "frame": "nvt",
+      "errors": {
+        "energy_eV_per_atom": 7.730436036581523e-07,
+        "force_max_eV_per_A": 3.417465557833954e-05,
+        "virial_max_eV_per_atom": 2.715841614644887e-06
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 4,
+      "reuses": 92,
+      "max_box_change_A": 0.0,
+      "steps": 50,
+      "reason": "deformation",
+      "passed": true
+    },
+    {
+      "frame": "npt",
+      "errors": {
+        "energy_eV_per_atom": 7.077451273289625e-07,
+        "force_max_eV_per_A": 3.262438228140985e-05,
+        "virial_max_eV_per_atom": 1.7472853801336896e-06
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 4,
+      "reuses": 145,
+      "max_box_change_A": 0.015495536853531888,
+      "steps": 50,
+      "reason": "deformation",
+      "passed": true
+    }
+  ],
+  "limits": {
+    "energy_eV_per_atom": 0.0001,
+    "force_max_eV_per_A": 0.001,
+    "virial_max_eV_per_atom": 0.001
+  },
+  "half_list_rejected": true,
+  "source": {
+    "pydyn.forces.hotpp_force": {
+      "path": "/mnt/d/data/software/pydyn/pydyn/forces/hotpp_force.py",
+      "sha256": "c0509a830db326723c257b9becb8bcd92615af65f9960394dfa6960e3eb6d411"
+    },
+    "pydyn.forces.evaluator": {
+      "path": "/mnt/d/data/software/pydyn/pydyn/forces/evaluator.py",
+      "sha256": "16c7c4c52330908f729768852cfb20fec4b53ab3c4746576cde0be807e973e78"
+    },
+    "pydyn.forces.ml": {
+      "path": "/mnt/d/data/software/pydyn/pydyn/forces/ml.py",
+      "sha256": "8bdd514b3111a664d7ef8b7b514b2a1df3cef94b5b6bd6e06274ab5563ca0b1a"
+    },
+    "pydyn.neighbors.verlet_cuda_neighbor": {
+      "path": "/mnt/d/data/software/pydyn/pydyn/neighbors/verlet_cuda_neighbor.py",
+      "sha256": "7deb281b25cbdbd33b5d573b3929dad42da91ef53430b270c44ad59ae6c11ca8"
+    },
+    "pydyn.neighbors.cuda_neighbor": {
+      "path": "/mnt/d/data/software/pydyn/pydyn/neighbors/cuda_neighbor.py",
+      "sha256": "0bee30f26460fb62e10d52df0178798b556703b30a30ced6df31a7548a412712"
+    },
+    "pydyn.ensembles.optimized_verlet": {
+      "path": "/mnt/d/data/software/pydyn/pydyn/ensembles/optimized_verlet.py",
+      "sha256": "b87bb6c9375f8f75da49fa3a3020b9365aaf45f9358431104aeb4f885ab5c0ed"
+    },
+    "pydyn.ensembles._cupy_kernels": {
+      "path": "/mnt/d/data/software/pydyn/pydyn/ensembles/_cupy_kernels.py",
+      "sha256": "a1d057dc87c86d153b3f89edaffecc372b528aa15c84107ff2105e74098f7c68"
+    },
+    "pydyn.simulation": {
+      "path": "/mnt/d/data/software/pydyn/pydyn/simulation.py",
+      "sha256": "b12854c198261695136654dd504eda73934eb40e7ef793ce81f311f086bb6800"
+    },
+    "hotpp.inference": {
+      "path": "/mnt/d/data/software/hotpp/hotpp/inference.py",
+      "sha256": "2c9702ee49829f86e7ecee6a798e21bade31c47b6b6ccb1ed42a89a0b2a4b7ca"
+    },
+    "pydyn.neighbors._verlet_kernels": {
+      "path": "/mnt/d/data/software/pydyn/pydyn/neighbors/_verlet_kernels.py",
+      "sha256": "f54e897dc1981fe10ee7363de5f42ebe9bd22c0866ea518ad606c055a01bb112"
+    },
+    "pydyn.neighbors._cell_list": {
+      "path": "/mnt/d/data/software/pydyn/pydyn/neighbors/_cell_list.py",
+      "sha256": "8f3687bc51dbce2b5a6139e1606dde334c51d3a2079979643d21bae1c45b577d"
+    },
+    "pydyn.neighbors._image_kernels": {
+      "path": "/mnt/d/data/software/pydyn/pydyn/neighbors/_image_kernels.py",
+      "sha256": "7c18d0b66fa742e1f922f0e4a700e21dd367cad0e9bc0b22be27b60903b0b29b"
+    },
+    "driver": {
+      "path": "/mnt/d/data/software/pydyn/tools/benchmark_hotpp_review.py",
+      "sha256": "169c417947499e4dae71b6ab7fc7875e91650e3f276568e99781de065e8c82b5"
+    },
+    "benchmark_hotpp_integration": {
+      "path": "/mnt/d/data/software/pydyn/tools/benchmark_hotpp_integration.py",
+      "sha256": "04f0490cd0ca61de0a131346226029c3df9716dd30a10446f92ed6e49c5055bc"
+    },
+    "benchmark_hotpp_gan": {
+      "path": "/mnt/d/data/software/pydyn/tools/benchmark_hotpp_gan.py",
+      "sha256": "c1d9e3b2df81f4b7ed697574897c92ee6e2a9548874c693ca22ab62f93499029"
+    },
+    "wsl_runner": {
+      "path": "/mnt/d/data/software/pydyn/tools/run_hotpp_wsl.sh",
+      "sha256": "7e8c236f7b3876bcd908141bfc68939eef528acffebbcffb6890c03c8bc0d42f"
+    }
+  },
+  "model_sha256": "b64375749625f6978615de2cf24b967720471e92ecee4e6502a403393802db60",
+  "structure_sha256": "b68e528aaa00992631fda2c9882f619c652e2dbe5574ea2962ac9e632d5a32fa",
+  "validator_sha256": "db60478255f86bc4eb8bd97b2dd6af0e47ef69d614689d3aa7bd4f4e9c6fdc2c",
+  "passed": true
+}
