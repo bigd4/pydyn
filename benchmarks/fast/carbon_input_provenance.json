@@ -1,0 +1,90 @@
+{
+  "checkpoint": "/mnt/d/data/software/hotpp/examples/carbon/model.ckpt",
+  "checkpoint_sha256": "a260176c5ae9bbb8216ea2e672aa75125d99266d2096bd1d26906312f6788cb9",
+  "trajectory": "/mnt/d/data/software/hotpp/examples/carbon/data/train.traj",
+  "trajectory_sha256": "5e7b32fa1adff620da1bd80f375e093cdbe3c684693b125fd1eb6d4d575d9884",
+  "frame": 0,
+  "n_atoms": 64,
+  "recovery": {
+    "checkpoint": "/mnt/d/data/software/hotpp/examples/carbon/model.ckpt",
+    "sha256": "a260176c5ae9bbb8216ea2e672aa75125d99266d2096bd1d26906312f6788cb9",
+    "strict_load": true,
+    "state_keys": 182,
+    "elements": [
+      6
+    ],
+    "properties": [
+      "energy",
+      "forces",
+      "virial"
+    ],
+    "configuration": {
+      "net": "miao",
+      "shareRadialPara": false,
+      "convMode": "node_j",
+      "eleMode": "none",
+      "updateEdge": "no_update",
+      "activateFn": "silu",
+      "nEmbedding": 64,
+      "nLayer": 5,
+      "maxRWay": [
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "maxMWay": 2,
+      "maxOutWay": [
+        2,
+        2,
+        2,
+        2,
+        0
+      ],
+      "tensorReadout": "none",
+      "maxNBody": 3,
+      "nHidden": [
+        64,
+        64,
+        64,
+        64,
+        64
+      ],
+      "targetWay": {
+        "0": "site_energy"
+      },
+      "CutoffLayer": {
+        "type": "poly",
+        "p": 5.0
+      },
+      "RadialLayer": {
+        "type": "besselMLP",
+        "nBasis": 8,
+        "nHidden": [
+          64,
+          64
+        ],
+        "activateFn": "silu"
+      },
+      "Repulsion": 0,
+      "Spin": false,
+      "SpinPairBasis": {
+        "includeP0": false
+      },
+      "SpinSelfHead": {
+        "enable": false,
+        "useNodeInfo": true,
+        "nHidden": [
+          64,
+          64
+        ],
+        "zeroInit": true
+      }
+    },
+    "cutoff": 3.0,
+    "assumptions": [
+      "SiLU and Bessel/poly radial family from supplied examples"
+    ]
+  }
+}

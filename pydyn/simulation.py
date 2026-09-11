@@ -165,8 +165,23 @@ class Simulation:
         Args:
             nsteps: Number of timesteps to simulate. / 要模拟的时间步数。
         """
-        for _ in range(nsteps):
-            self.step()
+        begin_run = getattr(self.ensemble, "begin_run", None)
+        end_run = getattr(self.ensemble, "end_run", None)
+        if begin_run is not None:
+            begin_run()
+        try:
+            for _ in range(nsteps):
+                self.step()
+        except BaseException:
+            if end_run is not None:
+                try:
+                    end_run()
+                except Exception:
+                    pass  # Preserve the integration error after flushing checks.
+            raise
+        else:
+            if end_run is not None:
+                end_run()
 
     def finalize(self) -> None:
         """Finalize the simulation.

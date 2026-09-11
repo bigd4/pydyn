@@ -12,6 +12,7 @@ import pytest
 import cupy as cp
 
 from pydyn.ensembles.verlet import VelocityVerlet
+from pydyn.ensembles.optimized_verlet import OptimizedVelocityVerlet
 from pydyn.ensembles.base import PositionOp, MomentumOp, Ensemble
 from pydyn.ensembles.barostat import BarostatConfig
 from pydyn.ensembles.nhc import (
@@ -78,6 +79,39 @@ class MockForceModel(ForceModel):
         self.results[POTENTIAL_ENERGY] = array_module.asarray(0.0)
         self.results[VIRIAL] = array_module.zeros((3, 3), dtype=float)
         self.state = state.copy()
+
+
+class GeometryOnlyHarmonicModel(ForceModel):
+    """Cache-aware geometry-only force used to compare Verlet routes."""
+
+    implemented_properties = [FORCES]
+    geometry_only = True
+
+    def __init__(self):
+        super().__init__()
+        self.evaluations = 0
+        self.fresh_evaluations = 0
+        self.batch_starts = 0
+        self.batch_ends = 0
+
+    def compute(self, state, context, properties=None):
+        properties, should_compute = self.begin_compute(state, context, properties)
+        if not should_compute:
+            return
+        self.evaluations += 1
+        self.results[FORCES] = -0.01 * state.r.copy()
+
+    def compute_fresh(self, state, context, properties=None):
+        self.fresh_evaluations += 1
+        self.evaluations += 1
+        self.state = None
+        self.results = {FORCES: -0.01 * state.r.copy()}
+
+    def begin_batch(self):
+        self.batch_starts += 1
+
+    def end_batch(self):
+        self.batch_ends += 1
 
 
 class FixedVirialModel(ForceModel):
@@ -147,6 +181,140 @@ class CountingMiaoForceModel(MiaoForceModel):
 
 def force_evaluator(model):
     return ForceEvaluator.from_model(model)
+
+
+def test_optimized_verlet_matches_standard_geometry_only_route(
+    mock_state_with_momentum,
+    mock_context,
+):
+    reference_state = mock_state_with_momentum.copy()
+    optimized_state = mock_state_with_momentum.copy()
+    reference_model = GeometryOnlyHarmonicModel()
+    optimized_model = GeometryOnlyHarmonicModel()
+    reference = VelocityVerlet(force_evaluator(reference_model))
+    optimized = OptimizedVelocityVerlet(force_evaluator(optimized_model))
+
+    for _ in range(8):
+        reference.step(reference_state, mock_context, dt=0.001)
+        optimized.step(optimized_state, mock_context, dt=0.001)
+
+    assert cp.allclose(optimized_state.r, reference_state.r, rtol=0.0, atol=1e-14)
+    assert cp.allclose(optimized_state.p, reference_state.p, rtol=0.0, atol=1e-14)
+    assert optimized_model.evaluations == reference_model.evaluations == 9
+    assert optimized_model.fresh_evaluations == 8
+
+
+def test_optimized_verlet_rejects_non_geometry_force_model():
+    with pytest.raises(ValueError, match="geometry_only"):
+        OptimizedVelocityVerlet(force_evaluator(MockForceModel()))
+
+
+def test_optimized_verlet_can_invalidate_after_external_geometry_edit(mock_state_with_momentum, mock_context):
+    state = mock_state_with_momentum.copy()
+    model = GeometryOnlyHarmonicModel()
+    optimized = OptimizedVelocityVerlet(force_evaluator(model))
+    optimized.step(state, mock_context, 0.001)
+    state.r += 0.2
+    reference_state = state.copy()
+    reference = VelocityVerlet(force_evaluator(GeometryOnlyHarmonicModel()))
+    optimized.invalidate_forces()
+    optimized.step(state, mock_context, 0.001)
+    reference.step(reference_state, mock_context, 0.001)
+    assert cp.allclose(state.r, reference_state.r, rtol=0, atol=1e-14)
+    assert cp.allclose(state.p, reference_state.p, rtol=0, atol=1e-14)
+
+
+def test_optimized_verlet_does_not_reuse_force_for_another_state(mock_state_with_momentum, mock_context):
+    optimized = OptimizedVelocityVerlet(force_evaluator(GeometryOnlyHarmonicModel()))
+    optimized.step(mock_state_with_momentum, mock_context, 0.001)
+    another = mock_state_with_momentum.copy()
+    another.r += 0.3
+    reference_state = another.copy()
+    reference = VelocityVerlet(force_evaluator(GeometryOnlyHarmonicModel()))
+    optimized.step(another, mock_context, 0.001)
+    reference.step(reference_state, mock_context, 0.001)
+    assert cp.allclose(another.r, reference_state.r, rtol=0, atol=1e-14)
+    assert cp.allclose(another.p, reference_state.p, rtol=0, atol=1e-14)
+
+
+def test_fused_kick_drift_matches_separate_fp64_kernels():
+    from pydyn.ensembles._cupy_kernels import (
+        kick_drift_fp64, momentum_update_fp64, position_update_fp64,
+    )
+    rng = cp.random.RandomState(20260908)
+    p = rng.normal(size=(257, 3)).astype(cp.float64)
+    r = rng.normal(size=(257, 3)).astype(cp.float64)
+    force = rng.normal(size=(257, 3)).astype(cp.float64)
+    masses = rng.uniform(1, 100, size=(257, 1)).astype(cp.float64)
+    expected_p, expected_r = p.copy(), r.copy()
+    for _ in range(20):
+        momentum_update_fp64(force, 0.00123, expected_p)
+        position_update_fp64(expected_p, masses, 0.0007, expected_r)
+        kick_drift_fp64(force, masses, 0.00123, 0.0007, p, r)
+    assert cp.array_equal(p, expected_p)
+    assert cp.array_equal(r, expected_r)
+
+
+def test_optimized_verlet_batches_provider_checks_across_simulation_run(
+    mock_state_with_momentum,
+    mock_context,
+):
+    model = GeometryOnlyHarmonicModel()
+    simulation = Simulation(
+        mock_state_with_momentum,
+        mock_context,
+        0.001,
+        [],
+        OptimizedVelocityVerlet(force_evaluator(model)),
+    )
+
+    simulation.run(5)
+
+    assert model.batch_starts == 1
+    assert model.batch_ends == 1
+    assert model.fresh_evaluations == 5
+
+
+def test_optimized_verlet_preserves_step_error_when_batch_cleanup_fails(
+    mock_state_with_momentum,
+    mock_context,
+):
+    class FailingGeometryModel(GeometryOnlyHarmonicModel):
+        def compute_fresh(self, state, context, properties=None):
+            raise RuntimeError("propagation failure")
+
+        def end_batch(self):
+            super().end_batch()
+            raise RuntimeError("cleanup failure")
+
+    model = FailingGeometryModel()
+    simulation = Simulation(
+        mock_state_with_momentum,
+        mock_context,
+        0.001,
+        [],
+        OptimizedVelocityVerlet(force_evaluator(model)),
+    )
+
+    with pytest.raises(RuntimeError, match="propagation failure"):
+        simulation.run(1)
+
+    assert model.batch_starts == 1
+    assert model.batch_ends == 1
+
+
+def test_optimized_verlet_propagates_batch_check_failure(mock_state, mock_context):
+    class NonfiniteModel(GeometryOnlyHarmonicModel):
+        def end_batch(self):
+            super().end_batch()
+            raise ValueError("nonfinite batch")
+
+    model = NonfiniteModel()
+    simulation = Simulation(mock_state, mock_context, .001, [],
+                            OptimizedVelocityVerlet(force_evaluator(model)))
+    with pytest.raises(ValueError, match="nonfinite batch"):
+        simulation.run(1)
+    assert model.batch_ends == 1
 
 
 def resolved_conditions(temp=300.0, stress=None, constraints=()):

@@ -126,26 +126,69 @@ class ForceEvaluator:
         properties: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Compute requested properties and return a merged result dict."""
+        return self._compute(state, context, properties, fresh=False)
+
+    def compute_fresh(
+        self,
+        state: Any,
+        context: Any,
+        properties: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Evaluate after a caller-controlled geometry update.
+
+        Providers may expose ``compute_fresh`` to bypass their general
+        state-cache comparison.  This is only safe when the caller owns the
+        state transition and has already established the provider's static
+        contract.  Providers without that optional capability retain the
+        normal ``compute`` behavior.
+        """
+        return self._compute(state, context, properties, fresh=True)
+
+    def _compute(self, state, context, properties, *, fresh):
+        """Share routing and result validation for cached and fresh calls."""
+        method_name = "compute_fresh" if fresh else "compute"
         if properties is None:
             if self.registry.default_model is None:
                 raise ValueError(
-                    "ForceEvaluator.compute(properties=None) requires a "
+                    f"ForceEvaluator.{method_name}(properties=None) requires a "
                     "default force model"
                 )
-            self.registry.default_model.compute(state, context, properties=None)
-            self.results = dict(self.registry.default_model.results)
+            model = self.registry.default_model
+            method = getattr(model, method_name, model.compute)
+            method(state, context, properties=None)
+            self.results = dict(model.results)
             return self.results
 
         self.validate_properties(properties)
         grouped = self.registry.group_by_model(properties)
         results: Dict[str, Any] = {}
         for model, props in grouped.items():
-            model.compute(state, context, properties=props)
+            method = getattr(model, method_name, model.compute)
+            method(state, context, properties=props)
             self._validate_results(model, props)
             for prop in props:
                 results[prop] = model.results[prop]
         self.results = results
         return self.results
+
+    def begin_batch(self) -> None:
+        """Notify unique providers that a multi-step evaluation batch starts."""
+        self._notify_batch("begin_batch")
+
+    def end_batch(self) -> None:
+        """Flush deferred provider checks at a multi-step batch boundary."""
+        self._notify_batch("end_batch")
+
+    def _notify_batch(self, method_name):
+        seen = set()
+        models = [self.registry.default_model, *self.registry._providers.values()]
+        for model in models:
+            if model is None or id(model) in seen:
+                continue
+            seen.add(id(model))
+            callback = getattr(model, method_name, None)
+            if callback is not None:
+                callback()
 
     @staticmethod
     def _validate_results(model: ForceProviderLike, properties: Iterable[str]) -> None:

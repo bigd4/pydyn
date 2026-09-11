@@ -2,6 +2,10 @@
 
 [English](user_manual.md) | 中文
 
+可选 HotPP 快速 NVE 见 [示例](../examples/hotpp_optimized_nve.py) 与
+[配置和限制](FAST_DEVELOPMENT_REPORT_CN.md)。NVT/NPT 使用标准系综，需要压力时在
+HotPP runtime 属性中包括 virial。[新 skin 邻居服务](VERLET_NEIGHBOR_SERVICE_CN.md) 支持变胞。
+
 PyDyn 是一个基于 CuPy/CUDA 的分子动力学与最小化框架，支持原子、
 晶胞和自旋自由度。它目前仍属于研究代码风格的项目：示例是最佳起点，
 公共 API 也仍在逐步完善。

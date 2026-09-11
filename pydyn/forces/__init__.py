@@ -27,9 +27,11 @@ from .properties import (
 )
 
 _LAZY_EXPORTS = {
+    "DPA4CForceModel": ".dpa4c_force",
     "TorchMLForceModel": ".ml",
     "EMTForceModel": ".emt_force",
     "MiaoForceModel": ".hotpp_force",
+    "OptimizedMiaoForceModel": ".hotpp_force",
     "HeisenbergForceModel": ".heisenberg_force",
     "LandauHeisenbergForceModel": ".landau_heisenberg_force",
 }
@@ -50,8 +52,10 @@ __all__ = [
     "ForceEvaluator",
     "ForceRegistry",
     "TorchMLForceModel",
+    "DPA4CForceModel",
     "EMTForceModel",
     "MiaoForceModel",
+    "OptimizedMiaoForceModel",
     "HeisenbergForceModel",
     "LandauHeisenbergForceModel",
     "FORCES",

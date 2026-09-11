@@ -1,5 +1,8 @@
 # PyDyn Examples
 
+The optional [accelerated HotPP NVE example](hotpp_optimized_nve.py) accepts an eager
+model and structure path. See [configuration, scope and evidence](../docs/FAST_DEVELOPMENT_REPORT_CN.md).
+
 Examples are grouped by capability first, with the simulated material or
 model in the directory name. Primary entrypoints are always named `run.py`.
 Auxiliary scripts keep purpose-specific names such as `convert.py`.

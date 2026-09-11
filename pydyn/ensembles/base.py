@@ -155,7 +155,12 @@ class PositionOp(Operator):
             context: Simulation context. / 模拟环境。
             dt: Timestep duration. / 时间步长。
         """
-        state.r += dt * state.p / state.m[:, None]
+        from . import _cupy_kernels as kernels
+
+        if kernels.is_cupy_fp64(state.r, state.p, state.m):
+            kernels.position_update_fp64(state.p, state.m[:, None], dt, state.r)
+        else:
+            state.r += dt * state.p / state.m[:, None]
 
 
 class MomentumOp(Operator):
@@ -189,4 +194,9 @@ class MomentumOp(Operator):
         """
         results = self.force_evaluator.compute(state, context, properties=[FORCES])
         forces = results[FORCES]
-        state.p += dt * forces * Constants.e_to_mv2
+        from . import _cupy_kernels as kernels
+
+        if kernels.is_cupy_fp64(state.p, forces):
+            kernels.momentum_update_fp64(forces, dt * Constants.e_to_mv2, state.p)
+        else:
+            state.p += dt * forces * Constants.e_to_mv2

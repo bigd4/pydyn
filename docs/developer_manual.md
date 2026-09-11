@@ -2,6 +2,10 @@
 
 English | [中文](developer_manual_zh.md)
 
+Fast path contracts, changes and measured evidence: [development report](FAST_DEVELOPMENT_REPORT_CN.md).
+The optional fresh/batch lifecycle preserves the standard driver interface;
+see also the [integer-image Verlet service](VERLET_NEIGHBOR_SERVICE.md).
+
 This manual describes the architecture and extension conventions for PyDyn.
 It is written for contributors adding force models, ensembles, state
 extensions, minimizers, observers, or examples.

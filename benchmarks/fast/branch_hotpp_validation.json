@@ -1,0 +1,163 @@
+{
+  "n_atoms": 64,
+  "model": "/mnt/d/data/software/pydyn/benchmarks/fast_branch_20260910/carbon_eager.pt",
+  "structure": "/mnt/d/data/software/pydyn/benchmarks/fast_branch_20260910/carbon64.xyz",
+  "model_sha256": "308d0c196df459403f2ed3242a65cb6f378a52d5d78330dc48e9e9c8220dee7c",
+  "structure_sha256": "1516e5db35fa5b4fd09e41e3e4e0fc89466a090545f18357f97bce20d594fddd",
+  "validator_sha256": "176a73b79a75b5d257fea59f540eaf88e52fd95c2808f3f4f9b6d6574d702aef",
+  "sources": {
+    "pydyn.forces.hotpp_force": {
+      "path": "/mnt/d/data/software/pydyn/benchmarks/fast_branch_20260910/worktree/pydyn/forces/hotpp_force.py",
+      "sha256": "c0509a830db326723c257b9becb8bcd92615af65f9960394dfa6960e3eb6d411"
+    },
+    "pydyn.forces.evaluator": {
+      "path": "/mnt/d/data/software/pydyn/benchmarks/fast_branch_20260910/worktree/pydyn/forces/evaluator.py",
+      "sha256": "16c7c4c52330908f729768852cfb20fec4b53ab3c4746576cde0be807e973e78"
+    },
+    "pydyn.ensembles.base": {
+      "path": "/mnt/d/data/software/pydyn/benchmarks/fast_branch_20260910/worktree/pydyn/ensembles/base.py",
+      "sha256": "bcedb9c718c78e510653f059683d3f1cda317dc1f302e8d0e4c9dbebc6db0b9a"
+    },
+    "pydyn.ensembles.optimized_verlet": {
+      "path": "/mnt/d/data/software/pydyn/benchmarks/fast_branch_20260910/worktree/pydyn/ensembles/optimized_verlet.py",
+      "sha256": "eb560bfb32bbfb8b07e68801d01356c8436574f168fc0a2558ffc64d330af3de"
+    },
+    "pydyn.ensembles._cupy_kernels": {
+      "path": "/mnt/d/data/software/pydyn/benchmarks/fast_branch_20260910/worktree/pydyn/ensembles/_cupy_kernels.py",
+      "sha256": "a1d057dc87c86d153b3f89edaffecc372b528aa15c84107ff2105e74098f7c68"
+    },
+    "pydyn.simulation": {
+      "path": "/mnt/d/data/software/pydyn/benchmarks/fast_branch_20260910/worktree/pydyn/simulation.py",
+      "sha256": "b3bf10b2fbcbc40903cfcaffa794df51f92708bfdf8acb7afef208331dedca26"
+    },
+    "pydyn.neighbors.verlet_cuda_neighbor": {
+      "path": "/mnt/d/data/software/pydyn/benchmarks/fast_branch_20260910/worktree/pydyn/neighbors/verlet_cuda_neighbor.py",
+      "sha256": "7deb281b25cbdbd33b5d573b3929dad42da91ef53430b270c44ad59ae6c11ca8"
+    },
+    "pydyn.neighbors._cell_list": {
+      "path": "/mnt/d/data/software/pydyn/benchmarks/fast_branch_20260910/worktree/pydyn/neighbors/_cell_list.py",
+      "sha256": "8f3687bc51dbce2b5a6139e1606dde334c51d3a2079979643d21bae1c45b577d"
+    },
+    "pydyn.neighbors._image_kernels": {
+      "path": "/mnt/d/data/software/pydyn/benchmarks/fast_branch_20260910/worktree/pydyn/neighbors/_image_kernels.py",
+      "sha256": "7c18d0b66fa742e1f922f0e4a700e21dd367cad0e9bc0b22be27b60903b0b29b"
+    },
+    "hotpp.inference": {
+      "path": "/mnt/d/data/software/hotpp/hotpp/inference.py",
+      "sha256": "2c9702ee49829f86e7ecee6a798e21bade31c47b6b6ccb1ed42a89a0b2a4b7ca"
+    }
+  },
+  "rows": [
+    {
+      "frame": "initial",
+      "errors": {
+        "energy_eV_per_atom": 7.884259218826628e-07,
+        "force_max_eV_per_A": 7.57732399733202e-05,
+        "virial_max_eV_per_atom": 6.473169765097708e-06
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 1,
+      "reuses": 1,
+      "max_box_change_A": 0.0,
+      "passed": true
+    },
+    {
+      "frame": "reuse",
+      "errors": {
+        "energy_eV_per_atom": 1.653590430805707e-06,
+        "force_max_eV_per_A": 8.012926867018155e-05,
+        "virial_max_eV_per_atom": 1.1991882685524757e-05
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 1,
+      "reuses": 3,
+      "max_box_change_A": 0.0,
+      "passed": true
+    },
+    {
+      "frame": "triclinic_reuse",
+      "errors": {
+        "energy_eV_per_atom": 7.386207414583623e-07,
+        "force_max_eV_per_A": 0.00010549762018158271,
+        "virial_max_eV_per_atom": 1.186688430010463e-05
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 1,
+      "reuses": 5,
+      "max_box_change_A": 0.056903526,
+      "passed": true
+    },
+    {
+      "frame": "rebuild",
+      "errors": {
+        "energy_eV_per_atom": 1.6922950578646123e-06,
+        "force_max_eV_per_A": 9.902040338527485e-05,
+        "virial_max_eV_per_atom": 1.2830791197959712e-05
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 2,
+      "reuses": 6,
+      "max_box_change_A": 0.056903526,
+      "passed": true
+    },
+    {
+      "frame": "wrapped",
+      "errors": {
+        "energy_eV_per_atom": 1.2154578996614873e-06,
+        "force_max_eV_per_A": 9.305993885466712e-05,
+        "virial_max_eV_per_atom": 1.3774232936469843e-05
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 3,
+      "reuses": 7,
+      "max_box_change_A": 0.056903526,
+      "passed": true
+    },
+    {
+      "frame": "nve",
+      "errors": {
+        "energy_eV_per_atom": 4.3389934489823645e-07,
+        "force_max_eV_per_A": 5.040715115978145e-05,
+        "virial_max_eV_per_atom": 4.171922387552485e-06
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 4,
+      "reuses": 39,
+      "max_box_change_A": 0.0,
+      "passed": true
+    },
+    {
+      "frame": "nvt",
+      "errors": {
+        "energy_eV_per_atom": 4.011494638689328e-07,
+        "force_max_eV_per_A": 8.12253377224792e-05,
+        "virial_max_eV_per_atom": 4.81933313167815e-06
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 4,
+      "reuses": 92,
+      "max_box_change_A": 0.0,
+      "passed": true
+    },
+    {
+      "frame": "npt",
+      "errors": {
+        "energy_eV_per_atom": 2.5432228767385823e-07,
+        "force_max_eV_per_A": 0.00013482307313195108,
+        "virial_max_eV_per_atom": 2.202684213858941e-06
+      },
+      "independent_edges_equal": true,
+      "rebuilds": 4,
+      "reuses": 145,
+      "max_box_change_A": 0.014377245571848718,
+      "passed": true
+    }
+  ],
+  "limits": {
+    "energy_eV_per_atom": 0.0001,
+    "force_max_eV_per_A": 0.001,
+    "virial_max_eV_per_atom": 0.001
+  },
+  "half_list_rejected": true,
+  "passed": true
+}
