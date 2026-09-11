@@ -7,9 +7,17 @@ Implements:
 """
 
 from .base import Ensemble, Operator
+from numbers import Integral
+
 import cupy as cp
+from .._validation import _validate_positive_real
 from ..constants import Constants
-from ..state import MTTKBarostatExtension, NHThermostatExtension
+from ..state import (
+    CanonicalSpinExtension,
+    MTTKBarostatExtension,
+    NHThermostatExtension,
+    TSPINNHThermostatExtension,
+)
 from .barostat_work import build_static_external_work, build_target_stress_tensor
 
 """
@@ -28,7 +36,6 @@ FOURTH_ORDER_COEFFS = (
     -(2 ** (1 / 3)) / (2 - 2 ** (1 / 3)),
     1 / (2 - 2 ** (1 / 3)),
 )
-
 
 class MTTKNPTBarostatOp(Operator):
     """MTTK (Martyna-Tobias-Tuckerman-Klein) anisotropic barostat.
@@ -191,45 +198,50 @@ class MTTKNPTBarostatOp(Operator):
         )
 
 
-class NoseHooverChainThermostatOp(Operator):
-    """Nosé-Hoover chain thermostat for constant temperature.
-    用于恒定温度的Nosé-Hoover链温控器。
-    """
-    required_extensions = ("nh_thermostat",)
-    modifies = ("p", "nh_thermostat")
+class _NoseHooverChainKernel(Operator):
+    """Private shared recurrence for one thermostatted momentum domain."""
+
+    thermostat_descriptor = None
 
     def __init__(self, t_tau, tchain=3, tloop=1):
-        self.t_tau = t_tau
-        self.tchain = tchain
-        self.tloop = tloop
+        numeric_t_tau = _validate_positive_real(t_tau, "t_tau")
+        if isinstance(tchain, bool) or not isinstance(tchain, Integral):
+            raise TypeError("tchain must be a positive integer")
+        if tchain <= 0:
+            raise ValueError("tchain must be a positive integer")
+        if isinstance(tloop, bool) or not isinstance(tloop, Integral):
+            raise TypeError("tloop must be a positive integer")
+        if tloop <= 0:
+            raise ValueError("tloop must be a positive integer")
+        self.t_tau = numeric_t_tau
+        self.tchain = int(tchain)
+        self.tloop = int(tloop)
 
     def extend_state(self, state, context):
-        """Extend state with thermostat variables.
-        用温控器变量扩展状态。
-        requires:
-            - p: atomic momenta, (N,3)
-            - masses: atomic masses, (N,)
-
-        extends:
-            - eta: thermostat chain positions, (tchain,)         # [unitless]
-            - p_eta: thermostat chain momenta, (tchain,)         # [eV*ps]
-            - Q: thermostat chain masses, (tchain,)              # [eV*ps^2]
-        """
-        tdof = context.particle_dof(state)
+        """Create or validate the chain state for the coupled domain."""
+        self._validate_target_temperature(context)
+        self._validate_domain(state)
+        tdof = self._degrees_of_freedom(state, context)
         expected = self._make_extension(
             Q=None,
             eta=None,
             p_eta=None,
             context=context,
-            particle_dof=tdof,
+            dof=tdof,
         )
-        if state.has_extension("nh_thermostat"):
-            thermostat = state.get_extension("nh_thermostat", required=True)
-            if not thermostat.configure_same_as(expected):
+        if state.has_extension(self.thermostat_descriptor):
+            thermostat = state.get_extension(
+                self.thermostat_descriptor,
+                required=True,
+            )
+            if not isinstance(thermostat, expected.__class__) or not (
+                thermostat.configure_same_as(expected)
+            ):
                 raise ValueError(
                     "Existing thermostat extension does not match "
-                    "NoseHooverChainThermostatOp configuration"
+                    f"{self.__class__.__name__} configuration"
                 )
+            self._validate_chain_state(thermostat, context, tdof)
             return
 
         kT = Constants.kB * context.target_temp
@@ -247,66 +259,106 @@ class NoseHooverChainThermostatOp(Operator):
             eta=eta,
             p_eta=p_eta,
             context=context,
-            particle_dof=tdof,
+            dof=tdof,
         )
+        self._validate_chain_state(thermostat, context, tdof)
         state.register_extension(thermostat)
-
-    def _make_extension(self, Q, eta, p_eta, context, particle_dof):
-        return NHThermostatExtension(
-            Q=Q,
-            eta=eta,
-            p_eta=p_eta,
-            t_tau=self.t_tau,
-            tchain=self.tchain,
-            reference_target_temp=context.target_temp,
-            particle_dof=particle_dof,
-        )
 
     def apply(self, state, context, dt):
         """Apply thermostat update with 4th-order integration.
         应用4阶积分的温控器更新。
         """
+        self._validate_target_temperature(context)
+        self._validate_runtime_domain(state)
+        thermostat = state.get_extension(
+            self.thermostat_descriptor,
+            required=True,
+        )
+        tdof = self._degrees_of_freedom(state, context)
+        expected = self._make_extension(
+            Q=None,
+            eta=None,
+            p_eta=None,
+            context=context,
+            dof=tdof,
+        )
+        if not isinstance(thermostat, expected.__class__) or not (
+            thermostat.configure_same_as(expected)
+        ):
+            raise ValueError(
+                "Existing thermostat extension does not match "
+                f"{self.__class__.__name__} configuration"
+            )
+        self._validate_chain_structure(thermostat)
+        kT = Constants.kB * context.target_temp
         for _ in range(self.tloop):
             for coeff in FOURTH_ORDER_COEFFS:
                 dt_sub = coeff * dt / self.tloop
-                self._integrate_step(state, context, dt_sub)
+                self._integrate_step(
+                    state,
+                    thermostat,
+                    kT,
+                    tdof,
+                    dt_sub,
+                )
 
-    def _integrate_step(self, state, context, dt):
+    def _integrate_step(self, state, thermostat, kT, tdof, dt):
         """Execute one sub-step of thermostat integration.
         执行温控器积分的一个子步。
         """
         dt2 = dt / 2
         dt4 = dt / 4
-        ke_current = cp.sum(state.p**2 / state.m[:, None]) * Constants.mv2_to_e  # eV
+        ke_current = self._twice_kinetic_energy(state)
         # ---- backward half ----
         for j in reversed(range(self.tchain)):
-            self._integrate_p_eta_j(state, context, ke_current, j, dt2, dt4)
+            self._integrate_p_eta_j(
+                thermostat,
+                kT,
+                tdof,
+                ke_current,
+                j,
+                dt2,
+                dt4,
+            )
 
         # ---- update eta ----
-        thermostat = state.get_extension("nh_thermostat", required=True)
         thermostat.eta += dt * thermostat.p_eta / thermostat.Q
 
-        # ---- scale atomic momenta, and so kinetic energy changed ----
+        # ---- scale coupled momenta, and so kinetic energy changed ----
         exp_factor = cp.exp(-dt * thermostat.p_eta[0] / thermostat.Q[0])
         ke_current *= exp_factor**2
-        state.p *= exp_factor
+        self._scale_momenta(state, exp_factor)
 
         # ---- forward half ----
         for j in range(self.tchain):
-            self._integrate_p_eta_j(state, context, ke_current, j, dt2, dt4)
+            self._integrate_p_eta_j(
+                thermostat,
+                kT,
+                tdof,
+                ke_current,
+                j,
+                dt2,
+                dt4,
+            )
 
-    def _integrate_p_eta_j(self, state, context, ke_current, j, dt2, dt4):
+    def _integrate_p_eta_j(
+        self,
+        thermostat,
+        kT,
+        tdof,
+        ke_current,
+        j,
+        dt2,
+        dt4,
+    ):
         """Integrate thermostat chain momentum at position j.
         在位置j积分温控器链的动量。
         """
-        kT = Constants.kB * context.target_temp
-        thermostat = state.get_extension("nh_thermostat", required=True)
         thermostat.p_eta[j] *= cp.exp(
             -dt4 * thermostat.p_eta[j + 1] / thermostat.Q[j + 1]
         )
-        # j=0: coupled to atomic momentum; j>0: coupled to previous chain level
+        # j=0: coupled momentum domain; j>0: previous chain level
         if j == 0:
-            tdof = context.particle_dof(state)
             g_j = ke_current - tdof * kT
         else:
             g_j = (
@@ -316,4 +368,171 @@ class NoseHooverChainThermostatOp(Operator):
         thermostat.p_eta[j] += dt2 * g_j  # eV*ps
         thermostat.p_eta[j] *= cp.exp(
             -dt4 * thermostat.p_eta[j + 1] / thermostat.Q[j + 1]
+        )
+
+    @staticmethod
+    def _validate_target_temperature(context):
+        return _validate_positive_real(context.target_temp, "target_temp")
+
+    def _validate_chain_state(self, thermostat, context, dof):
+        """Fully validate restart-chain arrays before creation or reuse."""
+        arrays = self._validate_chain_structure(thermostat)
+        for name, value in arrays.items():
+            if not bool(cp.all(cp.isfinite(value))):
+                raise ValueError(
+                    f"Thermostat chain {name} must contain finite real values"
+                )
+
+        Q = arrays["Q"]
+        if not bool(cp.all(Q > 0)):
+            raise ValueError("Thermostat chain masses must be strictly positive")
+        kT_tau2 = Constants.kB * context.target_temp * self.t_tau**2
+        expected_Q = cp.zeros(self.tchain + 1, dtype=Q.dtype)
+        expected_Q[0] = dof * kT_tau2
+        expected_Q[1:self.tchain] = kT_tau2
+        expected_Q[-1] = 1.0
+        if not bool(cp.allclose(Q, expected_Q, rtol=1e-12, atol=0.0)):
+            raise ValueError(
+                "Thermostat chain masses do not match its configuration"
+            )
+        if float(arrays["p_eta"][-1]) != 0.0 or float(arrays["eta"][-1]) != 0.0:
+            raise ValueError(
+                "Thermostat dummy chain eta and p_eta must remain zero"
+            )
+
+    def _validate_chain_structure(self, thermostat):
+        """Validate chain metadata without reading device array contents."""
+        expected_shape = (self.tchain + 1,)
+        arrays = {}
+        for name in ("Q", "eta", "p_eta"):
+            value = getattr(thermostat, name, None)
+            if not isinstance(value, cp.ndarray):
+                raise TypeError(
+                    f"Thermostat chain {name} must be a CuPy array"
+                )
+            if value.shape != expected_shape:
+                raise ValueError(
+                    f"Thermostat chain {name} must have shape {expected_shape}"
+                )
+            if not cp.issubdtype(value.dtype, cp.floating):
+                raise TypeError(
+                    f"Thermostat chain {name} must have floating dtype"
+                )
+            arrays[name] = value
+        return arrays
+
+    def _validate_domain(self, state):
+        """Validate specialization-specific phase-space requirements."""
+
+    def _validate_runtime_domain(self, state):
+        """Validate cheap specialization invariants during integration."""
+
+    def _degrees_of_freedom(self, state, context):
+        raise NotImplementedError
+
+    def _twice_kinetic_energy(self, state):
+        raise NotImplementedError
+
+    def _scale_momenta(self, state, factor):
+        raise NotImplementedError
+
+    def _make_extension(self, Q, eta, p_eta, context, dof):
+        raise NotImplementedError
+
+
+class NoseHooverChainThermostatOp(_NoseHooverChainKernel):
+    """Nosé-Hoover chain thermostat for atomic momenta."""
+
+    thermostat_descriptor = "nh_thermostat"
+    required_extensions = ("nh_thermostat",)
+    modifies = ("p", "nh_thermostat")
+
+    def _degrees_of_freedom(self, state, context):
+        return context.particle_dof(state)
+
+    def _twice_kinetic_energy(self, state):
+        return cp.sum(state.p**2 / state.m[:, None]) * Constants.mv2_to_e
+
+    def _scale_momenta(self, state, factor):
+        state.p *= factor
+
+    def _make_extension(self, Q, eta, p_eta, context, dof):
+        return NHThermostatExtension(
+            Q=Q,
+            eta=eta,
+            p_eta=p_eta,
+            t_tau=self.t_tau,
+            tchain=self.tchain,
+            reference_target_temp=context.target_temp,
+            particle_dof=dof,
+        )
+
+
+class TSPINNoseHooverChainThermostatOp(_NoseHooverChainKernel):
+    """Nosé-Hoover chain thermostat for active canonical spin momenta."""
+
+    thermostat_descriptor = "tspin_nh_thermostat"
+    required_extensions = ("spin", "tspin_nh_thermostat")
+    modifies = ("spin.momenta", "tspin_nh_thermostat")
+
+    def _validate_domain(self, state):
+        spin = state.get_extension("spin")
+        if not isinstance(spin, CanonicalSpinExtension):
+            raise TypeError(
+                "TSPINNoseHooverChainThermostatOp requires "
+                "CanonicalSpinExtension"
+            )
+        spin.validate_atom_count(state.N)
+        if spin.degrees_of_freedom <= 0:
+            raise ValueError("TSPIN thermostat requires active spin sites")
+
+    def _validate_runtime_domain(self, state):
+        spin = state.get_extension("spin")
+        if not isinstance(spin, CanonicalSpinExtension):
+            raise TypeError(
+                "TSPINNoseHooverChainThermostatOp requires "
+                "CanonicalSpinExtension"
+            )
+        if (
+            spin.spins is None
+            or spin.momenta is None
+            or spin.inertias is None
+            or spin.active_mask is None
+        ):
+            raise ValueError("Canonical spin phase space is not populated")
+        if spin.spins.shape != (state.N, 3):
+            raise ValueError("spins must have shape (N, 3)")
+        if spin.momenta.shape != (state.N, 3):
+            raise ValueError("momenta must have shape (N, 3)")
+        if spin.inertias.shape != (state.N,):
+            raise ValueError("inertias must have shape (N,)")
+        if spin.active_mask.dtype != cp.dtype(bool):
+            raise TypeError("active_mask must have Boolean dtype")
+        if spin.active_mask.shape != (state.N,):
+            raise ValueError("active_mask must have shape (N,)")
+        if spin.degrees_of_freedom <= 0:
+            raise ValueError("TSPIN thermostat requires active spin sites")
+
+    def _degrees_of_freedom(self, state, context):
+        return state.get_extension("spin", required=True).degrees_of_freedom
+
+    def _twice_kinetic_energy(self, state):
+        spin = state.get_extension("spin", required=True)
+        active = spin.active_mask
+        return cp.sum(
+            spin.momenta[active] ** 2 / spin.inertias[active, None]
+        )
+
+    def _scale_momenta(self, state, factor):
+        state.get_extension("spin", required=True).scale_momenta(factor)
+
+    def _make_extension(self, Q, eta, p_eta, context, dof):
+        return TSPINNHThermostatExtension(
+            Q=Q,
+            eta=eta,
+            p_eta=p_eta,
+            t_tau=self.t_tau,
+            tchain=self.tchain,
+            reference_target_temp=context.target_temp,
+            spin_dof=dof,
         )

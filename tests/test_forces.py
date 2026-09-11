@@ -4,6 +4,8 @@
 Tests verify force model interface, result caching, and compute behavior.
 """
 
+import math
+
 import pytest
 import cupy as cp
 
@@ -11,16 +13,20 @@ from pydyn.forces.base import ForceModel
 from pydyn.forces.evaluator import ForceEvaluator, ForceRegistry
 from pydyn.forces import properties
 from pydyn.forces.heisenberg_force import HeisenbergForceModel
+from pydyn.forces.landau_heisenberg_force import LandauHeisenbergForceModel
 from pydyn.forces.properties import (
     FORCES,
+    MAGNETIC_FORCES,
     MAGNETIC_ENERGY,
     POTENTIAL_ENERGY,
     SPIN_TORQUES,
     VIRIAL,
 )
+from pydyn.forces.hotpp_force import MiaoForceModel
 from pydyn.ensembles.base import MomentumOp
 from pydyn.neighbors.small_cell_neighbor import SmallCellNeighborList
-from pydyn.state import State, SpinExtension
+from pydyn.mc.proposal import ArrayPatch, PatchProposal
+from pydyn.state import CanonicalSpinExtension, State, SpinExtension
 from pydyn.context import SimulationContext
 
 
@@ -85,11 +91,59 @@ class TestForceProperties:
         assert properties.MAGNETIC_ENERGY == "magnetic_energy"
         assert not hasattr(properties, "ENERGY")
 
+    def test_magnetic_forces_property_is_distinct_from_spin_torques(self):
+        assert MAGNETIC_FORCES == "magnetic_forces"
+        assert MAGNETIC_FORCES != SPIN_TORQUES
+        assert MAGNETIC_FORCES in properties.DYNAMIC_PROPERTIES
+
+    def test_miao_maps_full_moment_magnetic_forces(self):
+        model = MiaoForceModel.__new__(MiaoForceModel)
+        model.results = {}
+        model.spin = True
+        expected = cp.arange(6, dtype=float).reshape(2, 3)
+        model.torch_to_result_array = lambda value: value
+
+        assert model.property_map[MAGNETIC_FORCES] == "magnetic_forces"
+        assert model.property_map[MAGNETIC_ENERGY] == "energy"
+
+        model.update_results(
+            {
+                "magnetic_forces_p": expected,
+                "energy_p": cp.asarray([3.25]),
+            },
+            [MAGNETIC_FORCES, MAGNETIC_ENERGY],
+            state=None,
+            context=None,
+        )
+
+        assert bool(cp.array_equal(model.results[MAGNETIC_FORCES], expected))
+        assert float(model.results[MAGNETIC_ENERGY]) == pytest.approx(3.25)
+
+    def test_miao_keeps_energy_returned_with_magnetic_forces(self):
+        """A derivative inference must retain its already-produced energy."""
+        model = MiaoForceModel.__new__(MiaoForceModel)
+        model.results = {}
+        model.spin = True
+        model.torch_to_result_array = lambda value: value
+
+        model.update_results(
+            {
+                "magnetic_forces_p": cp.ones((2, 3)),
+                "energy_p": cp.asarray([4.5]),
+            },
+            [MAGNETIC_FORCES],
+            state=None,
+            context=None,
+        )
+
+        assert float(model.results[MAGNETIC_ENERGY]) == pytest.approx(4.5)
+
     def test_property_groups_are_complete(self):
         assert properties.DYNAMIC_PROPERTIES == (
             properties.FORCES,
             properties.VIRIAL,
             properties.SPIN_TORQUES,
+            properties.MAGNETIC_FORCES,
         )
         assert properties.ENERGY_PROPERTIES == (
             properties.POTENTIAL_ENERGY,
@@ -287,6 +341,48 @@ class TestForceModelResultCaching:
         state2.pbc[0] = False
 
         assert model.need_compute(state2, context, [FORCES]) is True
+
+    def test_spin_miao_cache_uses_spins_but_not_canonical_phase_momenta(
+        self, mock_state
+    ):
+        """Canonical momenta must not invalidate a spin-potential result."""
+        spin = CanonicalSpinExtension(
+            cp.ones((mock_state.N, 3)),
+            cp.zeros((mock_state.N, 3)),
+            cp.ones(mock_state.N),
+        )
+        mock_state.register_extension(spin)
+        model = MiaoForceModel.__new__(MiaoForceModel)
+        ForceModel.__init__(model)
+        model.spin = True
+        context = SimulationContext()
+
+        assert model.need_compute(mock_state, context, [MAGNETIC_FORCES]) is True
+        model.results[MAGNETIC_FORCES] = cp.zeros_like(spin.spins)
+
+        spin.momenta += 1.0
+        spin.inertias *= 2.0
+        assert model.need_compute(mock_state, context, [MAGNETIC_FORCES]) is False
+
+        spin.spins[0, 0] += 5.0e-6
+        assert model.need_compute(mock_state, context, [MAGNETIC_FORCES]) is True
+
+    @pytest.mark.parametrize("field", ["r", "box"])
+    def test_spin_miao_cache_invalidates_geometry_inputs(self, mock_state, field):
+        """Geometry changes must invalidate spin-potential results."""
+        mock_state.register_extension(
+            CanonicalSpinExtension(cp.ones((mock_state.N, 3)), inertias=1.0)
+        )
+        model = MiaoForceModel.__new__(MiaoForceModel)
+        ForceModel.__init__(model)
+        model.spin = True
+        context = SimulationContext()
+
+        assert model.need_compute(mock_state, context, [MAGNETIC_FORCES]) is True
+        model.results[MAGNETIC_FORCES] = cp.zeros((mock_state.N, 3))
+
+        getattr(mock_state, field)[0, 0] += 1.0
+        assert model.need_compute(mock_state, context, [MAGNETIC_FORCES]) is True
 
 
 class TestForceModelGetResult:
@@ -542,6 +638,616 @@ class TestHeisenbergForceModel:
         expected = cp.array([[0.0, 2.0, 0.0], [2.0, 0.0, 0.0]], dtype=float)
         assert bool(cp.allclose(model.results[SPIN_TORQUES], expected))
         assert float(model.results[MAGNETIC_ENERGY]) == pytest.approx(0.0)
+
+
+class TestLandauHeisenbergForceModel:
+    """Test variable-length Landau--Heisenberg magnetic forces and energy."""
+
+    def test_cache_uses_spins_but_not_canonical_phase_momenta(self, mock_state):
+        """Only changes to Hamiltonian inputs may invalidate magnetic results."""
+        class CountingLandauHeisenbergForceModel(LandauHeisenbergForceModel):
+            def __init__(self):
+                super().__init__(a=2.0, b=0.0, J=1.0)
+                self.evaluations = 0
+
+            def _neighbor_pairs(self, state):
+                self.evaluations += 1
+                return super()._neighbor_pairs(state)
+
+        spin = CanonicalSpinExtension(
+            cp.ones((mock_state.N, 3)),
+            cp.zeros((mock_state.N, 3)),
+            cp.ones(mock_state.N),
+        )
+        mock_state.register_extension(spin)
+        model = CountingLandauHeisenbergForceModel()
+        context = SimulationContext()
+
+        model.compute(mock_state, context, [MAGNETIC_FORCES])
+        spin.momenta += 1.0
+        spin.inertias *= 2.0
+        model.compute(mock_state, context, [MAGNETIC_FORCES])
+        assert model.evaluations == 1
+
+        spin.spins[0, 0] += 5.0e-6
+        model.compute(mock_state, context, [MAGNETIC_FORCES])
+        assert model.evaluations == 2
+
+        mock_state.r[0, 0] += 1.0
+        model.compute(mock_state, context, [MAGNETIC_FORCES])
+        assert model.evaluations == 3
+
+        mock_state.box[0, 0] += 1.0
+        model.compute(mock_state, context, [MAGNETIC_FORCES])
+        assert model.evaluations == 4
+
+    def test_zero_exchange_skips_neighbor_evaluation(self, mock_state):
+        """Catch decoupled onsite dynamics paying for or requiring neighbors."""
+        class FailingNeighborList:
+            def find_neighbor(self, state):
+                raise AssertionError("J=0 must not evaluate neighbors")
+
+        spins = cp.asarray(
+            [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.5]]
+        )
+        mock_state.register_extension(CanonicalSpinExtension(spins, inertias=1.0))
+        model = LandauHeisenbergForceModel(
+            a=2.0,
+            b=0.5,
+            J=0.0,
+            neighbor_list=FailingNeighborList(),
+        )
+
+        model.compute(
+            mock_state,
+            SimulationContext(),
+            [MAGNETIC_FORCES, MAGNETIC_ENERGY],
+        )
+
+        norm2 = cp.asarray([1.0, 4.0, 0.25])
+        assert float(model.results[MAGNETIC_ENERGY]) == pytest.approx(
+            float(cp.sum(norm2 + 0.125 * norm2**2))
+        )
+        assert bool(
+            cp.allclose(
+                model.results[MAGNETIC_FORCES],
+                -(2.0 + 0.5 * norm2)[:, None] * spins,
+            )
+        )
+
+    def test_rejects_legacy_direction_only_spin_state(self, mock_state):
+        """A lossy legacy spin representation must not enter this Hamiltonian."""
+        mock_state.register_extension(
+            SpinExtension(cp.asarray([[1.0e-6, 0.0, 0.0]] * mock_state.N))
+        )
+        model = LandauHeisenbergForceModel(a=2.0, b=0.0, J=0.0)
+
+        with pytest.raises(TypeError, match="CanonicalSpinExtension"):
+            model.compute(mock_state, SimulationContext(), [MAGNETIC_FORCES])
+
+    def test_rejects_canonical_spin_atom_count_mismatch(self, mock_state):
+        """Direct model calls must not return one magnetic force per spin only."""
+        mock_state.register_extension(
+            CanonicalSpinExtension(
+                cp.ones((mock_state.N - 1, 3)),
+                inertias=cp.ones(mock_state.N - 1),
+            )
+        )
+        model = LandauHeisenbergForceModel(
+            a=1.0,
+            J=0.0,
+            cutoff=0.1,
+        )
+
+        with pytest.raises(ValueError, match="expected 3 atoms, got 2"):
+            model.compute(mock_state, SimulationContext(), [MAGNETIC_FORCES])
+
+    def test_onsite_energy_and_force_use_full_cartesian_spins(self, mock_state):
+        """Changing the onsite Landau terms must change both energy and field."""
+        spins = cp.asarray(
+            [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.5]]
+        )
+        mock_state.register_extension(CanonicalSpinExtension(spins, inertias=1.0))
+        model = LandauHeisenbergForceModel(a=2.0, b=0.5, J=0.0)
+
+        model.compute(
+            mock_state, SimulationContext(), [MAGNETIC_FORCES, MAGNETIC_ENERGY]
+        )
+
+        norm2 = cp.sum(spins**2, axis=1)
+        expected_energy = cp.sum(1.0 * norm2 + 0.125 * norm2**2)
+        expected_force = -(2.0 + 0.5 * norm2)[:, None] * spins
+        assert float(model.results[MAGNETIC_ENERGY]) == pytest.approx(
+            float(expected_energy)
+        )
+        assert bool(cp.allclose(model.results[MAGNETIC_FORCES], expected_force))
+
+    def test_keeps_all_results_produced_by_one_hamiltonian_evaluation(
+        self, mock_state
+    ):
+        """A later force request must reuse the force already evaluated with energy."""
+        mock_state.register_extension(
+            CanonicalSpinExtension(cp.ones((3, 3)), inertias=1.0)
+        )
+        model = LandauHeisenbergForceModel()
+
+        model.compute(mock_state, SimulationContext(), [MAGNETIC_ENERGY])
+
+        assert set(model.results) == {MAGNETIC_FORCES, MAGNETIC_ENERGY}
+
+    def test_exchange_uses_full_spins_and_counts_pair_once(self):
+        """Dropping or double-counting one pair must change energy and both fields."""
+        state = State(
+            r=cp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+            p=cp.zeros((2, 3)),
+            m=cp.ones(2),
+            box=cp.eye(3) * 10.0,
+            atomic_number=cp.asarray([1, 1]),
+            pbc=cp.asarray([False, False, False]),
+        )
+        spins = cp.asarray([[2.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+        state.register_extension(CanonicalSpinExtension(spins, inertias=1.0))
+        model = LandauHeisenbergForceModel(a=0.0, b=0.0, J=0.25, cutoff=2.0)
+
+        model.compute(state, SimulationContext(), [MAGNETIC_FORCES, MAGNETIC_ENERGY])
+
+        assert float(model.results[MAGNETIC_ENERGY]) == pytest.approx(-1.5)
+        assert bool(
+            cp.allclose(
+                model.results[MAGNETIC_FORCES],
+                cp.asarray([[0.75, 0.0, 0.0], [0.5, 0.0, 0.0]]),
+            )
+        )
+
+    def test_periodic_self_image_exchange_bond_is_counted_once(self):
+        """Opposite images of one periodic self bond must not double its weight."""
+        state = State(
+            r=cp.asarray([[0.0, 0.0, 0.0]]),
+            p=cp.zeros((1, 3)),
+            m=cp.ones(1),
+            box=cp.diag(cp.asarray([1.0, 10.0, 10.0])),
+            atomic_number=cp.asarray([1]),
+            pbc=cp.asarray([True, False, False]),
+        )
+        state.register_extension(
+            CanonicalSpinExtension([[2.0, 0.0, 0.0]], inertias=1.0)
+        )
+        model = LandauHeisenbergForceModel(
+            a=0.0,
+            b=0.0,
+            J=0.25,
+            cutoff=1.1,
+            neighbor_list=SmallCellNeighborList(cutoff=1.1),
+        )
+
+        model.compute(
+            state,
+            SimulationContext(),
+            [MAGNETIC_FORCES, MAGNETIC_ENERGY],
+        )
+
+        assert float(model.results[MAGNETIC_ENERGY]) == pytest.approx(-1.0)
+        assert bool(
+            cp.allclose(
+                model.results[MAGNETIC_FORCES],
+                cp.asarray([[1.0, 0.0, 0.0]]),
+            )
+        )
+
+    def test_triclinic_periodic_cell_requires_capable_neighbor_list(self):
+        """The simple fallback must reject a cell it cannot wrap correctly."""
+        state = State(
+            r=cp.asarray([[0.0, 0.0, 0.0], [2.7, 1.8, 0.0]]),
+            p=cp.zeros((2, 3)),
+            m=cp.ones(2),
+            box=cp.asarray(
+                [[2.0, 0.0, 0.0], [1.0, 2.0, 0.0], [0.0, 0.0, 10.0]]
+            ),
+            atomic_number=cp.asarray([1, 1]),
+            pbc=cp.asarray([True, True, False]),
+        )
+        state.register_extension(
+            CanonicalSpinExtension([[1.0, 0.0, 0.0]] * 2, inertias=1.0)
+        )
+
+        default_model = LandauHeisenbergForceModel(
+            a=0.0,
+            b=0.0,
+            J=1.0,
+            cutoff=0.5,
+        )
+        with pytest.raises(ValueError, match="SmallCellNeighborList"):
+            default_model.compute(
+                state,
+                SimulationContext(),
+                [MAGNETIC_FORCES, MAGNETIC_ENERGY],
+            )
+
+        general_model = LandauHeisenbergForceModel(
+            a=0.0,
+            b=0.0,
+            J=1.0,
+            cutoff=0.5,
+            neighbor_list=SmallCellNeighborList(cutoff=0.5),
+        )
+        general_model.compute(
+            state,
+            SimulationContext(),
+            [MAGNETIC_FORCES, MAGNETIC_ENERGY],
+        )
+        assert float(general_model.results[MAGNETIC_ENERGY]) == pytest.approx(-1.0)
+        assert bool(
+            cp.allclose(
+                general_model.results[MAGNETIC_FORCES],
+                cp.asarray([[1.0, 0.0, 0.0]] * 2),
+            )
+        )
+
+    def test_small_periodic_cell_requires_capable_neighbor_list(self):
+        """The minimum-image fallback must reject periodic self-image ranges."""
+        state = State(
+            r=cp.asarray([[0.0, 0.0, 0.0]]),
+            p=cp.zeros((1, 3)),
+            m=cp.ones(1),
+            box=cp.diag(cp.asarray([1.0, 10.0, 10.0])),
+            atomic_number=cp.asarray([1]),
+            pbc=cp.asarray([True, False, False]),
+        )
+        state.register_extension(
+            CanonicalSpinExtension([[2.0, 0.0, 0.0]], inertias=1.0)
+        )
+        model = LandauHeisenbergForceModel(
+            a=0.0,
+            b=0.0,
+            J=0.25,
+            cutoff=1.1,
+        )
+
+        with pytest.raises(ValueError, match=r"2 \* cutoff.*SmallCellNeighborList"):
+            model.compute(
+                state,
+                SimulationContext(),
+                [MAGNETIC_FORCES, MAGNETIC_ENERGY],
+            )
+
+    def test_magnetic_forces_match_centered_energy_difference(self):
+        """An incorrect onsite or exchange derivative must disagree with energy."""
+        positions = cp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+        spins = cp.asarray([[1.2, -0.5, 0.7], [-0.3, 0.9, 1.1]])
+        epsilon = 1e-6
+
+        def energy_for(spin_coordinates):
+            state = State(
+                r=positions,
+                p=cp.zeros((2, 3)),
+                m=cp.ones(2),
+                box=cp.eye(3) * 10.0,
+                atomic_number=cp.asarray([1, 1]),
+                pbc=cp.asarray([False, False, False]),
+            )
+            state.register_extension(
+                CanonicalSpinExtension(spin_coordinates, inertias=1.0)
+            )
+            model = LandauHeisenbergForceModel(a=1.3, b=0.4, J=0.25, cutoff=2.0)
+            model.compute(state, SimulationContext(), [MAGNETIC_ENERGY])
+            return float(model.results[MAGNETIC_ENERGY])
+
+        state = State(
+            r=positions,
+            p=cp.zeros((2, 3)),
+            m=cp.ones(2),
+            box=cp.eye(3) * 10.0,
+            atomic_number=cp.asarray([1, 1]),
+            pbc=cp.asarray([False, False, False]),
+        )
+        state.register_extension(CanonicalSpinExtension(spins, inertias=1.0))
+        model = LandauHeisenbergForceModel(a=1.3, b=0.4, J=0.25, cutoff=2.0)
+        model.compute(state, SimulationContext(), [MAGNETIC_FORCES])
+
+        for atom_index in range(2):
+            for component in range(3):
+                spins_plus = spins.copy()
+                spins_minus = spins.copy()
+                spins_plus[atom_index, component] += epsilon
+                spins_minus[atom_index, component] -= epsilon
+                numeric = -(
+                    energy_for(spins_plus) - energy_for(spins_minus)
+                ) / (2.0 * epsilon)
+                assert float(model.results[MAGNETIC_FORCES][atom_index, component]) == (
+                    pytest.approx(numeric, rel=2e-5, abs=2e-6)
+                )
+
+    @pytest.mark.parametrize("exchange", [0.0, 0.25])
+    def test_local_spin_delta_matches_full_energy_difference(self, exchange):
+        """A local delta must include onsite and every bond touching the site."""
+        state = State(
+            r=cp.asarray(
+                [
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [2.0, 0.0, 0.0],
+                    [3.0, 0.0, 0.0],
+                ]
+            ),
+            p=cp.zeros((4, 3)),
+            m=cp.ones(4),
+            box=cp.eye(3) * 10.0,
+            atomic_number=cp.ones(4, dtype=int),
+            pbc=cp.asarray([False, False, False]),
+        )
+        spins = cp.asarray(
+            [
+                [1.0, 0.2, -0.1],
+                [0.3, -0.7, 1.1],
+                [-0.5, 0.4, 0.8],
+                [1.2, -0.2, 0.6],
+            ]
+        )
+        state.register_extension(CanonicalSpinExtension(spins, inertias=1.0))
+        model = LandauHeisenbergForceModel(
+            a=1.3, b=0.4, J=exchange, cutoff=1.1
+        )
+        old_spin = state.spin.spins[1].copy()
+        new_spin = cp.asarray([0.9, -0.1, 0.2])
+        proposal = PatchProposal(
+            state,
+            [ArrayPatch(state.spin.spins, 1, old_spin, new_spin)],
+            metadata={
+                "domain": "canonical_spin",
+                "site": 1,
+                "old_spin": old_spin.copy(),
+                "new_spin": new_spin.copy(),
+            },
+        )
+
+        model.compute(state, SimulationContext(), [MAGNETIC_ENERGY])
+        current = float(model.results[MAGNETIC_ENERGY])
+        local_delta = model.delta_energy(
+            state, proposal, SimulationContext(), MAGNETIC_ENERGY
+        )
+        proposal.apply()
+        model.compute(state, SimulationContext(), [MAGNETIC_ENERGY])
+        full_delta = float(model.results[MAGNETIC_ENERGY]) - current
+
+        assert local_delta == pytest.approx(full_delta, abs=1e-12)
+
+    @staticmethod
+    def _spin_delta_proposal(state, site, new_spin):
+        old_spin = state.spin.spins[site].copy()
+        return PatchProposal(
+            state,
+            [ArrayPatch(state.spin.spins, site, old_spin, new_spin)],
+            metadata={
+                "domain": "canonical_spin",
+                "site": site,
+                "old_spin": old_spin.copy(),
+                "new_spin": cp.asarray(new_spin),
+            },
+        )
+
+    def test_neighbor_topology_is_cached_and_rebuilt_on_position_change(self):
+        """Repeated delta evaluations must not rerun the neighbor search."""
+        class CountingNeighborList:
+            def __init__(self, cutoff):
+                self.inner = SmallCellNeighborList(cutoff)
+                self.calls = 0
+
+            def find_neighbor(self, state):
+                self.calls += 1
+                return self.inner.find_neighbor(state)
+
+        state = State(
+            r=cp.asarray(
+                [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]]
+            ),
+            p=cp.zeros((4, 3)),
+            m=cp.ones(4),
+            box=cp.diag(cp.asarray([4.0, 10.0, 10.0])),
+            atomic_number=cp.ones(4, dtype=int),
+            pbc=cp.asarray([True, False, False]),
+        )
+        state.register_extension(
+            CanonicalSpinExtension(
+                cp.asarray(
+                    [[1.0, 0.2, 0.0], [0.5, -0.4, 0.3], [0.2, 0.1, -0.6], [0.7, 0.0, 0.1]]
+                ),
+                inertias=1.0,
+            )
+        )
+        counter = CountingNeighborList(cutoff=1.1)
+        model = LandauHeisenbergForceModel(
+            a=1.1, b=0.3, J=0.25, cutoff=1.1, neighbor_list=counter
+        )
+
+        model.compute(state, SimulationContext(), [MAGNETIC_ENERGY])
+        assert counter.calls == 1
+
+        for site in range(4):
+            proposal = self._spin_delta_proposal(
+                state, site, cp.asarray([0.1 * site, -0.2, 0.3])
+            )
+            model.delta_energy(state, proposal, SimulationContext(), MAGNETIC_ENERGY)
+        assert counter.calls == 1
+
+        state.r[3] = cp.asarray([3.0, 5.0, 0.0])
+        proposal = self._spin_delta_proposal(state, 0, cp.asarray([0.9, 0.0, 0.0]))
+        model.delta_energy(state, proposal, SimulationContext(), MAGNETIC_ENERGY)
+        assert counter.calls == 2
+
+        model.compute(state, SimulationContext(), [MAGNETIC_ENERGY])
+        fresh = LandauHeisenbergForceModel(
+            a=1.1,
+            b=0.3,
+            J=0.25,
+            cutoff=1.1,
+            neighbor_list=SmallCellNeighborList(cutoff=1.1),
+        )
+        fresh.compute(state, SimulationContext(), [MAGNETIC_ENERGY])
+        assert float(model.results[MAGNETIC_ENERGY]) == pytest.approx(
+            float(fresh.results[MAGNETIC_ENERGY]), rel=1e-12
+        )
+
+    def test_local_delta_counts_periodic_self_bond(self):
+        """The adjacency path must keep periodic self-pair contributions."""
+        state = State(
+            r=cp.asarray([[0.0, 0.0, 0.0]]),
+            p=cp.zeros((1, 3)),
+            m=cp.ones(1),
+            box=cp.diag(cp.asarray([1.0, 10.0, 10.0])),
+            atomic_number=cp.asarray([1]),
+            pbc=cp.asarray([True, False, False]),
+        )
+        state.register_extension(
+            CanonicalSpinExtension([[2.0, 0.0, 0.0]], inertias=1.0)
+        )
+        model = LandauHeisenbergForceModel(
+            a=0.0,
+            b=0.0,
+            J=0.25,
+            cutoff=1.1,
+            neighbor_list=SmallCellNeighborList(cutoff=1.1),
+        )
+        proposal = self._spin_delta_proposal(state, 0, cp.asarray([1.0, 0.0, 0.0]))
+
+        model.compute(state, SimulationContext(), [MAGNETIC_ENERGY])
+        current = float(model.results[MAGNETIC_ENERGY])
+        local_delta = model.delta_energy(
+            state, proposal, SimulationContext(), MAGNETIC_ENERGY
+        )
+        proposal.apply()
+        model.compute(state, SimulationContext(), [MAGNETIC_ENERGY])
+        full_delta = float(model.results[MAGNETIC_ENERGY]) - current
+
+        assert local_delta == pytest.approx(full_delta, abs=1e-12)
+        assert local_delta == pytest.approx(0.75, abs=1e-12)
+
+    def test_neighbor_cache_rebuilds_on_cutoff_or_neighbor_list_change(self):
+        """Model and neighbor-list configuration are part of the cache key."""
+        class CountingNeighborList:
+            def __init__(self, cutoff):
+                self.inner = SmallCellNeighborList(cutoff)
+                self.calls = 0
+
+            @property
+            def cutoff(self):
+                return self.inner.cutoff
+
+            def find_neighbor(self, state):
+                self.calls += 1
+                return self.inner.find_neighbor(state)
+
+        state = State(
+            r=cp.asarray(
+                [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]]
+            ),
+            p=cp.zeros((4, 3)),
+            m=cp.ones(4),
+            box=cp.diag(cp.asarray([4.0, 10.0, 10.0])),
+            atomic_number=cp.ones(4, dtype=int),
+            pbc=cp.asarray([True, False, False]),
+        )
+        state.register_extension(
+            CanonicalSpinExtension(
+                cp.asarray(
+                    [[1.0, 0.2, 0.0], [0.5, -0.4, 0.3], [0.2, 0.1, -0.6], [0.7, 0.0, 0.1]]
+                ),
+                inertias=1.0,
+            )
+        )
+        counter = CountingNeighborList(cutoff=3.0)
+        model = LandauHeisenbergForceModel(
+            a=1.1, b=0.3, J=0.25, cutoff=1.1, neighbor_list=counter
+        )
+        model.compute(state, SimulationContext(), [MAGNETIC_ENERGY])
+        assert counter.calls == 1
+
+        model.cutoff = 2.5
+        proposal = self._spin_delta_proposal(state, 1, cp.asarray([0.9, -0.1, 0.2]))
+        local_delta = model.delta_energy(
+            state, proposal, SimulationContext(), MAGNETIC_ENERGY
+        )
+        assert counter.calls == 2
+
+        fresh = LandauHeisenbergForceModel(
+            a=1.1,
+            b=0.3,
+            J=0.25,
+            cutoff=2.5,
+            neighbor_list=SmallCellNeighborList(cutoff=3.0),
+        )
+        fresh.compute(state, SimulationContext(), [MAGNETIC_ENERGY])
+        before = float(fresh.results[MAGNETIC_ENERGY])
+        proposal.apply()
+        fresh.compute(state, SimulationContext(), [MAGNETIC_ENERGY])
+        assert local_delta == pytest.approx(
+            float(fresh.results[MAGNETIC_ENERGY]) - before, abs=1e-12
+        )
+
+        counter.inner.cutoff = 1.1
+        proposal = self._spin_delta_proposal(state, 0, cp.asarray([0.3, 0.3, 0.0]))
+        model.delta_energy(state, proposal, SimulationContext(), MAGNETIC_ENERGY)
+        assert counter.calls == 3
+
+        replacement = CountingNeighborList(cutoff=1.1)
+        model.neighbor_list = replacement
+        proposal = self._spin_delta_proposal(state, 2, cp.asarray([0.0, 0.5, 0.5]))
+        model.delta_energy(state, proposal, SimulationContext(), MAGNETIC_ENERGY)
+        assert replacement.calls == 1
+
+    def test_local_delta_returns_none_for_non_spin_proposal(self, mock_state):
+        mock_state.register_extension(
+            CanonicalSpinExtension(cp.ones((mock_state.N, 3)), inertias=1.0)
+        )
+        proposal = PatchProposal(
+            mock_state,
+            [ArrayPatch(mock_state.r, 0, mock_state.r[0].copy(), cp.ones(3))],
+            metadata={"domain": "atomic_position", "site": 0},
+        )
+
+        assert (
+            LandauHeisenbergForceModel().delta_energy(
+                mock_state,
+                proposal,
+                SimulationContext(),
+                MAGNETIC_ENERGY,
+            )
+            is None
+        )
+
+    def test_local_delta_skips_revalidating_full_spin_arrays(self, mock_state, monkeypatch):
+        mock_state.register_extension(
+            CanonicalSpinExtension(cp.ones((mock_state.N, 3)), inertias=1.0)
+        )
+        model = LandauHeisenbergForceModel(a=1.0, b=0.5, J=0.0)
+        model.compute(mock_state, SimulationContext(), [MAGNETIC_ENERGY])
+        old_spin = mock_state.spin.spins[0].copy()
+        new_spin = cp.asarray([1.2, 0.8, 1.1])
+        proposal = PatchProposal(
+            mock_state,
+            [ArrayPatch(mock_state.spin.spins, 0, old_spin, new_spin)],
+            metadata={
+                "domain": "canonical_spin",
+                "site": 0,
+                "old_spin": old_spin,
+                "new_spin": new_spin,
+            },
+        )
+
+        def reject_hot_path_validation(*args, **kwargs):
+            raise AssertionError("delta_energy repeated full spin validation")
+
+        monkeypatch.setattr(
+            mock_state.spin, "validate_atom_count", reject_hot_path_validation
+        )
+
+        assert math.isfinite(
+            model.delta_energy(
+                mock_state,
+                proposal,
+                SimulationContext(),
+                MAGNETIC_ENERGY,
+            )
+        )
 
 
 class TestForceEvaluator:

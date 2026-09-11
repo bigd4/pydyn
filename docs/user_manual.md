@@ -59,6 +59,7 @@ and a short local README.
 | 2D nonhydrostatic NPT | [npt-hotpp-2d-nonhydro-graphite](../examples/dynamics/npt-hotpp-2d-nonhydro-graphite/README.md) | In-plane graphite pressure with fixed vacuum direction |
 | Spin dynamics | [llg-vse2](../examples/spin/llg-vse2/README.md) | LLG spin dynamics with the bundled VSe2 magnetic model |
 | Magnetic smoke test | [heisenberg-smoke](../examples/spin/heisenberg-smoke/README.md) | Small Heisenberg/LLG interface check |
+| Fixed-spin MC paper benchmark | [mc-heisenberg-spirit-paper](../examples/spin/mc-heisenberg-spirit-paper/README.md) | Multi-size comparison with the published Spirit Heisenberg MC result |
 
 Short smoke commands:
 
@@ -234,6 +235,121 @@ Examples:
 
 For slab systems, reported pressure is still normalized by the full 3D cell
 volume, including the fixed vacuum thickness.
+
+## Magnetic Monte Carlo
+
+PyDyn provides a standalone Metropolis Monte Carlo driver and an updater that
+can be embedded in `Simulation`. Version 0.1 changes magnetic degrees of
+freedom only; atomic positions, momenta, species, cell, and atom count are
+fixed.
+
+Build the sampler from a move, energy adapter, target distribution, and seed:
+
+```python
+from pydyn import MonteCarlo, SimulationContext
+from pydyn.forces import ForceEvaluator, MAGNETIC_ENERGY
+from pydyn.mc import (
+    CanonicalTarget,
+    CartesianSpinMove,
+    ForceEvaluatorEnergy,
+    MetropolisSampler,
+)
+
+evaluator = ForceEvaluator.from_model(model)
+sampler = MetropolisSampler(
+    moves=[CartesianSpinMove(width=0.25)],
+    energy=ForceEvaluatorEnergy(evaluator, [MAGNETIC_ENERGY]),
+    target=CanonicalTarget(),
+    seed=20260904,
+)
+mc = MonteCarlo(
+    state=state,
+    context=SimulationContext(target_temp=500.0),
+    sampler=sampler,
+)
+mc.run(1000)
+print(mc.step_count, mc.attempt_count, mc.acceptance_rate)
+```
+
+`CartesianSpinMove` adds a symmetric three-dimensional Gaussian displacement
+and can change both direction and length. `SpinRotationMove(theta_max=...)`
+draws uniformly from a spherical cap and preserves each selected site's
+length. Both require active sites in `CanonicalSpinExtension`, leave spin
+momenta unchanged, and use only the sampler-injected random generator.
+
+One attempt is one proposal and acceptance decision. One sweep contains the
+configured `attempts_per_sweep`; by default, the magnetic moves request one
+attempt per active site. Neither attempts nor sweeps represent physical time.
+The canonical target requires a finite, strictly positive static temperature.
+
+The attempt-indexed random stream makes a chain reproducible from its initial
+state, seed, move schedule, and move parameters. Save the physical `State`
+together with `sampler.state_dict()`. Restore into a matching sampler with:
+
+```python
+sampler.load_state_dict(saved_sampler, restored_state, resolved_conditions)
+```
+
+Loading verifies the version, move names, normalized weights, move
+configuration, counters, and restored state's current energy before the chain
+continues. This is an in-memory serialization API; PyDyn does not yet define a
+unified on-disk MC checkpoint format.
+
+When the sampler is embedded in a `Simulation`, MD steps between MC updates
+leave the sampler's cached energy stale, so a plain `sampler.state_dict()`
+snapshot can fail the restore-time energy check. Save embedded checkpoints
+through the updater, which refreshes the cached energy against the current
+state before serializing:
+
+```python
+saved_sampler = updater.state_dict(simulation.state, simulation.conditions)
+updater.load_state_dict(saved_sampler, restored_state, resolved_conditions)
+```
+
+The updater snapshot is versioned and records the cadence (`interval`,
+`attempts`) next to the nested sampler state; restoring into an updater with
+a different cadence is rejected. The nested sampler snapshot is available as
+`saved_sampler["sampler"]` for direct `MetropolisSampler.load_state_dict`
+use. Equivalently, pass the state and conditions to
+`sampler.state_dict(simulation.state, simulation.conditions)`. The physical
+clock (`step_count`, `time`) and the thermostat state live in the MD
+checkpoint, not in the sampler snapshot.
+
+For hybrid dynamics, add a step-boundary updater:
+
+```python
+from pydyn import MonteCarloUpdater, Simulation
+
+simulation = Simulation(
+    state=state,
+    context=context,
+    dt=0.001,
+    initializer=initializers,
+    ensemble=ensemble,
+    updaters=[
+        MonteCarloUpdater(sampler=sampler, interval=100, attempts=64)
+    ],
+    observers=observers,
+)
+```
+
+The updater runs after a complete MD step and before observers. It first
+synchronizes the sampler energy with the MD-modified state. MC attempts do not
+advance `Simulation.time` or `Simulation.step_count`; the next force evaluation
+and the observers see accepted spin changes.
+
+The correctness fallback recomputes total energy for every trial. A force
+provider may supply an exact local `delta_energy`, as
+`LandauHeisenbergForceModel` does for a single canonical spin, but local
+differences are optional. Generic ML potentials can therefore be correct but
+slow. There is no automatic step-size adaptation, cluster sampling, atomic
+move, species exchange, volume move, semi-grand, GCMC, or NPT MC in this
+version.
+
+See [mc-landau-heisenberg](../examples/spin/mc-landau-heisenberg/README.md) and
+[tspin-mc-hybrid](../examples/spin/tspin-mc-hybrid/README.md). The former
+reports block standard errors and a multi-seed MC/TSPIN configurational
+comparison; the latter keeps MD physical time separate from MC attempts.
 
 ## Observers And Outputs
 

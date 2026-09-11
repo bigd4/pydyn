@@ -76,7 +76,7 @@ class ForceModel:
             True if computation is needed, False if cached results are valid.
             / 如果需要计算则返回 True，如果缓存结果有效则返回 False。
         """
-        if state.configure_same_as(self.state):
+        if self.cache_inputs_same(state, self.state):
             for prop in properties:
                 if prop not in self.results:
                     return True
@@ -84,6 +84,15 @@ class ForceModel:
         self.state = state.copy()
         self.results = {}
         return True
+
+    def cache_inputs_same(self, state, cached_state):
+        """Return whether two states give the same results for this model.
+
+        Subclasses may override this when only part of phase space is a model
+        input.  The default preserves the existing full-configuration cache
+        behavior.
+        """
+        return state.configure_same_as(cached_state)
 
     def compute(self, state, context, properties: List[str] = None):
         """Compute forces and other properties for the system.

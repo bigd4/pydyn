@@ -11,6 +11,7 @@ import torch.utils.dlpack as torch_dlpack
 from .base import ForceModel
 from .properties import (
     FORCES,
+    MAGNETIC_FORCES,
     MAGNETIC_ENERGY,
     POTENTIAL_ENERGY,
     SPIN_TORQUES,
@@ -89,6 +90,7 @@ class TorchMLForceModel(ForceModel):
         FORCES: FORCES,
         VIRIAL: VIRIAL,
         SPIN_TORQUES: SPIN_TORQUES,
+        MAGNETIC_FORCES: MAGNETIC_FORCES,
         MAGNETIC_ENERGY: MAGNETIC_ENERGY,
     }
 

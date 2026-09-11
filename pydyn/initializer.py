@@ -7,7 +7,9 @@ and configurations according to statistical mechanical distributions.
 
 from typing import Optional, Any
 import cupy as cp
+from ._validation import _validate_positive_real
 from .constants import Constants
+from .state import CanonicalSpinExtension
 
 
 class VelocityInitializer:
@@ -89,3 +91,46 @@ class MaxwellBoltzmannDistribution(VelocityInitializer):
         current_ke = state.kinetic_energy
         if current_ke > 0:
             state.p *= cp.sqrt(target_ke / current_ke)
+
+
+class TSPINMaxwellBoltzmannDistribution(VelocityInitializer):
+    """Initialize active canonical spin momenta from independent Gaussians."""
+
+    def __init__(self, target_temp: Optional[float] = None) -> None:
+        self.target_temp = target_temp
+
+    def initialize(self, state: Any, context: Any) -> None:
+        """Sample ``pi`` with component variance ``mu * kB * T``."""
+        spin = state.get_extension("spin")
+        if not isinstance(spin, CanonicalSpinExtension):
+            raise TypeError(
+                "TSPINMaxwellBoltzmannDistribution requires "
+                "CanonicalSpinExtension"
+            )
+        if spin.spins is None:
+            raise ValueError(
+                "TSPINMaxwellBoltzmannDistribution requires a populated "
+                "CanonicalSpinExtension"
+            )
+        spin.validate_atom_count(state.N)
+
+        target_temp = (
+            self.target_temp
+            if self.target_temp is not None
+            else context.target_temp
+        )
+        if target_temp is None:
+            raise ValueError("target_temp must be finite and strictly positive")
+        target_temp = _validate_positive_real(target_temp, "target_temp")
+        if spin.degrees_of_freedom <= 0:
+            raise ValueError("TSPIN initialization requires active spin sites")
+
+        active = spin.active_mask
+        n_active = spin.degrees_of_freedom // 3
+        spin.momenta[...] = 0
+        sigma = cp.sqrt(
+            spin.inertias[active, None] * Constants.kB * target_temp
+        )
+        spin.momenta[active] = (
+            cp.random.standard_normal((n_active, 3)) * sigma
+        )

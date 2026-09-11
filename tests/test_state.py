@@ -5,13 +5,378 @@ Tests verify state management, kinetic energy calculations, volume computation,
 extension registry, and roundtrip conversions with ASE Atoms objects.
 """
 
+import re
+
 import pytest
 import cupy as cp
+from ase import Atoms
 
-from pydyn.state import State, SpinExtension, NHThermostatExtension, MTTKBarostatExtension
+from pydyn.state import (
+    CanonicalSpinExtension,
+    MTTKBarostatExtension,
+    NHThermostatExtension,
+    SpinExtension,
+    State,
+    TSPINNHThermostatExtension,
+)
 from pydyn.constants import Constants
 from pydyn.constraints import RemoveCOMMomentum
 from pydyn.context import SimulationContext
+
+
+class TestCanonicalSpinExtension:
+    """Tests for direct Cartesian canonical spin phase-space storage."""
+
+    def test_stores_cartesian_phase_space_and_derives_properties(self):
+        """Catch loss of small spins or wrong canonical kinetic energy."""
+        spins = cp.asarray([[1.0e-6, 0.0, 0.0], [0.0, 2.0, 0.0]])
+        momenta = cp.asarray([[0.2, 0.0, 0.0], [0.0, -0.4, 0.0]])
+
+        ext = CanonicalSpinExtension(spins, momenta, inertias=2.0)
+
+        assert bool(cp.array_equal(ext.spins, spins))
+        assert bool(cp.array_equal(ext.momenta, momenta))
+        assert bool(cp.array_equal(ext.inertias, cp.asarray([2.0, 2.0])))
+        assert float(ext.magnitude[0]) == pytest.approx(1.0e-6)
+        assert bool(
+            cp.array_equal(ext.vector, cp.asarray([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+        )
+        assert ext.degrees_of_freedom == 6
+        assert float(ext.kinetic_energy) == pytest.approx(0.05)
+
+    def test_defaults_momenta_to_zero(self):
+        """Catch a missing canonical-momentum initialization."""
+        ext = CanonicalSpinExtension(cp.ones((3, 3)), inertias=0.5)
+
+        assert bool(cp.array_equal(ext.momenta, cp.zeros((3, 3))))
+
+    def test_defaults_active_mask_to_all_sites(self):
+        """Catch legacy construction accidentally disabling spin sites."""
+        ext = CanonicalSpinExtension(cp.ones((3, 3)), inertias=0.5)
+
+        assert ext.active_mask.dtype == cp.dtype(bool)
+        assert bool(cp.array_equal(ext.active_mask, cp.ones(3, dtype=bool)))
+
+    def test_active_mask_controls_derived_phase_space_operations(self):
+        """Catch inactive sites contributing DOF, kinetic energy, or scaling."""
+        ext = CanonicalSpinExtension(
+            spins=[[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            momenta=[[2.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            inertias=[2.0, 4.0],
+            active_mask=cp.asarray([True, False]),
+        )
+
+        assert ext.degrees_of_freedom == 3
+        assert float(ext.kinetic_energy) == pytest.approx(1.0)
+
+        ext.scale_momenta(0.5)
+
+        assert bool(
+            cp.array_equal(
+                ext.momenta,
+                cp.asarray([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+            )
+        )
+
+    def test_degrees_of_freedom_is_cached_for_static_active_mask(
+        self,
+        monkeypatch,
+    ):
+        """Catch repeated device reductions when reading static spin DOF."""
+        ext = CanonicalSpinExtension(
+            cp.zeros((3, 3)),
+            inertias=1.0,
+            active_mask=cp.asarray([True, False, True]),
+        )
+
+        def reject_device_reduction(*args, **kwargs):
+            raise AssertionError("spin DOF must not be recomputed")
+
+        monkeypatch.setattr(cp, "count_nonzero", reject_device_reduction)
+
+        assert ext.degrees_of_freedom == 6
+
+    @pytest.mark.parametrize(
+        "active_mask",
+        [
+            [1, 0],
+            cp.asarray([True]),
+            cp.ones((2, 1), dtype=bool),
+        ],
+    )
+    def test_rejects_invalid_active_mask(self, active_mask):
+        """Catch non-Boolean or non-per-atom active-site configuration."""
+        with pytest.raises((TypeError, ValueError), match="active_mask"):
+            CanonicalSpinExtension(
+                cp.zeros((2, 3)),
+                inertias=1.0,
+                active_mask=active_mask,
+            )
+
+    @pytest.mark.parametrize(
+        ("spins", "momenta"),
+        [
+            ([[1.0, 0.0, 0.0], [0.1, 0.0, 0.0]], None),
+            (
+                [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]],
+            ),
+        ],
+    )
+    def test_rejects_nonzero_inactive_phase_space_rows(self, spins, momenta):
+        """Catch silent projection of invalid inactive canonical data."""
+        with pytest.raises(ValueError, match="Inactive spin sites"):
+            CanonicalSpinExtension(
+                spins,
+                momenta,
+                inertias=1.0,
+                active_mask=cp.asarray([True, False]),
+            )
+
+    def test_active_zero_spin_remains_a_canonical_degree_of_freedom(self):
+        """Catch inferring activity from instantaneous spin magnitude."""
+        ext = CanonicalSpinExtension(
+            cp.zeros((1, 3)),
+            inertias=2.0,
+            active_mask=cp.asarray([True]),
+        )
+
+        assert ext.degrees_of_freedom == 3
+
+    def test_integer_lists_are_promoted_before_derived_properties(self):
+        """Catch integer storage that truncates directions and dynamics."""
+        ext = CanonicalSpinExtension([[1, 1, 0]], [[1, 0, 0]], 2)
+        zero_momenta = CanonicalSpinExtension([[1, 1, 0]], inertias=2)
+
+        assert ext.spins.dtype.kind == "f"
+        assert ext.momenta.dtype == ext.spins.dtype
+        assert ext.inertias.dtype == ext.spins.dtype
+        assert zero_momenta.momenta.dtype == zero_momenta.spins.dtype
+        assert bool(cp.array_equal(zero_momenta.momenta, cp.zeros((1, 3))))
+        assert bool(
+            cp.allclose(
+                ext.vector,
+                cp.asarray([[2**-0.5, 2**-0.5, 0.0]]),
+            )
+        )
+
+    def test_rejects_complex_phase_space_values(self):
+        """Catch canonical arrays remaining complex instead of real floating."""
+        with pytest.raises(ValueError, match="must contain real values"):
+            CanonicalSpinExtension([[1.0 + 1.0j, 0.0, 0.0]], inertias=2.0)
+
+    @pytest.mark.parametrize("inertias", [0.0, -1.0, cp.asarray([1.0, cp.nan])])
+    def test_rejects_nonpositive_or_nonfinite_inertias(self, inertias):
+        """Catch invalid canonical masses that make kinetic energy undefined."""
+        with pytest.raises(ValueError, match="finite and strictly positive"):
+            CanonicalSpinExtension(cp.ones((2, 3)), inertias=inertias)
+
+    @pytest.mark.parametrize(
+        ("spins", "momenta", "inertias", "message"),
+        [
+            (cp.ones(3), None, 1.0, "spins must have shape (N, 3)"),
+            (cp.ones((2, 3)), cp.ones((2, 2)), 1.0, "momenta must have shape (N, 3)"),
+            (cp.ones((2, 3)), None, cp.ones((2, 1)), "inertias must have shape (N,)"),
+        ],
+    )
+    def test_rejects_invalid_phase_space_shapes(self, spins, momenta, inertias, message):
+        """Catch phase-space arrays whose shape cannot map to atoms."""
+        with pytest.raises(ValueError, match=re.escape(message)):
+            CanonicalSpinExtension(spins, momenta, inertias)
+
+    @pytest.mark.parametrize(
+        ("spins", "momenta", "message"),
+        [
+            (cp.asarray([[cp.nan, 0.0, 0.0]]), None, "spins must contain only finite values"),
+            (cp.ones((1, 3)), cp.asarray([[cp.inf, 0.0, 0.0]]), "momenta must contain only finite values"),
+        ],
+    )
+    def test_rejects_nonfinite_phase_space_values(self, spins, momenta, message):
+        """Catch NaN or infinity in canonical coordinates or momenta."""
+        with pytest.raises(ValueError, match=message):
+            CanonicalSpinExtension(spins, momenta, inertias=1.0)
+
+    def test_zero_spin_has_zero_direction_without_mutating_storage(self):
+        """Catch normalization of a zero spin or projection of tiny spins."""
+        spins = cp.asarray([[0.0, 0.0, 0.0], [1.0e-12, 0.0, 0.0]])
+        ext = CanonicalSpinExtension(spins, inertias=1.0)
+
+        assert bool(cp.array_equal(ext.vector[0], cp.zeros(3)))
+        assert bool(cp.array_equal(ext.spins, spins))
+        assert float(ext.magnitude[1]) == pytest.approx(1.0e-12)
+
+    def test_validate_atom_count_checks_populated_phase_space(self):
+        """Catch attachment of spin arrays to a State with another atom count."""
+        ext = CanonicalSpinExtension(cp.ones((2, 3)), inertias=1.0)
+
+        ext.validate_atom_count(2)
+        with pytest.raises(ValueError, match="expected 3 atoms, got 2"):
+            ext.validate_atom_count(3)
+
+    def test_requires_inertias_for_populated_spins(self):
+        """Catch construction of dynamics-ready spins without canonical inertias."""
+        with pytest.raises(ValueError, match="inertias are required"):
+            CanonicalSpinExtension(cp.ones((2, 3)))
+
+    def test_allows_empty_construction_for_state_from_atoms(self):
+        """Keep an empty extension available for ASE-driven population."""
+        ext = CanonicalSpinExtension()
+
+        assert ext.spins is None
+        assert ext.momenta is None
+        assert ext.inertias is None
+
+    def test_copy_and_scaling_are_independent(self):
+        """Catch copies that share momentum storage or omit it from comparison."""
+        ext = CanonicalSpinExtension(
+            cp.asarray([[1.0, 0.0, 0.0]]),
+            cp.asarray([[2.0, 0.0, 0.0]]),
+            cp.asarray([4.0]),
+        )
+
+        copied = ext.copy()
+        copied.scale_momenta(0.5)
+
+        assert bool(cp.array_equal(ext.momenta, cp.asarray([[2.0, 0.0, 0.0]])))
+        assert bool(cp.array_equal(copied.momenta, cp.asarray([[1.0, 0.0, 0.0]])))
+        assert not ext.configure_same_as(copied)
+
+    def test_copy_and_configuration_include_active_mask(self):
+        """Catch copies or compatibility checks that lose site activity."""
+        ext = CanonicalSpinExtension(
+            [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            inertias=[1.0, 1.0],
+            active_mask=cp.asarray([True, False]),
+        )
+
+        copied = ext.copy()
+
+        assert bool(cp.array_equal(copied.active_mask, ext.active_mask))
+        assert copied.active_mask is not ext.active_mask
+        copied.active_mask[:] = True
+        assert not ext.configure_same_as(copied)
+
+    def test_ase_round_trip_preserves_all_phase_space_arrays(self):
+        """Catch loss of canonical momenta or inertias in ASE serialization."""
+        source = CanonicalSpinExtension(
+            cp.asarray([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+            cp.asarray([[0.2, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+            cp.asarray([2.0, 3.0]),
+            active_mask=cp.asarray([True, False]),
+        )
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+
+        source.to_atoms(atoms)
+        restored = CanonicalSpinExtension()
+        restored.from_atoms(atoms)
+
+        assert bool(cp.array_equal(restored.spins, source.spins))
+        assert bool(cp.array_equal(restored.momenta, source.momenta))
+        assert bool(cp.array_equal(restored.inertias, source.inertias))
+        assert bool(cp.array_equal(restored.active_mask, source.active_mask))
+        assert atoms.info["spin_active_mask"].dtype == bool
+
+    def test_ase_loading_without_active_mask_preserves_legacy_all_active_data(self):
+        """Catch breaking ASE records produced before active masks existed."""
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        atoms.info["spin"] = [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]]
+        atoms.info["spin_momenta"] = [[0.2, 0.0, 0.0], [0.0, -0.4, 0.0]]
+        atoms.info["spin_inertias"] = [2.0, 3.0]
+
+        restored = CanonicalSpinExtension()
+        restored.from_atoms(atoms)
+
+        assert bool(cp.array_equal(restored.active_mask, cp.ones(2, dtype=bool)))
+
+    def test_ase_loading_promotes_integer_phase_space_to_float(self):
+        """Catch ASE loading that bypasses constructor dtype normalization."""
+        atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+        atoms.info["spin"] = [[1, 1, 0]]
+        atoms.info["spin_momenta"] = [[1, 0, 0]]
+        atoms.info["spin_inertias"] = [2]
+
+        restored = CanonicalSpinExtension()
+        restored.from_atoms(atoms)
+
+        assert restored.spins.dtype.kind == "f"
+        assert restored.momenta.dtype == restored.spins.dtype
+        assert restored.inertias.dtype == restored.spins.dtype
+
+    def test_ase_loading_requires_all_canonical_spin_keys(self):
+        """Catch partial ASE spin records that cannot define phase space."""
+        with pytest.raises(ValueError, match="requires canonical spin keys"):
+            CanonicalSpinExtension().from_atoms(Atoms("H2"))
+
+
+class TestTSPINNHThermostatExtension:
+    """Tests for spin-specific Nosé--Hoover chain state."""
+
+    def test_copy_preserves_independent_arrays_and_metadata(self):
+        """Catch aliasing or loss of spin thermostat configuration."""
+        ext = TSPINNHThermostatExtension(
+            Q=cp.asarray([2.0, 3.0, 4.0, 1.0]),
+            eta=cp.asarray([0.1, 0.2, 0.3, 0.0]),
+            p_eta=cp.asarray([1.0, 2.0, 3.0, 0.0]),
+            t_tau=0.25,
+            tchain=3,
+            reference_target_temp=400.0,
+            spin_dof=6,
+        )
+
+        copied = ext.copy()
+        copied.Q[0] = 99.0
+        copied.eta[0] = 99.0
+        copied.p_eta[0] = 99.0
+
+        assert ext.descriptor == "tspin_nh_thermostat"
+        assert float(ext.Q[0]) == 2.0
+        assert float(ext.eta[0]) == 0.1
+        assert float(ext.p_eta[0]) == 1.0
+        assert copied.t_tau == 0.25
+        assert copied.tchain == 3
+        assert copied.reference_target_temp == 400.0
+        assert copied.spin_dof == 6
+
+    @pytest.mark.parametrize(
+        "changed",
+        [
+            {"t_tau": 0.5},
+            {"tchain": 4},
+            {"reference_target_temp": 500.0},
+            {"spin_dof": 9},
+        ],
+    )
+    def test_configuration_comparison_checks_all_spin_metadata(self, changed):
+        """Catch reuse of thermostat state with incompatible chain masses."""
+        values = {
+            "t_tau": 0.25,
+            "tchain": 3,
+            "reference_target_temp": 400.0,
+            "spin_dof": 6,
+        }
+        left = TSPINNHThermostatExtension(**values)
+        right = TSPINNHThermostatExtension(**{**values, **changed})
+
+        assert left.configure_same_as(TSPINNHThermostatExtension(**values))
+        assert not left.configure_same_as(right)
+
+    def test_thermostat_energy_uses_spin_dof_and_excludes_dummy_element(self):
+        """Catch atomic DOF use or a dummy-chain contribution to energy."""
+        ext = TSPINNHThermostatExtension(
+            Q=cp.asarray([2.0, 3.0, 4.0, 1.0]),
+            eta=cp.asarray([0.1, 0.2, 0.3, 99.0]),
+            p_eta=cp.asarray([1.0, 2.0, 3.0, 100.0]),
+            t_tau=0.25,
+            tchain=3,
+            reference_target_temp=400.0,
+            spin_dof=6,
+        )
+        context = SimulationContext(target_temp=400.0)
+        kT = Constants.kB * 400.0
+        expected = 0.5 * (1.0 / 2.0 + 4.0 / 3.0 + 9.0 / 4.0)
+        expected += 6.0 * kT * 0.1 + kT * (0.2 + 0.3)
+
+        assert ext.get_thermostat_energy(State(), context) == pytest.approx(expected)
 
 
 class TestStateInitialization:

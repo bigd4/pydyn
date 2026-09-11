@@ -8,7 +8,12 @@ with configurable ensembles, initializers, and observers.
 from typing import List, Optional, Any
 
 from .observers import finalize_observers, initialize_observers, notify_observers
-from .protocols import EnsembleLike, InitializerLike, ObserverCallable
+from .protocols import (
+    EnsembleLike,
+    InitializerLike,
+    ObserverCallable,
+    UpdaterLike,
+)
 
 
 class Simulation:
@@ -42,6 +47,7 @@ class Simulation:
         initializer: List[InitializerLike],
         ensemble: EnsembleLike,
         observers: Optional[List[ObserverCallable]] = None,
+        updaters: Optional[List[UpdaterLike]] = None,
     ) -> None:
         """Initialize a molecular dynamics simulation.
         初始化分子动力学模拟。
@@ -57,6 +63,9 @@ class Simulation:
                 / 用于传播动力学的系综对象。
             observers: Optional list of observer objects to track trajectory.
                 / 用于跟踪轨迹的观察者对象的可选列表。
+            updaters: Optional state updaters run after each completed MD step
+                and before observers. / 在完成的 MD 步后、observer 前运行的
+                可选状态 updater 列表。
         """
         self.state = state
         self.ensemble = ensemble
@@ -68,6 +77,7 @@ class Simulation:
         self.step_count: int = 0
         self.conditions: Any = None
         self.observers: List[ObserverCallable] = observers or []
+        self.updaters: List[UpdaterLike] = list(updaters or [])
 
         self._initialized: bool = False
 
@@ -118,6 +128,9 @@ class Simulation:
         for constraint in conditions.constraints:
             constraint.apply(self.state, conditions)
 
+        for updater in self.updaters:
+            updater.initialize(self.state, conditions)
+
         initialize_observers(self.observers)
 
         self._initialized = True
@@ -140,6 +153,9 @@ class Simulation:
         self.time += self.dt
         self.step_count += 1
 
+        for updater in self.updaters:
+            updater.update(self.state, conditions, self.step_count)
+
         notify_observers(self.observers, self)
 
     def run(self, nsteps: int) -> None:
@@ -159,4 +175,8 @@ class Simulation:
         Calls finalize() on all observers to perform cleanup and final output.
         / 调用所有观察者的 finalize()，以执行清理和最终输出。
         """
+        for updater in self.updaters:
+            finalize = getattr(updater, "finalize", None)
+            if finalize is not None:
+                finalize()
         finalize_observers(self.observers)

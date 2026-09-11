@@ -499,6 +499,223 @@ class SpinExtension(Extension):
         return float(spin_temp)
 
 
+class CanonicalSpinExtension(Extension):
+    """Canonical Cartesian phase-space storage for atomic spins.
+
+    Unlike :class:`SpinExtension`, this extension keeps the Cartesian spin
+    coordinates directly and pairs them with canonical momenta and positive
+    inertias.  It deliberately shares the ``spin`` descriptor so callers can
+    opt into the new representation without changing State registration.
+    """
+
+    descriptor: str = "spin"
+
+    def __init__(
+        self,
+        spins: Optional[cp.ndarray] = None,
+        momenta: Optional[cp.ndarray] = None,
+        inertias: Optional[cp.ndarray] = None,
+        active_mask: Optional[cp.ndarray] = None,
+    ) -> None:
+        self.spins = None
+        self.momenta = None
+        self.inertias = None
+        self.active_mask = None
+        self._spin_dof = 0
+        if spins is not None:
+            self._set_phase_space(spins, momenta, inertias, active_mask)
+        elif momenta is not None or inertias is not None or active_mask is not None:
+            raise ValueError(
+                "spins are required when momenta, inertias, or active_mask are set"
+            )
+
+    def _set_phase_space(
+        self,
+        spins: cp.ndarray,
+        momenta: Optional[cp.ndarray],
+        inertias: Optional[cp.ndarray],
+        active_mask: Optional[cp.ndarray] = None,
+    ) -> None:
+        spin_array = cp.asarray(spins)
+        if spin_array.ndim != 2 or spin_array.shape[1] != 3:
+            raise ValueError("spins must have shape (N, 3)")
+        if inertias is None:
+            raise ValueError("inertias are required when spins are set")
+
+        n_atoms = spin_array.shape[0]
+        momentum_array = None if momenta is None else cp.asarray(momenta)
+        inertia_array = cp.asarray(inertias)
+        if active_mask is None:
+            mask_array = cp.ones(n_atoms, dtype=bool)
+        else:
+            mask_array = cp.asarray(active_mask)
+            if mask_array.dtype != cp.dtype(bool):
+                raise TypeError("active_mask must have Boolean dtype")
+            if mask_array.shape != (n_atoms,):
+                raise ValueError("active_mask must have shape (N,)")
+        input_arrays = [spin_array, inertia_array]
+        if momentum_array is not None:
+            input_arrays.append(momentum_array)
+        if any(
+            cp.issubdtype(array.dtype, cp.complexfloating)
+            for array in input_arrays
+        ):
+            raise ValueError("canonical spin phase space must contain real values")
+        real_dtype = cp.result_type(
+            *(array.dtype for array in input_arrays),
+            cp.float32,
+        )
+
+        self.spins = spin_array.astype(real_dtype, copy=True)
+        self.momenta = (
+            cp.zeros_like(self.spins)
+            if momentum_array is None
+            else momentum_array.astype(real_dtype, copy=True)
+        )
+        if inertia_array.ndim == 0:
+            inertia_array = cp.full(n_atoms, inertia_array.item(), dtype=real_dtype)
+        self.inertias = inertia_array.astype(real_dtype, copy=True)
+        self.active_mask = mask_array.copy()
+        self._validate_arrays(n_atoms)
+
+    def _validate_arrays(self, n_atoms: int) -> None:
+        """Validate shapes and numeric domains of canonical phase space."""
+        if (
+            self.spins is None
+            or self.momenta is None
+            or self.inertias is None
+            or self.active_mask is None
+        ):
+            raise ValueError("Canonical spin phase space is not populated")
+        if self.spins.shape != (n_atoms, 3):
+            raise ValueError("spins must have shape (N, 3)")
+        if self.momenta.shape != (n_atoms, 3):
+            raise ValueError("momenta must have shape (N, 3)")
+        if self.inertias.shape != (n_atoms,):
+            raise ValueError("inertias must have shape (N,)")
+        if self.active_mask.dtype != cp.dtype(bool):
+            raise TypeError("active_mask must have Boolean dtype")
+        if self.active_mask.shape != (n_atoms,):
+            raise ValueError("active_mask must have shape (N,)")
+        if not bool(cp.all(cp.isfinite(self.spins))):
+            raise ValueError("spins must contain only finite values")
+        if not bool(cp.all(cp.isfinite(self.momenta))):
+            raise ValueError("momenta must contain only finite values")
+        if not bool(cp.all(cp.isfinite(self.inertias))) or not bool(
+            cp.all(self.inertias > 0)
+        ):
+            raise ValueError("inertias must be finite and strictly positive")
+        inactive = ~self.active_mask
+        if bool(cp.any(self.spins[inactive] != 0)) or bool(
+            cp.any(self.momenta[inactive] != 0)
+        ):
+            raise ValueError(
+                "Inactive spin sites must have exactly zero spins and momenta"
+            )
+        self._spin_dof = 3 * int(cp.count_nonzero(self.active_mask))
+
+    @property
+    def magnitude(self) -> Optional[cp.ndarray]:
+        """Return the magnitude of each directly stored Cartesian spin."""
+        if self.spins is None:
+            return None
+        return cp.linalg.norm(self.spins, axis=1)
+
+    @property
+    def vector(self) -> Optional[cp.ndarray]:
+        """Return spin directions without modifying the stored coordinates."""
+        if self.spins is None:
+            return None
+        direction = cp.zeros_like(self.spins)
+        magnitude = self.magnitude
+        nonzero = magnitude > 0
+        direction[nonzero] = self.spins[nonzero] / magnitude[nonzero, None]
+        return direction
+
+    @property
+    def kinetic_energy(self):
+        """Return canonical spin kinetic energy without unit conversion."""
+        if self.momenta is None or self.inertias is None:
+            return 0.0
+        active_momenta = self.momenta[self.active_mask]
+        active_inertias = self.inertias[self.active_mask]
+        return 0.5 * cp.sum(active_momenta**2 / active_inertias[:, None])
+
+    @property
+    def degrees_of_freedom(self) -> int:
+        """Return the number of Cartesian canonical spin coordinates."""
+        return self._spin_dof
+
+    def scale_momenta(self, factor: float) -> None:
+        """Scale the canonical spin momenta in place."""
+        if self.momenta is not None:
+            self.momenta[self.active_mask] *= factor
+
+    def validate_atom_count(self, n_atoms: int) -> None:
+        """Ensure populated phase space corresponds to ``n_atoms`` atoms."""
+        if (
+            self.spins is not None
+            and self.spins.ndim > 0
+            and self.spins.shape[0] != n_atoms
+        ):
+            raise ValueError(
+                f"Canonical spin phase space expected {n_atoms} atoms, "
+                f"got {self.spins.shape[0]}"
+            )
+        self._validate_arrays(n_atoms)
+
+    def from_atoms(self, atoms: Atoms) -> None:
+        """Load canonical spin phase space from ASE ``Atoms.info``."""
+        keys = ("spin", "spin_momenta", "spin_inertias")
+        if any(key not in atoms.info for key in keys):
+            raise ValueError(
+                "ASE Atoms.info requires canonical spin keys: " + ", ".join(keys)
+            )
+        self._set_phase_space(
+            atoms.info["spin"],
+            atoms.info["spin_momenta"],
+            atoms.info["spin_inertias"],
+            atoms.info.get("spin_active_mask"),
+        )
+        self.validate_atom_count(len(atoms))
+
+    def to_atoms(self, atoms: Atoms) -> None:
+        """Store canonical spin phase space in ASE ``Atoms.info``."""
+        if self.spins is None:
+            return
+        atoms.info["spin"] = cp.asnumpy(self.spins)
+        atoms.info["spin_momenta"] = cp.asnumpy(self.momenta)
+        atoms.info["spin_inertias"] = cp.asnumpy(self.inertias)
+        atoms.info["spin_active_mask"] = cp.asnumpy(self.active_mask)
+
+    def copy(self) -> "CanonicalSpinExtension":
+        """Return an independent canonical spin phase-space copy."""
+        if self.spins is None:
+            return self.__class__()
+        return self.__class__(
+            self.spins,
+            self.momenta,
+            self.inertias,
+            self.active_mask,
+        )
+
+    def configure_same_as(self, other: "Extension") -> bool:
+        """Check equality of Cartesian coordinates, momenta, and inertias."""
+        return (
+            isinstance(other, CanonicalSpinExtension)
+            and self._same_array(self.spins, other.spins)
+            and self._same_array(self.momenta, other.momenta)
+            and self._same_array(self.inertias, other.inertias)
+            and self._same_array(self.active_mask, other.active_mask)
+        )
+
+    @staticmethod
+    def _same_array(left: Optional[cp.ndarray], right: Optional[cp.ndarray]) -> bool:
+        if left is None or right is None:
+            return left is right
+        return bool(cp.array_equal(left, right))
+
+
 class MTTKBarostatExtension(Extension):
     """Extension for MTTK (Martyna-Tobias-Tobias-Klein) barostat variables.
     MTTK（Martyna-Tobias-Tobias-Klein）恒压器变量的扩展。
@@ -770,5 +987,68 @@ class NHThermostatExtension(Extension):
             tdof * kT * self.eta[0]
             + kT * cp.sum(self.eta[1:])
             + cp.sum(0.5 * self.p_eta**2 / self.Q)
+        )
+        return float(energy)
+
+
+class TSPINNHThermostatExtension(Extension):
+    """Nosé--Hoover chain state coupled to canonical spin momenta."""
+
+    descriptor: str = "tspin_nh_thermostat"
+
+    def __init__(
+        self,
+        Q: Optional[cp.ndarray] = None,
+        eta: Optional[cp.ndarray] = None,
+        p_eta: Optional[cp.ndarray] = None,
+        t_tau: Optional[float] = None,
+        tchain: Optional[int] = None,
+        reference_target_temp: Optional[float] = None,
+        spin_dof: Optional[int] = None,
+    ) -> None:
+        self.Q = Q
+        self.eta = eta
+        self.p_eta = p_eta
+        self.t_tau = None if t_tau is None else float(t_tau)
+        self.tchain = None if tchain is None else int(tchain)
+        self.reference_target_temp = (
+            None if reference_target_temp is None else float(reference_target_temp)
+        )
+        self.spin_dof = None if spin_dof is None else int(spin_dof)
+
+    def copy(self) -> "TSPINNHThermostatExtension":
+        """Return an independent copy of chain state and configuration."""
+        return self.__class__(
+            Q=self.Q.copy() if self.Q is not None else None,
+            eta=self.eta.copy() if self.eta is not None else None,
+            p_eta=self.p_eta.copy() if self.p_eta is not None else None,
+            t_tau=self.t_tau,
+            tchain=self.tchain,
+            reference_target_temp=self.reference_target_temp,
+            spin_dof=self.spin_dof,
+        )
+
+    def configure_same_as(self, other: "Extension") -> bool:
+        """Return whether another spin thermostat has compatible masses."""
+        return (
+            isinstance(other, TSPINNHThermostatExtension)
+            and self.t_tau == other.t_tau
+            and self.tchain == other.tchain
+            and self.reference_target_temp == other.reference_target_temp
+            and self.spin_dof == other.spin_dof
+        )
+
+    def get_thermostat_energy(self, state: State, context: Any) -> float:
+        """Return the real-chain extended-energy contribution in eV."""
+        kT = Constants.kB * context.target_temp
+        real_chain = slice(0, self.tchain)
+        energy = (
+            self.spin_dof * kT * self.eta[0]
+            + kT * cp.sum(self.eta[1:self.tchain])
+            + cp.sum(
+                0.5
+                * self.p_eta[real_chain] ** 2
+                / self.Q[real_chain]
+            )
         )
         return float(energy)

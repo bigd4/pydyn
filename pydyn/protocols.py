@@ -113,6 +113,22 @@ class EnsembleLike(Protocol):
         ...
 
 
+class UpdaterLike(Protocol):
+    """State updater executed at completed Simulation step boundaries."""
+
+    def initialize(self, state: Any, context: Any) -> None:
+        """Validate and initialize the updater against resolved conditions."""
+        ...
+
+    def update(self, state: Any, context: Any, completed_step: int) -> None:
+        """Optionally update state after one complete MD step."""
+        ...
+
+    def finalize(self) -> None:
+        """Optionally finalize updater resources."""
+        ...
+
+
 class DOFAdapterLike(Protocol):
     """Minimization degree-of-freedom adapter interface."""
 

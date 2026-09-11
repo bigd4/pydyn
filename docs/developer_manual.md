@@ -199,6 +199,113 @@ Reference examples:
 - [atomic-fire](../examples/minimize/atomic-fire/README.md)
 - [spin-fire-vse2](../examples/minimize/spin-fire-vse2/README.md)
 
+## Monte Carlo Extension Architecture
+
+The `pydyn.mc` core is deliberately structural and topology-agnostic. A
+`MoveLike` validates a state and returns a `ProposalLike`; it does not know the
+target distribution. `TargetDistributionLike` turns an energy difference into
+a log target-weight ratio. The move alone supplies
+`log q(current|trial) - log q(trial|current)`. `EnergyLike` supplies total
+energy and may optionally supply a local difference. `MetropolisSampler`
+combines these values in log space and owns scheduling, RNG, caching, and
+statistics. None of these general protocols imports the canonical spin class.
+
+### Proposal transaction
+
+A pending proposal has exactly one terminal path:
+
+```text
+pending --apply--> applied --commit--> committed
+   |                    |
+   +------revert------> reverted
+```
+
+`PatchProposal` stores only affected array entries. It never copies the full
+`State`. Repeated apply/commit/revert operations are errors. A rejection from
+the pending state performs no write; a rejection after apply restores patches
+in reverse order. Unexpected sampler errors attempt rollback, invalidate
+provider caches, do not increment counters, and re-raise. Non-finite trial
+energy is an ordinary deterministic rejection and cannot pollute the current
+state or energy cache.
+
+The local and full-energy paths have intentionally different ordering:
+
+```python
+# Current state is unchanged here.
+current = energy.total_energy(state, conditions)
+proposal = move.propose(state, conditions, rng)
+delta = energy.delta_energy(state, proposal, conditions)
+
+if delta is None:
+    proposal.apply()
+    trial = energy.total_energy(state, conditions)
+    delta = trial - current
+# Otherwise proposal is still pending and trial = current + delta.
+```
+
+On local acceptance, the sampler applies and commits the proposal and
+invalidates the provider's old-state cache. On full-energy acceptance, the
+provider already caches the trial state. A full-energy rejection reverts and
+invalidates the trial cache. `synchronize()` must be called after an external
+owner such as MD modifies the state.
+
+`MetropolisSampler.state_dict()` serializes the cached energy, and
+`load_state_dict` rejects a restored state whose energy disagrees with it.
+Between embedded MC updates the cache is intentionally stale, so an embedded
+checkpoint must either go through `MonteCarloUpdater.state_dict()` or pass
+`state` and `conditions` to `MetropolisSampler.state_dict()`; both refresh the
+cache from the current state before serializing. The refresh touches only the
+energy cache, never the attempt counter or random stream, so continuation
+stays deterministic. The updater snapshot is a versioned mapping of cadence
+(`interval`, `attempts`) and nested sampler state; `load_state_dict` rejects
+unknown fields, unsupported versions, and cadence mismatches before touching
+the sampler.
+
+`AttemptRandomStream` derives a NumPy generator from `(master_seed,
+attempt_index)`. Move choice, proposal data, and the acceptance uniform for one
+attempt share that generator. Moves must never use NumPy or CuPy global RNG.
+Only small generated trial values are transferred to the state's CuPy backend.
+Completed decisions advance the attempt index; exceptions do not.
+
+### Adding a move or target
+
+A new fixed-topology move should implement `name`, `validate`, `propose`,
+`default_attempts`, and a serializable `state_dict`. Metadata must contain
+enough old/new information for an optional local energy provider. Keep all
+thermodynamic terms out of the move. A non-symmetric proposal reports only its
+proposal-density ratio. A new target adds chemical potential, pressure,
+Jacobian, or other ensemble terms independently in `log_weight_ratio`.
+
+An atomic displacement move can patch one row of `state.r` with the same
+transaction machinery. It must invalidate force and neighbor caches and leave
+species, momenta, and every extension unchanged. Species exchange needs an
+explicit policy for mass, charge, element-indexed parameters, momenta, and
+extension data; changing only `atomic_number` is not a valid implementation.
+
+Insertion/deletion and GCMC require a separate `StateTopologyEditor` design.
+That editor must resize every core array, ask each extension how it inserts and
+deletes entries, rebuild neighbor/force caches, support observers and
+checkpoints with changing `N`, and retain complete deleted-particle records for
+rollback. The target and proposal must also include chemical potential,
+volume, particle-count factors, and proposal probabilities. Do not emulate
+GCMC with the fixed-row patch class.
+
+### Drivers and updater lifecycle
+
+`MonteCarlo` resolves static canonical conditions and owns sweep counting and
+observer calls, but has no `time` field. `MonteCarloUpdater` reuses the same
+sampler in `Simulation`. Simulation initializes updaters after ensemble state
+extensions, validation, force-property checks, and constraints. Each updater
+runs after time and step counters advance for a complete MD step and before
+observers. Adding no updater leaves the original conditions-resolution and
+trajectory path unchanged.
+
+The first implementation provides only canonical Cartesian spin displacement
+and fixed-length rotation moves. Total-energy recomputation remains the
+normative fallback. Local deltas and static neighbor topology improve a model's
+cost but must never become correctness requirements. GPU code should avoid
+full-array validation and host synchronization inside each proposal.
+
 ## Observers
 
 Observers are callables that accept a simulation-like driver. Optional

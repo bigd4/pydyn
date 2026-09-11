@@ -27,6 +27,21 @@ Auxiliary scripts keep purpose-specific names such as `convert.py`.
 - [spin/llg-vse2](spin/llg-vse2/README.md): VSe2 spin dynamics with LLG.
 - [spin/heisenberg-smoke](spin/heisenberg-smoke/README.md): small
   Heisenberg/LLG smoke example for fast magnetic interface checks.
+- [spin/tspin-nvt](spin/tspin-nvt/README.md): fixed-lattice canonical-spin NVT
+  example with an onsite Landau/quartic Hamiltonian.
+- [spin/tspin-nvt-vse2](spin/tspin-nvt-vse2/README.md): real-model 100 K TSPIN
+  NVT ordering and long-time stability validation for VSe2.
+- [spin/tspin-nvt-landau-heisenberg](spin/tspin-nvt-landau-heisenberg/README.md):
+  analytic Landau ground state and 3D Heisenberg critical-point benchmarks.
+- [spin/mc-landau-heisenberg](spin/mc-landau-heisenberg/README.md): standalone
+  variable-length and fixed-length magnetic Metropolis Monte Carlo with
+  analytic and TSPIN comparison diagnostics.
+- [spin/mc-heisenberg-spirit-paper](spin/mc-heisenberg-spirit-paper/README.md):
+  fixed-length simple-cubic Heisenberg MC compared with the published Spirit
+  critical-temperature and Binder-crossing benchmark, without a Spirit
+  dependency.
+- [spin/tspin-mc-hybrid](spin/tspin-mc-hybrid/README.md): fixed-lattice TSPIN
+  NVT with periodic Cartesian-spin Monte Carlo updates.
 
 ## Assets
 

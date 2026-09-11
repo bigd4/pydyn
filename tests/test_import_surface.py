@@ -122,6 +122,7 @@ def test_top_level_lazy_exports_remain_accessible():
         import pydyn
 
         assert pydyn.FORCES == "forces"
+        assert pydyn.MAGNETIC_FORCES == "magnetic_forces"
         assert pydyn.ForceEvaluator is not None
         assert pydyn.ForceRegistry is not None
         assert "cupy" not in sys.modules
@@ -142,6 +143,34 @@ def test_top_level_npt_configuration_exports_remain_accessible():
     )
 
 
+def test_canonical_spin_extension_is_available_from_top_level():
+    run_import_check(
+        """
+        import sys
+        import pydyn
+
+        assert pydyn.CanonicalSpinExtension is not None
+        assert pydyn.TSPINNHThermostatExtension is not None
+        assert "pydyn.state" in sys.modules
+        """
+    )
+
+
+def test_landau_heisenberg_model_is_available_from_public_namespaces():
+    run_import_check(
+        """
+        import pydyn
+        import pydyn.forces
+
+        assert pydyn.LandauHeisenbergForceModel is not None
+        assert (
+            pydyn.forces.LandauHeisenbergForceModel
+            is pydyn.LandauHeisenbergForceModel
+        )
+        """
+    )
+
+
 def test_spin_nvt_export_is_available_from_public_namespaces():
     run_import_check(
         """
@@ -150,6 +179,29 @@ def test_spin_nvt_export_is_available_from_public_namespaces():
 
         assert pydyn.SpinNVTNoseHoover is not None
         assert pydyn.ensembles.SpinNVTNoseHoover is pydyn.SpinNVTNoseHoover
+        """
+    )
+
+
+def test_tspin_exports_are_available_from_public_namespaces():
+    run_import_check(
+        """
+        import pydyn
+        import pydyn.ensembles
+
+        assert pydyn.TSPINKickOp is not None
+        assert pydyn.TSPINDriftOp is not None
+        assert pydyn.TSPINNVE is not None
+        assert pydyn.TSPINNoseHooverChainThermostatOp is not None
+        assert pydyn.TSPINNVT is not None
+        assert pydyn.ensembles.TSPINKickOp is pydyn.TSPINKickOp
+        assert pydyn.ensembles.TSPINDriftOp is pydyn.TSPINDriftOp
+        assert pydyn.ensembles.TSPINNVE is pydyn.TSPINNVE
+        assert (
+            pydyn.ensembles.TSPINNoseHooverChainThermostatOp
+            is pydyn.TSPINNoseHooverChainThermostatOp
+        )
+        assert pydyn.ensembles.TSPINNVT is pydyn.TSPINNVT
         """
     )
 
@@ -165,5 +217,39 @@ def test_top_level_observer_exports_remain_accessible():
         assert pydyn.StateValidator is not None
         assert pydyn.TrajectoryWriter is not None
         assert pydyn.CheckpointWriter is not None
+        """
+    )
+
+
+def test_monte_carlo_public_api_is_available_at_intended_namespaces():
+    run_import_check(
+        """
+        import pydyn
+        import pydyn.mc
+
+        from pydyn import MonteCarlo, MonteCarloUpdater
+        from pydyn.mc import (
+            MetropolisSampler,
+            CanonicalTarget,
+            ForceEvaluatorEnergy,
+            CartesianSpinMove,
+            SpinRotationMove,
+        )
+
+        assert MonteCarlo is pydyn.mc.MonteCarlo
+        assert MonteCarloUpdater is pydyn.mc.MonteCarloUpdater
+        assert set(pydyn.mc.__all__) == {
+            "MonteCarlo",
+            "MetropolisSampler",
+            "CanonicalTarget",
+            "ForceEvaluatorEnergy",
+            "CartesianSpinMove",
+            "SpinRotationMove",
+            "MonteCarloUpdater",
+        }
+        assert "MonteCarlo" in pydyn.__all__
+        assert "MonteCarloUpdater" in pydyn.__all__
+        assert "MetropolisSampler" not in pydyn.__all__
+        assert "CartesianSpinMove" not in pydyn.__all__
         """
     )

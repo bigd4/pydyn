@@ -20,6 +20,7 @@ from .properties import (
     VIRIAL,
     POTENTIAL_ENERGY,
     SPIN_TORQUES,
+    MAGNETIC_FORCES,
     MAGNETIC_ENERGY,
     DYNAMIC_PROPERTIES,
     ENERGY_PROPERTIES,
@@ -30,6 +31,7 @@ _LAZY_EXPORTS = {
     "EMTForceModel": ".emt_force",
     "MiaoForceModel": ".hotpp_force",
     "HeisenbergForceModel": ".heisenberg_force",
+    "LandauHeisenbergForceModel": ".landau_heisenberg_force",
 }
 
 
@@ -51,10 +53,12 @@ __all__ = [
     "EMTForceModel",
     "MiaoForceModel",
     "HeisenbergForceModel",
+    "LandauHeisenbergForceModel",
     "FORCES",
     "VIRIAL",
     "POTENTIAL_ENERGY",
     "SPIN_TORQUES",
+    "MAGNETIC_FORCES",
     "MAGNETIC_ENERGY",
     "DYNAMIC_PROPERTIES",
     "ENERGY_PROPERTIES",

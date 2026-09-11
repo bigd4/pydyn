@@ -1,7 +1,15 @@
+import cupy as cp
 import torch
 
 from .ml import TorchMLForceModel
-from .properties import FORCES, POTENTIAL_ENERGY, SPIN_TORQUES, VIRIAL
+from .properties import (
+    FORCES,
+    MAGNETIC_ENERGY,
+    MAGNETIC_FORCES,
+    POTENTIAL_ENERGY,
+    SPIN_TORQUES,
+    VIRIAL,
+)
 
 
 class MiaoForceModel(TorchMLForceModel):
@@ -11,6 +19,8 @@ class MiaoForceModel(TorchMLForceModel):
         FORCES: FORCES,
         VIRIAL: VIRIAL,
         SPIN_TORQUES: SPIN_TORQUES,
+        MAGNETIC_FORCES: "magnetic_forces",
+        MAGNETIC_ENERGY: "energy",
     }
 
     def __init__(
@@ -27,14 +37,46 @@ class MiaoForceModel(TorchMLForceModel):
         self.neighbor_list = neighbor_list
         self.implemented_properties = [POTENTIAL_ENERGY, FORCES, VIRIAL]
         if self.spin:
-            self.implemented_properties.append(SPIN_TORQUES)
+            self.implemented_properties.extend(
+                [SPIN_TORQUES, MAGNETIC_FORCES, MAGNETIC_ENERGY]
+            )
 
     def map_properties(self, properties):
         model_properties = super().map_properties(properties)
-        if any(prop in properties for prop in (FORCES, VIRIAL, SPIN_TORQUES)):
+        if any(
+            prop in properties
+            for prop in (FORCES, VIRIAL, SPIN_TORQUES, MAGNETIC_FORCES)
+        ):
             if "energy" not in model_properties:
                 model_properties.insert(0, "energy")
         return model_properties
+
+    def cache_inputs_same(self, state, cached_state):
+        """Compare only state fields passed to the HOTPP model."""
+        if cached_state is None or state.N != cached_state.N:
+            return False
+        if not self._optional_array_equal(
+            state.atomic_number, cached_state.atomic_number
+        ):
+            return False
+        if not self._optional_array_equal(state.pbc, cached_state.pbc):
+            return False
+        if not bool(cp.array_equal(state.r, cached_state.r)):
+            return False
+        if not bool(cp.array_equal(state.box, cached_state.box)):
+            return False
+        if not self.spin:
+            return True
+
+        spin = state.get_extension("spin", required=True)
+        cached_spin = cached_state.get_extension("spin", required=True)
+        return bool(cp.array_equal(spin.spins, cached_spin.spins))
+
+    @staticmethod
+    def _optional_array_equal(left, right):
+        if left is None or right is None:
+            return left is right
+        return bool(cp.array_equal(left, right))
 
     def build_input(self, state, context, properties):
         idx_i, idx_j, offset = self.neighbor_list.find_neighbor(state)
@@ -61,10 +103,11 @@ class MiaoForceModel(TorchMLForceModel):
         return self.model(inputs, model_properties, create_graph=False)
 
     def update_results(self, outputs, properties, state, context):
-        if POTENTIAL_ENERGY in properties:
-            self.results[POTENTIAL_ENERGY] = self.torch_to_result_array(
-                outputs["energy_p"][0]
-            )
+        if "energy_p" in outputs:
+            energy = self.torch_to_result_array(outputs["energy_p"][0])
+            self.results[POTENTIAL_ENERGY] = energy
+            if self.spin:
+                self.results[MAGNETIC_ENERGY] = energy
         if FORCES in properties:
             self.results[FORCES] = self.torch_to_result_array(outputs["forces_p"])
         if VIRIAL in properties:
@@ -74,4 +117,8 @@ class MiaoForceModel(TorchMLForceModel):
         if SPIN_TORQUES in properties:
             self.results[SPIN_TORQUES] = self.torch_to_result_array(
                 outputs["spin_torques_p"]
+            )
+        if MAGNETIC_FORCES in properties:
+            self.results[MAGNETIC_FORCES] = self.torch_to_result_array(
+                outputs["magnetic_forces_p"]
             )

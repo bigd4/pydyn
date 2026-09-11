@@ -6,6 +6,7 @@ for various thermodynamic ensembles.
 """
 
 import importlib
+import math
 
 import pytest
 import cupy as cp
@@ -14,8 +15,10 @@ from pydyn.ensembles.verlet import VelocityVerlet
 from pydyn.ensembles.base import PositionOp, MomentumOp, Ensemble
 from pydyn.ensembles.barostat import BarostatConfig
 from pydyn.ensembles.nhc import (
+    FOURTH_ORDER_COEFFS,
     MTTKNPTBarostatOp,
     NoseHooverChainThermostatOp,
+    TSPINNoseHooverChainThermostatOp,
 )
 from pydyn.ensembles.nvt import NVTNoseHoover
 from pydyn.ensembles.npt import (
@@ -25,7 +28,18 @@ from pydyn.ensembles.npt import (
 )
 from pydyn.ensembles.spin import SIBSpinOp, SpinLLG
 from pydyn.ensembles.spin_npt import SpinMTTKNPT
-from pydyn.state import SpinExtension, State
+from pydyn.state import (
+    CanonicalSpinExtension,
+    SpinExtension,
+    State,
+    TSPINNHThermostatExtension,
+)
+from pydyn.ensembles.tspin import (
+    TSPINDriftOp,
+    TSPINKickOp,
+    TSPINNVE,
+    TSPINNVT,
+)
 from pydyn.constants import Constants
 from pydyn.constraints import RemoveCOMMomentum
 from pydyn.context import SimulationContext, TargetStress
@@ -33,7 +47,17 @@ from pydyn.context import pressure_from_eVA3
 from pydyn.schedules import LinearRamp
 from pydyn.forces.base import ForceModel
 from pydyn.forces.evaluator import ForceEvaluator
-from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, SPIN_TORQUES, VIRIAL
+from pydyn.forces.hotpp_force import MiaoForceModel
+from pydyn.forces.landau_heisenberg_force import LandauHeisenbergForceModel
+from pydyn.forces.properties import (
+    FORCES,
+    MAGNETIC_ENERGY,
+    MAGNETIC_FORCES,
+    POTENTIAL_ENERGY,
+    SPIN_TORQUES,
+    VIRIAL,
+)
+from pydyn.initializer import TSPINMaxwellBoltzmannDistribution
 from pydyn.simulation import Simulation
 
 
@@ -83,6 +107,44 @@ class CoupledSpinLatticeModel(ForceModel):
         self.state = state.copy()
 
 
+class PropertyForceModel(ForceModel):
+    """Force model returning a fixed magnetic-force property."""
+
+    implemented_properties = [MAGNETIC_FORCES]
+
+    def __init__(self, magnetic_forces):
+        super().__init__()
+        self.magnetic_forces = cp.asarray(magnetic_forces)
+
+    def compute(self, state, context, properties=None):
+        self.results[MAGNETIC_FORCES] = self.magnetic_forces.copy()
+        self.state = state.copy()
+
+
+class CountingMiaoForceModel(MiaoForceModel):
+    """Miao cache integration with only the external inference replaced."""
+
+    def __init__(self):
+        ForceModel.__init__(self)
+        self.spin = True
+        self.implemented_properties = [MAGNETIC_FORCES, MAGNETIC_ENERGY]
+        self.inference_count = 0
+
+    def build_input(self, state, context, properties):
+        return state.get_extension("spin", required=True).spins.copy()
+
+    def run_model(self, inputs, model_properties):
+        self.inference_count += 1
+        outputs = {"energy_p": cp.asarray([0.5 * cp.sum(inputs**2)])}
+        if "magnetic_forces" in model_properties:
+            outputs["magnetic_forces_p"] = -inputs
+        return outputs
+
+    @staticmethod
+    def torch_to_result_array(value):
+        return cp.asarray(value)
+
+
 def force_evaluator(model):
     return ForceEvaluator.from_model(model)
 
@@ -128,6 +190,907 @@ def _strained_box(box, component, amount):
     eigvals, eigvecs = cp.linalg.eigh(generator)
     exponential = (eigvecs * cp.exp(eigvals)[None, :]) @ eigvecs.T
     return box @ exponential
+
+
+def test_tspin_drift_updates_only_spins(mock_state, mock_context):
+    spins = cp.asarray([[1.0, 0.0, 0.0]] * mock_state.N)
+    momenta = cp.asarray([[0.2, -0.4, 0.6]] * mock_state.N)
+    inertia = cp.asarray([2.0] * mock_state.N)
+    ext = CanonicalSpinExtension(spins, momenta, inertia)
+    mock_state.register_extension(ext)
+    initial_momenta = ext.momenta.copy()
+
+    TSPINDriftOp().apply(mock_state, mock_context, 0.5)
+
+    expected = spins + 0.5 * momenta / inertia[:, None]
+    assert bool(cp.allclose(ext.spins, expected))
+    assert bool(cp.array_equal(ext.momenta, initial_momenta))
+
+
+def test_tspin_drift_accepts_integer_valued_python_lists(mock_state, mock_context):
+    """Catch integer canonical storage that cannot accept a drift update."""
+    ext = CanonicalSpinExtension(
+        [[1, 1, 0]] * mock_state.N,
+        [[1, 0, 0]] * mock_state.N,
+        2,
+    )
+    mock_state.register_extension(ext)
+
+    TSPINDriftOp().apply(mock_state, mock_context, 0.5)
+
+    assert bool(
+        cp.allclose(
+            ext.spins,
+            cp.asarray([[1.25, 1.0, 0.0]] * mock_state.N),
+        )
+    )
+
+
+def test_tspin_drift_updates_only_active_spin_rows(mock_state, mock_context):
+    """Catch inactive coordinates drifting away from exact zero."""
+    spin = CanonicalSpinExtension(
+        [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+        [[0.4, 0.0, 0.0], [0.0, 0.0, 0.0], [-0.6, 0.0, 0.0]],
+        [2.0, 3.0, 4.0],
+        active_mask=cp.asarray([True, False, True]),
+    )
+    mock_state.register_extension(spin)
+
+    TSPINDriftOp().apply(mock_state, mock_context, 0.5)
+
+    assert bool(
+        cp.allclose(
+            spin.spins,
+            cp.asarray([[1.1, 0.0, 0.0], [0.0, 0.0, 0.0], [1.925, 0.0, 0.0]]),
+        )
+    )
+    assert bool(cp.array_equal(spin.spins[1], cp.zeros(3)))
+
+
+def test_tspin_kick_updates_only_momenta_and_metadata(mock_state, mock_context):
+    spins = cp.asarray([[1.0, 0.0, 0.0]] * mock_state.N)
+    momenta = cp.asarray([[0.2, -0.4, 0.6]] * mock_state.N)
+    inertia = cp.asarray([2.0] * mock_state.N)
+    ext = CanonicalSpinExtension(spins, momenta, inertia)
+    mock_state.register_extension(ext)
+    initial_spins = ext.spins.copy()
+    initial_momenta = ext.momenta.copy()
+    magnetic_forces = cp.asarray(
+        [[0.3, -0.2, 0.1], [-0.5, 0.4, -0.3], [0.7, -0.6, 0.5]]
+    )
+    dt = 0.75
+    evaluator = ForceEvaluator.from_model(PropertyForceModel(magnetic_forces))
+    op = TSPINKickOp(evaluator)
+
+    op.apply(mock_state, mock_context, dt)
+
+    expected_momenta = initial_momenta + dt * magnetic_forces
+    assert bool(cp.array_equal(ext.momenta, expected_momenta))
+    assert bool(cp.array_equal(ext.spins, initial_spins))
+    assert op.required_properties == (MAGNETIC_FORCES,)
+    assert op.required_extensions == ("spin",)
+    assert op.modifies == ("spin.momenta",)
+
+
+def test_tspin_kick_accepts_integer_valued_python_lists(mock_state, mock_context):
+    """Catch integer canonical storage that cannot accept a kick update."""
+    ext = CanonicalSpinExtension(
+        [[1, 1, 0]] * mock_state.N,
+        [[1, 0, 0]] * mock_state.N,
+        2,
+    )
+    mock_state.register_extension(ext)
+    evaluator = ForceEvaluator.from_model(
+        PropertyForceModel([[0.5, 0.0, 0.0]] * mock_state.N)
+    )
+
+    TSPINKickOp(evaluator).apply(mock_state, mock_context, 0.5)
+
+    assert bool(
+        cp.allclose(
+            ext.momenta,
+            cp.asarray([[1.25, 0.0, 0.0]] * mock_state.N),
+        )
+    )
+
+
+def test_tspin_kick_updates_only_active_spin_rows(mock_state, mock_context):
+    """Catch force-model output activating a masked canonical site."""
+    spin = CanonicalSpinExtension(
+        [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+        cp.zeros((3, 3)),
+        [2.0, 3.0, 4.0],
+        active_mask=cp.asarray([True, False, True]),
+    )
+    mock_state.register_extension(spin)
+    evaluator = ForceEvaluator.from_model(
+        PropertyForceModel([[0.2, 0.0, 0.0], [9.0, 8.0, 7.0], [-0.4, 0.0, 0.0]])
+    )
+
+    TSPINKickOp(evaluator).apply(mock_state, mock_context, 0.5)
+
+    assert bool(
+        cp.array_equal(
+            spin.momenta,
+            cp.asarray([[0.1, 0.0, 0.0], [0.0, 0.0, 0.0], [-0.2, 0.0, 0.0]]),
+        )
+    )
+    assert bool(cp.array_equal(spin.momenta[1], cp.zeros(3)))
+
+
+def test_tspin_nve_has_symmetric_velocity_verlet_composition():
+    """A TSPIN NVE step contains only canonical spin kick/drift subflows."""
+    evaluator = ForceEvaluator.from_model(
+        PropertyForceModel(cp.zeros((3, 3), dtype=float))
+    )
+
+    ensemble = TSPINNVE(evaluator)
+
+    assert [type(op) for op, _ in ensemble.op_list] == [
+        TSPINKickOp,
+        TSPINDriftOp,
+        TSPINKickOp,
+    ]
+    assert [fraction for _, fraction in ensemble.op_list] == [0.5, 1.0, 0.5]
+    assert ensemble.required_properties == (MAGNETIC_FORCES,)
+    assert ensemble.required_extensions == ("spin",)
+    assert ensemble.modifies == ("spin.momenta", "spin.spins")
+
+
+def test_tspin_nvt_has_symmetric_five_stage_composition():
+    """Catch wrong stage order, coefficients, or duplicate thermostat state."""
+    evaluator = ForceEvaluator.from_model(
+        PropertyForceModel(cp.zeros((3, 3), dtype=float))
+    )
+
+    ensemble = TSPINNVT(0.2, evaluator, tchain=4, tloop=2)
+
+    assert [type(op) for op, _ in ensemble.op_list] == [
+        TSPINNoseHooverChainThermostatOp,
+        TSPINKickOp,
+        TSPINDriftOp,
+        TSPINKickOp,
+        TSPINNoseHooverChainThermostatOp,
+    ]
+    assert [fraction for _, fraction in ensemble.op_list] == [
+        0.5,
+        0.5,
+        1.0,
+        0.5,
+        0.5,
+    ]
+    assert ensemble.op_list[0][0] is ensemble.op_list[-1][0]
+    assert ensemble.required_properties == (MAGNETIC_FORCES,)
+    assert ensemble.required_extensions == ("spin", "tspin_nh_thermostat")
+    assert ensemble.modifies == (
+        "spin.momenta",
+        "tspin_nh_thermostat",
+        "spin.spins",
+    )
+
+
+def test_tspin_nvt_simulation_initialization_registers_compatible_chain(mock_state):
+    """Catch failure to register/reuse spin thermostat state before validation."""
+    mock_state.register_extension(
+        CanonicalSpinExtension(
+            cp.ones((3, 3)),
+            cp.zeros((3, 3)),
+            cp.ones(3),
+        )
+    )
+    evaluator = ForceEvaluator.from_model(
+        LandauHeisenbergForceModel(a=1.0, b=0.0, J=0.0)
+    )
+    simulation = Simulation(
+        state=mock_state,
+        context=SimulationContext(target_temp=300.0, constraints=[]),
+        dt=0.001,
+        initializer=[],
+        ensemble=TSPINNVT(0.1, evaluator),
+    )
+
+    simulation.initialize()
+
+    thermostat = mock_state.get_extension("tspin_nh_thermostat", required=True)
+    assert isinstance(thermostat, TSPINNHThermostatExtension)
+    assert thermostat.spin_dof == 9
+
+
+@pytest.mark.parametrize(
+    "target_temp",
+    [None, 0.0, -1.0, cp.nan, cp.inf, "300", True],
+)
+def test_tspin_nvt_rejects_invalid_static_target_temperature(target_temp):
+    """Catch invalid temperature specifications reaching initialization."""
+    evaluator = ForceEvaluator.from_model(
+        PropertyForceModel(cp.zeros((1, 3), dtype=float))
+    )
+
+    with pytest.raises((TypeError, ValueError), match="target_temp"):
+        TSPINNVT(0.1, evaluator).validate_context(
+            SimulationContext(target_temp=target_temp)
+        )
+
+
+def test_tspin_nvt_validate_state_requires_active_canonical_spin(mock_state):
+    """Catch legacy or zero-active spin state passing ensemble validation."""
+    evaluator = ForceEvaluator.from_model(
+        PropertyForceModel(cp.zeros((3, 3), dtype=float))
+    )
+    mock_state.register_extension(
+        CanonicalSpinExtension(
+            cp.zeros((3, 3)),
+            inertias=1.0,
+            active_mask=cp.asarray([False, False, False]),
+        )
+    )
+
+    with pytest.raises(ValueError, match="active spin"):
+        TSPINNVT(0.1, evaluator).validate_state(mock_state)
+
+
+def test_tspin_nvt_conserved_energy_is_spin_extended_hamiltonian(mock_state):
+    """Catch atomic kinetic energy or missing chain energy in NVT reporting."""
+    spin = CanonicalSpinExtension(
+        [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
+        [[0.3, 0.0, 0.0], [0.0, 0.0, 0.0], [-0.4, 0.0, 0.0]],
+        [1.5, 2.0, 2.5],
+        active_mask=cp.asarray([True, False, True]),
+    )
+    mock_state.register_extension(spin)
+    mock_state.p[:] = 99.0
+    conditions = resolved_conditions(temp=325.0)
+    ensemble = TSPINNVT(
+        0.2,
+        ForceEvaluator.from_model(
+            LandauHeisenbergForceModel(a=2.0, b=0.0, J=0.0)
+        ),
+    )
+    thermostat_op = ensemble.op_list[0][0]
+    thermostat_op.extend_state(mock_state, conditions)
+    thermostat = mock_state.tspin_nh_thermostat
+    thermostat.eta[:] = cp.asarray([0.1, -0.2, 0.3, 0.0])
+    thermostat.p_eta[:] = cp.asarray([0.01, -0.02, 0.03, 0.0])
+    expected_physical = float(spin.kinetic_energy) + 1.25
+    expected_thermostat = thermostat.get_thermostat_energy(
+        mock_state,
+        conditions,
+    )
+
+    energy = ensemble.get_conserved_energy(mock_state, conditions)
+
+    assert float(energy) == pytest.approx(
+        expected_physical + expected_thermostat
+    )
+
+
+def make_tspin_nvt_simulation(dt):
+    """Build a deterministic active/inactive NVT trajectory."""
+    state = State(
+        r=cp.asarray([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0]]),
+        p=cp.asarray([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]),
+        m=cp.ones(3),
+        box=cp.eye(3) * 20.0,
+        atomic_number=cp.ones(3, dtype=int),
+        pbc=cp.asarray([False, False, False]),
+    )
+    state.register_extension(
+        CanonicalSpinExtension(
+            [[0.2, -0.1, 0.05], [0.0, 0.0, 0.0], [-0.15, 0.08, 0.03]],
+            [[0.04, -0.02, 0.01], [0.0, 0.0, 0.0], [-0.03, 0.01, 0.02]],
+            [1.0, 2.0, 1.5],
+            active_mask=cp.asarray([True, False, True]),
+        )
+    )
+    return Simulation(
+        state=state,
+        context=SimulationContext(target_temp=300.0, constraints=[]),
+        dt=dt,
+        initializer=[],
+        ensemble=TSPINNVT(
+            0.08,
+            ForceEvaluator.from_model(
+                LandauHeisenbergForceModel(a=0.7, b=0.4, J=0.0)
+            ),
+        ),
+    )
+
+
+def test_tspin_nvt_is_time_reversible_with_physical_and_chain_reversal():
+    """Catch a nonsymmetric thermostat--kick--drift composition."""
+    simulation = make_tspin_nvt_simulation(0.0005)
+    simulation.initialize()
+    spin = simulation.state.spin
+    thermostat = simulation.state.tspin_nh_thermostat
+    initial = tuple(
+        value.copy()
+        for value in (
+            spin.spins,
+            spin.momenta,
+            thermostat.eta,
+            thermostat.p_eta,
+            simulation.state.r,
+            simulation.state.p,
+        )
+    )
+
+    for _ in range(80):
+        simulation.step()
+    spin.momenta[spin.active_mask] *= -1
+    thermostat.p_eta[:thermostat.tchain] *= -1
+    for _ in range(80):
+        simulation.step()
+    spin.momenta[spin.active_mask] *= -1
+    thermostat.p_eta[:thermostat.tchain] *= -1
+
+    final = (
+        spin.spins,
+        spin.momenta,
+        thermostat.eta,
+        thermostat.p_eta,
+        simulation.state.r,
+        simulation.state.p,
+    )
+    for before, after in zip(initial, final):
+        assert bool(cp.allclose(after, before, rtol=0.0, atol=5e-12))
+    assert bool(cp.array_equal(spin.spins[1], cp.zeros(3)))
+    assert bool(cp.array_equal(spin.momenta[1], cp.zeros(3)))
+
+
+def maximum_tspin_nvt_energy_error(dt, total_time=0.2):
+    """Return maximum extended-energy error for one deterministic run."""
+    simulation = make_tspin_nvt_simulation(dt)
+    simulation.initialize()
+    initial = float(
+        simulation.ensemble.get_conserved_energy(
+            simulation.state,
+            simulation.conditions,
+        )
+    )
+    maximum = 0.0
+    for _ in range(round(total_time / dt)):
+        simulation.step()
+        energy = float(
+            simulation.ensemble.get_conserved_energy(
+                simulation.state,
+                simulation.conditions,
+            )
+        )
+        maximum = max(maximum, abs(energy - initial))
+    return maximum
+
+
+def test_tspin_nvt_extended_energy_error_decreases_with_timestep():
+    """Catch loss of symmetric second-order physical splitting."""
+    coarse_error = maximum_tspin_nvt_energy_error(0.004)
+    fine_error = maximum_tspin_nvt_energy_error(0.002)
+
+    assert coarse_error > 0.0
+    assert math.isfinite(coarse_error)
+    assert math.isfinite(fine_error)
+    assert coarse_error < 1e-5
+    assert fine_error < coarse_error / 3.0
+
+
+def make_interacting_tspin_nvt_simulation(dt, exchange=0.25):
+    """Build a bounded onsite Landau/quartic chain with exchange."""
+    state = State(
+        r=cp.asarray(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0],
+             [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
+        ),
+        p=cp.zeros((4, 3)),
+        m=cp.ones(4),
+        box=cp.eye(3) * 20.0,
+        atomic_number=cp.ones(4, dtype=int),
+        pbc=cp.asarray([False, False, False]),
+    )
+    state.register_extension(
+        CanonicalSpinExtension(
+            [[0.8, 0.1, -0.2], [-0.3, 0.7, 0.1],
+             [0.2, -0.4, 0.9], [0.6, 0.2, 0.3]],
+            [[0.03, -0.01, 0.02], [-0.02, 0.01, 0.04],
+             [0.01, 0.03, -0.02], [-0.04, 0.02, 0.01]],
+            inertias=0.02,
+        )
+    )
+    return Simulation(
+        state=state,
+        context=SimulationContext(target_temp=100.0, constraints=[]),
+        dt=dt,
+        initializer=[],
+        ensemble=TSPINNVT(
+            0.05,
+            ForceEvaluator.from_model(
+                LandauHeisenbergForceModel(
+                    a=0.7,
+                    b=0.4,
+                    J=exchange,
+                    cutoff=1.1,
+                )
+            ),
+        ),
+    )
+
+
+def maximum_interacting_tspin_nvt_energy_error(dt, total_time=0.2):
+    """Return extended-energy error for the exchange-coupled model."""
+    simulation = make_interacting_tspin_nvt_simulation(dt)
+    simulation.initialize()
+    initial = float(
+        simulation.ensemble.get_conserved_energy(
+            simulation.state,
+            simulation.conditions,
+        )
+    )
+    maximum = 0.0
+    for _ in range(round(total_time / dt)):
+        simulation.step()
+        current = float(
+            simulation.ensemble.get_conserved_energy(
+                simulation.state,
+                simulation.conditions,
+            )
+        )
+        maximum = max(maximum, abs(current - initial))
+    return maximum
+
+
+def test_tspin_nvt_interacting_landau_energy_converges_with_timestep():
+    """Exercise the NVT split with nonzero Heisenberg exchange forces."""
+    interacting = make_interacting_tspin_nvt_simulation(0.002)
+    onsite_only = make_interacting_tspin_nvt_simulation(0.002, exchange=0.0)
+    interacting.initialize()
+    onsite_only.initialize()
+    exchange_contribution = float(
+        interacting.ensemble.get_conserved_energy(
+            interacting.state,
+            interacting.conditions,
+        )
+        - onsite_only.ensemble.get_conserved_energy(
+            onsite_only.state,
+            onsite_only.conditions,
+        )
+    )
+    coarse_error = maximum_interacting_tspin_nvt_energy_error(0.004)
+    fine_error = maximum_interacting_tspin_nvt_energy_error(0.002)
+
+    assert abs(exchange_contribution) > 1e-3
+    assert coarse_error > 0.0
+    assert math.isfinite(coarse_error)
+    assert math.isfinite(fine_error)
+    assert coarse_error < 5e-4
+    assert fine_error < coarse_error / 3.0
+
+
+def test_tspin_nvt_samples_quartic_canonical_observables():
+    """Catch noncanonical spin kinetic/configurational sampling or mask leaks."""
+    n_active = 128
+    temperature = 300.0
+    kT = Constants.kB * temperature
+    cp.random.seed(20260902)
+    gamma_samples = cp.random.gamma(0.75, 1.0, n_active)
+    radii = (4.0 * kT * gamma_samples) ** 0.25
+    directions = cp.random.standard_normal((n_active, 3))
+    directions /= cp.linalg.norm(directions, axis=1)[:, None]
+    spins = cp.vstack(
+        [directions * radii[:, None], cp.zeros((1, 3))]
+    )
+    state = State(
+        r=cp.zeros((n_active + 1, 3)),
+        p=cp.zeros((n_active + 1, 3)),
+        m=cp.ones(n_active + 1),
+        box=cp.eye(3) * 100.0,
+        atomic_number=cp.ones(n_active + 1, dtype=int),
+        pbc=cp.asarray([False, False, False]),
+    )
+    state.register_extension(
+        CanonicalSpinExtension(
+            spins,
+            inertias=cp.full(n_active + 1, 0.02),
+            active_mask=cp.asarray([True] * n_active + [False]),
+        )
+    )
+    initial_positions = state.r.copy()
+    simulation = Simulation(
+        state=state,
+        context=SimulationContext(target_temp=temperature, constraints=[]),
+        dt=0.001,
+        initializer=[TSPINMaxwellBoltzmannDistribution()],
+        ensemble=TSPINNVT(
+            0.05,
+            ForceEvaluator.from_model(
+                LandauHeisenbergForceModel(a=0.0, b=1.0, J=0.0)
+            ),
+        ),
+    )
+    simulation.initialize()
+    for _ in range(200):
+        simulation.step()
+    kinetic_samples = []
+    radius_squared_samples = []
+    for step in range(600):
+        simulation.step()
+        if step % 3 == 0:
+            kinetic_samples.append(float(state.spin.kinetic_energy))
+            radius_squared_samples.append(
+                float(cp.mean(cp.sum(state.spin.spins[:n_active] ** 2, axis=1)))
+            )
+
+    kinetic_samples = cp.asarray(kinetic_samples)
+    radius_squared_samples = cp.asarray(radius_squared_samples)
+    expected_kinetic_mean = 1.5 * n_active * kT
+    expected_kinetic_variance = 1.5 * n_active * kT**2
+    expected_radius_squared = (
+        math.sqrt(4.0 * kT)
+        * math.gamma(1.25)
+        / math.gamma(0.75)
+    )
+    assert float(cp.mean(kinetic_samples)) == pytest.approx(
+        expected_kinetic_mean,
+        rel=0.12,
+    )
+    assert float(cp.var(kinetic_samples)) == pytest.approx(
+        expected_kinetic_variance,
+        rel=0.65,
+    )
+    assert float(cp.mean(radius_squared_samples)) == pytest.approx(
+        expected_radius_squared,
+        rel=0.15,
+    )
+    assert bool(cp.array_equal(state.spin.spins[-1], cp.zeros(3)))
+    assert bool(cp.array_equal(state.spin.momenta[-1], cp.zeros(3)))
+    assert bool(cp.array_equal(state.r, initial_positions))
+
+
+def test_tspin_nve_rejects_direction_only_spin_state(mock_state):
+    """TSPIN NVE must not accept the legacy direction-only spin state."""
+    mock_state.register_extension(SpinExtension(cp.ones((mock_state.N, 3))))
+    evaluator = ForceEvaluator.from_model(
+        PropertyForceModel(cp.zeros((mock_state.N, 3), dtype=float))
+    )
+
+    with pytest.raises(TypeError, match="CanonicalSpinExtension"):
+        TSPINNVE(evaluator).validate_state(mock_state)
+
+
+def test_tspin_nve_rejects_canonical_spin_atom_count_mismatch(mock_state):
+    """TSPIN NVE rejects canonical phase space for a different lattice size."""
+    mock_state.register_extension(
+        CanonicalSpinExtension(
+            cp.ones((mock_state.N - 1, 3)),
+            cp.zeros((mock_state.N - 1, 3)),
+            cp.ones(mock_state.N - 1),
+        )
+    )
+    evaluator = ForceEvaluator.from_model(
+        PropertyForceModel(cp.zeros((mock_state.N, 3), dtype=float))
+    )
+
+    with pytest.raises(ValueError, match="expected 3 atoms, got 2"):
+        TSPINNVE(evaluator).validate_state(mock_state)
+
+
+def test_tspin_nve_rejects_empty_canonical_phase_space(mock_state):
+    """Catch empty ASE placeholders being accepted for dynamics."""
+    mock_state.register_extension(CanonicalSpinExtension())
+    evaluator = ForceEvaluator.from_model(
+        PropertyForceModel(cp.zeros((mock_state.N, 3), dtype=float))
+    )
+
+    with pytest.raises(ValueError, match="phase space is not populated"):
+        TSPINNVE(evaluator).validate_state(mock_state)
+
+
+def test_tspin_nve_revalidates_replaced_momenta(mock_state):
+    """Catch public momentum replacement with a dynamics-invalid shape."""
+    spin = CanonicalSpinExtension(
+        cp.ones((mock_state.N, 3)),
+        cp.zeros((mock_state.N, 3)),
+        cp.ones(mock_state.N),
+    )
+    spin.momenta = cp.zeros((mock_state.N, 2))
+    mock_state.register_extension(spin)
+    evaluator = ForceEvaluator.from_model(
+        PropertyForceModel(cp.zeros((mock_state.N, 3), dtype=float))
+    )
+
+    with pytest.raises(ValueError, match=r"momenta must have shape \(N, 3\)"):
+        TSPINNVE(evaluator).validate_state(mock_state)
+
+
+def test_tspin_nve_revalidates_replaced_inertias(mock_state):
+    """Catch public inertia replacement with a dynamics-invalid shape."""
+    spin = CanonicalSpinExtension(
+        cp.ones((mock_state.N, 3)),
+        cp.zeros((mock_state.N, 3)),
+        cp.ones(mock_state.N),
+    )
+    spin.inertias = cp.ones((mock_state.N, 1))
+    mock_state.register_extension(spin)
+    evaluator = ForceEvaluator.from_model(
+        PropertyForceModel(cp.zeros((mock_state.N, 3), dtype=float))
+    )
+
+    with pytest.raises(ValueError, match=r"inertias must have shape \(N,\)"):
+        TSPINNVE(evaluator).validate_state(mock_state)
+
+
+def test_tspin_nve_conserved_energy_combines_spin_kinetic_and_magnetic_energy(
+    mock_state, mock_context
+):
+    """The fixed-lattice Hamiltonian includes canonical spin kinetic energy."""
+    spin = CanonicalSpinExtension(
+        cp.asarray(
+            [[1.0, -2.0, 0.5], [-0.5, 1.5, 2.0], [2.0, 0.0, -1.0]]
+        ),
+        cp.asarray(
+            [[0.3, -0.4, 0.5], [-0.6, 0.7, -0.8], [0.9, -1.0, 1.1]]
+        ),
+        cp.asarray([1.5, 2.0, 2.5]),
+    )
+    mock_state.register_extension(spin)
+    ensemble = TSPINNVE(
+        ForceEvaluator.from_model(LandauHeisenbergForceModel(a=2.0, b=0.0, J=0.0))
+    )
+
+    conserved_energy = ensemble.get_conserved_energy(mock_state, mock_context)
+
+    expected = cp.sum(spin.momenta**2 / (2.0 * spin.inertias[:, None]))
+    expected += cp.sum(0.5 * 2.0 * cp.sum(spin.spins**2, axis=1))
+    assert float(conserved_energy) == pytest.approx(float(expected))
+
+
+def test_tspin_reuses_endpoint_miao_inference_for_energy_and_next_step():
+    """Three logged Verlet steps need only the initial and endpoint inferences."""
+    state = State(
+        r=cp.zeros((1, 3)),
+        p=cp.zeros((1, 3)),
+        m=cp.ones(1),
+        box=cp.eye(3) * 10.0,
+        atomic_number=cp.asarray([1]),
+        pbc=cp.asarray([False, False, False]),
+    )
+    state.register_extension(
+        CanonicalSpinExtension(
+            cp.asarray([[1.0, 0.0, 0.0]]),
+            cp.asarray([[0.2, 0.0, 0.0]]),
+            1.0,
+        )
+    )
+    model = CountingMiaoForceModel()
+    simulation = Simulation(
+        state=state,
+        context=SimulationContext(target_temp=0.0, constraints=[]),
+        dt=0.1,
+        initializer=[],
+        ensemble=TSPINNVE(ForceEvaluator.from_model(model)),
+    )
+
+    for _ in range(3):
+        simulation.step()
+        simulation.ensemble.get_conserved_energy(
+            simulation.state,
+            simulation.conditions,
+        )
+
+    assert model.inference_count == 4
+
+
+def test_tspin_nve_magnitude_evolves_without_normalization():
+    """Catch a projection or rewrite of the canonical Cartesian spin."""
+    kappa = 1.0
+    inertia = 2.0
+    dt = 0.1
+    state = State(
+        r=cp.zeros((1, 3)),
+        p=cp.zeros((1, 3)),
+        m=cp.ones(1),
+        box=cp.eye(3) * 10.0,
+        atomic_number=cp.asarray([1]),
+        pbc=cp.asarray([False, False, False]),
+    )
+    spin = CanonicalSpinExtension(
+        cp.asarray([[1.0, 0.0, 0.0]]),
+        cp.asarray([[0.4, 0.0, 0.0]]),
+        inertia,
+    )
+    state.register_extension(spin)
+    simulation = Simulation(
+        state=state,
+        context=SimulationContext(target_temp=0.0, constraints=[]),
+        dt=dt,
+        initializer=[],
+        ensemble=TSPINNVE(
+            ForceEvaluator.from_model(
+                LandauHeisenbergForceModel(a=kappa, b=0.0, J=0.0)
+            )
+        ),
+    )
+
+    simulation.step()
+
+    expected_spin = 1.0 + dt * (0.4 - 0.5 * dt * kappa) / inertia
+    assert float(spin.magnitude[0]) != pytest.approx(1.0, abs=1e-12)
+    assert bool(
+        cp.allclose(
+            spin.spins,
+            cp.asarray([[expected_spin, 0.0, 0.0]]),
+            rtol=0.0,
+            atol=1e-14,
+        )
+    )
+
+
+def harmonic_solution(spin0, momentum0, inertia, kappa, time):
+    omega = (kappa / inertia) ** 0.5
+    spin = (
+        spin0 * math.cos(omega * time)
+        + momentum0 / (inertia * omega) * math.sin(omega * time)
+    )
+    momentum = (
+        momentum0 * math.cos(omega * time)
+        - inertia * omega * spin0 * math.sin(omega * time)
+    )
+    return spin, momentum
+
+
+def make_harmonic_tspin_simulation(spin0, momentum0, inertia, kappa, dt):
+    """Build a one-site Cartesian harmonic-spin simulation."""
+    state = State(
+        r=cp.zeros((1, 3)),
+        p=cp.zeros((1, 3)),
+        m=cp.ones(1),
+        box=cp.eye(3) * 10.0,
+        atomic_number=cp.asarray([1]),
+        pbc=cp.asarray([False, False, False]),
+    )
+    state.register_extension(
+        CanonicalSpinExtension(
+            cp.asarray([[spin0, 0.0, 0.0]]),
+            cp.asarray([[momentum0, 0.0, 0.0]]),
+            inertia,
+        )
+    )
+    simulation = Simulation(
+        state=state,
+        context=SimulationContext(target_temp=0.0, constraints=[]),
+        dt=dt,
+        initializer=[],
+        ensemble=TSPINNVE(
+            ForceEvaluator.from_model(
+                LandauHeisenbergForceModel(a=kappa, b=0.0, J=0.0)
+            )
+        ),
+    )
+    return simulation
+
+
+def run_harmonic_tspin(spin0, momentum0, inertia, kappa, total_time, dt):
+    """Run one Cartesian harmonic spin exactly to the requested time."""
+    simulation = make_harmonic_tspin_simulation(
+        spin0,
+        momentum0,
+        inertia,
+        kappa,
+        dt,
+    )
+    nsteps = round(total_time / dt)
+    assert nsteps * dt == pytest.approx(total_time, rel=0.0, abs=1e-15)
+
+    simulation.initialize()
+    energies = [
+        float(
+            simulation.ensemble.get_conserved_energy(
+                simulation.state,
+                simulation.conditions,
+            )
+        )
+    ]
+    for _ in range(nsteps):
+        simulation.step()
+        energies.append(
+            float(
+                simulation.ensemble.get_conserved_energy(
+                    simulation.state,
+                    simulation.conditions,
+                )
+            )
+        )
+    return simulation, energies
+
+
+def test_tspin_nve_second_order_harmonic_convergence():
+    """Catch a nonsymmetric or first-order canonical spin update."""
+    kappa = 1.7
+    inertia = 2.3
+    spin0 = 0.8
+    momentum0 = -0.35
+    total_time = 0.8
+    exact_spin, exact_momentum = harmonic_solution(
+        spin0,
+        momentum0,
+        inertia,
+        kappa,
+        total_time,
+    )
+
+    coarse_simulation, _ = run_harmonic_tspin(
+        spin0,
+        momentum0,
+        inertia,
+        kappa,
+        total_time,
+        dt=0.02,
+    )
+    fine_simulation, _ = run_harmonic_tspin(
+        spin0,
+        momentum0,
+        inertia,
+        kappa,
+        total_time,
+        dt=0.01,
+    )
+    coarse_spin = coarse_simulation.state.spin
+    fine_spin = fine_simulation.state.spin
+    coarse_error = abs(float(coarse_spin.spins[0, 0]) - exact_spin)
+    coarse_error += abs(float(coarse_spin.momenta[0, 0]) - exact_momentum)
+    fine_error = abs(float(fine_spin.spins[0, 0]) - exact_spin)
+    fine_error += abs(float(fine_spin.momenta[0, 0]) - exact_momentum)
+
+    assert fine_error < coarse_error / 3.5
+
+
+def test_tspin_nve_is_time_reversible_after_momentum_reversal():
+    """Catch an asymmetric kick/drift composition or hidden projection."""
+    dt = 0.005
+    nsteps = 100
+    simulation = make_harmonic_tspin_simulation(
+        spin0=0.8,
+        momentum0=-0.35,
+        inertia=2.3,
+        kappa=1.7,
+        dt=dt,
+    )
+    spin = simulation.state.spin
+    initial_spins = spin.spins.copy()
+    initial_momenta = spin.momenta.copy()
+
+    simulation.run(nsteps)
+    spin.momenta *= -1.0
+    simulation.run(nsteps)
+
+    assert bool(cp.allclose(spin.spins, initial_spins, rtol=0.0, atol=2e-11))
+    assert bool(
+        cp.allclose(spin.momenta, -initial_momenta, rtol=0.0, atol=2e-11)
+    )
+
+
+def test_tspin_nve_energy_error_is_bounded_under_refinement():
+    """Catch secular energy drift or a non-second-order spin integrator."""
+    parameters = dict(
+        spin0=0.8,
+        momentum0=-0.35,
+        inertia=2.3,
+        kappa=1.7,
+        total_time=2.0,
+    )
+    _, coarse_energies = run_harmonic_tspin(**parameters, dt=0.02)
+    _, fine_energies = run_harmonic_tspin(**parameters, dt=0.01)
+    coarse_errors = [abs(energy - coarse_energies[0]) for energy in coarse_energies]
+    fine_errors = [abs(energy - fine_energies[0]) for energy in fine_energies]
+    coarse_max_error = max(coarse_errors)
+    fine_max_error = max(fine_errors)
+
+    assert all(math.isfinite(energy) for energy in coarse_energies)
+    assert all(math.isfinite(energy) for energy in fine_energies)
+    assert any(
+        later < earlier for earlier, later in zip(coarse_errors, coarse_errors[1:])
+    )
+    assert any(
+        later < earlier for earlier, later in zip(fine_errors, fine_errors[1:])
+    )
+    assert fine_max_error < coarse_max_error / 3.5
 
 
 def test_static_external_work_decomposes_xy_nonhydrostatic_target(mock_state):
@@ -288,6 +1251,397 @@ class TestBarostatConfig:
 
 
 class TestThermostatAndBarostatDof:
+    def test_atomic_nhc_one_step_numerical_behavior_is_stable(self):
+        """Catch arithmetic-order changes while sharing the NHC recurrence."""
+        state = State(
+            r=cp.zeros((2, 3)),
+            p=cp.asarray(
+                [[0.25, -0.5, 0.75], [-0.2, 0.4, -0.6]],
+                dtype=float,
+            ),
+            m=cp.asarray([1.5, 2.5]),
+            box=cp.eye(3),
+            atomic_number=cp.asarray([1, 1]),
+            pbc=cp.asarray([False, False, False]),
+        )
+        conditions = resolved_conditions(temp=325.0)
+        op = NoseHooverChainThermostatOp(0.2, tchain=3, tloop=1)
+        op.extend_state(state, conditions)
+        thermostat = state.get_extension("nh_thermostat", required=True)
+        thermostat.eta[:] = cp.asarray([0.1, -0.2, 0.3, 0.0])
+        thermostat.p_eta[:] = cp.asarray([0.01, -0.02, 0.03, 0.0])
+
+        op.apply(state, conditions, 0.005)
+
+        assert bool(
+            cp.allclose(
+                state.p,
+                cp.asarray(
+                    [
+                        [0.24814575730300079, -0.49629151460600157, 0.7444372719090024],
+                        [-0.19851660584240063, 0.39703321168480127, -0.5955498175272019],
+                    ]
+                ),
+                rtol=0.0,
+                atol=1e-15,
+            )
+        )
+        assert bool(
+            cp.allclose(
+                thermostat.eta,
+                cp.asarray([0.10744461328303395, -0.28359770197873346, 0.4372366644635841, 0.0]),
+                rtol=0.0,
+                atol=1e-15,
+            )
+        )
+        assert bool(
+            cp.allclose(
+                thermostat.p_eta,
+                cp.asarray([0.00999686871868523, -0.017496473350033747, 0.03142787167208521, 0.0]),
+                rtol=0.0,
+                atol=1e-15,
+            )
+        )
+
+    @pytest.mark.parametrize(
+        ("overrides", "message"),
+        [
+            ({"t_tau": 0.0}, "t_tau"),
+            ({"t_tau": cp.nan}, "t_tau"),
+            ({"t_tau": cp.inf}, "t_tau"),
+            ({"t_tau": "0.1"}, "t_tau"),
+            ({"t_tau": True}, "t_tau"),
+            ({"tchain": 0}, "tchain"),
+            ({"tchain": 1.5}, "tchain"),
+            ({"tchain": True}, "tchain"),
+            ({"tloop": 0}, "tloop"),
+            ({"tloop": 1.5}, "tloop"),
+            ({"tloop": True}, "tloop"),
+        ],
+    )
+    def test_atomic_nhc_rejects_invalid_constructor_parameters(
+        self,
+        overrides,
+        message,
+    ):
+        """Catch invalid NHC configuration reaching chain integration."""
+        parameters = {"t_tau": 0.1, "tchain": 3, "tloop": 1}
+        parameters.update(overrides)
+
+        with pytest.raises((TypeError, ValueError), match=message):
+            NoseHooverChainThermostatOp(**parameters)
+
+    def test_tspin_nhc_builds_spin_dof_chain_masses(self, mock_state):
+        """Catch atomic DOF or atomic unit conversion in spin chain masses."""
+        spin = CanonicalSpinExtension(
+            [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+            cp.zeros((3, 3)),
+            [1.0, 2.0, 3.0],
+            active_mask=cp.asarray([True, False, True]),
+        )
+        mock_state.register_extension(spin)
+        conditions = resolved_conditions(temp=325.0)
+
+        TSPINNoseHooverChainThermostatOp(0.2, tchain=3).extend_state(
+            mock_state,
+            conditions,
+        )
+
+        thermostat = mock_state.get_extension(
+            "tspin_nh_thermostat",
+            required=True,
+        )
+        kT_tau2 = Constants.kB * 325.0 * 0.2**2
+        assert isinstance(thermostat, TSPINNHThermostatExtension)
+        assert float(thermostat.Q[0]) == pytest.approx(6 * kT_tau2)
+        assert bool(cp.allclose(thermostat.Q[1:3], kT_tau2))
+        assert float(thermostat.Q[-1]) == 1.0
+        assert bool(cp.array_equal(thermostat.eta, cp.zeros(4)))
+        assert bool(cp.array_equal(thermostat.p_eta, cp.zeros(4)))
+        assert thermostat.spin_dof == 6
+
+    def test_tspin_nhc_one_step_matches_direct_chain_recurrence(self, mock_state):
+        """Catch wrong spin kinetic driver, scale target, or recurrence order."""
+        spin = CanonicalSpinExtension(
+            [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+            [[0.25, -0.5, 0.75], [0.0, 0.0, 0.0], [-0.2, 0.4, -0.6]],
+            [1.5, 2.0, 2.5],
+            active_mask=cp.asarray([True, False, True]),
+        )
+        mock_state.register_extension(spin)
+        conditions = resolved_conditions(temp=325.0)
+        op = TSPINNoseHooverChainThermostatOp(0.2, tchain=3, tloop=1)
+        op.extend_state(mock_state, conditions)
+        thermostat = mock_state.tspin_nh_thermostat
+        thermostat.eta[:] = cp.asarray([0.1, -0.2, 0.3, 0.0])
+        thermostat.p_eta[:] = cp.asarray([0.01, -0.02, 0.03, 0.0])
+        expected_momenta = spin.momenta.copy()
+        expected_eta = thermostat.eta.copy()
+        expected_p_eta = thermostat.p_eta.copy()
+        Q = thermostat.Q.copy()
+        active = cp.asarray([True, False, True])
+        two_ke = cp.sum(
+            expected_momenta[active] ** 2
+            / spin.inertias[active, None]
+        )
+        kT = Constants.kB * 325.0
+        dt = 0.005
+        reference_coefficients = (
+            1 / (2 - 2 ** (1 / 3)),
+            -(2 ** (1 / 3)) / (2 - 2 ** (1 / 3)),
+            1 / (2 - 2 ** (1 / 3)),
+        )
+        assert reference_coefficients == FOURTH_ORDER_COEFFS
+        for coefficient in reference_coefficients:
+            dt_sub = coefficient * dt
+            dt2 = dt_sub / 2
+            dt4 = dt_sub / 4
+            for j in reversed(range(3)):
+                damping = cp.exp(-dt4 * expected_p_eta[j + 1] / Q[j + 1])
+                expected_p_eta[j] *= damping
+                driver = (
+                    two_ke - 6 * kT
+                    if j == 0
+                    else expected_p_eta[j - 1] ** 2 / Q[j - 1] - kT
+                )
+                expected_p_eta[j] += dt2 * driver
+                expected_p_eta[j] *= damping
+            expected_eta += dt_sub * expected_p_eta / Q
+            factor = cp.exp(-dt_sub * expected_p_eta[0] / Q[0])
+            two_ke *= factor**2
+            expected_momenta[active] *= factor
+            for j in range(3):
+                damping = cp.exp(-dt4 * expected_p_eta[j + 1] / Q[j + 1])
+                expected_p_eta[j] *= damping
+                driver = (
+                    two_ke - 6 * kT
+                    if j == 0
+                    else expected_p_eta[j - 1] ** 2 / Q[j - 1] - kT
+                )
+                expected_p_eta[j] += dt2 * driver
+                expected_p_eta[j] *= damping
+        initial_r = mock_state.r.copy()
+        initial_p = mock_state.p.copy()
+
+        op.apply(mock_state, conditions, dt)
+
+        assert bool(cp.allclose(spin.momenta, expected_momenta, rtol=0.0, atol=1e-15))
+        assert bool(cp.allclose(thermostat.eta, expected_eta, rtol=0.0, atol=1e-15))
+        assert bool(cp.allclose(thermostat.p_eta, expected_p_eta, rtol=0.0, atol=1e-15))
+        assert bool(cp.array_equal(spin.momenta[1], cp.zeros(3)))
+        assert bool(cp.array_equal(mock_state.r, initial_r))
+        assert bool(cp.array_equal(mock_state.p, initial_p))
+        assert op.required_extensions == ("spin", "tspin_nh_thermostat")
+        assert op.modifies == ("spin.momenta", "tspin_nh_thermostat")
+
+    def test_tspin_nhc_reuses_only_compatible_thermostat_state(self, mock_state):
+        """Catch reinitializing or accepting a chain with stale spin DOF."""
+        mock_state.register_extension(
+            CanonicalSpinExtension(cp.ones((3, 3)), inertias=1.0)
+        )
+        conditions = resolved_conditions()
+        op = TSPINNoseHooverChainThermostatOp(0.1, tchain=3)
+        op.extend_state(mock_state, conditions)
+        original = mock_state.tspin_nh_thermostat
+
+        op.extend_state(mock_state, conditions)
+
+        assert mock_state.tspin_nh_thermostat is original
+        original.spin_dof = 6
+        with pytest.raises(ValueError, match="does not match"):
+            op.extend_state(mock_state, conditions)
+
+    @pytest.mark.parametrize(
+        "target_temp",
+        [None, 0.0, -1.0, cp.nan, cp.inf, "300", True],
+    )
+    def test_tspin_nhc_rejects_invalid_target_temperature(
+        self,
+        mock_state,
+        target_temp,
+    ):
+        """Catch invalid temperatures creating singular spin chain masses."""
+        mock_state.register_extension(
+            CanonicalSpinExtension(cp.ones((3, 3)), inertias=1.0)
+        )
+
+        with pytest.raises((TypeError, ValueError), match="target_temp"):
+            TSPINNoseHooverChainThermostatOp(0.1).extend_state(
+                mock_state,
+                resolved_conditions(temp=target_temp),
+            )
+
+    @pytest.mark.parametrize("domain", ["atomic", "spin"])
+    @pytest.mark.parametrize(
+        "corrupt",
+        [
+            lambda thermostat: setattr(thermostat, "Q", None),
+            lambda thermostat: setattr(thermostat, "eta", thermostat.eta[:-1]),
+            lambda thermostat: thermostat.p_eta.__setitem__(0, cp.nan),
+            lambda thermostat: thermostat.Q.__setitem__(0, thermostat.Q[0] * 2),
+            lambda thermostat: thermostat.p_eta.__setitem__(-1, 0.1),
+            lambda thermostat: setattr(
+                thermostat,
+                "eta",
+                thermostat.eta.astype(complex),
+            ),
+            lambda thermostat: setattr(
+                thermostat,
+                "eta",
+                thermostat.eta.astype(int),
+            ),
+            lambda thermostat: setattr(
+                thermostat,
+                "p_eta",
+                thermostat.p_eta.astype(bool),
+            ),
+        ],
+    )
+    def test_nhc_rejects_malformed_compatible_chain_arrays(
+        self,
+        mock_state,
+        domain,
+        corrupt,
+    ):
+        """Catch metadata-compatible restart state with invalid chain arrays."""
+        conditions = resolved_conditions()
+        if domain == "spin":
+            mock_state.register_extension(
+                CanonicalSpinExtension(cp.ones((3, 3)), inertias=1.0)
+            )
+            op = TSPINNoseHooverChainThermostatOp(0.1)
+            descriptor = "tspin_nh_thermostat"
+        else:
+            op = NoseHooverChainThermostatOp(0.1)
+            descriptor = "nh_thermostat"
+        op.extend_state(mock_state, conditions)
+        thermostat = mock_state.get_extension(descriptor, required=True)
+        corrupt(thermostat)
+
+        with pytest.raises((TypeError, ValueError), match="chain|mass|dummy"):
+            op.extend_state(mock_state, conditions)
+
+    def test_nhc_apply_rejects_structurally_invalid_chain_arrays(
+        self,
+        mock_state,
+    ):
+        """Catch unsafe chain storage without scanning device contents."""
+        conditions = resolved_conditions()
+        mock_state.register_extension(
+            CanonicalSpinExtension(cp.ones((3, 3)), inertias=1.0)
+        )
+        op = TSPINNoseHooverChainThermostatOp(0.1)
+        op.extend_state(mock_state, conditions)
+        mock_state.tspin_nh_thermostat.p_eta = (
+            mock_state.tspin_nh_thermostat.p_eta[:-1]
+        )
+
+        with pytest.raises(ValueError, match="shape"):
+            op.apply(mock_state, conditions, 0.001)
+
+    @pytest.mark.parametrize("domain", ["atomic", "spin"])
+    def test_nhc_apply_skips_full_restart_array_validation(
+        self,
+        mock_state,
+        monkeypatch,
+        domain,
+    ):
+        """Catch device-content scans returning to the integration hot path."""
+        conditions = resolved_conditions()
+        if domain == "spin":
+            mock_state.register_extension(
+                CanonicalSpinExtension(cp.ones((3, 3)), inertias=1.0)
+            )
+            op = TSPINNoseHooverChainThermostatOp(0.1)
+        else:
+            op = NoseHooverChainThermostatOp(0.1)
+        op.extend_state(mock_state, conditions)
+
+        def reject_full_validation(*args, **kwargs):
+            raise AssertionError("apply repeated full restart validation")
+
+        monkeypatch.setattr(
+            op,
+            "_validate_chain_state",
+            reject_full_validation,
+        )
+
+        op.apply(mock_state, conditions, 0.001)
+
+    def test_tspin_nhc_apply_skips_full_phase_space_validation(
+        self,
+        mock_state,
+        monkeypatch,
+    ):
+        """Catch full canonical-array scans returning to each half-step."""
+        spin = CanonicalSpinExtension(cp.ones((3, 3)), inertias=1.0)
+        mock_state.register_extension(spin)
+        conditions = resolved_conditions()
+        op = TSPINNoseHooverChainThermostatOp(0.1)
+        op.extend_state(mock_state, conditions)
+
+        def reject_full_validation(*args, **kwargs):
+            raise AssertionError("apply repeated full domain validation")
+
+        monkeypatch.setattr(
+            spin,
+            "validate_atom_count",
+            reject_full_validation,
+        )
+
+        op.apply(mock_state, conditions, 0.001)
+
+    def test_tspin_nhc_apply_resolves_degrees_of_freedom_once(
+        self,
+        mock_state,
+        monkeypatch,
+    ):
+        """Catch repeated spin-DOF lookup inside the chain recurrence."""
+        mock_state.register_extension(
+            CanonicalSpinExtension(cp.ones((3, 3)), inertias=1.0)
+        )
+        conditions = resolved_conditions()
+        op = TSPINNoseHooverChainThermostatOp(0.1)
+        op.extend_state(mock_state, conditions)
+        original = op._degrees_of_freedom
+        calls = 0
+
+        def count_dof_reads(state, context):
+            nonlocal calls
+            calls += 1
+            return original(state, context)
+
+        monkeypatch.setattr(op, "_degrees_of_freedom", count_dof_reads)
+
+        op.apply(mock_state, conditions, 0.001)
+
+        assert calls == 1
+
+    @pytest.mark.parametrize(
+        "spin",
+        [
+            SpinExtension(cp.ones((3, 3))),
+            CanonicalSpinExtension(
+                cp.zeros((3, 3)),
+                inertias=1.0,
+                active_mask=cp.asarray([False, False, False]),
+            ),
+        ],
+    )
+    def test_tspin_nhc_requires_active_canonical_phase_space(
+        self,
+        mock_state,
+        spin,
+    ):
+        """Catch legacy or zero-DOF spin state reaching thermostat math."""
+        mock_state.register_extension(spin)
+
+        with pytest.raises((TypeError, ValueError), match="active|Canonical"):
+            TSPINNoseHooverChainThermostatOp(0.1).extend_state(
+                mock_state,
+                resolved_conditions(),
+            )
+
     def test_barostat_extension_uses_active_component_masses(self, mock_state):
         config = BarostatConfig(
             components=("x", "y"),

@@ -57,6 +57,7 @@ PyDyn 的运行时数组不使用 NumPy 回退方案。模拟状态数组是 CuP
 | 2D 非静水压 NPT | [npt-hotpp-2d-nonhydro-graphite](../examples/dynamics/npt-hotpp-2d-nonhydro-graphite/README.md) | 真空方向固定时石墨面内压力的模拟 |
 | 自旋动力学 | [llg-vse2](../examples/spin/llg-vse2/README.md) | 使用随附的 VSe2 磁性模型进行 LLG 自旋动力学模拟 |
 | 磁性冒烟测试 | [heisenberg-smoke](../examples/spin/heisenberg-smoke/README.md) | 小型 Heisenberg/LLG 接口检查 |
+| 定长自旋 MC 论文基准 | [mc-heisenberg-spirit-paper](../examples/spin/mc-heisenberg-spirit-paper/README.md) | 与 Spirit 论文公布的多尺寸 Heisenberg MC 结果比较 |
 
 简短的冒烟测试命令：
 
@@ -227,6 +228,112 @@ ensemble = MTTKNPT(
 
 对于薄层体系，报告的压力仍按完整的 3D 晶胞体积归一化，其中包括固定的
 真空厚度。
+
+## 磁性 Monte Carlo
+
+PyDyn 提供独立的 Metropolis Monte Carlo driver，以及可嵌入 `Simulation` 的
+updater。0.1 版只改变磁性自由度；原子位置、动量、元素种类、晶胞和原子数均
+保持固定。
+
+使用 move、能量适配器、目标分布和 seed 构建 sampler：
+
+```python
+from pydyn import MonteCarlo, SimulationContext
+from pydyn.forces import ForceEvaluator, MAGNETIC_ENERGY
+from pydyn.mc import (
+    CanonicalTarget,
+    CartesianSpinMove,
+    ForceEvaluatorEnergy,
+    MetropolisSampler,
+)
+
+evaluator = ForceEvaluator.from_model(model)
+sampler = MetropolisSampler(
+    moves=[CartesianSpinMove(width=0.25)],
+    energy=ForceEvaluatorEnergy(evaluator, [MAGNETIC_ENERGY]),
+    target=CanonicalTarget(),
+    seed=20260904,
+)
+mc = MonteCarlo(
+    state=state,
+    context=SimulationContext(target_temp=500.0),
+    sampler=sampler,
+)
+mc.run(1000)
+print(mc.step_count, mc.attempt_count, mc.acceptance_rate)
+```
+
+`CartesianSpinMove` 添加对称三维高斯位移，可同时改变磁矩方向和长度。
+`SpinRotationMove(theta_max=...)` 在球冠上均匀取样，保持被选位点的长度。
+两者都要求 `CanonicalSpinExtension` 中存在 active 位点，不改变自旋动量，且
+只使用 sampler 注入的随机生成器。
+
+一次 attempt 是一次 proposal 和接受判决。一次 sweep 包含配置的
+`attempts_per_sweep`；默认情况下，磁性 move 请求每个 active 位点一次尝试。
+attempt 和 sweep 都不表示物理时间。canonical target 要求有限、严格为正的
+静态温度。
+
+按 attempt 索引派生的随机流，使链可由初态、seed、move schedule 和 move
+参数复现。保存物理 `State` 的同时保存 `sampler.state_dict()`，并通过以下方式
+恢复到匹配的 sampler：
+
+```python
+sampler.load_state_dict(saved_sampler, restored_state, resolved_conditions)
+```
+
+加载时会核对版本、move 名称、归一化权重、move 配置、计数器，以及恢复状态的
+当前能量，然后才允许继续运行。这是内存序列化 API；PyDyn 尚未定义统一的
+磁盘 MC checkpoint 格式。
+
+当 sampler 嵌入 `Simulation` 时，两次 MC 更新之间的 MD 步会让 sampler 的
+能量缓存过期，直接 `sampler.state_dict()` 得到的快照可能无法通过恢复时的
+能量核对。嵌入式 checkpoint 应通过 updater 保存，它会在序列化前用当前状态
+刷新能量缓存：
+
+```python
+saved_sampler = updater.state_dict(simulation.state, simulation.conditions)
+updater.load_state_dict(saved_sampler, restored_state, resolved_conditions)
+```
+
+updater 快照是版本化的，在嵌套的 sampler 状态旁记录 cadence
+（`interval`、`attempts`）；恢复到 cadence 不同的 updater 会被拒绝。
+嵌套的 sampler 快照可通过 `saved_sampler["sampler"]` 取出，直接交给
+`MetropolisSampler.load_state_dict`。也可以等价地把状态和条件传给
+`sampler.state_dict(simulation.state, simulation.conditions)`。物理时钟
+（`step_count`、`time`）和热浴状态属于 MD checkpoint，不包含在 sampler
+快照中。
+
+混合动力学使用 step 边界 updater：
+
+```python
+from pydyn import MonteCarloUpdater, Simulation
+
+simulation = Simulation(
+    state=state,
+    context=context,
+    dt=0.001,
+    initializer=initializers,
+    ensemble=ensemble,
+    updaters=[
+        MonteCarloUpdater(sampler=sampler, interval=100, attempts=64)
+    ],
+    observers=observers,
+)
+```
+
+updater 在一个完整 MD step 结束后、observer 之前运行，并先将 sampler 能量
+与 MD 修改后的状态同步。MC attempts 不推进 `Simulation.time` 或
+`Simulation.step_count`；下一次力计算和 observer 都能看到接受后的自旋变化。
+
+正确性回退路径对每个 trial 重算总能量。力 provider 可以提供精确的局部
+`delta_energy`；`LandauHeisenbergForceModel` 已对单个 canonical spin 提供该
+路径，但局部差分不是必需条件。因此通用 ML 势可以正确运行，但可能较慢。
+本版本不提供自动步长调节、cluster sampling、原子 move、元素交换、体积 move、
+半巨正则、GCMC 或 NPT MC。
+
+参考 [mc-landau-heisenberg](../examples/spin/mc-landau-heisenberg/README.md)
+和 [tspin-mc-hybrid](../examples/spin/tspin-mc-hybrid/README.md)。前者报告分块
+标准误和多 seed MC/TSPIN 构型比较；后者明确区分 MD 物理时间与 MC attempts。
 
 ## 观察器与输出
 

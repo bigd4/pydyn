@@ -85,6 +85,40 @@ class RecordingEnsemble:
         self.contexts.append(context)
 
 
+class EventEnsemble:
+    op_list = ()
+
+    def __init__(self, events):
+        self.events = events
+
+    def step(self, state, context, dt):
+        self.events.append("md")
+
+
+class EventUpdater:
+    def __init__(self, events):
+        self.events = events
+        self.initialize_calls = 0
+        self.finalize_calls = 0
+
+    def initialize(self, state, conditions):
+        self.initialize_calls += 1
+
+    def update(self, state, conditions, completed_step):
+        self.events.append(f"updater:{completed_step}")
+
+    def finalize(self):
+        self.finalize_calls += 1
+
+
+class EventObserver:
+    def __init__(self, events):
+        self.events = events
+
+    def __call__(self, driver):
+        self.events.append(f"observer:{driver.step_count}")
+
+
 class TestTableLogger:
     def test_table_logger_writes_none_quantities_as_nan(self, tmp_path):
         class DummySimulation:
@@ -474,6 +508,39 @@ class TestSimulationStep:
         assert observer1.call_count == 2
         assert observer2.call_count == 2
 
+    def test_runs_updater_after_md_and_before_observer(self, mock_state):
+        events = []
+        updater = EventUpdater(events)
+        sim = Simulation(
+            state=mock_state,
+            context=SimulationContext(target_temp=300.0),
+            dt=0.001,
+            initializer=[],
+            ensemble=EventEnsemble(events),
+            updaters=[updater],
+            observers=[EventObserver(events)],
+        )
+
+        sim.step()
+
+        assert events == ["md", "updater:1", "observer:1"]
+        assert updater.initialize_calls == 1
+
+    def test_without_updaters_keeps_clock_behavior(self, mock_state):
+        sim = Simulation(
+            state=mock_state,
+            context=SimulationContext(target_temp=300.0),
+            dt=0.001,
+            initializer=[],
+            ensemble=RecordingEnsemble(),
+        )
+
+        sim.step()
+
+        assert sim.step_count == 1
+        assert sim.time == pytest.approx(0.001)
+        assert sim.updaters == []
+
 
 class TestSimulationRun:
     """Test simulation running.
@@ -631,6 +698,22 @@ class TestSimulationFinalize:
 
         assert observer1.finalized
         assert observer2.finalized
+
+    def test_finalize_calls_updater_finalize(self, mock_state):
+        updater = EventUpdater([])
+        sim = Simulation(
+            state=mock_state,
+            context=SimulationContext(target_temp=300.0),
+            dt=0.001,
+            initializer=[],
+            ensemble=RecordingEnsemble(),
+            updaters=[updater],
+        )
+
+        sim.initialize()
+        sim.finalize()
+
+        assert updater.finalize_calls == 1
 
 
 class TestSimulationWorkflow:

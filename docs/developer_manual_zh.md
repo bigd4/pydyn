@@ -185,6 +185,95 @@ spin = state.get_extension("spin", required=True)
 - [atomic-fire](../examples/minimize/atomic-fire/README.md)
 - [spin-fire-vse2](../examples/minimize/spin-fire-vse2/README.md)
 
+## Monte Carlo 扩展架构
+
+`pydyn.mc` 核心刻意采用结构协议，并且不依赖具体拓扑。`MoveLike` 验证状态并
+返回 `ProposalLike`，但不了解目标分布；`TargetDistributionLike` 将能量差转为
+log target-weight ratio；只有 move 提供
+`log q(current|trial) - log q(trial|current)`；`EnergyLike` 提供总能量，并可选
+提供局部差分。`MetropolisSampler` 在 log 空间组合这些量，并拥有调度、RNG、
+缓存和统计。上述通用协议均不导入 canonical spin 类。
+
+### Proposal 事务
+
+pending proposal 只能沿一条终止路径完成：
+
+```text
+pending --apply--> applied --commit--> committed
+   |                    |
+   +------revert------> reverted
+```
+
+`PatchProposal` 只保存受影响的数组元素，不复制完整 `State`。重复 apply、commit
+或 revert 都会报错。pending 状态直接拒绝不会写数组；apply 后拒绝会按逆序恢复
+patch。sampler 内部发生非预期异常时，会尽力回滚、使 provider 缓存失效、不增加
+计数，并重新抛出异常。非有限 trial 能量属于确定性普通拒绝，不得污染当前状态
+或能量缓存。
+
+局部差分与全能量路径的执行顺序有意不同：
+
+```python
+# 此时 current state 尚未修改。
+current = energy.total_energy(state, conditions)
+proposal = move.propose(state, conditions, rng)
+delta = energy.delta_energy(state, proposal, conditions)
+
+if delta is None:
+    proposal.apply()
+    trial = energy.total_energy(state, conditions)
+    delta = trial - current
+# 否则 proposal 仍为 pending，trial = current + delta。
+```
+
+局部差分接受时，sampler 才 apply/commit，并使 provider 的旧状态缓存失效。
+全能量接受时，provider 已缓存 trial state。全能量拒绝会 revert，并使 trial
+缓存失效。MD 等外部所有者修改状态后必须调用 `synchronize()`。
+
+`MetropolisSampler.state_dict()` 序列化的是能量缓存，而 `load_state_dict`
+会拒绝能量与缓存不一致的恢复状态。嵌入式场景中两次 MC 更新之间缓存有意
+保持过期，因此嵌入式 checkpoint 必须经过 `MonteCarloUpdater.state_dict()`，
+或向 `MetropolisSampler.state_dict()` 传入 `state` 和 `conditions`；两条路径
+都会在序列化前用当前状态刷新缓存。刷新只触及能量缓存，不影响 attempt
+计数器和随机流，续跑保持确定性。updater 快照是版本化映射，包含 cadence
+（`interval`、`attempts`）和嵌套的 sampler 状态；`load_state_dict` 在触及
+sampler 之前拒绝未知字段、不支持的版本和 cadence 不一致。
+
+`AttemptRandomStream` 从 `(master_seed, attempt_index)` 派生 NumPy generator。
+一次 attempt 内的 move 选择、proposal 数据和接受判据共享该 generator。move
+不得使用 NumPy 或 CuPy 全局 RNG，只把少量 trial 数据传到状态所在的 CuPy
+后端。只有完成的接受/拒绝才推进 attempt index；异常不推进。
+
+### 新增 move 或 target
+
+新的固定拓扑 move 应实现 `name`、`validate`、`propose`、`default_attempts` 和
+可序列化的 `state_dict`。metadata 必须包含可选局部能量 provider 所需的完整
+old/new 信息。所有热力学项都应留在 move 外部；非对称 proposal 只报告自身的
+proposal-density ratio。新的 target 可独立在 `log_weight_ratio` 中加入化学势、
+压力、Jacobian 或其他系综项。
+
+原子位移 move 可以使用同一事务机制 patch `state.r` 的一行，但必须使力和邻居
+缓存失效，并保持元素种类、动量和所有 extension 不变。元素交换必须明确质量、
+电荷、按元素索引参数、动量和 extension 数据策略；只改变 `atomic_number` 不是
+有效实现。
+
+插入/删除和 GCMC 需要单独设计 `StateTopologyEditor`。它必须同步 resize 所有
+核心数组，让每个 extension 声明插入/删除行为，重建邻居/力缓存，支持变化 `N`
+的 observer 和 checkpoint，并保存完整的被删除粒子记录以便回滚。target 和
+proposal 还必须加入化学势、体积、粒子数因子与 proposal 概率。不得用固定行
+patch 类伪装 GCMC。
+
+### Driver 与 updater 生命周期
+
+`MonteCarlo` 解析静态 canonical conditions，拥有 sweep 计数和 observer 调用，
+但没有 `time` 字段。`MonteCarloUpdater` 在 `Simulation` 中复用相同 sampler。
+Simulation 在 ensemble state extension、状态验证、力属性检查和 constraint 之后
+初始化 updater。每个 updater 在完整 MD step 的时间/步数计数更新后、observer
+之前运行。不添加 updater 时，原有 conditions 解析和轨迹路径保持不变。
+
+首版只提供 canonical Cartesian spin 位移和固定长度旋转 move。总能量重算始终
+是规范回退路径；局部差分和静态邻居拓扑只能改善模型开销，不能成为正确性要求。
+GPU 热路径中应避免每个 proposal 都进行全数组验证或 host 同步。
+
 ## 观察器
 
 观察器是可调用对象，其参数为具备模拟驱动器接口的对象。可选的 `initialize()` 和

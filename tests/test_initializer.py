@@ -9,8 +9,11 @@ import pytest
 import math
 import cupy as cp
 
-from pydyn.initializer import MaxwellBoltzmannDistribution
-from pydyn.state import State
+from pydyn.initializer import (
+    MaxwellBoltzmannDistribution,
+    TSPINMaxwellBoltzmannDistribution,
+)
+from pydyn.state import CanonicalSpinExtension, SpinExtension, State
 from pydyn.context import SimulationContext
 from pydyn.constants import Constants
 
@@ -244,3 +247,151 @@ class TestMaxwellBoltzmannInitializer:
         relative_error = abs(actual_ke - expected_ke) / expected_ke
         assert relative_error < 0.1, \
             f"KE mismatch: expected {expected_ke}, got {actual_ke}"
+
+
+def make_tspin_state(n_atoms, inertias, active_mask=None):
+    """Build a real canonical-spin state for initializer tests."""
+    state = State(
+        r=cp.zeros((n_atoms, 3)),
+        p=cp.zeros((n_atoms, 3)),
+        m=cp.ones(n_atoms),
+        box=cp.eye(3) * 100.0,
+        atomic_number=cp.ones(n_atoms, dtype=int),
+        pbc=cp.asarray([False, False, False]),
+    )
+    state.register_extension(
+        CanonicalSpinExtension(
+            cp.zeros((n_atoms, 3)),
+            inertias=inertias,
+            active_mask=active_mask,
+        )
+    )
+    return state
+
+
+class TestTSPINMaxwellBoltzmannInitializer:
+    """Tests for independent canonical spin-momentum sampling."""
+
+    def test_samples_active_rows_without_rescaling_or_mean_removal(self):
+        """Catch atomic-style energy rescaling, centering, or masked sampling."""
+        state = make_tspin_state(
+            3,
+            cp.asarray([0.5, 1.0, 2.0]),
+            cp.asarray([True, False, True]),
+        )
+        spin = state.get_extension("spin", required=True)
+        atomic_momenta = state.p.copy()
+        cp.random.seed(20260902)
+
+        TSPINMaxwellBoltzmannDistribution(350.0).initialize(
+            state,
+            SimulationContext(target_temp=100.0),
+        )
+
+        target_ke = 0.5 * spin.degrees_of_freedom * Constants.kB * 350.0
+        assert bool(cp.array_equal(spin.momenta[1], cp.zeros(3)))
+        assert bool(cp.array_equal(state.p, atomic_momenta))
+        assert float(spin.kinetic_energy) != pytest.approx(target_ke, rel=1e-12)
+        assert abs(float(cp.mean(spin.momenta[spin.active_mask]))) > 1e-12
+
+    def test_uses_context_temperature_when_explicit_temperature_is_none(self):
+        """Catch truth-value fallback or ignoring resolved context temperature."""
+        state = make_tspin_state(2, cp.ones(2))
+        cp.random.seed(31415)
+
+        TSPINMaxwellBoltzmannDistribution().initialize(
+            state,
+            SimulationContext(target_temp=425.0),
+        )
+
+        assert bool(cp.any(state.spin.momenta != 0))
+
+    def test_normalized_momenta_have_independent_gaussian_statistics(self):
+        """Catch wrong inertia, temperature, or unit conversion in sampling."""
+        n_atoms = 20000
+        temperature = 350.0
+        inertias = cp.linspace(0.5, 2.0, n_atoms)
+        state = make_tspin_state(n_atoms, inertias)
+        cp.random.seed(20260902)
+
+        TSPINMaxwellBoltzmannDistribution(temperature).initialize(
+            state,
+            SimulationContext(),
+        )
+
+        normalized = state.spin.momenta / cp.sqrt(inertias[:, None])
+        assert float(cp.mean(normalized)) == pytest.approx(0.0, abs=0.0035)
+        assert float(cp.var(normalized)) == pytest.approx(
+            Constants.kB * temperature,
+            rel=0.03,
+        )
+
+    @pytest.mark.parametrize("target_temp", [0.0, -1.0, cp.nan, cp.inf])
+    def test_rejects_invalid_explicit_temperature(self, target_temp):
+        """Catch invalid explicit temperatures falling back to the context."""
+        state = make_tspin_state(1, cp.ones(1))
+
+        with pytest.raises(ValueError, match="finite and strictly positive"):
+            TSPINMaxwellBoltzmannDistribution(target_temp).initialize(
+                state,
+                SimulationContext(target_temp=300.0),
+            )
+
+    @pytest.mark.parametrize("target_temp", [True, "300"])
+    def test_rejects_non_real_explicit_temperature(self, target_temp):
+        """Catch Boolean or string temperatures being coerced to floats."""
+        state = make_tspin_state(1, cp.ones(1))
+
+        with pytest.raises(TypeError, match="finite.*positive real"):
+            TSPINMaxwellBoltzmannDistribution(target_temp).initialize(
+                state,
+                SimulationContext(target_temp=300.0),
+            )
+
+    def test_rejects_missing_context_temperature(self):
+        """Catch an unresolved absent temperature reaching square root."""
+        state = make_tspin_state(1, cp.ones(1))
+
+        with pytest.raises(ValueError, match="finite and strictly positive"):
+            TSPINMaxwellBoltzmannDistribution().initialize(
+                state,
+                SimulationContext(),
+            )
+
+    @pytest.mark.parametrize("target_temp", [True, "300"])
+    def test_rejects_non_real_context_temperature(self, target_temp):
+        """Catch Boolean or string fallback temperatures being coerced."""
+        state = make_tspin_state(1, cp.ones(1))
+
+        with pytest.raises(TypeError, match="finite.*positive real"):
+            TSPINMaxwellBoltzmannDistribution().initialize(
+                state,
+                SimulationContext(target_temp=target_temp),
+            )
+
+    @pytest.mark.parametrize("extension", [None, SpinExtension(cp.zeros((1, 3))), CanonicalSpinExtension()])
+    def test_requires_populated_canonical_spin_state(self, extension):
+        """Catch missing, legacy, or unpopulated spin phase space."""
+        state = State(r=cp.zeros((1, 3)))
+        if extension is not None:
+            state.register_extension(extension)
+
+        with pytest.raises((TypeError, ValueError), match="CanonicalSpinExtension"):
+            TSPINMaxwellBoltzmannDistribution(300.0).initialize(
+                state,
+                SimulationContext(),
+            )
+
+    def test_rejects_state_without_active_spin_sites(self):
+        """Catch generating a meaningless empty canonical distribution."""
+        state = make_tspin_state(
+            2,
+            cp.ones(2),
+            cp.asarray([False, False]),
+        )
+
+        with pytest.raises(ValueError, match="active spin"):
+            TSPINMaxwellBoltzmannDistribution(300.0).initialize(
+                state,
+                SimulationContext(),
+            )

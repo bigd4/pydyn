@@ -69,7 +69,10 @@ class HeisenbergForceModel(ForceModel):
             cutoff: Neighbor cutoff distance in Angstroms. Default is 3.0.
                 / 近邻截断距离（埃）。
             neighbor_list: Optional neighbor list calculator. If None, a simple
-                distance-based neighbor search is used.
+                distance-based neighbor search is used. The fallback supports
+                only non-periodic systems or axis-aligned orthorhombic cells
+                whose periodic lengths are at least twice the cutoff; pass a
+                capable neighbor list for other periodic cells.
                 / 可选的近邻列表计算器。如果为 None，则使用简单的基于距离的近邻搜索。
         """
         super().__init__()
@@ -150,6 +153,28 @@ class HeisenbergForceModel(ForceModel):
             Tuple of (idx_i, idx_j) arrays for neighbor pairs with i < j.
             邻居对 (i,j) 的索引数组元组，其中 i < j。
         """
+        if state.pbc is not None and bool(cp.any(state.pbc)):
+            box = cp.asarray(state.box)
+            diagonal_box = cp.diag(cp.diag(box))
+            if not bool(
+                cp.allclose(box, diagonal_box, rtol=0.0, atol=1e-12)
+            ):
+                raise ValueError(
+                    "The default Heisenberg neighbor search requires an "
+                    "axis-aligned orthorhombic periodic cell. "
+                    "Use SmallCellNeighborList for this periodic cell."
+                )
+
+            periodic_lengths = cp.abs(cp.diag(box))[state.pbc]
+            minimum_length = 2.0 * self.cutoff
+            if bool(cp.any(periodic_lengths < minimum_length)):
+                raise ValueError(
+                    "The default Heisenberg neighbor search requires every "
+                    "periodic cell length to be at least 2 * cutoff "
+                    f"({minimum_length:.6g} Angstrom). "
+                    "Use SmallCellNeighborList for this periodic small cell."
+                )
+
         N = state.N
         
         idx_i_list = []
@@ -202,6 +227,13 @@ class HeisenbergForceModel(ForceModel):
             return unique_pairs[:, 0], unique_pairs[:, 1]
 
         reverse = idx_i > idx_j
+        self_pairs = idx_i == idx_j
+        unresolved_self = self_pairs.copy()
+        for component in range(offsets.shape[1]):
+            offset_component = offsets[:, component]
+            nonzero = offset_component != 0
+            reverse |= unresolved_self & nonzero & (offset_component < 0)
+            unresolved_self &= ~nonzero
         pair_offsets = cp.where(reverse[:, None], -offsets, offsets)
         if len(pair_i) == 0:
             return pair_i, pair_j
