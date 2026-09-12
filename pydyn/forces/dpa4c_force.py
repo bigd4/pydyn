@@ -94,7 +94,9 @@ class DPA4CForceModel(ForcePlugin):
             raise ValueError("neighbor_skin must be finite and nonnegative")
         require_torch_cuda()
         if torch.__version__.split("+")[0] != "2.11.0" or torch.version.cuda != "12.8":
-            raise RuntimeError("This DPA4C adapter requires the validated Torch 2.11.0/cu128 stack; see docs/FAST_DEVELOPMENT_REPORT_CN.md for the runtime contract.")
+            raise RuntimeError(
+                "This DPA4C adapter requires Torch 2.11.0 with CUDA 12.8"
+            )
         self.model_file = str(Path(model_file).resolve())
         self.metadata = read_dpa4c_metadata(self.model_file)
         with open(self.model_file, "rb") as stream:
@@ -113,7 +115,10 @@ class DPA4CForceModel(ForcePlugin):
             from deepmd.pt_expt.utils.canonical_graph import CanonicalGraph
             from deepmd.dpmodel.utils.neighbor_graph import attach_edge_csr
         except ImportError as exc:
-            raise ImportError("DPA4C needs the validated DeepMD pt_expt and nvalchemi-toolkit-ops installation; see docs/FAST_DEVELOPMENT_REPORT_CN.md") from exc
+            raise ImportError(
+                "DPA4C requires DeepMD pt_expt and "
+                "nvalchemi-toolkit-ops with GPU neighbor support"
+            ) from exc
         self.device = torch.device(DEVICE)
         if self.device.type != "cuda" or self.device.index not in (None, torch.cuda.current_device()):
             raise ValueError("DeepMD and Torch must use the same current CUDA device")

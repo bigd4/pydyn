@@ -2,10 +2,10 @@
 
 English | [中文](user_manual_zh.md)
 
-Optional accelerated HotPP NVE: [example](../examples/hotpp_optimized_nve.py) and
-[configuration/limits](FAST_DEVELOPMENT_REPORT_CN.md). Use standard ensembles for NVT/NPT,
-and include virial in HotPP runtime properties when pressure is required.
-The new [skin neighbor service](VERLET_NEIGHBOR_SERVICE.md) supports changing cells.
+An optional [accelerated HotPP NVE example](../examples/hotpp_optimized_nve.py)
+is available for geometry-only runs without constraints or hooks. Use the
+standard ensembles for NVT/NPT, and include virial in HotPP runtime properties
+when pressure is required.
 
 PyDyn is a CuPy/CUDA molecular dynamics and minimization framework for atomic,
 cell, and spin degrees of freedom. It is currently a research-code style

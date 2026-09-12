@@ -20,6 +20,10 @@ pydyn/neighbors/build
 /HOTPP_2D_NPT_VERIFICATION.md
 /architecture_review.html
 /code-review-report.html
+
+# Local benchmark and private-model validation artifacts
+/benchmarks/fast/
+/dpa4c_tests/
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
