@@ -2,9 +2,6 @@
 
 [English](developer_manual.md) | 中文
 
-可选 fresh/batch 加速接口、最小差异与实测证据见 [fast 开发报告](FAST_DEVELOPMENT_REPORT_CN.md)。
-新 skin 的整数镜像、变胞判据与 API 见 [邻居服务](VERLET_NEIGHBOR_SERVICE_CN.md)。
-
 本手册介绍 PyDyn 的架构与扩展约定。
 适用于添加力模型、系综、状态扩展、最小化器、观察器或示例的贡献者。
 
@@ -102,6 +99,24 @@ force_evaluator = ForceEvaluator.from_model(HarmonicForce(k=1.0))
 ```
 
 对于混合提供器，请使用 `ForceRegistry.register(properties, model)`。
+
+### 可选加速力计算生命周期
+
+`ForceEvaluator.compute_fresh()`、`begin_batch()` 和 `end_batch()`
+是可选优化钩子。实现这些接口的 provider 必须与标准 `compute()` 路径产生相同
+物理结果。优化版 velocity-Verlet 仅适用于 geometry-only、无约束和无 hook 的
+NVE；外部修改几何后应调用 `invalidate_forces()`。
+
+### Verlet 邻居服务
+
+`VerletCudaNeighborList` 在 `cutoff + skin` 构建 GPU 全表或半表，并在每次
+返回时按请求的物理 cutoff 过滤。它支持正交和斜晶胞、混合周期性、整数镜像、
+变胞与显式失效。默认安全检查可在 `every`/`delay` 调度允许复用之前提前重建。
+
+offset 是 FP64 CuPy 数组，满足
+`edge = state.r[j] - state.r[i] + offset`；`last_image_shifts` 提供相应的
+整数镜像。消费者必须根据自身累加约定选择全表或半表。checkpoint 不保存邻居缓存，
+因此恢复运行时应调用 `invalidate("restart")`。
 
 ## 系综与算子协议
 

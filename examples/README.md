@@ -1,7 +1,8 @@
 # PyDyn Examples
 
-The optional [accelerated HotPP NVE example](hotpp_optimized_nve.py) accepts an eager
-model and structure path. See [configuration, scope and evidence](../docs/FAST_DEVELOPMENT_REPORT_CN.md).
+The optional [accelerated HotPP NVE example](hotpp_optimized_nve.py) accepts an
+eager model and structure path. It is restricted to geometry-only NVE without
+constraints or hooks.
 
 Examples are grouped by capability first, with the simulated material or
 model in the directory name. Primary entrypoints are always named `run.py`.

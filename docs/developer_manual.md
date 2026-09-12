@@ -2,10 +2,6 @@
 
 English | [中文](developer_manual_zh.md)
 
-Fast path contracts, changes and measured evidence: [development report](FAST_DEVELOPMENT_REPORT_CN.md).
-The optional fresh/batch lifecycle preserves the standard driver interface;
-see also the [integer-image Verlet service](VERLET_NEIGHBOR_SERVICE.md).
-
 This manual describes the architecture and extension conventions for PyDyn.
 It is written for contributors adding force models, ensembles, state
 extensions, minimizers, observers, or examples.
@@ -112,6 +108,28 @@ force_evaluator = ForceEvaluator.from_model(HarmonicForce(k=1.0))
 ```
 
 For mixed providers, use `ForceRegistry.register(properties, model)`.
+
+### Optional accelerated force lifecycle
+
+`ForceEvaluator.compute_fresh()`, `begin_batch()`, and `end_batch()` are
+optional optimization hooks. Providers that implement them must produce the
+same physical results as the standard `compute()` path. The optimized
+velocity-Verlet driver is restricted to geometry-only NVE without constraints
+or hooks; after an external geometry edit, call `invalidate_forces()`.
+
+### Verlet neighbor service
+
+`VerletCudaNeighborList` builds a full or half GPU neighbor list at
+`cutoff + skin` and filters each returned view at the requested physical
+cutoff. It supports orthogonal and skew cells, mixed periodicity, integer image
+shifts, changing cells, and explicit invalidation. The default safety check may
+rebuild before an `every`/`delay` schedule would otherwise permit reuse.
+
+Offsets are FP64 CuPy arrays and satisfy
+`edge = state.r[j] - state.r[i] + offset`; `last_image_shifts` exposes the
+corresponding integer images. Consumers must choose full or half lists according
+to their own accumulation contract. Cached neighbor data is not checkpointed,
+so restart readers should call `invalidate("restart")`.
 
 ## Ensemble And Operator Protocol
 
