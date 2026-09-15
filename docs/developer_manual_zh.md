@@ -58,7 +58,9 @@
 - 当能力验证应采用严格模式时，声明 `implemented_properties`。
 - 在 `compute(state, context, properties)` 中，使用相同的规范键将每个明确请求的结果写入
   `self.results`。
-- 如需缓存行为，请使用 `begin_compute()`；它适用于 `ForceModel` 子类。
+- 使用 `begin_compute()` 前完整声明 `cache_state_fields`、`cache_context_fields`
+  和 `cache_parameter_key()`。任一字段声明为 `None` 表示未知，默认不复用结果；
+  空集合才表示无此类依赖。旧的 `cache_inputs_same` 钩子已由这些声明替代。
 - 不要返回诸如 `"energy"` 的临时属性名称；应使用 `POTENTIAL_ENERGY` 或
   `MAGNETIC_ENERGY`。
 
@@ -72,6 +74,11 @@ from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 
 class HarmonicForce(ForceModel):
     implemented_properties = [FORCES, POTENTIAL_ENERGY, VIRIAL]
+    cache_state_fields = frozenset(("r",))
+    cache_context_fields = frozenset()
+
+    def cache_parameter_key(self):
+        return (self.k,)
 
     def __init__(self, k):
         super().__init__()
@@ -102,10 +109,44 @@ force_evaluator = ForceEvaluator.from_model(HarmonicForce(k=1.0))
 
 ### 可选加速力计算生命周期
 
-`ForceEvaluator.compute_fresh()`、`begin_batch()` 和 `end_batch()`
-是可选优化钩子。实现这些接口的 provider 必须与标准 `compute()` 路径产生相同
-物理结果。优化版 velocity-Verlet 仅适用于 geometry-only、无约束和无 hook 的
-NVE；外部修改几何后应调用 `invalidate_forces()`。
+`ForceEvaluator.compute_fresh()` 优先使用 provider 的 fresh 方法，否则要求
+可靠的 `invalidate_results()`，先失效再普通计算；两种能力均没有时明确报错。
+`invalidate_results()` 清除结果和输入快照，保留独立管理的邻居表与 runtime。
+全量失效也必须清除无 State 依赖的 provider 结果。
+通过 evaluator 计算发生异常时清除失败 provider 的结果，不发布部分输出。
+
+精确快照只复制声明字段，比较值、shape、dtype、设备、扩展类型、`N` 和参数键，
+不使用数值容差。扩展字段写作 `spin.spins` 等属性路径；context 字段是 context
+属性名。legacy 自旋方向、模长和完整磁矩在修改通知中属于同一失效域，
+`spin.momenta` 独立。参数键可含标量、数组和嵌套 list/tuple/dict；参数或权重未纳入键时，
+更改后必须显式调用 `sim.invalidate_caches()`，编译模型权重变更应重建 provider。
+动能、kinetic virial 和完整 conserved energy 仍按当前动量与扩展状态组装。
+
+优化 Verlet 自己保存独立力数组，并检查 provider 身份、`N` 和参数键；它要求
+geometry-only、无约束和无 hook。外部原地修改几何后调用
+`sim.invalidate_caches({"r"})`，同时通知积分器和 provider。
+
+`OptimizedMiaoForceModel` 与 `DPA4CForceModel` 支持构造参数
+`publish_fresh_cache=False`。开启后 fresh 成功即保存精确快照供普通读取复用；
+HotPP 发布 runtime 已产生的属性，DPA4C 只发布本次请求并物化的属性。
+DPA4C 开启时立即验证输出，不将尚未完成有限值检查的 batch 结果发布为缓存。
+关闭时保留原 fast 路径；`begin_batch()`/`end_batch()` 的有限值检查机制仍有效。
+
+### 算子需求规划与修改通知
+
+具体 op 类显式声明 `planning_mode = "read_then_write"` 才参与规划，保证
+`required_properties` 的所有读取先于 `modifies` 的所有写入，且只访问当前结构。
+规划器按 evaluator/provider 逆向扫描，在输入不变区间合并请求；实际计算仍在
+原 op 的读取处发生，顺序和时间系数不变。路由或声明变化会重新规划。
+未知子类、实例覆盖 apply 和内部访问预测结构的 `SIBSpinOp` 保持不透明，
+后者仍对当前态和预测态各求一次力。首版不跨 step、constraints 或任意 observer 前瞻。
+
+updater 的 `update()` 返回修改字段集合；空集合表示无持久修改，`None` 或未识别
+字段表示未知。Simulation 在每个 updater 后立即通知相关 evaluator 和积分器。
+MC proposal 的 `metadata["changed_fields"]` 仅在接受并 commit 后汇总到
+`sampler.last_changed_fields`；拒绝不报告持久修改。完整能量试探在 apply 后先
+失效再计算，拒绝则回滚并清除 trial 缓存；已接受 trial 的精确有效结果可以保留。
+`synchronize()` 只对声明完整精确缓存的 provider 使用普通读取，未知 adapter 强制刷新。
 
 ### Verlet 邻居服务
 

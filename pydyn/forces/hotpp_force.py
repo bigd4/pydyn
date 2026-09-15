@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 
 import cupy as cp
 import torch
 
 from .ml import TorchMLForceModel
+from .cache import GEOMETRY_FIELDS, InputSnapshot, neighbor_parameter_key
 from .properties import (
     FORCES,
     MAGNETIC_ENERGY,
@@ -58,32 +58,14 @@ class MiaoForceModel(TorchMLForceModel):
                 model_properties.insert(0, "energy")
         return model_properties
 
-    def cache_inputs_same(self, state, cached_state):
-        """Compare only state fields passed to the HOTPP model."""
-        if cached_state is None or state.N != cached_state.N:
-            return False
-        if not self._optional_array_equal(
-            state.atomic_number, cached_state.atomic_number
-        ):
-            return False
-        if not self._optional_array_equal(state.pbc, cached_state.pbc):
-            return False
-        if not bool(cp.array_equal(state.r, cached_state.r)):
-            return False
-        if not bool(cp.array_equal(state.box, cached_state.box)):
-            return False
-        if not self.spin:
-            return True
+    cache_context_fields = frozenset()
 
-        spin = state.get_extension("spin", required=True)
-        cached_spin = cached_state.get_extension("spin", required=True)
-        return bool(cp.array_equal(spin.spins, cached_spin.spins))
+    @property
+    def cache_state_fields(self):
+        return GEOMETRY_FIELDS | ({"spin.spins"} if self.spin else set())
 
-    @staticmethod
-    def _optional_array_equal(left, right):
-        if left is None or right is None:
-            return left is right
-        return bool(cp.array_equal(left, right))
+    def cache_parameter_key(self):
+        return (self.spin, self.cutoff, id(self.model), neighbor_parameter_key(self.neighbor_list))
 
     def build_input(self, state, context, properties):
         if getattr(self.neighbor_list, "list_type", "full") != "full":
@@ -133,14 +115,6 @@ class MiaoForceModel(TorchMLForceModel):
             )
 
 
-@dataclass
-class _HotPPGeometrySnapshot:
-    r: cp.ndarray
-    box: cp.ndarray
-    atomic_number: cp.ndarray
-    pbc: cp.ndarray
-
-
 class OptimizedMiaoForceModel(TorchMLForceModel):
     """PyDyn adapter for HotPP's opt-in compiled CUDA Graph runtime.
 
@@ -152,6 +126,9 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
 
     property_map = MiaoForceModel.property_map
     geometry_only = True
+    cache_state_fields = GEOMETRY_FIELDS
+    cache_context_fields = frozenset()
+    publish_fresh_cache = False
 
     def __init__(
         self,
@@ -165,6 +142,7 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
         capacity_multiple=256,
         capacity_factor=1.2,
         fuse_radial=False,
+        publish_fresh_cache=False,
     ) -> None:
         super().__init__()
         if (model is None) == (model_file is None):
@@ -197,6 +175,7 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
 
         from hotpp.inference import PreparedInference
 
+        self.publish_fresh_cache = bool(publish_fresh_cache)
         self.runtime_properties = tuple(runtime_properties)
         self.implemented_properties = list(self.runtime_properties)
         self.neighbor_list = neighbor_list
@@ -250,16 +229,12 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
 
     def need_compute(self, state, context, properties):
         self._validate_properties(properties)
-        old = self.state
-        if old is None or not all(p in self.results for p in properties):
-            return True
-        same = (
-            cp.array_equal(state.r, old.r)
-            & cp.array_equal(state.box, old.box)
-            & cp.array_equal(state.atomic_number, old.atomic_number)
-            & cp.array_equal(cp.asarray(state.pbc), old.pbc)
-        )
-        return not bool(same)
+        return not (self.cache_matches(state, context)
+                    and all(p in self.results for p in properties))
+
+    def cache_parameter_key(self):
+        return (id(self.model), id(self.runtime), self.cutoff,
+                neighbor_parameter_key(self.neighbor_list), self.runtime_properties)
 
     def _validate_properties(self, properties):
         if set(properties) - set(self.runtime_properties):
@@ -312,18 +287,17 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
         self._evaluate(state, publish_snapshot=True)
 
     def compute_fresh(self, state, context, properties=None):
-        """Evaluate caller-updated geometry without comparing/copying a cache.
+        """Evaluate caller-updated geometry, optionally publishing an exact cache.
 
-        Geometry, species and neighbor invalidation are still checked. A later
-        general ``compute`` performs a new evaluation and restores its cache,
-        so switching back to standard ensembles cannot reuse a stale snapshot.
+        With publish_fresh_cache=True, validated runtime outputs also become
+        available to ordinary reads through an exact geometry snapshot.
         """
         self._validate_properties(self.resolve_properties(properties))
-        self._evaluate(state, publish_snapshot=False)
+        self._evaluate(state, publish_snapshot=self.publish_fresh_cache)
 
     def _evaluate(self, state, *, publish_snapshot):
-        self._validate_state(state)
         self.state, self.results = None, {}
+        self._validate_state(state)
         inputs = self._build_input(state)
         outputs = self.runtime(inputs)
         results = {}
@@ -336,11 +310,9 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
         if VIRIAL in self.runtime_properties:
             results[VIRIAL] = self.torch_to_result_array(outputs["virial_p"][0])
         if publish_snapshot:
-            self.state = _HotPPGeometrySnapshot(
-                r=state.r.copy(),
-                box=state.box.copy(),
-                atomic_number=state.atomic_number.copy(),
-                pbc=cp.asarray(state.pbc).copy(),
-            )
+            if any(not bool(cp.isfinite(value).all()) for value in results.values()):
+                raise ValueError("HotPP returned nonfinite outputs")
+            self.state = InputSnapshot(state, None, self.cache_state_fields,
+                                       self.cache_context_fields, self.cache_parameter_key())
         self.results = results
         self.evaluation_count += 1

@@ -120,8 +120,8 @@ class UpdaterLike(Protocol):
         """Validate and initialize the updater against resolved conditions."""
         ...
 
-    def update(self, state: Any, context: Any, completed_step: int) -> None:
-        """Optionally update state after one complete MD step."""
+    def update(self, state: Any, context: Any, completed_step: int) -> Optional[Iterable[str]]:
+        """Return changed fields, empty for no change, or None for unknown changes."""
         ...
 
     def finalize(self) -> None:

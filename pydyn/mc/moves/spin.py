@@ -82,6 +82,7 @@ class CartesianSpinMove:
             log_proposal_ratio=0.0,
             metadata={
                 "domain": "canonical_spin",
+                "changed_fields": ("spin.spins",),
                 "move": self.name,
                 "site": site,
                 "old_spin": old_spin.copy(),
@@ -190,6 +191,7 @@ class SpinRotationMove:
             log_proposal_ratio=0.0,
             metadata={
                 "domain": "canonical_spin",
+                "changed_fields": ("spin.spins",),
                 "move": self.name,
                 "site": site,
                 "old_spin": old_spin.copy(),

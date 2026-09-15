@@ -12,6 +12,7 @@ from ..state import CanonicalSpinExtension, TSPINNHThermostatExtension
 
 class TSPINDriftOp(Operator):
     """Advance canonical spin coordinates using their momenta."""
+    planning_mode = "read_then_write"
 
     required_extensions = ("spin",)
     modifies = ("spin.spins",)
@@ -26,6 +27,7 @@ class TSPINDriftOp(Operator):
 
 class TSPINKickOp(Operator):
     """Advance canonical spin momenta using magnetic forces."""
+    planning_mode = "read_then_write"
 
     required_properties = (MAGNETIC_FORCES,)
     required_extensions = ("spin",)

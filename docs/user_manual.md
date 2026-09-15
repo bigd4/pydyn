@@ -12,6 +12,33 @@ cell, and spin degrees of freedom. It is currently a research-code style
 project: examples are the best starting point, and the public API is still
 being tightened.
 
+## Caching and external state edits
+
+Standard ensembles automatically combine later property requests for the same
+configuration and provider. Changes to actual inputs trigger recomputation;
+momentum changes do not invalidate geometry-only potentials. Custom updaters
+should return persistent changed fields from `update()`, such as `{"r"}` or
+`{"spin.spins"}`. Return an empty set for no change; an omitted declaration
+refreshes conservatively. Built-in MC updaters report accepted move changes.
+
+After writing arrays outside Simulation, notify caches before the next step:
+
+```python
+sim.state.r[0, 0] += 0.01
+sim.invalidate_caches({"r"})
+# Unknown changes or model parameters not represented in cache keys:
+sim.invalidate_caches()
+```
+
+For frequent potential-energy reads after fast MD steps, construct
+`OptimizedMiaoForceModel` or `DPA4CForceModel` with `publish_fresh_cache=True`.
+Ordinary reads can then reuse validated outputs. It defaults to false to avoid
+snapshot copying and validation on every pure MD step. HotPP can reuse energy
+already included in its runtime outputs; DPA4C requires `POTENTIAL_ENERGY` in
+the fresh request to publish that energy. Reading energy after a force-only
+request still computes missing energy. See the developer manual for custom op
+planning contracts.
+
 ## Start Here
 
 Install one CuPy package matching your CUDA runtime, then install PyDyn in

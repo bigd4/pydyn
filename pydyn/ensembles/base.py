@@ -2,6 +2,9 @@
 分子动力学积分方案的基础类。
 """
 from typing import Optional, Any
+from contextlib import ExitStack
+
+from ..forces.planning import compile_force_plan, plan_signature
 from ..constants import Constants
 from ..forces.properties import FORCES
 
@@ -62,8 +65,15 @@ class Ensemble:
             context: Simulation context. / 模拟环境。
             dt: Timestep in picoseconds. / 时间步（皮秒）。
         """
-        for op, ts in self.op_list:
-            op.apply(state, context, dt * ts)
+        signature = plan_signature(self.op_list)
+        if getattr(self, "_force_plan_signature", None) != signature:
+            self._force_plan = compile_force_plan(self.op_list)
+            self._force_plan_signature = signature
+        for (op, ts), planned in zip(self.op_list, self._force_plan):
+            with ExitStack() as scopes:
+                for evaluator, requests in planned.requests.items():
+                    scopes.enter_context(evaluator.planned_requests(state, requests))
+                op.apply(state, context, dt * ts)
         for constraint in context.constraints:
             constraint.apply(state, context)
 
@@ -116,6 +126,7 @@ class Operator:
     / 算子是积分方案的构建块，每个都执行单一类型的更新
     （位置、动量、恒温器、恒压器等）。
     """
+    planning_mode = "opaque"
     required_properties = ()
     required_extensions = ()
     modifies = ()
@@ -144,6 +155,7 @@ class PositionOp(Operator):
     velocity Verlet integration.
     / 使用速度 Verlet 积分根据当前动量更新原子位置。
     """
+    planning_mode = "read_then_write"
     modifies = ("r",)
 
     def apply(self, state, context, dt):
@@ -170,6 +182,7 @@ class MomentumOp(Operator):
     Computes forces and updates atomic momenta using a ForceEvaluator.
     / 使用 ForceEvaluator 计算力并更新原子动量。
     """
+    planning_mode = "read_then_write"
     required_properties = (FORCES,)
     modifies = ("p",)
 

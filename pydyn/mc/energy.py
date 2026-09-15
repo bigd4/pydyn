@@ -75,12 +75,23 @@ class ForceEvaluatorEnergy:
             )
         return float(total)
 
+    def synchronize_energy(self, state, conditions):
+        """Refresh the sampler scalar, reusing only declared exact provider caches."""
+        providers = self.force_evaluator.registry.group_by_model(self.properties)
+        if not all(getattr(p, "has_exact_cache", False) for p in providers):
+            self.invalidate()
+        return self.total_energy(state, conditions)
+
     def invalidate(self) -> None:
         """Clear cached results without changing force-property routing."""
         providers = self.force_evaluator.registry.group_by_model(
             self.properties
         )
         for provider in providers:
+            invalidate = getattr(provider, "invalidate_results", None)
+            if callable(invalidate):
+                invalidate()
+                continue
             results = getattr(provider, "results", None)
             if results is not None:
                 results.clear()

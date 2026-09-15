@@ -6,6 +6,7 @@ import cupy as cp
 
 from ..constants import Constants
 from ..forces.properties import FORCES
+from ..forces.cache import GEOMETRY_FIELDS, fields_intersect, copy_key, exact_equal
 from .base import Ensemble
 from ._cupy_kernels import kick_drift_fp64, momentum_update_fp64
 
@@ -43,6 +44,7 @@ class OptimizedVelocityVerlet(Ensemble):
         self.force_evaluator = force_evaluator
         self._current_forces = None
         self._force_state = None
+        self._force_parameters = None
 
     def invalidate_forces(self):
         """Call after editing geometry/species/cell outside this integrator.
@@ -52,6 +54,11 @@ class OptimizedVelocityVerlet(Ensemble):
         """
         self._current_forces = None
         self._force_state = None
+        self._force_parameters = None
+
+    def on_state_modified(self, fields):
+        if fields_intersect(fields, GEOMETRY_FIELDS | {"N"}):
+            self.invalidate_forces()
 
     def begin_run(self):
         """Open a provider batch so device checks can flush once per run."""
@@ -77,19 +84,26 @@ class OptimizedVelocityVerlet(Ensemble):
         ):
             raise ValueError("OptimizedVelocityVerlet requires FP64 CuPy r/p/m")
 
-        if self._force_state is not state:
+        provider = self.force_evaluator.registry.default_model
+        parameter_key = getattr(provider, "cache_parameter_key", lambda: ())
+        parameters = (id(provider), state.N, parameter_key())
+        if self._force_state is not state or not exact_equal(self._force_parameters, parameters):
             self.invalidate_forces()
         if self._current_forces is None:
             self._current_forces = self.force_evaluator.compute(
                 state, context, properties=[FORCES]
-            )[FORCES]
+            )[FORCES].copy()
             self._force_state = state
+        # A failed drift/force/kick leaves no force valid for retrying this state.
+        self._force_state = None
         half_scale = 0.5 * dt * Constants.e_to_mv2
         kick_drift_fp64(self._current_forces, state.m[:, None], half_scale, dt, state.p, state.r)
         self._current_forces = self.force_evaluator.compute_fresh(
             state, context, properties=[FORCES]
-        )[FORCES]
+        )[FORCES].copy()
         momentum_update_fp64(self._current_forces, half_scale, state.p)
+        self._force_parameters = copy_key(parameters)
+        self._force_state = state
 
 
 __all__ = ["OptimizedVelocityVerlet"]

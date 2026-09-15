@@ -8,6 +8,7 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from .energy import NonFiniteEnergyError
+from ..forces.cache import normalize_fields
 from .random import AttemptRandomStream
 
 
@@ -98,6 +99,7 @@ class MetropolisSampler:
         self.random_stream = (
             AttemptRandomStream(seed) if random_stream is None else random_stream
         )
+        self.last_changed_fields = frozenset()
         self.attempt_count = 0
         self.statistics: Dict[str, MoveStatistics] = {
             move.name: MoveStatistics() for move in self.schedule.moves
@@ -169,6 +171,7 @@ class MetropolisSampler:
     def attempt(self, state: Any, conditions: Any) -> bool:
         """Perform one complete proposal/acceptance transaction."""
         self._require_state(state)
+        self.last_changed_fields = frozenset()
         assert self.current_energy is not None
         rng = self.random_stream.generator(self.attempt_count)
         move = self.schedule.choose(rng)
@@ -188,6 +191,7 @@ class MetropolisSampler:
                 return False
             if local_delta is None:
                 proposal.apply()
+                self.energy.invalidate()
                 try:
                     trial_energy = self._real_scalar(
                         self.energy.total_energy(state, conditions),
@@ -235,6 +239,9 @@ class MetropolisSampler:
                 if proposal.status == "pending":
                     proposal.apply()
                 proposal.commit()
+                self.last_changed_fields = normalize_fields(
+                    getattr(proposal, "metadata", {}).get("changed_fields")
+                )
                 self.current_energy = float(trial_energy)
                 if used_local_delta:
                     self.energy.invalidate()
@@ -260,7 +267,16 @@ class MetropolisSampler:
             raise TypeError("attempts must be a nonnegative integer")
         if int(attempts) < 0:
             raise ValueError("attempts must be a nonnegative integer")
-        return [self.attempt(state, conditions) for _ in range(int(attempts))]
+        decisions = []
+        changed = frozenset()
+        for _ in range(int(attempts)):
+            decisions.append(self.attempt(state, conditions))
+            if changed is None or self.last_changed_fields is None:
+                changed = None
+            else:
+                changed = changed | self.last_changed_fields
+        self.last_changed_fields = changed
+        return decisions
 
     def default_attempts(self, state: Any) -> int:
         """Return the schedule-defined natural number of attempts per sweep."""
@@ -269,10 +285,13 @@ class MetropolisSampler:
     def synchronize(self, state: Any, conditions: Any) -> None:
         """Recompute current energy after an external state change."""
         self._require_state(state)
-        self.energy.invalidate()
-        current = self._real_scalar(
-            self.energy.total_energy(state, conditions), "current_energy"
-        )
+        synchronize = getattr(self.energy, "synchronize_energy", None)
+        if callable(synchronize):
+            value = synchronize(state, conditions)
+        else:
+            self.energy.invalidate()
+            value = self.energy.total_energy(state, conditions)
+        current = self._real_scalar(value, "current_energy")
         if not math.isfinite(current):
             raise ValueError("current_energy must be finite")
         self.current_energy = current
