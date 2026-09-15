@@ -67,7 +67,10 @@ Rules:
 - Declare `implemented_properties` when capability validation should be strict.
 - In `compute(state, context, properties)`, write every explicitly requested
   result into `self.results` using the same canonical key.
-- Use `begin_compute()` in `ForceModel` subclasses when you want cache behavior.
+- For `begin_compute()` caching, fully declare `cache_state_fields`,
+  `cache_context_fields`, and `cache_parameter_key()`. `None` means unknown
+  and disables default reuse; an empty set explicitly means no dependency.
+  These declarations replace the old `cache_inputs_same` hook.
 - Do not return ad hoc property names such as `"energy"`; use
   `POTENTIAL_ENERGY` or `MAGNETIC_ENERGY`.
 
@@ -81,6 +84,11 @@ from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 
 class HarmonicForce(ForceModel):
     implemented_properties = [FORCES, POTENTIAL_ENERGY, VIRIAL]
+    cache_state_fields = frozenset(("r",))
+    cache_context_fields = frozenset()
+
+    def cache_parameter_key(self):
+        return (self.k,)
 
     def __init__(self, k):
         super().__init__()
@@ -111,11 +119,56 @@ For mixed providers, use `ForceRegistry.register(properties, model)`.
 
 ### Optional accelerated force lifecycle
 
-`ForceEvaluator.compute_fresh()`, `begin_batch()`, and `end_batch()` are
-optional optimization hooks. Providers that implement them must produce the
-same physical results as the standard `compute()` path. The optimized
-velocity-Verlet driver is restricted to geometry-only NVE without constraints
-or hooks; after an external geometry edit, call `invalidate_forces()`.
+`ForceEvaluator.compute_fresh()` uses the provider's fresh method or requires
+reliable `invalidate_results()` followed by ordinary compute. It raises when
+neither capability exists. Invalidation clears results and input snapshots,
+retaining independently managed neighbor/runtime resources. Full invalidation
+also reaches providers with no State dependencies. Failed evaluations
+through the evaluator discard the failing provider's partial results.
+
+Exact snapshots copy only declared inputs and compare values, shape, dtype,
+device, extension type, `N`, and parameter keys without numerical tolerance.
+Extension inputs use paths such as `spin.spins`; context fields name context
+attributes. Legacy spin direction, magnitude, and full moments share one
+mutation domain, separate from `spin.momenta`. Parameter keys accept scalars,
+arrays, and nested lists/tuples/dicts. After changing parameters or weights outside
+the key, call `sim.invalidate_caches()`; rebuild compiled providers when changing
+weights. Kinetic energy, kinetic virial, and full conserved energy are still
+assembled from current momenta and extended state.
+
+Optimized Verlet owns an independent force buffer and checks provider identity,
+`N`, and parameter keys. It requires geometry-only forces without constraints
+or hooks. After external geometry writes, use `sim.invalidate_caches({"r"})`
+to notify both the integrator and providers.
+
+`OptimizedMiaoForceModel` and `DPA4CForceModel` accept the constructor option
+`publish_fresh_cache=False`. Enabling it publishes an exact snapshot after a
+successful fresh evaluation for ordinary reads. HotPP publishes outputs already
+produced by its runtime; DPA4C publishes only requested, materialized properties.
+DPA4C validates published outputs immediately even inside a batch. The default
+retains the original fast path and its `begin_batch()`/`end_batch()` checks.
+
+### Operator request planning and mutation notifications
+
+A concrete op class must explicitly set `planning_mode = "read_then_write"`
+to opt in: all reads in `required_properties` must precede all writes in
+`modifies`, and reads must concern only the current configuration. Backward
+scanning unions requests per evaluator/provider until an input changes.
+Evaluation still occurs at the original read, with unchanged op order and time
+coefficients. Routing or declaration edits rebuild the plan. Unknown subclasses,
+instance-level apply overrides, and the predictor-based `SIBSpinOp` remain
+opaque; SIB still evaluates current and predicted configurations separately.
+This version does not look ahead across steps, constraints, or arbitrary observers.
+
+Updater `update()` returns changed fields: empty means no persistent change;
+`None` or unrecognized fields mean unknown. Simulation notifies related evaluators
+and the integrator immediately after each updater. MC proposal
+`metadata["changed_fields"]` contributes to `sampler.last_changed_fields` only
+after acceptance and commit. Rejections report no persistent change. Full-energy
+trials invalidate after apply and before evaluation; rejection reverts and
+invalidates trial results. Exact cached outputs of accepted trials can survive
+the notification. `synchronize()` uses ordinary reads only for providers with
+complete exact cache declarations; unknown adapters force a refresh.
 
 ### Verlet neighbor service
 

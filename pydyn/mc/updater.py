@@ -40,7 +40,7 @@ class MonteCarloUpdater:
 
     def update(
         self, state: Any, conditions: Any, completed_step: int
-    ) -> None:
+    ):
         """Synchronize and sample when the completed-step cadence is due."""
         step = _positive_integer(completed_step, "completed_step")
         if not self._initialized:
@@ -48,9 +48,10 @@ class MonteCarloUpdater:
         if state is not self._state:
             raise ValueError("MonteCarloUpdater is bound to a different state")
         if step % self.interval != 0:
-            return
+            return frozenset()
         self.sampler.synchronize(state, conditions)
         self.sampler.run_attempts(state, conditions, self.attempts)
+        return getattr(self.sampler, "last_changed_fields", None)
 
     def finalize(self) -> None:
         """Finalize the updater lifecycle; the sampler owns no resources."""

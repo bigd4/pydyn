@@ -1,16 +1,27 @@
 from ase.calculators.emt import EMT
 from .base import ForceModel
+from .cache import GEOMETRY_FIELDS
 from .properties import FORCES, POTENTIAL_ENERGY, VIRIAL
-from ase import Atoms
 import cupy as cp
 
 
 class EMTForceModel(ForceModel):
     implemented_properties = [POTENTIAL_ENERGY, FORCES, VIRIAL]
 
+    cache_state_fields = GEOMETRY_FIELDS
+    cache_context_fields = frozenset()
+
     def __init__(self):
         super().__init__()
         self.calculator = EMT()
+
+    def cache_parameter_key(self):
+        return (id(self.calculator), dict(self.calculator.parameters))
+
+    def invalidate_results(self):
+        super().invalidate_results()
+        # ASE's tolerant atom comparison must not override our exact decision.
+        self.calculator.reset()
 
     def compute(self, state, context, properties=None):
         properties, should_compute = self.begin_compute(state, context, properties)

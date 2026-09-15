@@ -3,6 +3,8 @@
 """
 from typing import List, Optional, Dict, Any
 
+from .cache import InputSnapshot
+
 
 class ForceModel:
     """Abstract base class for force models computing atomic interactions.
@@ -23,6 +25,16 @@ class ForceModel:
     """
 
     implemented_properties: List[str] = []
+    cache_state_fields = None
+    cache_context_fields = None
+
+    def cache_parameter_key(self):
+        """Configuration not stored in State; mutable weights require explicit invalidation."""
+        return ()
+
+    @property
+    def has_exact_cache(self):
+        return self.cache_state_fields is not None and self.cache_context_fields is not None
 
     def __init__(self):
         """Initialize force model.
@@ -30,6 +42,17 @@ class ForceModel:
         """
         self.state = None
         self.results: Dict[str, Any] = {}
+
+    def invalidate_results(self) -> None:
+        """Discard physical results while retaining neighbor/runtime resources."""
+        self.results.clear()
+        self.state = None
+
+    def cache_matches(self, state, context):
+        """Whether the stored inputs are still exact, independent of properties."""
+        return (self.has_exact_cache and isinstance(self.state, InputSnapshot)
+                and self.state.matches(state, context, self.cache_state_fields,
+                                       self.cache_context_fields, self.cache_parameter_key()))
 
     def resolve_properties(self, properties: Optional[List[str]]) -> List[str]:
         """Resolve a property request to an ordered list.
@@ -76,23 +99,18 @@ class ForceModel:
             True if computation is needed, False if cached results are valid.
             / 如果需要计算则返回 True，如果缓存结果有效则返回 False。
         """
-        if self.cache_inputs_same(state, self.state):
-            for prop in properties:
-                if prop not in self.results:
-                    return True
-            return False
-        self.state = state.copy()
-        self.results = {}
+        if not self.has_exact_cache:
+            self.invalidate_results()
+            return True
+        fields, conditions = self.cache_state_fields, self.cache_context_fields
+        parameters = self.cache_parameter_key()
+        if isinstance(self.state, InputSnapshot) and self.state.matches(
+            state, context, fields, conditions, parameters
+        ):
+            return not all(prop in self.results for prop in properties)
+        self.invalidate_results()
+        self.state = InputSnapshot(state, context, fields, conditions, parameters)
         return True
-
-    def cache_inputs_same(self, state, cached_state):
-        """Return whether two states give the same results for this model.
-
-        Subclasses may override this when only part of phase space is a model
-        input.  The default preserves the existing full-configuration cache
-        behavior.
-        """
-        return state.configure_same_as(cached_state)
 
     def compute(self, state, context, properties: List[str] = None):
         """Compute forces and other properties for the system.

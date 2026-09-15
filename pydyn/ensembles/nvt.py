@@ -12,6 +12,7 @@ class BerendsenTemperatureOp(Operator):
     """Berendsen velocity rescaling thermostat.
     Berendsen速度缩放温控器。
     """
+    planning_mode = "read_then_write"
     modifies = ("p",)
 
     def __init__(self, t_tau):

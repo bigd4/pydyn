@@ -31,6 +31,8 @@ from pydyn.context import SimulationContext
 
 
 class SimpleForceModel(ForceModel):
+    cache_state_fields = frozenset(("r", "box", "atomic_number", "pbc"))
+    cache_context_fields = frozenset()
     """Simple test force model.
     简单的测试力模型。
     """
@@ -355,6 +357,9 @@ class TestForceModelResultCaching:
         model = MiaoForceModel.__new__(MiaoForceModel)
         ForceModel.__init__(model)
         model.spin = True
+        model.cutoff = 3.0
+        model.model = object()
+        model.neighbor_list = None
         context = SimulationContext()
 
         assert model.need_compute(mock_state, context, [MAGNETIC_FORCES]) is True
@@ -376,6 +381,9 @@ class TestForceModelResultCaching:
         model = MiaoForceModel.__new__(MiaoForceModel)
         ForceModel.__init__(model)
         model.spin = True
+        model.cutoff = 3.0
+        model.model = object()
+        model.neighbor_list = None
         context = SimulationContext()
 
         assert model.need_compute(mock_state, context, [MAGNETIC_FORCES]) is True
@@ -1455,3 +1463,13 @@ class TestForceEvaluator:
                 SimulationContext(),
                 properties=[FORCES, VIRIAL],
             )
+
+
+def test_fresh_rejects_provider_without_refresh_capability(mock_state):
+    class OpaqueProvider:
+        results = {}
+        def compute(self, state, context, properties=None):
+            raise AssertionError('ordinary compute is not a force-refresh contract')
+    evaluator = ForceEvaluator.from_model(OpaqueProvider())
+    with pytest.raises(TypeError, match='invalidate_results'):
+        evaluator.compute_fresh(mock_state, None, [FORCES])

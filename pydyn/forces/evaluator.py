@@ -3,9 +3,11 @@
 """
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..protocols import ForceProviderLike
+from .cache import fields_intersect, normalize_fields
 
 
 class ForceRegistry:
@@ -108,6 +110,7 @@ class ForceEvaluator:
 
     def __init__(self, registry: ForceRegistry) -> None:
         self.registry = registry
+        self._request_scope = None
         self.results: Dict[str, Any] = {}
 
     @classmethod
@@ -139,8 +142,8 @@ class ForceEvaluator:
         Providers may expose ``compute_fresh`` to bypass their general
         state-cache comparison.  This is only safe when the caller owns the
         state transition and has already established the provider's static
-        contract.  Providers without that optional capability retain the
-        normal ``compute`` behavior.
+        contract.  Providers without that optional capability must expose reliable
+        ``invalidate_results`` before their ordinary ``compute`` can be used.
         """
         return self._compute(state, context, properties, fresh=True)
 
@@ -154,8 +157,7 @@ class ForceEvaluator:
                     "default force model"
                 )
             model = self.registry.default_model
-            method = getattr(model, method_name, model.compute)
-            method(state, context, properties=None)
+            self._evaluate_model(model, state, context, None, fresh)
             self.results = dict(model.results)
             return self.results
 
@@ -163,13 +165,84 @@ class ForceEvaluator:
         grouped = self.registry.group_by_model(properties)
         results: Dict[str, Any] = {}
         for model, props in grouped.items():
-            method = getattr(model, method_name, model.compute)
-            method(state, context, properties=props)
-            self._validate_results(model, props)
+            requested = props
+            if self._request_scope is not None and self._request_scope[0] is state:
+                planned = self._request_scope[1].get(model, ())
+                requested = list(dict.fromkeys((*props, *planned)))
+            self._evaluate_model(model, state, context, requested, fresh)
             for prop in props:
                 results[prop] = model.results[prop]
         self.results = results
         return self.results
+
+    @contextmanager
+    def planned_requests(self, state, requests_by_provider):
+        """Expand reads only within one declared op and for this exact State."""
+        previous = self._request_scope
+        self._request_scope = (state, requests_by_provider)
+        try:
+            yield
+        finally:
+            self._request_scope = previous
+
+    def _evaluate_model(self, model, state, context, props, fresh):
+        try:
+            self._compute_method(model, fresh)(state, context, properties=props)
+            if props is not None:
+                self._validate_results(model, props)
+        except BaseException:
+            self.results.clear()
+            invalidate = getattr(model, "invalidate_results", None)
+            if callable(invalidate):
+                invalidate()
+            else:
+                model.results.clear()
+            raise
+
+    @staticmethod
+    def _compute_method(model, fresh):
+        if not fresh:
+            return model.compute
+        method = getattr(model, "compute_fresh", None)
+        if callable(method):
+            return method
+        invalidate = getattr(model, "invalidate_results", None)
+        if not callable(invalidate):
+            raise TypeError("Fresh evaluation requires compute_fresh or invalidate_results")
+        invalidate()
+        return model.compute
+
+    def providers(self):
+        """Unique providers, including the default, in stable order."""
+        seen = set()
+        for model in (self.registry.default_model, *self.registry._providers.values()):
+            if model is not None and id(model) not in seen:
+                seen.add(id(model))
+                yield model
+
+    def invalidate(self, fields=None, *, state=None, context=None):
+        """Discard affected physical results without rebuilding neighbor graphs."""
+        fields = normalize_fields(fields)
+        if fields == frozenset():
+            return
+        self.results.clear()
+        for model in self.providers():
+            # Full invalidation also covers parameters outside declared State inputs.
+            if fields is not None and not fields_intersect(
+                fields, getattr(model, "cache_state_fields", None)
+            ):
+                continue
+            # A committed MC trial may already have results for the final state.
+            matches = getattr(model, "cache_matches", None)
+            if fields is not None and state is not None and callable(matches) and matches(state, context):
+                continue
+            invalidate = getattr(model, "invalidate_results", None)
+            if callable(invalidate):
+                invalidate()
+            else:
+                model.results.clear()
+                if hasattr(model, "state"):
+                    model.state = None
 
     def begin_batch(self) -> None:
         """Notify unique providers that a multi-step evaluation batch starts."""

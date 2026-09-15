@@ -38,6 +38,7 @@ class BoxOp(Operator):
     """Box (cell) update operator for NPT ensemble.
     用于NPT系综的晶胞更新算子。
     """
+    planning_mode = "read_then_write"
     required_extensions = ("mttk_barostat",)
     modifies = ("box",)
 
@@ -64,6 +65,7 @@ class PositionOp(Operator):
     """Position update with box deformation in NPT ensemble.
     NPT系综中带有晶胞变形的位置更新算子。
     """
+    planning_mode = "read_then_write"
     required_extensions = ("mttk_barostat",)
     modifies = ("r",)
 
@@ -91,6 +93,7 @@ class BoxMomentumOp(Operator):
     """Box momentum update operator for barostat.
     气压调节器的晶胞动量更新算子。
     """
+    planning_mode = "read_then_write"
     required_properties = (VIRIAL,)
     required_extensions = ("mttk_barostat",)
     modifies = ("mttk_barostat.box_p",)
@@ -142,6 +145,7 @@ class MomentumOp(Operator):
     """Atomic momentum update operator for NPT ensemble.
     NPT系综的原子动量更新算子。
     """
+    planning_mode = "read_then_write"
     required_properties = (FORCES,)
     required_extensions = ("mttk_barostat",)
     modifies = ("p",)

@@ -10,6 +10,28 @@ PyDyn 是一个基于 CuPy/CUDA 的分子动力学与最小化框架，支持原
 晶胞和自旋自由度。它目前仍属于研究代码风格的项目：示例是最佳起点，
 公共 API 也仍在逐步完善。
 
+## 缓存与外部状态修改
+
+标准系综会自动合并同一结构、同一 provider 的后续属性请求；结构或实际依赖
+变化后重新计算，动量变化不使纯几何势失效。自定义 updater 应从 `update()` 返回
+本次持久修改的字段，如 `{"r"}` 或 `{"spin.spins"}`；没有修改时返回空集合，
+未声明则保守刷新。内置 MC updater 自动报告接受 move 的修改。
+
+如果在 Simulation 之外直接写数组，下一步前通知所有相关缓存：
+
+```python
+sim.state.r[0, 0] += 0.01
+sim.invalidate_caches({"r"})
+# 不确定修改范围或改变未纳入缓存键的模型参数时：
+sim.invalidate_caches()
+```
+
+频繁在快速 MD 步后读取势能时，可在构造 `OptimizedMiaoForceModel` 或
+`DPA4CForceModel` 时设置 `publish_fresh_cache=True`，让普通读取复用已验证输出。
+默认关闭，以免纯 MD 每步支付快照复制和校验成本。HotPP 可复用 runtime 已包含的
+能量；DPA4C 的 fresh 请求必须包含 `POTENTIAL_ENERGY` 才能复用该能量。
+仅请求力后再读未缓存的能量仍会补算。自定义 op 的声明契约见开发者手册。
+
 ## 快速开始
 
 先安装与本地 CUDA 运行时匹配的 CuPy 包，然后在仓库根目录以可编辑模式

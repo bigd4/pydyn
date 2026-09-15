@@ -7,7 +7,7 @@ periodic graph and AOTI execution. No MD or sampling state lives in this class.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, replace
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -21,16 +21,7 @@ from ase.data import atomic_numbers
 from ..plugins import ForcePlugin
 from .ml import cupy_to_torch, torch_to_cupy, require_torch_cuda
 from .properties import POTENTIAL_ENERGY, FORCES, VIRIAL
-
-
-@dataclass
-class _GeometrySnapshot:
-    """Minimal exact force-cache key; momentum and extensions are irrelevant."""
-
-    r: cp.ndarray
-    box: cp.ndarray
-    atomic_number: cp.ndarray
-    pbc: np.ndarray
+from .cache import GEOMETRY_FIELDS, InputSnapshot
 
 
 def read_dpa4c_metadata(model_file):
@@ -77,6 +68,9 @@ class DPA4CForceModel(ForcePlugin):
     description = "DeepMD DPA4C GPU graph/AOTI physical potential"
     implemented_properties = [POTENTIAL_ENERGY, FORCES, VIRIAL]
     geometry_only = True
+    cache_state_fields = GEOMETRY_FIELDS
+    cache_context_fields = frozenset()
+    publish_fresh_cache = False
 
     def __init__(
         self,
@@ -85,6 +79,7 @@ class DPA4CForceModel(ForcePlugin):
         expected_sha256=None,
         reproducibility="tolerance",
         neighbor_skin=0.0,
+        publish_fresh_cache=False,
     ):
         super().__init__()
         if reproducibility not in ("tolerance", "bitwise"):
@@ -136,6 +131,7 @@ class DPA4CForceModel(ForcePlugin):
         self.edge_dtype = getattr(torch, self.metadata["graph_edge_dtype"])
         self.reproducibility = reproducibility
         self.neighbor_skin = neighbor_skin
+        self.publish_fresh_cache = bool(publish_fresh_cache)
         lookup = torch.full((119,), -1, dtype=torch.int64, device=self.device)
         for index, symbol in enumerate(self.metadata["type_map"]):
             lookup[atomic_numbers[symbol]] = index
@@ -547,30 +543,17 @@ class DPA4CForceModel(ForcePlugin):
         """Exact geometry cache; tiny MD displacements must never be discarded."""
         if set(properties) - set(self.implemented_properties):
             raise ValueError("DPA4C only provides potential_energy, forces and virial")
-        old = self.state
-        if old is None or not all(p in self.results for p in properties):
-            return True
-        if (
-            getattr(state.r, "shape", None) != old.r.shape
-            or getattr(state.r, "dtype", None) != old.r.dtype
-            or getattr(state.box, "shape", None) != old.box.shape
-            or getattr(state.box, "dtype", None) != old.box.dtype
-            or getattr(state.atomic_number, "shape", None) != old.atomic_number.shape
-            or getattr(state.atomic_number, "dtype", None) != old.atomic_number.dtype
-        ):
-            return True
-        pbc = np.asarray(cp.asnumpy(state.pbc), dtype=bool)
-        if not np.array_equal(pbc, old.pbc):
-            return True
-        same = (
-            torch.all(cupy_to_torch(state.r) == cupy_to_torch(old.r))
-            & torch.all(cupy_to_torch(state.box) == cupy_to_torch(old.box))
-            & torch.all(
-                cupy_to_torch(state.atomic_number)
-                == cupy_to_torch(old.atomic_number)
-            )
-        )
-        return not bool(same.item())
+        return not (self.cache_matches(state, context)
+                    and all(p in self.results for p in properties))
+
+    def cache_parameter_key(self):
+        return (id(self._backend), self.physical_id, self.cutoff, self.neighbor_skin)
+
+    def invalidate_results(self):
+        super().invalidate_results()
+        # Species/PBC may have changed in place. Refresh static Torch inputs,
+        # retaining the independently validated neighbor cache.
+        self._fast_arrays = None
 
     def _prepare_fast_inputs(self, state):
         """Validate static state fields and retain zero-copy Torch views."""
@@ -623,6 +606,7 @@ class DPA4CForceModel(ForcePlugin):
         publish_snapshot,
         static_fields=False,
         defer_finite=False,
+        materialize_all=True,
     ):
         """Execute graph refresh and AOTI using already prepared inputs."""
         self.state, self.results = None, {}
@@ -683,7 +667,7 @@ class DPA4CForceModel(ForcePlugin):
             VIRIAL: virial,
         }
         materialized_properties = (
-            self.implemented_properties if publish_snapshot else properties
+            self.implemented_properties if materialize_all and publish_snapshot else properties
         )
         checked = [output_values[prop] for prop in materialized_properties]
         if not checked:
@@ -715,12 +699,8 @@ class DPA4CForceModel(ForcePlugin):
                 virial.reshape(3, 3), dtype=cp.float64
             )
         if publish_snapshot:
-            self.state = _GeometrySnapshot(
-                r=state.r.copy(),
-                box=state.box.copy(),
-                atomic_number=state.atomic_number.copy(),
-                pbc=pbc.copy(),
-            )
+            self.state = InputSnapshot(state, None, self.cache_state_fields,
+                                       self.cache_context_fields, self.cache_parameter_key())
         self.evaluation_count += 1
 
     def compute(self, state, context, properties=None):
@@ -729,6 +709,7 @@ class DPA4CForceModel(ForcePlugin):
         properties = self.resolve_properties(properties)
         if not self.need_compute(state, context, properties):
             return
+        self.invalidate_results()
         pbc, coords, box, types = self._prepare_fast_inputs(state)
         self._evaluate_prepared(
             state,
@@ -780,7 +761,8 @@ class DPA4CForceModel(ForcePlugin):
             raise ValueError(
                 "DPA4C only provides potential_energy, forces and virial"
             )
-        static_fields = self._fast_inputs_match(state)
+        self.state, self.results = None, {}
+        static_fields = not self.publish_fresh_cache and self._fast_inputs_match(state)
         if static_fields:
             pbc = self._fast_pbc
             coords = self._fast_coords
@@ -795,7 +777,8 @@ class DPA4CForceModel(ForcePlugin):
             coords,
             box,
             types,
-            publish_snapshot=False,
+            publish_snapshot=self.publish_fresh_cache,
             static_fields=static_fields,
-            defer_finite=True,
+            defer_finite=not self.publish_fresh_cache,
+            materialize_all=False,
         )

@@ -1,34 +1,27 @@
 # Repository Instructions
 
-## Repository hygiene
+## Repository hygiene and documentation
 
-- Commit reproducible automated tests under `tests/` when they protect public
-  behavior, scientific definitions, or regression-prone implementation details.
-- Do not commit generated benchmark output, timing dumps, local validation
-  results, logs, private-model test artifacts, model weights, checkpoints, or
-  other machine-specific evidence.
-- Do not commit internal development reports, handoffs, review notes, or planning
-  artifacts. Keep `docs/superpowers/` local and untracked.
-- Put durable user-facing behavior in the user manuals and stable implementation
-  contracts in the developer manuals. Add a separate design document only when
-  the project owner explicitly approves it as maintained documentation.
+- Keep generated output, logs, model weights/checkpoints, private-model artifacts, and machine-specific validation evidence untracked.
+- Keep internal reports, handoffs, review notes, and planning artifacts untracked, including `docs/superpowers/`.
+- Document user-facing behavior in the user manuals and implementation contracts in the developer manuals; consult relevant sections as needed. Separate maintained design documents require the project owner's explicit approval.
+- Record confirmed, reusable repository conventions and design invariants in the relevant `AGENTS.md` within the same change; replace superseded rules and omit temporary discussion or proposals.
 
-## Capturing collaboration decisions
+## Testing
 
-- When discussion establishes an agreed, durable repository-wide constraint,
-  workflow convention, or design invariant, update the relevant `AGENTS.md`
-  immediately in the same branch or merge request so later contributors do not
-  lose that context.
-- Record only confirmed and reusable rules. Do not copy transient discussion,
-  task-specific details, experimental results, or unapproved proposals into
-  `AGENTS.md`; place detailed stable designs in the maintained manuals or an
-  explicitly approved design document.
-- Revise or remove the corresponding instruction when a decision is superseded.
+- Keep reproducible tests under `tests/` for public behavior, scientific definitions, and meaningful regressions.
+- During feature development and fixes, run only the tests needed to validate the affected behavior. Batch related edits before testing; do not run the full suite after each edit or rerun passing tests without relevant changes or new evidence.
+- Before handing off a merge request containing code changes as ready for review, run the full suite once: `python -m pytest tests/ -q`. Fix failures caused by the change and rerun affected tests; repeat the full suite only when subsequent changes create broader regression risk.
+- For documentation-only changes, check the content and diff without running code tests. Report actual test results and any environment blockers or skipped coverage in the merge request; do not describe an incomplete run as passing.
 
-## Merge request boundary
+## Merge requests
 
-- Agents may create branches, commits, pushes, and merge requests for requested
-  work.
-- Agents must stop after creating or updating a merge request. Do not merge it,
-  enable automatic merging, or push directly to `main`; the project owner performs
-  the merge.
+- Agents may create branches, commits, pushes, and merge requests for requested work. Complete relevant verification and fixes, update the merge request, then hand off for review.
+- Do not merge, enable automatic merging, or push directly to `main`; the project owner performs the merge.
+
+## Force cache invariants
+
+- Distinguish unknown dependencies or mutations (`None`) from explicitly empty sets. Default force caching requires complete state/context dependencies and parameter keys, with exact input equality.
+- Full result invalidation must reach every provider, including providers with no State dependencies. Cache snapshots must preserve container types and independently copy nested mutable inputs.
+- Result invalidation must not replace independent neighbor-list safety checks. Optimized integrators must own saved forces and receive external state-mutation notifications.
+- Property planning may expand requests only within explicitly declared read-before-write operators and provider input lifetimes; preserve operation order, time coefficients, and opaque predictor evaluations.

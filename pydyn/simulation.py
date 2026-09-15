@@ -7,6 +7,8 @@ with configurable ensembles, initializers, and observers.
 
 from typing import List, Optional, Any
 
+from .forces.cache import normalize_fields
+
 from .observers import finalize_observers, initialize_observers, notify_observers
 from .protocols import (
     EnsembleLike,
@@ -128,8 +130,17 @@ class Simulation:
         for constraint in conditions.constraints:
             constraint.apply(self.state, conditions)
 
+        self.invalidate_caches()
         for updater in self.updaters:
-            updater.initialize(self.state, conditions)
+            try:
+                updater.initialize(self.state, conditions)
+            except BaseException:
+                try:
+                    self.invalidate_caches()
+                except Exception:
+                    pass
+                raise
+            self.invalidate_caches()
 
         initialize_observers(self.observers)
 
@@ -154,9 +165,40 @@ class Simulation:
         self.step_count += 1
 
         for updater in self.updaters:
-            updater.update(self.state, conditions, self.step_count)
+            try:
+                changed = updater.update(self.state, conditions, self.step_count)
+            except BaseException:
+                try:
+                    self.invalidate_caches()
+                except Exception:
+                    pass  # Preserve the original updater error.
+                raise
+            self.invalidate_caches(changed)
 
         notify_observers(self.observers, self)
+
+    def invalidate_caches(self, fields=None):
+        """Notify caches after external writes; None denotes unknown changes."""
+        fields = normalize_fields(fields)
+        if fields == frozenset():
+            return
+        callback = getattr(self.ensemble, "on_state_modified", None)
+        if callable(callback):
+            callback(fields)
+        owners = [self.ensemble, *(op for op, _ in getattr(self.ensemble, "op_list", ()))]
+        for updater in self.updaters:
+            energy = getattr(getattr(updater, "sampler", None), "energy", None)
+            if energy is not None:
+                owners.append(energy)
+        seen = set()
+        for owner in owners:
+            evaluator = getattr(owner, "force_evaluator", None)
+            if evaluator is None or id(evaluator) in seen:
+                continue
+            seen.add(id(evaluator))
+            invalidate = getattr(evaluator, "invalidate", None)
+            if callable(invalidate):
+                invalidate(fields, state=self.state, context=self.conditions)
 
     def run(self, nsteps: int) -> None:
         """Run the simulation for a specified number of steps.

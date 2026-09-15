@@ -41,6 +41,7 @@ class MTTKNPTBarostatOp(Operator):
     """MTTK (Martyna-Tobias-Tuckerman-Klein) anisotropic barostat.
     MTTK各向异性气压调节器。
     """
+    planning_mode = "read_then_write"
     required_extensions = ("mttk_barostat",)
     modifies = ("mttk_barostat",)
 
@@ -442,6 +443,7 @@ class _NoseHooverChainKernel(Operator):
 
 class NoseHooverChainThermostatOp(_NoseHooverChainKernel):
     """Nosé-Hoover chain thermostat for atomic momenta."""
+    planning_mode = "read_then_write"
 
     thermostat_descriptor = "nh_thermostat"
     required_extensions = ("nh_thermostat",)
@@ -470,6 +472,7 @@ class NoseHooverChainThermostatOp(_NoseHooverChainKernel):
 
 class TSPINNoseHooverChainThermostatOp(_NoseHooverChainKernel):
     """Nosé-Hoover chain thermostat for active canonical spin momenta."""
+    planning_mode = "read_then_write"
 
     thermostat_descriptor = "tspin_nh_thermostat"
     required_extensions = ("spin", "tspin_nh_thermostat")

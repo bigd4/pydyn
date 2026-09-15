@@ -82,6 +82,8 @@ class MockForceModel(ForceModel):
 
 
 class GeometryOnlyHarmonicModel(ForceModel):
+    cache_state_fields = frozenset(("r", "box", "atomic_number", "pbc"))
+    cache_context_fields = frozenset()
     """Cache-aware geometry-only force used to compare Verlet routes."""
 
     implemented_properties = [FORCES]
@@ -161,6 +163,9 @@ class CountingMiaoForceModel(MiaoForceModel):
     def __init__(self):
         ForceModel.__init__(self)
         self.spin = True
+        self.cutoff = 3.0
+        self.model = object()
+        self.neighbor_list = None
         self.implemented_properties = [MAGNETIC_FORCES, MAGNETIC_ENERGY]
         self.inference_count = 0
 

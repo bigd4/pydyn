@@ -132,7 +132,7 @@ def test_sampler_rejects_nonfinite_trial_and_restores_state():
 
     assert float(state.value[0]) == 2.0
     assert sampler.statistics["scalar"].rejected == 1
-    assert energy.invalidations == 1
+    assert energy.invalidations == 2
 
 
 def test_sampler_rejects_nonfinite_force_evaluator_trial_and_restores_state():
@@ -164,7 +164,7 @@ def test_sampler_rejects_uphill_move_and_restores_energy_cache():
 
     assert float(state.value[0]) == 1.0
     assert sampler.current_energy == pytest.approx(1.0)
-    assert energy.invalidations == 1
+    assert energy.invalidations == 2
 
 
 def test_sampler_exception_rolls_back_without_consuming_attempt():
@@ -185,7 +185,7 @@ def test_sampler_exception_rolls_back_without_consuming_attempt():
     assert float(state.value[0]) == 1.0
     assert sampler.attempt_count == 0
     assert sampler.statistics["scalar"].attempted == 0
-    assert energy.invalidations == 1
+    assert energy.invalidations == 2
 
 
 @pytest.mark.parametrize(
@@ -372,3 +372,25 @@ def test_sampler_rejects_nonfinite_initial_energy():
 
     with pytest.raises(ValueError, match="current_energy"):
         sampler.initialize(state, scalar_conditions())
+
+
+@pytest.mark.parametrize('new_value, accepted, expected', [(0.0, True, 0.0), (3.0, False, 4.0)])
+def test_trial_refreshes_cached_energy(new_value, accepted, expected):
+    class CachedSquareEnergy(SquareEnergy):
+        def total_energy(self, state, conditions):
+            if not hasattr(self, 'cached'):
+                self.cached = super().total_energy(state, conditions)
+            return self.cached
+
+        def invalidate(self):
+            self.__dict__.pop('cached', None)
+            super().invalidate()
+
+    state = ScalarArrayState(2.0)
+    energy = CachedSquareEnergy()
+    sampler = scalar_sampler(new_value, energy=energy)
+    sampler.initialize(state, scalar_conditions())
+    assert sampler.attempt(state, scalar_conditions()) is accepted
+    assert sampler.current_energy == expected
+    assert float(state.value[0]) == (new_value if accepted else 2.0)
+    assert energy.total_energy(state, scalar_conditions()) == expected

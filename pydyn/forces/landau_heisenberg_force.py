@@ -6,6 +6,7 @@ import cupy as cp
 import numpy as np
 
 from .base import ForceModel
+from .cache import GEOMETRY_FIELDS, neighbor_parameter_key
 from .heisenberg_force import HeisenbergForceModel
 from .properties import MAGNETIC_ENERGY, MAGNETIC_FORCES
 from ..state import CanonicalSpinExtension
@@ -75,24 +76,11 @@ class LandauHeisenbergForceModel(ForceModel):
         self.results[MAGNETIC_FORCES] = magnetic_forces
         self.results[MAGNETIC_ENERGY] = energy
 
-    def cache_inputs_same(self, state, cached_state):
-        """Compare only inputs to the Landau--Heisenberg Hamiltonian."""
-        if cached_state is None or state.N != cached_state.N:
-            return False
-        if not self._optional_array_equal(state.pbc, cached_state.pbc):
-            return False
-        if not bool(cp.array_equal(state.r, cached_state.r)):
-            return False
-        if not bool(cp.array_equal(state.box, cached_state.box)):
-            return False
+    cache_state_fields = GEOMETRY_FIELDS | {"spin.spins"}
+    cache_context_fields = frozenset()
 
-        spin = state.get_extension("spin", required=True)
-        cached_spin = cached_state.get_extension("spin", required=True)
-        return (
-            isinstance(spin, CanonicalSpinExtension)
-            and isinstance(cached_spin, CanonicalSpinExtension)
-            and bool(cp.array_equal(spin.spins, cached_spin.spins))
-        )
+    def cache_parameter_key(self):
+        return (self.a, self.b, self.J, self.cutoff, neighbor_parameter_key(self.neighbor_list))
 
     def delta_energy(self, state, proposal, context, property_name):
         """Return the exact local magnetic energy difference for one spin.
