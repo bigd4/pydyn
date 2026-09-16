@@ -23,14 +23,16 @@ from ase.build import bulk
 
 from pydyn.constraints import RemoveCOMMomentum
 from pydyn.context import SimulationContext, TargetStress
-from pydyn.ensembles.barostat import BarostatConfig
-from pydyn.ensembles.npt import MTTKNPT
+from pydyn.dynamics import (
+    BarostatConfig,
+    MTTKNPT,
+    MaxwellBoltzmannDistribution,
+    Simulation,
+)
 from pydyn.forces.emt_force import EMTForceModel
 from pydyn.forces.evaluator import ForceEvaluator
-from pydyn.initializer import MaxwellBoltzmannDistribution
 from pydyn.observers import TableLogger, TrajectoryWriter
 from pydyn.schedules import LinearRamp
-from pydyn.simulation import Simulation
 from pydyn.state import State
 
 

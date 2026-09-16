@@ -4,9 +4,9 @@
 from typing import Optional, Any
 from contextlib import ExitStack
 
-from ..forces.planning import compile_force_plan, plan_signature
-from ..constants import Constants
-from ..forces.properties import FORCES
+from ...forces.planning import compile_force_plan, plan_signature
+from ...constants import Constants
+from ...forces.properties import FORCES
 
 
 class Ensemble:

@@ -8,15 +8,15 @@ including interaction with initializers, ensembles, and observers.
 import pytest
 import cupy as cp
 
-from pydyn.simulation import Simulation
+from pydyn.dynamics.driver import Simulation
 from pydyn.state import State, SpinExtension
 from pydyn.context import ResolvedSimulationContext, SimulationContext, TargetStress
 from pydyn.schedules import LinearRamp
-from pydyn.initializer import MaxwellBoltzmannDistribution
-from pydyn.ensembles.verlet import VelocityVerlet
-from pydyn.ensembles.barostat import BarostatConfig
-from pydyn.ensembles.npt import MTTKNPT
-from pydyn.ensembles.spin import SpinLLG
+from pydyn.dynamics.initializer import MaxwellBoltzmannDistribution
+from pydyn.dynamics.ensembles.verlet import VelocityVerlet
+from pydyn.dynamics.ensembles.barostat import BarostatConfig
+from pydyn.dynamics.ensembles.npt import MTTKNPT
+from pydyn.dynamics.ensembles.spin import SpinLLG
 from pydyn.forces.base import ForceModel
 from pydyn.forces.evaluator import ForceEvaluator
 from pydyn.forces.properties import FORCES, VIRIAL

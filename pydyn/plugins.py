@@ -10,7 +10,7 @@ import inspect
 from typing import Dict, Type, Optional, Any
 from abc import ABC, abstractmethod
 
-from .ensembles.base import Ensemble
+from .dynamics.ensembles.base import Ensemble
 from .forces.base import ForceModel
 
 

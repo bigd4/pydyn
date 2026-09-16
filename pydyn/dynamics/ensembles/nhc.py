@@ -10,9 +10,9 @@ from .base import Ensemble, Operator
 from numbers import Integral
 
 import cupy as cp
-from .._validation import _validate_positive_real
-from ..constants import Constants
-from ..state import (
+from ..._validation import _validate_positive_real
+from ...constants import Constants
+from ...state import (
     CanonicalSpinExtension,
     MTTKBarostatExtension,
     NHThermostatExtension,

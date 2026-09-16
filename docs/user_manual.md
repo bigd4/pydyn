@@ -7,10 +7,35 @@ is available for geometry-only runs without constraints or hooks. Use the
 standard ensembles for NVT/NPT, and include virial in HotPP runtime properties
 when pressure is required.
 
-PyDyn is a CuPy/CUDA molecular dynamics and minimization framework for atomic,
+PyDyn is a CuPy/CUDA dynamics, Monte Carlo, and minimization framework for atomic,
 cell, and spin degrees of freedom. It is currently a research-code style
 project: examples are the best starting point, and the public API is still
 being tightened.
+
+## Dynamics imports
+
+Dynamics drivers, initializers, and ensembles are available from
+`pydyn.dynamics`, alongside `pydyn.mc` and `pydyn.minimize`:
+
+```python
+from pydyn import State, SimulationContext
+from pydyn.dynamics import Simulation, VelocityVerlet, MaxwellBoltzmannDistribution
+```
+
+This is a breaking import-path change. Update existing scripts using this map:
+
+| Previous import | Current import |
+| --- | --- |
+| `from pydyn.simulation import Simulation` | `from pydyn.dynamics import Simulation` |
+| `from pydyn.initializer import MaxwellBoltzmannDistribution` | `from pydyn.dynamics import MaxwellBoltzmannDistribution` |
+| `from pydyn.ensembles.verlet import VelocityVerlet` | `from pydyn.dynamics import VelocityVerlet` |
+| `from pydyn import Simulation, BarostatConfig` | `from pydyn.dynamics import Simulation, BarostatConfig` |
+
+The old modules and top-level dynamics class exports have been removed without
+compatibility forwarding. All former `pydyn.ensembles.*` implementation modules
+now live under `pydyn.dynamics.ensembles.*`; class names and arguments are
+unchanged. Shared objects such as `State`, `SimulationContext`, and
+`ForceEvaluator` retain their current imports.
 
 ## Caching and external state edits
 
@@ -179,8 +204,8 @@ The `Simulation` driver owns initialization, stepping, time, step count, and
 observer notification:
 
 ```python
-from pydyn import Simulation, SimulationContext, NVTNoseHoover
-from pydyn.initializer import MaxwellBoltzmannDistribution
+from pydyn import SimulationContext
+from pydyn.dynamics import Simulation, NVTNoseHoover, MaxwellBoltzmannDistribution
 
 ensemble = NVTNoseHoover(t_tau=0.1, force_evaluator=force_evaluator)
 sim = Simulation(
@@ -230,7 +255,8 @@ vacuum direction inactive so it cannot collapse.
 Hydrostatic 3D NPT:
 
 ```python
-from pydyn import BarostatConfig, MTTKNPT, SimulationContext, TargetStress
+from pydyn import SimulationContext, TargetStress
+from pydyn.dynamics import BarostatConfig, MTTKNPT
 
 context = SimulationContext(
     target_temp=300.0,
@@ -350,7 +376,8 @@ checkpoint, not in the sampler snapshot.
 For hybrid dynamics, add a step-boundary updater:
 
 ```python
-from pydyn import MonteCarloUpdater, Simulation
+from pydyn import MonteCarloUpdater
+from pydyn.dynamics import Simulation
 
 simulation = Simulation(
     state=state,

@@ -4,8 +4,8 @@ NVT（等温）系综实现。
 from .base import Ensemble, MomentumOp, PositionOp, Operator
 import cupy as cp
 from .nhc import NoseHooverChainThermostatOp
-from ..constants import Constants
-from ..forces.properties import POTENTIAL_ENERGY
+from ...constants import Constants
+from ...forces.properties import POTENTIAL_ENERGY
 
 
 class BerendsenTemperatureOp(Operator):

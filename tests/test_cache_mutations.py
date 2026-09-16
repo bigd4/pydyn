@@ -3,11 +3,11 @@ import cupy as cp
 import pytest
 
 from pydyn.context import SimulationContext
-from pydyn.ensembles.verlet import VelocityVerlet
-from pydyn.ensembles.optimized_verlet import OptimizedVelocityVerlet
+from pydyn.dynamics.ensembles.verlet import VelocityVerlet
+from pydyn.dynamics.ensembles.optimized_verlet import OptimizedVelocityVerlet
 from pydyn.forces.evaluator import ForceEvaluator
 from pydyn.forces.properties import FORCES
-from pydyn.simulation import Simulation
+from pydyn.dynamics.driver import Simulation
 from tests.test_force_cache import CountingForceModel
 
 

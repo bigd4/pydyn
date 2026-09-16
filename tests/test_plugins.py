@@ -17,7 +17,7 @@ from pydyn.plugins import (
 from pydyn.context import SimulationContext
 from pydyn.forces.evaluator import ForceEvaluator
 from pydyn.forces.properties import FORCES
-from pydyn.simulation import Simulation
+from pydyn.dynamics.driver import Simulation
 
 
 class SimpleForcePlugin(ForcePlugin):

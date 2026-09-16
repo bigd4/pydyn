@@ -32,12 +32,11 @@ import cupy as cp
 import numpy as np
 
 from pydyn.context import SimulationContext
-from pydyn.ensembles.spin import SpinLLG
+from pydyn.dynamics import SpinLLG, Simulation
 from pydyn.forces import ForceEvaluator
 from pydyn.forces.heisenberg_force import HeisenbergForceModel
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
 from pydyn.observers import TableLogger, TrajectoryWriter
-from pydyn.simulation import Simulation
 from pydyn.state import SpinExtension, State
 
 

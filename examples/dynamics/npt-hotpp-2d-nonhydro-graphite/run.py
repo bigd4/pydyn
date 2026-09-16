@@ -11,11 +11,9 @@ from ase.build.supercells import make_supercell
 
 from pydyn.constraints import RemoveCOMMomentum
 from pydyn.context import SimulationContext, TargetStress
-from pydyn.ensembles.barostat import BarostatConfig
-from pydyn.ensembles.npt import MTTKNPT
+from pydyn.dynamics import BarostatConfig, MTTKNPT, MaxwellBoltzmannDistribution
 from pydyn.forces.evaluator import ForceEvaluator
 from pydyn.forces.hotpp_force import MiaoForceModel
-from pydyn.initializer import MaxwellBoltzmannDistribution
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
 from pydyn.observers import TableLogger
 from pydyn.state import State
@@ -135,7 +133,7 @@ def main():
         "targetPyy": lambda sim: sim.conditions.get_target_stress("y", "GPa"),
     }
 
-    from pydyn.simulation import Simulation
+    from pydyn.dynamics import Simulation
 
     interval = max(1, args.steps // 20)
     sim = Simulation(

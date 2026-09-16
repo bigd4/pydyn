@@ -25,3 +25,15 @@
 - Full result invalidation must reach every provider, including providers with no State dependencies. Cache snapshots must preserve container types and independently copy nested mutable inputs.
 - Result invalidation must not replace independent neighbor-list safety checks. Optimized integrators must own saved forces and receive external state-mutation notifications.
 - Property planning may expand requests only within explicitly declared read-before-write operators and provider input lifetimes; preserve operation order, time coefficients, and opaque predictor evaluations.
+
+## Dynamics package boundaries
+
+- Dynamics drivers, velocity and canonical-spin momentum initializers, and
+  ensemble/operator implementations live under `pydyn.dynamics`.
+- Use `pydyn.dynamics` public exports or its implementation submodules for
+  dynamics imports. Do not restore `pydyn.simulation`, `pydyn.initializer`,
+  `pydyn.ensembles`, or top-level dynamics class aliases.
+- Keep State and its extensions, contexts, force evaluation, observers, and
+  structural protocols shared. Preserve lightweight package and plugin imports.
+- Keep dynamics, Monte Carlo, and minimization driver semantics distinct;
+  compose embedded MC updates through the updater protocol.

@@ -52,6 +52,14 @@ pip freeze | grep -i cupy
 python -c "import cupy as cp; print(cp.__version__); print(cp.cuda.runtime.runtimeGetVersion())"
 ```
 
+## Dynamics API
+
+Import drivers, initializers, and ensembles from `pydyn.dynamics`:
+`from pydyn.dynamics import Simulation, VelocityVerlet`.
+The old `pydyn.simulation`, `pydyn.initializer`, `pydyn.ensembles.*`, and
+root-level dynamics exports have been removed. See the
+[import migration table](docs/user_manual.md#dynamics-imports) for updating scripts.
+
 ## Quick Start
 
 Create a simulation with the NVT Nose-Hoover ensemble:
@@ -59,9 +67,7 @@ Create a simulation with the NVT Nose-Hoover ensemble:
 ```python
 from pydyn.state import State
 from pydyn.context import SimulationContext
-from pydyn.ensembles.nvt import NVTNoseHoover
-from pydyn.simulation import Simulation
-from pydyn.initializer import MaxwellBoltzmannDistribution
+from pydyn.dynamics import NVTNoseHoover, Simulation, MaxwellBoltzmannDistribution
 from pydyn.constraints import RemoveCOMMomentum
 from pydyn.forces import ForceEvaluator
 from pydyn.forces.hotpp_force import MiaoForceModel
@@ -118,7 +124,8 @@ not listed remain fixed. For a slab, control the average in-plane pressure
 while keeping the vacuum direction fixed:
 
 ```python
-from pydyn import BarostatConfig, MTTKNPT, SimulationContext, TargetStress
+from pydyn import SimulationContext, TargetStress
+from pydyn.dynamics import BarostatConfig, MTTKNPT
 
 context = SimulationContext(
     target_temp=300.0,

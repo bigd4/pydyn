@@ -3,7 +3,7 @@ import cupy as cp
 import pytest
 
 from pydyn.context import SimulationContext
-from pydyn.ensembles.base import Ensemble, Operator, PositionOp
+from pydyn.dynamics.ensembles.base import Ensemble, Operator, PositionOp
 from pydyn.forces.evaluator import ForceEvaluator, ForceRegistry
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from tests.test_force_cache import CountingForceModel
@@ -91,10 +91,10 @@ def test_plan_recompiles_after_route_change(mock_state):
 
 
 def test_npt_unions_force_and_virial_per_geometry(mock_state):
-    from pydyn.ensembles.npt import MTTKNPT
-    from pydyn.ensembles.barostat import BarostatConfig
+    from pydyn.dynamics.ensembles.npt import MTTKNPT
+    from pydyn.dynamics.ensembles.barostat import BarostatConfig
     from pydyn.context import TargetStress
-    from pydyn.simulation import Simulation
+    from pydyn.dynamics.driver import Simulation
     model = CountingForceModel()
     evaluator = ForceEvaluator.from_model(model)
     sim = Simulation(state=mock_state, ensemble=MTTKNPT(0.1, BarostatConfig.iso(1.0), evaluator),

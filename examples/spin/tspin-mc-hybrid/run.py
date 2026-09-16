@@ -59,14 +59,12 @@ def main():
         ForceEvaluator,
         LandauHeisenbergForceModel,
         MonteCarloUpdater,
-        Simulation,
         SimulationContext,
         State,
-        TSPINNVT,
     )
+    from pydyn.dynamics import Simulation, TSPINNVT, TSPINMaxwellBoltzmannDistribution
     from pydyn.constants import Constants
     from pydyn.forces.properties import MAGNETIC_ENERGY
-    from pydyn.initializer import TSPINMaxwellBoltzmannDistribution
     from pydyn.mc import (
         CanonicalTarget,
         CartesianSpinMove,

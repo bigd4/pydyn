@@ -3,15 +3,15 @@
 """
 from .base import Ensemble
 import cupy as cp
-from ..constants import Constants
+from ...constants import Constants
 from .nhc import (
     NoseHooverChainThermostatOp,
     MTTKNPTBarostatOp,
 )
 from .npt import BoxMomentumOp, MomentumOp, PositionOp, BoxOp
 from .spin import SIBSpinOp
-from ..context import pressure_from_eVA3
-from ..forces.properties import SPIN_TORQUES, VIRIAL
+from ...context import pressure_from_eVA3
+from ...forces.properties import SPIN_TORQUES, VIRIAL
 
 
 class SpinMTTKNPT(Ensemble):

@@ -9,7 +9,7 @@ import pytest
 import math
 import cupy as cp
 
-from pydyn.initializer import (
+from pydyn.dynamics.initializer import (
     MaxwellBoltzmannDistribution,
     TSPINMaxwellBoltzmannDistribution,
 )

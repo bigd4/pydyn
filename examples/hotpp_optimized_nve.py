@@ -29,14 +29,16 @@ import torch
 from ase.io import read
 
 from pydyn.context import SimulationContext
-from pydyn.ensembles.optimized_verlet import OptimizedVelocityVerlet
+from pydyn.dynamics import (
+    OptimizedVelocityVerlet,
+    MaxwellBoltzmannDistribution,
+    Simulation,
+)
 from pydyn.forces import ForceEvaluator
 from pydyn.forces.hotpp_force import OptimizedMiaoForceModel
 from pydyn.forces.properties import POTENTIAL_ENERGY
-from pydyn.initializer import MaxwellBoltzmannDistribution
 from pydyn.neighbors.verlet_cuda_neighbor import VerletCudaNeighborList
 from pydyn.observers import TableLogger, TrajectoryWriter
-from pydyn.simulation import Simulation
 from pydyn.state import State
 
 

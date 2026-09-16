@@ -1,13 +1,12 @@
-"""PyDyn - Molecular Dynamics Simulation Package.
+"""PyDyn - GPU-accelerated atomistic simulation.
 
-PyDyn is a high-performance molecular dynamics simulation package built with
-CuPy for GPU acceleration. It provides various ensemble methods, force models,
-and analysis tools for simulating molecular systems.
+Dynamics, Monte Carlo, and minimization share state, force evaluation, and
+observation tools. Dynamics drivers and integrators live in pydyn.dynamics.
 
-PyDyn - 分子动力学模拟软件包。
+PyDyn - GPU 加速的原子模拟软件包。
 
-PyDyn 是一个基于 CuPy 的高性能分子动力学模拟软件包，支持 GPU 加速。
-它提供了多种系综方法、力场模型和分析工具，用于模拟分子系统。
+动力学、Monte Carlo 和最小化共享状态、力求值与观察器。
+动力学驱动器及积分器位于 pydyn.dynamics。
 """
 
 from importlib import import_module
@@ -16,7 +15,6 @@ __version__ = "0.1.0"
 
 _LAZY_EXPORTS = {
     # Core classes
-    "Simulation": ".simulation",
     "State": ".state",
     "CanonicalSpinExtension": ".state",
     "TSPINNHThermostatExtension": ".state",
@@ -28,27 +26,6 @@ _LAZY_EXPORTS = {
     "PiecewiseConstant": ".schedules",
     "MonteCarlo": ".mc.driver",
     "MonteCarloUpdater": ".mc.updater",
-    # Ensemble classes
-    "Ensemble": ".ensembles.base",
-    "Operator": ".ensembles.base",
-    "PositionOp": ".ensembles.base",
-    "MomentumOp": ".ensembles.base",
-    "NVTBerendsen": ".ensembles.nvt",
-    "NVTNoseHoover": ".ensembles.nvt",
-    "MTTKNPT": ".ensembles.npt",
-    "BarostatConfig": ".ensembles.barostat",
-    "NoseHooverChainThermostatOp": ".ensembles.nhc",
-    "TSPINNoseHooverChainThermostatOp": ".ensembles.nhc",
-    "MTTKNPTBarostatOp": ".ensembles.nhc",
-    "SpinLLG": ".ensembles.spin",
-    "SpinNVTNoseHoover": ".ensembles.spin_nvt",
-    "SpinMTTKNPT": ".ensembles.spin_npt",
-    "TSPINKickOp": ".ensembles.tspin",
-    "TSPINDriftOp": ".ensembles.tspin",
-    "TSPINNVE": ".ensembles.tspin",
-    "TSPINNVT": ".ensembles.tspin",
-    "VelocityVerlet": ".ensembles.verlet",
-    "OptimizedVelocityVerlet": ".ensembles.optimized_verlet",
     # Force routing and model classes
     "ForceModel": ".forces.base",
     "TorchMLForceModel": ".forces.ml",
@@ -99,7 +76,6 @@ def __getattr__(name):
 
 
 __all__ = [
-    "Simulation",
     "State",
     "CanonicalSpinExtension",
     "TSPINNHThermostatExtension",
@@ -111,26 +87,6 @@ __all__ = [
     "PiecewiseConstant",
     "MonteCarlo",
     "MonteCarloUpdater",
-    "Ensemble",
-    "Operator",
-    "PositionOp",
-    "MomentumOp",
-    "NVTBerendsen",
-    "NVTNoseHoover",
-    "MTTKNPT",
-    "BarostatConfig",
-    "NoseHooverChainThermostatOp",
-    "TSPINNoseHooverChainThermostatOp",
-    "MTTKNPTBarostatOp",
-    "SpinLLG",
-    "SpinNVTNoseHoover",
-    "SpinMTTKNPT",
-    "TSPINKickOp",
-    "TSPINDriftOp",
-    "TSPINNVE",
-    "TSPINNVT",
-    "VelocityVerlet",
-    "OptimizedVelocityVerlet",
     "ForceModel",
     "TorchMLForceModel",
     "DPA4CForceModel",
