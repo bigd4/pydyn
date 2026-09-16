@@ -5,6 +5,7 @@ from .base import Ensemble, MomentumOp, PositionOp, Operator
 import cupy as cp
 from .nhc import NoseHooverChainThermostatOp
 from ...constants import Constants
+from ..._validation import _validate_positive_real
 from ...forces.properties import POTENTIAL_ENERGY
 
 
@@ -14,15 +15,23 @@ class BerendsenTemperatureOp(Operator):
     """
     planning_mode = "read_then_write"
     modifies = ("p",)
+    _MIN_SCALE = 0.9
+    _MAX_SCALE = 1.1
 
     def __init__(self, t_tau):
-        self.t_tau = t_tau
+        self.t_tau = _validate_positive_real(t_tau, "t_tau")
 
     def apply(self, state, context, dt):
+        if context.target_temp is None:
+            raise ValueError("target_temp must be finite and strictly positive")
+        target_temp = _validate_positive_real(context.target_temp, "target_temp")
         temperature = context.get_temperature(state)
         if temperature > 0:
-            scale = cp.sqrt(1 + dt / self.t_tau * (context.target_temp / temperature - 1))
-            scale = cp.clip(scale, 0.9, 1.1)
+            squared_scale = 1 + dt / self.t_tau * (target_temp / temperature - 1)
+            # Bound before sqrt: a large cooling step can make this negative.
+            scale = cp.sqrt(cp.clip(
+                cp.asarray(squared_scale), self._MIN_SCALE**2, self._MAX_SCALE**2
+            ))
             state.p *= scale
 
 

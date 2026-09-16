@@ -82,11 +82,17 @@ class MaxwellBoltzmannDistribution(VelocityInitializer):
             context: Simulation context with target thermodynamic parameters.
                 / 具有目标热力学参数的模拟环境。
         """
-        target_temp = self.target_temp or context.target_temp
+        target_temp = (
+            self.target_temp if self.target_temp is not None else context.target_temp
+        )
+        if target_temp is None:
+            raise ValueError("target_temp must be finite and strictly positive")
+        target_temp = _validate_positive_real(target_temp, "target_temp")
         sigma_p = cp.sqrt(
             state.m[:, None] * Constants.kB * target_temp * Constants.e_to_mv2
         )
         state.p = cp.random.standard_normal((state.N, 3)) * sigma_p
+        # Sample/rescale all 3N components before the driver projects constraints.
         target_ke = 1.5 * state.N * Constants.kB * target_temp
         current_ke = state.kinetic_energy
         if current_ke > 0:

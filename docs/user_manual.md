@@ -154,6 +154,25 @@ atoms = read("structure.xyz")
 state = State().from_atoms(atoms)
 ```
 
+`state.volume` is `abs(det(state.box))` in Angstrom³, returned as a
+zero-dimensional CuPy array (or `0.0` when no box is set). Individual neighbor
+backends may still require a right-handed, nonsingular cell.
+
+`SpinExtension.magnetic_moment` retains its historical name and returns the
+**dimensionless normalized magnetization** `sum(spins) / sum(magnitude)`,
+not a total moment in Bohr magnetons or a unit direction. It returns a zero
+vector when the total magnitude is zero, and `None` before spins are populated.
+For the total moment in Bohr magnetons, use `cp.sum(state.spin.spins, axis=0)`.
+The fixed-spin representation sets direction and inverse magnitude to zero
+for input magnitudes at or below `0.01` Bohr magnetons, while retaining those
+magnitudes in the normalization denominator. ASE input must provide moment
+vectors in `atoms.info["spin"]`.
+
+`SpinMTTKNPT.get_spin_temperature` uses the same direction-based estimator as
+`SpinExtension.get_spin_temperature`, including returning zero when its
+denominator is near zero. Changing only the moment magnitudes in a
+direction-only Heisenberg model does not rescale this diagnostic temperature.
+
 ### Context
 
 `SimulationContext` stores thermodynamic targets and constraints. Pressure and
@@ -191,6 +210,16 @@ More advanced setups can route different properties to different providers via
 from a magnetic model. Canonical property names live in
 [`pydyn/forces/properties.py`](../pydyn/forces/properties.py).
 
+Only load HotPP model files from a trusted source: the optimized loader uses
+Python object deserialization (`torch.load(weights_only=False)`). A checksum
+can establish file identity, but does not make an untrusted model safe.
+
+The default `HeisenbergForceModel` neighbor search uses Python pair loops with
+O(N²) work and GPU scalar synchronization; use it for small smoke tests.
+For larger systems, supply `VerletCudaNeighborList`, or `SmallCellNeighborList`
+for periodic cells requiring explicit image enumeration, subject to each
+backend's geometry requirements.
+
 ### Ensembles
 
 An ensemble advances a `State` by one time step. Common choices:
@@ -218,6 +247,24 @@ sim = Simulation(
 sim.run(10000)
 sim.finalize()
 ```
+
+`MaxwellBoltzmannDistribution` requires a finite, strictly positive temperature;
+only `target_temp=None` falls back to the context. Zero, negative, nonfinite,
+Boolean and string values are rejected before momenta are changed. It rescales
+all `3N` sampled momentum components to `1.5 N kB T`; `Simulation` subsequently
+applies constraints. With `RemoveCOMMomentum`, individual projected samples
+need not have exactly the target temperature, but the ensemble mean does.
+Using the reduced DOF before that projection would lower the mean temperature.
+
+`NVTBerendsen` requires finite positive `t_tau` and target temperature. Its
+per-step momentum scale is bounded to `[0.9, 1.1]`, including strong cooling
+steps; this bound is applied before taking the square root.
+
+Atomic initialization and LLG thermal noise use CuPy's global random stream.
+Set `cp.random.seed(seed)` on the simulation device before initialization to
+replay a run under the same software/device and random-draw order. Interleaving
+other random draws changes that trajectory; independent per-simulation streams
+are not currently provided.
 
 ### Minimization
 
@@ -411,6 +458,9 @@ reports block standard errors and a multi-seed MC/TSPIN configurational
 comparison; the latter keeps MD physical time separate from MC attempts.
 
 ## Observers And Outputs
+
+Observer `interval` must be a positive integer. Boolean and floating-point
+values are rejected at construction.
 
 Observers receive either a `Simulation` or a `Minimization` driver.
 

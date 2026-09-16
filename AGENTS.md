@@ -37,3 +37,19 @@
   structural protocols shared. Preserve lightweight package and plugin imports.
 - Keep dynamics, Monte Carlo, and minimization driver semantics distinct;
   compose embedded MC updates through the updater protocol.
+
+## Public state and thermodynamic contracts
+
+- Extension names must not shadow State data/methods or use private names.
+  Replacing a registered extension is supported; removing an unregistered name
+  must leave core state untouched.
+- Force capability lookup follows instance declarations and the full MRO,
+  ignoring only the base ForceModel placeholder. Preserve explicit empty and
+  unknown (`None`) declarations and explicit registry routing precedence.
+- Maxwell initialization rescales the full 3N momentum space before driver
+  constraint projection; do not substitute reduced DOF before that projection.
+- `State.volume` is nonnegative and remains a device scalar for a populated box;
+  backend handedness/geometry validation remains independent.
+- Fixed-spin `magnetic_moment` means dimensionless normalized magnetization.
+  Spin NPT temperature reuses the extension's direction-based estimator and
+  zero-denominator handling.

@@ -3,6 +3,7 @@
 import sys
 from datetime import datetime
 from pathlib import Path
+from numbers import Integral
 
 import cupy as cp
 from ase.io import write
@@ -34,7 +35,11 @@ class Observer:
     """Base observer for monitoring driver progress."""
 
     def __init__(self, interval=1):
-        self.interval = interval
+        if isinstance(interval, bool) or not isinstance(interval, Integral):
+            raise TypeError("interval must be a positive integer")
+        if interval <= 0:
+            raise ValueError("interval must be a positive integer")
+        self.interval = int(interval)
         self.initialized = False
 
     def __call__(self, sim):

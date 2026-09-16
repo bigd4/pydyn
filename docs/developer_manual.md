@@ -138,6 +138,18 @@ force_evaluator = ForceEvaluator.from_model(HarmonicForce(k=1.0))
 
 For mixed providers, use `ForceRegistry.register(properties, model)`.
 
+Provider capability declarations follow instance attributes, then Python's
+full MRO. `ForceModel.implemented_properties = []` is a compatibility placeholder
+and does not declare an empty capability set; an explicit subclass empty list
+does, while `None` leaves validation to returned results. Explicit registry
+routes retain their existing precedence.
+
+DPA4C is a version-scoped adapter requiring Torch 2.11.0 / CUDA 12.8. Upgrades
+must revalidate DeepMD private runner/input APIs, graph ordering and dtypes,
+energy/force/virial outputs, and fresh/cache equivalence with the target stack.
+Keep metadata tests runnable independently of that stack; do not relax the
+version guard without validating actual model execution.
+
 ### Optional accelerated force lifecycle
 
 `ForceEvaluator.compute_fresh()` uses the provider's fresh method or requires
@@ -260,6 +272,10 @@ barostat variables.
 Rules:
 
 - Define a stable `descriptor`, for example `"spin"` or `"nh_thermostat"`.
+- Extension names must be nonempty strings and cannot start with `_` or shadow
+  existing State data, methods or properties. Registration failures leave the
+  registry unchanged. Re-registering an existing extension name replaces it;
+  removing an unregistered name is a no-op and cannot delete core State fields.
 - Register through `state.register_extension(extension)`.
 - Implement `copy()` so cached states and copied states are independent.
 - Implement `configure_same_as(other)` so caches and reused simulations can
@@ -276,6 +292,11 @@ spin = state.get_extension("spin", required=True)
 ```
 
 `required=True` raises with a useful message if the extension is absent.
+
+Fixed-spin temperature uses the direction-based estimator implemented by
+`SpinExtension.get_spin_temperature`; `SpinMTTKNPT` delegates to it, including
+its near-zero denominator behavior. Magnetic moment magnitudes must not
+multiply this diagnostic for a direction-only Hamiltonian.
 
 ## Minimization Architecture
 
@@ -294,6 +315,12 @@ Reference examples:
 
 - [atomic-fire](../examples/minimize/atomic-fire/README.md)
 - [spin-fire-vse2](../examples/minimize/spin-fire-vse2/README.md)
+
+`AtomDOF.set_x` and `CellDOF.set_x` may replace `state.r` / `state.box` with
+views of the supplied coordinates. Old references and DLPack views do not track
+replacement. Providers must reacquire current arrays and rebuild views/captured
+execution when storage identity or layout changes; callers must not assume
+stable geometry buffers across minimization steps.
 
 ## Monte Carlo Extension Architecture
 

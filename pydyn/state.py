@@ -6,7 +6,7 @@ atomic positions, momenta, masses, and auxiliary properties like spins
 and thermostat/barostat variables.
 """
 
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Union
 import cupy as cp
 from .constants import Constants
 from ase import Atoms
@@ -87,17 +87,27 @@ class State:
             name: Optional custom extension name. / 可选的自定义扩展名称。
 
         Raises:
-            ValueError: If extension is None or the resolved name is empty.
-                / 如果扩展为 None 或解析出的名称为空，则引发 ValueError。
+            ValueError: If extension is None, the name is invalid, or the name
+                conflicts with a core attribute. Existing extensions may be replaced.
+                / 扩展为空、名称无效或与核心属性冲突时抛出；允许替换已注册扩展。
         """
         if extension is None:
             raise ValueError("Extension cannot be None")
         if name is None:
             name = getattr(extension, "descriptor", None)
-        if not name or name.strip() == "":
-            raise ValueError("Extension descriptor cannot be empty")
-        self._extensions[name] = extension
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                "Extension descriptor cannot be empty; expected a nonempty string name"
+            )
+        if name.startswith("_"):
+            raise ValueError("Extension name cannot use a reserved private name")
+        if name not in self._extensions and (
+            name in vars(self)
+            or any(name in cls.__dict__ for cls in type(self).__mro__)
+        ):
+            raise ValueError(f"Extension name '{name}' conflicts with a State attribute")
         setattr(self, name, extension)
+        self._extensions[name] = extension
 
     def get_extension(self, name: str, required: bool = False) -> Any:
         """Get a registered extension by name.
@@ -151,9 +161,10 @@ class State:
         Args:
             name: Extension identifier. / 扩展标识符。
         """
-        if name in self._extensions:
-            del self._extensions[name]
-        if hasattr(self, name):
+        if name not in self._extensions:
+            return
+        del self._extensions[name]
+        if name in vars(self):
             delattr(self, name)
 
     @property
@@ -182,16 +193,18 @@ class State:
         return self.p.T @ (self.p / self.m[:, None]) * Constants.mv2_to_e
 
     @property
-    def volume(self) -> float:
+    def volume(self) -> Union[float, cp.ndarray]:
         """Compute simulation cell volume in Angstroms^3.
         计算模拟盒体积（立方埃）。
 
         Returns:
-            Cell volume. / 盒体积。
+            Nonnegative cell volume as a zero-dimensional CuPy array, or 0.0
+            when no cell is set. Backend cell restrictions still apply.
+            / 非负盒体积（零维 CuPy 数组）；未设置盒时为 0.0。后端仍可限制盒类型。
         """
         if self.box is None:
             return 0.0
-        return cp.linalg.det(self.box)
+        return cp.abs(cp.linalg.det(self.box))
 
     def from_atoms(self, atoms: Atoms) -> "State":
         """Load state from an ASE Atoms object.
@@ -399,6 +412,10 @@ class SpinExtension(Extension):
 
         Args:
             spins: Spin moment vectors. / 自旋矩向量。
+
+        Moments at or below 0.01 Bohr magnetons have zero direction and inverse
+        magnitude; their input magnitudes are retained.
+        / 不超过 0.01 Bohr 磁子的磁矩，其方向与倒数置零，保留输入大小。
         """
         if spins is not None:
             self.magnitude = cp.linalg.norm(spins, axis=1)
@@ -409,16 +426,22 @@ class SpinExtension(Extension):
 
     @property
     def magnetic_moment(self) -> Optional[cp.ndarray]:
-        """Compute total magnetic moment vector.
-        计算总磁矩向量。
+        """Compute the dimensionless normalized magnetization vector.
+        计算无量纲的归一化磁化矢量。
 
         Returns:
-            Total magnetic moment in Bohr magnetons.
-            / 总磁矩（Bohr 磁子）。
+            sum(spins) / sum(magnitude), or a zero vector if total magnitude
+            is zero. This is not a unit direction or a total moment in Bohr
+            magnetons. Returns None for an unpopulated extension.
+            / sum(spins) / sum(magnitude)，总大小为零时返回零矢量；
+            不是单位方向，也不是以 Bohr 磁子为单位的总磁矩。未填充时返回 None。
         """
         if self.spins is None:
             return None
-        return cp.sum(self.spins, axis=0) / cp.sum(self.magnitude)
+        total_magnitude = cp.sum(self.magnitude)
+        return cp.sum(self.spins, axis=0) / cp.where(
+            total_magnitude > 0, total_magnitude, 1.0
+        )
 
     def from_atoms(self, atoms: Atoms) -> None:
         """Load spins from ASE Atoms.info['spin'].
@@ -427,6 +450,8 @@ class SpinExtension(Extension):
         Args:
             atoms: ASE Atoms object. / ASE Atoms 对象。
         """
+        if "spin" not in atoms.info:
+            raise ValueError("SpinExtension requires spin moments in atoms.info['spin']")
         self.spins = cp.array(atoms.info["spin"])
 
     def to_atoms(self, atoms: Atoms) -> None:

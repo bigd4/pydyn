@@ -124,6 +124,16 @@ force_evaluator = ForceEvaluator.from_model(HarmonicForce(k=1.0))
 
 对于混合提供器，请使用 `ForceRegistry.register(properties, model)`。
 
+力提供器能力声明依次查找实例属性与完整 Python MRO。
+`ForceModel.implemented_properties = []` 是兼容占位符，不代表空能力集合；
+子类显式声明的空列表代表空集合，`None` 则将验证交给返回结果。显式 registry
+路由继续保持既有优先级。
+
+DPA4C 是限定版本的适配器，要求 Torch 2.11.0 / CUDA 12.8。升级时必须在目标
+环境重新验证 DeepMD 私有 runner/输入接口、图顺序和 dtype、能量/力/维里输出，
+以及 fresh/cache 等价性。元数据测试须可独立于该环境运行；未经真实模型执行验证
+不可放宽版本锁。
+
 ### 可选加速力计算生命周期
 
 `ForceEvaluator.compute_fresh()` 优先使用 provider 的 fresh 方法，否则要求
@@ -230,6 +240,9 @@ class MyEnsemble(Ensemble):
 规则：
 
 - 定义稳定的 `descriptor`，例如 `"spin"` 或 `"nh_thermostat"`。
+- 扩展名必须为非空字符串，不得以 `_` 开头或覆盖 State 的数据、方法、属性。
+  注册失败不修改注册表；重复注册已有扩展名会替换扩展；删除未注册名称为空操作，
+  不会删除 State 核心字段。
 - 通过 `state.register_extension(extension)` 注册。
 - 实现 `copy()`，使缓存状态与复制状态相互独立。
 - 实现 `configure_same_as(other)`，使缓存和复用的模拟能够检测不兼容配置。
@@ -244,6 +257,10 @@ spin = state.get_extension("spin", required=True)
 ```
 
 若扩展不存在，`required=True` 会抛出包含有用信息的异常。
+
+定长自旋温度使用 `SpinExtension.get_spin_temperature` 的方向矢量估计式；
+`SpinMTTKNPT` 委托给该实现，并复用分母接近零时的处理。对于只依赖方向的
+哈密顿量，磁矩大小不得额外缩放这一诊断量。
 
 ## 最小化架构
 
@@ -260,6 +277,11 @@ spin = state.get_extension("spin", required=True)
 
 - [atomic-fire](../examples/minimize/atomic-fire/README.md)
 - [spin-fire-vse2](../examples/minimize/spin-fire-vse2/README.md)
+
+`AtomDOF.set_x` 和 `CellDOF.set_x` 可将 `state.r` / `state.box` 替换为输入
+坐标的视图。旧数组引用和 DLPack 视图不会跟随替换。提供器必须重新读取当前数组，
+并在存储身份或布局改变时重建视图及捕获执行；调用方不可假设最小化各步之间几何
+缓冲区身份不变。
 
 ## Monte Carlo 扩展架构
 

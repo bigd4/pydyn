@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..protocols import ForceProviderLike
+from .base import ForceModel
 from .cache import fields_intersect, normalize_fields
 
 
@@ -81,12 +82,15 @@ class ForceRegistry:
 
     @staticmethod
     def _declared_properties(model: ForceProviderLike) -> Optional[set]:
-        """Return subclass-declared implemented_properties, or None if absent."""
-        if (
-            "implemented_properties" not in getattr(model, "__dict__", {})
-            and "implemented_properties" not in model.__class__.__dict__
-        ):
-            return None
+        """Read instance/MRO declarations, ignoring ForceModel's placeholder."""
+        if "implemented_properties" not in getattr(model, "__dict__", {}):
+            for cls in type(model).__mro__:
+                if "implemented_properties" in cls.__dict__:
+                    if cls is ForceModel:
+                        return None
+                    break
+            else:
+                return None
         implemented = getattr(model, "implemented_properties", None)
         if implemented is None:
             return None
