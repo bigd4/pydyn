@@ -23,7 +23,7 @@ from pydyn.forces.properties import (
     VIRIAL,
 )
 from pydyn.forces.hotpp_force import MiaoForceModel
-from pydyn.ensembles.base import MomentumOp
+from pydyn.dynamics.ensembles.base import MomentumOp
 from pydyn.neighbors.small_cell_neighbor import SmallCellNeighborList
 from pydyn.mc.proposal import ArrayPatch, PatchProposal
 from pydyn.state import CanonicalSpinExtension, State, SpinExtension

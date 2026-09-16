@@ -27,8 +27,10 @@ extensions, minimizers, observers, or examples.
 | --- | --- | --- |
 | State and extensions | [`pydyn/state.py`](../pydyn/state.py) | Atomic arrays, ASE conversion, extension registry |
 | Context and schedules | [`pydyn/context.py`](../pydyn/context.py), [`pydyn/schedules.py`](../pydyn/schedules.py) | Thermodynamic targets, pressure conversion, scheduled values |
-| Simulation driver | [`pydyn/simulation.py`](../pydyn/simulation.py) | Initialization, stepping, observer lifecycle |
-| Ensembles and operators | [`pydyn/ensembles`](../pydyn/ensembles) | Operator-splitting dynamics |
+| Dynamics driver | [`pydyn/dynamics/driver.py`](../pydyn/dynamics/driver.py) | Initialization, stepping, observer lifecycle |
+| Ensembles and operators | [`pydyn/dynamics/ensembles`](../pydyn/dynamics/ensembles) | Operator-splitting dynamics |
+| Dynamics initializers | [`pydyn/dynamics/initializer.py`](../pydyn/dynamics/initializer.py) | Velocity and canonical-spin momentum initialization |
+| Monte Carlo | [`pydyn/mc`](../pydyn/mc) | Moves, sampler, standalone driver, embedded updater |
 | Force models and routing | [`pydyn/forces`](../pydyn/forces) | Force property providers and evaluators |
 | Minimization | [`pydyn/minimize`](../pydyn/minimize) | DOF adapters, FIRE, optimization driver |
 | Neighbors | [`pydyn/neighbors`](../pydyn/neighbors) | CUDA and small-cell neighbor lists |
@@ -36,6 +38,24 @@ extensions, minimizers, observers, or examples.
 | Plugins | [`pydyn/plugins.py`](../pydyn/plugins.py) | Optional runtime registration helpers |
 | Examples | [`examples`](../examples/README.md) | Executable workflow documentation |
 | Tests | [`tests`](../tests) | Regression and protocol matrix |
+
+## Algorithm Subsystem Boundaries
+
+`pydyn.dynamics`, `pydyn.mc`, and `pydyn.minimize` each own their algorithms and
+drivers. Dynamics includes atomic MD, spin LLG, and TSPIN, with lazy public
+exports. Importing the dynamics package, base operators, or plugins must not
+load CuPy, Torch, or concrete GPU integrators.
+
+The drivers share State and its extensions, contexts, force evaluation,
+observers, and structural protocols. `Simulation` advances physical time by
+`dt`; `MonteCarlo` samples in sweeps/attempts and has no physical-time field;
+`Minimization` stops at generalized-force convergence or its iteration limit.
+Embedded MC composes through the updater protocol without requiring a common
+driver inheritance hierarchy.
+
+`MTTKBarostatExtension.static_external_work()` retains a function-local import
+of the dynamics external-work data type. State extensions remain in `state.py`,
+so this cross-subsystem type dependency remains explicit.
 
 ## Simulation Lifecycle
 
@@ -48,11 +68,12 @@ extensions, minimizers, observers, or examples.
 5. Validate required state extensions.
 6. Validate required force properties.
 7. Apply constraints.
-8. Initialize observers.
+8. Initialize optional updaters.
+9. Initialize observers.
 
 `Simulation.step()` resolves the context again for the current clock, calls
-`ensemble.step(state, conditions, dt)`, advances time and step count, then
-notifies observers.
+`ensemble.step(state, conditions, dt)`, advances time and step count, runs
+optional updaters, then notifies observers.
 
 This means scheduled target stress is evaluated at each step, while state
 extensions are initialized once per `Simulation` instance.
@@ -196,7 +217,7 @@ Operators declare metadata:
 Minimal operator:
 
 ```python
-from pydyn import Operator
+from pydyn.dynamics import Operator
 from pydyn.forces.properties import FORCES
 
 
@@ -215,7 +236,7 @@ class MyMomentumOp(Operator):
 Minimal ensemble:
 
 ```python
-from pydyn import Ensemble, PositionOp
+from pydyn.dynamics import Ensemble, PositionOp
 
 
 class MyEnsemble(Ensemble):

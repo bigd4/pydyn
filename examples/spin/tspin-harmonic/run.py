@@ -26,11 +26,10 @@ def main():
         CanonicalSpinExtension,
         ForceEvaluator,
         LandauHeisenbergForceModel,
-        Simulation,
         SimulationContext,
         State,
-        TSPINNVE,
     )
+    from pydyn.dynamics import Simulation, TSPINNVE
 
     state = State(
         r=cp.zeros((1, 3)),

@@ -240,12 +240,10 @@ def make_simulation(
         CanonicalSpinExtension,
         ForceEvaluator,
         LandauHeisenbergForceModel,
-        Simulation,
         SimulationContext,
         State,
-        TSPINNVT,
     )
-    from pydyn.initializer import TSPINMaxwellBoltzmannDistribution
+    from pydyn.dynamics import Simulation, TSPINNVT, TSPINMaxwellBoltzmannDistribution
 
     class FixedCubicLandauHeisenbergForceModel(LandauHeisenbergForceModel):
         """Use immutable analytic bonds for this fixed simple-cubic lattice."""

@@ -7,9 +7,9 @@ and configurations according to statistical mechanical distributions.
 
 from typing import Optional, Any
 import cupy as cp
-from ._validation import _validate_positive_real
-from .constants import Constants
-from .state import CanonicalSpinExtension
+from .._validation import _validate_positive_real
+from ..constants import Constants
+from ..state import CanonicalSpinExtension
 
 
 class VelocityInitializer:

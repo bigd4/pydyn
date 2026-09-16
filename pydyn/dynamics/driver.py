@@ -7,10 +7,10 @@ with configurable ensembles, initializers, and observers.
 
 from typing import List, Optional, Any
 
-from .forces.cache import normalize_fields
+from ..forces.cache import normalize_fields
 
-from .observers import finalize_observers, initialize_observers, notify_observers
-from .protocols import (
+from ..observers import finalize_observers, initialize_observers, notify_observers
+from ..protocols import (
     EnsembleLike,
     InitializerLike,
     ObserverCallable,

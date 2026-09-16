@@ -6,8 +6,8 @@ Reference: https://www.lammps.org/workshops/Aug17/pdf/tranchida.pdf
 
 import cupy as cp
 from .base import Ensemble, Operator
-from ..constants import Constants
-from ..forces.properties import SPIN_TORQUES
+from ...constants import Constants
+from ...forces.properties import SPIN_TORQUES
 
 
 def sib_transform(spins, omegas):

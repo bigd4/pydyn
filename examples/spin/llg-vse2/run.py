@@ -16,13 +16,11 @@ from ase.io import read
 
 from pydyn.constraints import RemoveCOMMomentum
 from pydyn.context import SimulationContext
-from pydyn.ensembles.spin import SpinLLG
+from pydyn.dynamics import SpinLLG, MaxwellBoltzmannDistribution, Simulation
 from pydyn.forces import ForceEvaluator
 from pydyn.forces.hotpp_force import MiaoForceModel
-from pydyn.initializer import MaxwellBoltzmannDistribution
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
 from pydyn.observers import TableLogger, TrajectoryWriter
-from pydyn.simulation import Simulation
 from pydyn.state import SpinExtension, State
 
 

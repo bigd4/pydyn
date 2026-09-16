@@ -21,8 +21,10 @@
 | --- | --- | --- |
 | 状态与扩展 | [`pydyn/state.py`](../pydyn/state.py) | 原子数组、ASE 转换、扩展注册表 |
 | 模拟上下文与调度 | [`pydyn/context.py`](../pydyn/context.py), [`pydyn/schedules.py`](../pydyn/schedules.py) | 热力学目标、压力转换、调度值 |
-| 模拟驱动器 | [`pydyn/simulation.py`](../pydyn/simulation.py) | 初始化、步进、观察器生命周期 |
-| 系综与算子 | [`pydyn/ensembles`](../pydyn/ensembles) | 算子分裂动力学 |
+| 动力学驱动器 | [`pydyn/dynamics/driver.py`](../pydyn/dynamics/driver.py) | 初始化、步进、观察器生命周期 |
+| 系综与算子 | [`pydyn/dynamics/ensembles`](../pydyn/dynamics/ensembles) | 算子分裂动力学 |
+| 动力学初始化器 | [`pydyn/dynamics/initializer.py`](../pydyn/dynamics/initializer.py) | 速度和正则自旋动量初始化 |
+| Monte Carlo | [`pydyn/mc`](../pydyn/mc) | move、sampler、独立驱动器和嵌入式 updater |
 | 力模型与路由 | [`pydyn/forces`](../pydyn/forces) | 力属性提供器与求值器 |
 | 最小化 | [`pydyn/minimize`](../pydyn/minimize) | 自由度适配器、FIRE、优化驱动器 |
 | 邻居表 | [`pydyn/neighbors`](../pydyn/neighbors) | CUDA 和小晶胞邻居表 |
@@ -30,6 +32,20 @@
 | 插件 | [`pydyn/plugins.py`](../pydyn/plugins.py) | 可选的运行时注册辅助工具 |
 | 示例 | [`examples`](../examples/README.md) | 可执行的工作流文档 |
 | 测试 | [`tests`](../tests) | 回归测试与协议矩阵 |
+
+## 算法子系统边界
+
+`pydyn.dynamics`、`pydyn.mc` 和 `pydyn.minimize` 各自拥有算法与驱动器。
+动力学包包括原子 MD、自旋 LLG 和 TSPIN；其公共类采用惰性导出。
+导入动力学包、基础算子或插件时，不应加载 CuPy、Torch 或具体 GPU 积分器。
+
+三种驱动器共享 State 及扩展、上下文、力求值、观察器和结构协议。
+`Simulation` 按 `dt` 推进物理时间，`MonteCarlo` 按 sweep/attempt 采样且没有
+物理时间字段，`Minimization` 按广义力收敛条件或最大迭代数停止。
+嵌入式 MC 通过 updater 协议组合，不要求统一驱动器继承体系。
+
+`MTTKBarostatExtension.static_external_work()` 保留对动力学外功数据类型的
+函数内导入；状态扩展仍位于 `state.py`，因此这里保留了跨子系统的类型依赖。
 
 ## 模拟生命周期
 
@@ -42,10 +58,11 @@
 5. 验证必需的状态扩展。
 6. 验证必需的力属性。
 7. 应用约束。
-8. 初始化观察器。
+8. 初始化可选 updater。
+9. 初始化观察器。
 
 `Simulation.step()` 会针对当前时钟再次解析模拟上下文，调用
-`ensemble.step(state, conditions, dt)`，推进时间与步数计数，然后通知观察器。
+`ensemble.step(state, conditions, dt)`，推进时间与步数计数，运行可选 updater，然后通知观察器。
 
 这意味着调度的目标应力会在每一步求值，而状态扩展在每个 `Simulation` 实例中只初始化一次。
 
@@ -171,7 +188,7 @@ offset 是 FP64 CuPy 数组，满足
 最小算子：
 
 ```python
-from pydyn import Operator
+from pydyn.dynamics import Operator
 from pydyn.forces.properties import FORCES
 
 
@@ -190,7 +207,7 @@ class MyMomentumOp(Operator):
 最小系综：
 
 ```python
-from pydyn import Ensemble, PositionOp
+from pydyn.dynamics import Ensemble, PositionOp
 
 
 class MyEnsemble(Ensemble):

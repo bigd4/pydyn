@@ -4,9 +4,9 @@ NPT（等温等压）系综实现。
 
 from .base import Ensemble, Operator
 import cupy as cp
-from ..constants import Constants
-from ..context import pressure_from_eVA3
-from ..forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+from ...constants import Constants
+from ...context import pressure_from_eVA3
+from ...forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from .barostat_work import external_work_energy, external_work_gradient_tensor
 from .nhc import (
     NoseHooverChainThermostatOp,

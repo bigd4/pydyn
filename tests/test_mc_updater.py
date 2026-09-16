@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from pydyn.context import SimulationContext
-from pydyn.ensembles.tspin import TSPINNVT
+from pydyn.dynamics.ensembles.tspin import TSPINNVT
 from pydyn.forces.evaluator import ForceEvaluator
 from pydyn.forces.landau_heisenberg_force import LandauHeisenbergForceModel
 from pydyn.forces.properties import MAGNETIC_ENERGY
@@ -14,7 +14,7 @@ from pydyn.mc.moves import CartesianSpinMove
 from pydyn.mc.sampler import MetropolisSampler
 from pydyn.mc.targets import CanonicalTarget
 from pydyn.mc.updater import MonteCarloUpdater
-from pydyn.simulation import Simulation
+from pydyn.dynamics.driver import Simulation
 from pydyn.state import CanonicalSpinExtension, State
 
 

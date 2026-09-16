@@ -119,14 +119,12 @@ def main():
         CanonicalSpinExtension,
         ForceEvaluator,
         MiaoForceModel,
-        Simulation,
         SimulationContext,
         State,
-        TSPINNVT,
     )
+    from pydyn.dynamics import Simulation, TSPINNVT, TSPINMaxwellBoltzmannDistribution
     from pydyn.constants import Constants
     from pydyn.forces.properties import MAGNETIC_ENERGY
-    from pydyn.initializer import TSPINMaxwellBoltzmannDistribution
     from pydyn.neighbors.cuda_neighbor import CudaNeighborList
 
     source_atoms = read(ASSETS_DIR / "VSe2.traj")

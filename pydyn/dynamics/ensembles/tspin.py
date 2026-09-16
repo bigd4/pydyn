@@ -5,9 +5,9 @@ Canonical spin kick and drift operators for composing TSPIN integrators.
 
 from .base import Ensemble, Operator
 from .nhc import TSPINNoseHooverChainThermostatOp
-from .._validation import _validate_positive_real
-from ..forces.properties import MAGNETIC_ENERGY, MAGNETIC_FORCES
-from ..state import CanonicalSpinExtension, TSPINNHThermostatExtension
+from ..._validation import _validate_positive_real
+from ...forces.properties import MAGNETIC_ENERGY, MAGNETIC_FORCES
+from ...state import CanonicalSpinExtension, TSPINNHThermostatExtension
 
 
 class TSPINDriftOp(Operator):

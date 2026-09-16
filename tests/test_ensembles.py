@@ -11,31 +11,31 @@ import math
 import pytest
 import cupy as cp
 
-from pydyn.ensembles.verlet import VelocityVerlet
-from pydyn.ensembles.optimized_verlet import OptimizedVelocityVerlet
-from pydyn.ensembles.base import PositionOp, MomentumOp, Ensemble
-from pydyn.ensembles.barostat import BarostatConfig
-from pydyn.ensembles.nhc import (
+from pydyn.dynamics.ensembles.verlet import VelocityVerlet
+from pydyn.dynamics.ensembles.optimized_verlet import OptimizedVelocityVerlet
+from pydyn.dynamics.ensembles.base import PositionOp, MomentumOp, Ensemble
+from pydyn.dynamics.ensembles.barostat import BarostatConfig
+from pydyn.dynamics.ensembles.nhc import (
     FOURTH_ORDER_COEFFS,
     MTTKNPTBarostatOp,
     NoseHooverChainThermostatOp,
     TSPINNoseHooverChainThermostatOp,
 )
-from pydyn.ensembles.nvt import NVTNoseHoover
-from pydyn.ensembles.npt import (
+from pydyn.dynamics.ensembles.nvt import NVTNoseHoover
+from pydyn.dynamics.ensembles.npt import (
     BoxMomentumOp,
     BoxOp,
     MTTKNPT,
 )
-from pydyn.ensembles.spin import SIBSpinOp, SpinLLG
-from pydyn.ensembles.spin_npt import SpinMTTKNPT
+from pydyn.dynamics.ensembles.spin import SIBSpinOp, SpinLLG
+from pydyn.dynamics.ensembles.spin_npt import SpinMTTKNPT
 from pydyn.state import (
     CanonicalSpinExtension,
     SpinExtension,
     State,
     TSPINNHThermostatExtension,
 )
-from pydyn.ensembles.tspin import (
+from pydyn.dynamics.ensembles.tspin import (
     TSPINDriftOp,
     TSPINKickOp,
     TSPINNVE,
@@ -58,8 +58,8 @@ from pydyn.forces.properties import (
     SPIN_TORQUES,
     VIRIAL,
 )
-from pydyn.initializer import TSPINMaxwellBoltzmannDistribution
-from pydyn.simulation import Simulation
+from pydyn.dynamics.initializer import TSPINMaxwellBoltzmannDistribution
+from pydyn.dynamics.driver import Simulation
 
 
 class MockForceModel(ForceModel):
@@ -243,7 +243,7 @@ def test_optimized_verlet_does_not_reuse_force_for_another_state(mock_state_with
 
 
 def test_fused_kick_drift_matches_separate_fp64_kernels():
-    from pydyn.ensembles._cupy_kernels import (
+    from pydyn.dynamics.ensembles._cupy_kernels import (
         kick_drift_fp64, momentum_update_fp64, position_update_fp64,
     )
     rng = cp.random.RandomState(20260908)
@@ -1267,7 +1267,7 @@ def test_tspin_nve_energy_error_is_bounded_under_refinement():
 
 
 def test_static_external_work_decomposes_xy_nonhydrostatic_target(mock_state):
-    from pydyn.ensembles.barostat_work import build_static_external_work
+    from pydyn.dynamics.ensembles.barostat_work import build_static_external_work
 
     work = build_static_external_work(
         mock_state.box,
@@ -1290,7 +1290,7 @@ def test_static_external_work_decomposes_xy_nonhydrostatic_target(mock_state):
 
 @pytest.mark.parametrize("component", ["x", "y", "xy"])
 def test_external_work_gradient_matches_finite_difference(mock_state, component):
-    from pydyn.ensembles.barostat_work import (
+    from pydyn.dynamics.ensembles.barostat_work import (
         build_static_external_work,
         external_work_energy,
         external_work_gradient_tensor,
@@ -2283,7 +2283,7 @@ class TestNVTNoseHoover:
 
 class TestSpinNVTNoseHoover:
     def test_uses_symmetric_spin_lattice_splitting(self):
-        module = importlib.import_module("pydyn.ensembles.spin_nvt")
+        module = importlib.import_module("pydyn.dynamics.ensembles.spin_nvt")
         ensemble = module.SpinNVTNoseHoover(
             t_tau=0.1,
             force_evaluator=force_evaluator(CoupledSpinLatticeModel()),
@@ -2303,7 +2303,7 @@ class TestSpinNVTNoseHoover:
         ]
 
     def test_declares_coupled_force_and_state_requirements(self):
-        module = importlib.import_module("pydyn.ensembles.spin_nvt")
+        module = importlib.import_module("pydyn.dynamics.ensembles.spin_nvt")
         ensemble = module.SpinNVTNoseHoover(
             t_tau=0.1,
             force_evaluator=force_evaluator(CoupledSpinLatticeModel()),
@@ -2318,7 +2318,7 @@ class TestSpinNVTNoseHoover:
         mock_state_with_momentum,
         mock_context,
     ):
-        module = importlib.import_module("pydyn.ensembles.spin_nvt")
+        module = importlib.import_module("pydyn.dynamics.ensembles.spin_nvt")
         state = mock_state_with_momentum
         state.register_extension(
             SpinExtension(cp.tile(cp.asarray([1.0, 0.0, 0.0]), (state.N, 1)))

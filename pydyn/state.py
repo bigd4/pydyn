@@ -820,7 +820,7 @@ class MTTKBarostatExtension(Extension):
         """Return static external-work data, or None for scheduled targets."""
         if self.reference_box is None:
             return None
-        from .ensembles.barostat_work import StaticExternalWork
+        from .dynamics.ensembles.barostat_work import StaticExternalWork
 
         return StaticExternalWork(
             reference_box=self.reference_box,

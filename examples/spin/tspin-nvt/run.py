@@ -28,13 +28,11 @@ def main():
         CanonicalSpinExtension,
         ForceEvaluator,
         LandauHeisenbergForceModel,
-        Simulation,
         SimulationContext,
         State,
-        TSPINNVT,
     )
+    from pydyn.dynamics import Simulation, TSPINNVT, TSPINMaxwellBoltzmannDistribution
     from pydyn.constants import Constants
-    from pydyn.initializer import TSPINMaxwellBoltzmannDistribution
 
     cp.random.seed(args.seed)
     state = State(

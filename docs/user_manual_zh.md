@@ -6,9 +6,33 @@ geometry-only、无约束和无 hook 的运行可使用
 [HotPP 快速 NVE 示例](../examples/hotpp_optimized_nve.py)。NVT/NPT 应使用标准系综；
 需要压力时应在 HotPP runtime 属性中包括 virial。
 
-PyDyn 是一个基于 CuPy/CUDA 的分子动力学与最小化框架，支持原子、
+PyDyn 是一个基于 CuPy/CUDA 的动力学、Monte Carlo 与最小化框架，支持原子、
 晶胞和自旋自由度。它目前仍属于研究代码风格的项目：示例是最佳起点，
 公共 API 也仍在逐步完善。
+
+## 动力学导入入口
+
+动力学驱动器、初始化器和系综统一从 `pydyn.dynamics` 导入，与
+`pydyn.mc`、`pydyn.minimize` 并列：
+
+```python
+from pydyn import State, SimulationContext
+from pydyn.dynamics import Simulation, VelocityVerlet, MaxwellBoltzmannDistribution
+```
+
+这是一次破坏性的导入路径变更。已有脚本应按下表更新：
+
+| 原导入 | 新导入 |
+| --- | --- |
+| `from pydyn.simulation import Simulation` | `from pydyn.dynamics import Simulation` |
+| `from pydyn.initializer import MaxwellBoltzmannDistribution` | `from pydyn.dynamics import MaxwellBoltzmannDistribution` |
+| `from pydyn.ensembles.verlet import VelocityVerlet` | `from pydyn.dynamics import VelocityVerlet` |
+| `from pydyn import Simulation, BarostatConfig` | `from pydyn.dynamics import Simulation, BarostatConfig` |
+
+旧模块和顶层动力学类导出已删除，不提供兼容转发。原来的全部
+`pydyn.ensembles.*` 实现模块迁入 `pydyn.dynamics.ensembles.*`；
+类名和参数保持不变。`State`、`SimulationContext`、`ForceEvaluator`
+等共享对象沿用原有导入方式。
 
 ## 缓存与外部状态修改
 
@@ -167,8 +191,8 @@ force_evaluator = ForceEvaluator.from_model(EMTForceModel())
 `Simulation` 驱动器负责初始化、步进、时间、步数和观察器通知：
 
 ```python
-from pydyn import Simulation, SimulationContext, NVTNoseHoover
-from pydyn.initializer import MaxwellBoltzmannDistribution
+from pydyn import SimulationContext
+from pydyn.dynamics import Simulation, NVTNoseHoover, MaxwellBoltzmannDistribution
 
 ensemble = NVTNoseHoover(t_tau=0.1, force_evaluator=force_evaluator)
 sim = Simulation(
@@ -217,7 +241,8 @@ NPT 使用 LAMMPS 风格的分量名称：
 静水压 3D NPT：
 
 ```python
-from pydyn import BarostatConfig, MTTKNPT, SimulationContext, TargetStress
+from pydyn import SimulationContext, TargetStress
+from pydyn.dynamics import BarostatConfig, MTTKNPT
 
 context = SimulationContext(
     target_temp=300.0,
@@ -332,7 +357,8 @@ updater 快照是版本化的，在嵌套的 sampler 状态旁记录 cadence
 混合动力学使用 step 边界 updater：
 
 ```python
-from pydyn import MonteCarloUpdater, Simulation
+from pydyn import MonteCarloUpdater
+from pydyn.dynamics import Simulation
 
 simulation = Simulation(
     state=state,

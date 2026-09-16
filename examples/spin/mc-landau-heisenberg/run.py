@@ -300,11 +300,9 @@ def run_tspin(args, seed, quiet=True):
     import cupy as cp
 
     from pydyn.context import SimulationContext
-    from pydyn.ensembles.tspin import TSPINNVT
+    from pydyn.dynamics import TSPINNVT, TSPINMaxwellBoltzmannDistribution, Simulation
     from pydyn.forces.evaluator import ForceEvaluator
     from pydyn.forces.properties import MAGNETIC_ENERGY
-    from pydyn.initializer import TSPINMaxwellBoltzmannDistribution
-    from pydyn.simulation import Simulation
 
     state = build_state(args.size, "soft", seed)
     initial_positions = state.r.copy()
