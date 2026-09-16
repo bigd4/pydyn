@@ -145,6 +145,20 @@ atoms = read("structure.xyz")
 state = State().from_atoms(atoms)
 ```
 
+`state.volume` 为 `abs(det(state.box))`，单位为 Angstrom³，返回零维 CuPy
+数组（未设置盒时为 `0.0`）。具体邻居表后端仍可能要求右手、非奇异晶胞。
+
+`SpinExtension.magnetic_moment` 保留历史名称，返回**无量纲归一化磁化矢量**
+`sum(spins) / sum(magnitude)`，不是以 Bohr 磁子为单位的总磁矩，也不是单位方向。
+总磁矩大小为零时返回零矢量，未填充自旋时返回 `None`。若需要总磁矩，使用
+`cp.sum(state.spin.spins, axis=0)`。定长自旋表示对不超过 `0.01` Bohr 磁子的
+输入磁矩将方向和大小倒数置零，但在归一化分母中保留其输入大小。ASE 输入须在
+`atoms.info["spin"]` 中提供磁矩矢量。
+
+`SpinMTTKNPT.get_spin_temperature` 与 `SpinExtension.get_spin_temperature`
+使用同一方向矢量估计式，分母接近零时返回零。对于只依赖方向的 Heisenberg 模型，
+仅改变磁矩大小不会缩放这一诊断温度。
+
 ### 上下文
 
 `SimulationContext` 存储热力学目标和约束。压力和应力输入可使用 `bar`、
@@ -179,6 +193,14 @@ force_evaluator = ForceEvaluator.from_model(EMTForceModel())
 例如由机器学习势提供原子力，由磁性模型提供自旋力矩。规范属性名称位于
 [`pydyn/forces/properties.py`](../pydyn/forces/properties.py)。
 
+HotPP 模型文件必须来自可信来源：优化加载器通过
+`torch.load(weights_only=False)` 反序列化 Python 对象。校验和只能确认文件身份，
+不能使不可信模型变得安全。
+
+`HeisenbergForceModel` 默认使用 Python 原子对循环搜索邻居，工作量为 O(N²)，
+并伴随 GPU 标量同步，适合小型冒烟测试。更大体系可传入 `VerletCudaNeighborList`；
+需要显式枚举周期镜像的小晶胞可使用 `SmallCellNeighborList`，并遵守各后端的几何限制。
+
 ### 系综
 
 系综将 `State` 推进一个时间步。常用选项包括：
@@ -205,6 +227,20 @@ sim = Simulation(
 sim.run(10000)
 sim.finalize()
 ```
+
+`MaxwellBoltzmannDistribution` 要求有限且严格为正的温度；只有
+`target_temp=None` 才回退到上下文温度。零、负值、非有限值、布尔值和字符串会在
+修改动量前被拒绝。初始化器将全部 `3N` 个动量分量重标定到动能 `1.5 N kB T`，
+随后由 `Simulation` 应用约束。对 `RemoveCOMMomentum`，单次投影后的温度
+不保证恰好等于目标值，但系综平均符合目标。在投影前直接改用减少后的自由度会降低
+平均温度。
+
+`NVTBerendsen` 要求有限且为正的 `t_tau` 和目标温度。每步动量缩放限制在
+`[0.9, 1.1]` 内；在开平方前限制缩放因子的平方，使强降温步也不会因负根号产生 NaN。
+
+原子动量初始化和 LLG 热噪声使用 CuPy 全局随机流。在模拟设备上于初始化前调用
+`cp.random.seed(seed)`，可在相同软件、设备及随机抽样顺序下重放轨迹。穿插其他
+随机抽样会改变轨迹；目前不提供逐模拟独立随机流。
 
 ### 最小化
 
@@ -388,6 +424,8 @@ updater 在一个完整 MD step 结束后、observer 之前运行，并先将 sa
 标准误和多 seed MC/TSPIN 构型比较；后者明确区分 MD 物理时间与 MC attempts。
 
 ## 观察器与输出
+
+观察器的 `interval` 必须是正整数，布尔值和浮点数会在构造时被拒绝。
 
 观察器接收 `Simulation` 或 `Minimization` 驱动器。
 

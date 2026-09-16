@@ -3,7 +3,6 @@
 """
 from .base import Ensemble
 import cupy as cp
-from ...constants import Constants
 from .nhc import (
     NoseHooverChainThermostatOp,
     MTTKNPTBarostatOp,
@@ -11,7 +10,7 @@ from .nhc import (
 from .npt import BoxMomentumOp, MomentumOp, PositionOp, BoxOp
 from .spin import SIBSpinOp
 from ...context import pressure_from_eVA3
-from ...forces.properties import SPIN_TORQUES, VIRIAL
+from ...forces.properties import VIRIAL
 
 
 class SpinMTTKNPT(Ensemble):
@@ -62,14 +61,5 @@ class SpinMTTKNPT(Ensemble):
         """Calculate effective temperature from spin dynamics.
         从自旋动力学计算有效温度。
         """
-        results = self.force_evaluator.compute(
-            state, context, properties=[SPIN_TORQUES]
-        )
         spin = state.get_extension("spin", required=True)
-        B_eff = results[SPIN_TORQUES]
-        spin_temp = (
-            cp.sum(cp.linalg.norm(cp.cross(spin.spins, B_eff), axis=1) ** 2)
-            / cp.sum(spin.spins * B_eff)
-            / (2 * Constants.kB)
-        )
-        return spin_temp
+        return spin.get_spin_temperature(state, context, self.force_evaluator)
