@@ -12,6 +12,155 @@ cell, and spin degrees of freedom. It is currently a research-code style
 project: examples are the best starting point, and the public API is still
 being tightened.
 
+## Accelerated HotPP quick start
+
+Use a CUDA PyTorch/CuPy environment with ASE, PyDyn and HotPP's
+`hotpp.inference.PreparedInference`. The accelerated adapter needs an **eager**
+model saved with `torch.save(model.cpu().eval(), "model.eager.pt")` after loading
+the correct trained weights. A `.ckpt` requires its original model configuration;
+renaming a checkpoint or TorchScript file does not convert it. Legacy TorchScript
+uses `MiaoForceModel`; comparisons require identical weights.
+
+```bash
+python examples/hotpp_dynamics.py --model model.eager.pt --structure model.xyz \
+  --ensemble nve --steps 20 --dt-fs 0.25 --outdir outputs/hotpp-nve
+```
+
+The example starts at 300 K with seed 1234 and newly sampled momenta, runs five
+steps per chunk, and pauses one second between chunks. It writes `thermo.csv`
+and `final.xyz`. First-call compilation/graph capture can take several minutes.
+Use `--pause 0` for uninterrupted MD only after checking the model and timestep.
+These defaults are a short-run starting point, not universal production settings.
+
+- `--ensemble nve`: optimized Velocity-Verlet, energy/force graph.
+- `--ensemble nvt --t-tau-ps 0.1`: standard Nosé-Hoover chain, same accelerated force backend.
+- `--ensemble npt --pressure-gpa 0 --t-tau-ps 0.1 --p-tau-ps 1`: MTTK with coupled `xyz` cell and energy/force/virial graph.
+
+Keep `torch.set_float32_matmul_precision("highest")`, FP64 PyDyn geometry, and a
+full directed neighbor list with the model's physical cutoff. Skin affects
+candidate reuse, not the potential cutoff. Runtime properties are fixed at graph
+construction; NPT must include virial. Notify `simulation.invalidate_caches()`
+after external state edits, and copy outputs retained across evaluations.
+
+Validate a <=256-atom structure with:
+
+```bash
+python tests/gpu_checks/hotpp_consistency.py --model model.eager.pt \
+  --structure small.xyz --output outputs/hotpp-check.json --steps 20 --pause 2
+```
+
+The checker compares ordinary/compiled inference, an eager FP64 oracle with
+independent ASE neighbors, and stepwise NVE/NVT/NPT trajectories. Optional
+`--torchscript model.script.pt` uses a real non-frozen legacy export and first
+checks every state tensor against the eager model. Without it, the ordinary
+adapter uses the same eager weights. This scope is ordinary short-range frozen
+MiaoNet, not charge-conditioned, long-range or spin extensions. Short trajectory
+agreement does not establish long-term stability or ensemble distributions.
+See the [Chinese tutorial](user_manual_zh.md#加速-hotpp-简明教程) for API examples.
+
+## Native GPUMD NEP
+
+`NEPForceModel` evaluates ordinary NEP3/4/5 and ZBL potentials with GPUMD's
+native CUDA kernels. Build the optional Linux/WSL library from an external
+GPUMD checkout (CUDA `nvcc` required; use your GPU's architecture):
+
+```bash
+python tools/build_nep_backend.py --gpumd-source /path/to/GPUMD --arch 89
+python examples/nep_nve.py --structure model.xyz --model nep.txt \
+  --library build/nep/libpydyn_nep.so --steps 1000
+```
+
+```python
+from pydyn import NEPForceModel, ForceEvaluator
+from pydyn.dynamics import OptimizedVelocityVerlet
+
+model = NEPForceModel("nep.txt", library="build/nep/libpydyn_nep.so", fixed_cell=True)
+ensemble = OptimizedVelocityVerlet(ForceEvaluator.from_model(model))
+```
+
+`PYDYN_NEP_LIBRARY` can replace the `library` argument. Results are CuPy arrays:
+total `potential_energy` (eV), `(N,3)` `forces` (eV/Å), and full `(3,3)` `virial`
+(eV, `-volume * stress`). Coordinates must be contiguous FP64 CuPy arrays on the
+current device. Use the legacy default CUDA stream. Force arrays borrow backend
+storage and are overwritten by the next evaluation; copy them for history.
+
+Ordinary calls now reuse the complete energy/force/virial packet for exactly
+unchanged geometry, including across separate property requests. NPT updates
+only changed metadata; unchanged species are not downloaded or remapped.
+Rebuild with `tools/build_nep_backend.py` to also avoid type uploads on cell changes.
+Existing libraries still work using the cached host type map. No sampling or
+NPT script changes are needed. `publish_fresh_cache=True` additionally enables
+ordinary reads to reuse `compute_fresh` outputs, at the cost of input snapshots.
+
+With a rebuilt library, `neighbor_backend="auto"` selects PyDyn's image-aware
+`VerletCudaNeighborList`; an older library falls back to GPUMD's internal search.
+Select `neighbor_backend="pydyn"` to require the new interface, or `"gpumd"` for
+the native reference. PyDyn supplies directed neighbors and periodic offsets;
+GPUMD retains its radial/angular filtering and descriptor/energy/force kernels.
+Rebuild the library after updating the bridge.
+
+On the explicit `"gpumd"` route, `device_box=True` means the FP64 contiguous
+CuPy cell, its inverse and the small-box expansion stay on the current GPU.
+Check `model.uses_device_box`; old libraries automatically retain the host path.
+`device_box=False` selects the host path for comparison. The GPU validates the
+cell and returns five control integers (20 bytes) for errors, route selection and
+neighbor-grid allocation; this is not a synchronization-free backend. PBC and
+species transfer only when changed. Cell updates conservatively rebuild neighbors.
+
+`fixed_cell=True` accelerates `compute_fresh` by promising unchanged species,
+cell and PBC between ordinary `compute` calls. Keep its default `False` for NPT
+or changing metadata. Notify the driver/integrator of external geometry edits.
+Each model instance is single-device and must not be evaluated concurrently.
+Charge/spin/temperature-dependent NEP and implicit `run.in`/DFT-D3 settings are
+not supported. The linked GPUMD backend is GPL-3.0-or-later. See the
+[developer contract](developer_manual.md#native-nep-backend).
+
+Older libraries may write `neighbor.out`; rebuilt libraries disable that diagnostic
+and its neighbor-count downloads. Model information is still printed when creating
+an engine. The repository ignores legacy diagnostic files
+and all `benchmarks/` outputs; use a separate run directory for generated files.
+The PyDyn neighbor route validates finite coordinates and cells. The native
+GPUMD route does not scan coordinates, and neither route scans all outputs for
+NaN/Inf; check results as needed.
+
+### Share neighbors between components
+
+Construct every component first, then bind their declared requirements before
+any evaluation or simulation initialization:
+
+```python
+from pydyn.neighbors import SharedNeighborList
+
+# nep: NEPForceModel(..., neighbor_backend="pydyn")
+# hotpp: an ordinary or prepared HotPP provider
+neighbors = SharedNeighborList.bind({"nep": nep, "hotpp": hotpp}, skin=0.3)
+# Keep the existing force composition and ForceEvaluator setup.
+```
+
+Add other providers as entries in that mapping. NEP and ordinary/prepared HotPP
+expose `neighbor_request()`; opaque internal-neighbor backends are rejected.
+Other components can participate by implementing the same request/list contract.
+This changes neighbor ownership, not how physical forces are combined. The
+sampling integration and its examples are developed separately on `sampling`.
+
+The service builds one full candidate list at the largest requested cutoff plus
+skin. It refreshes geometry once per distinct configuration, filters on GPU for
+each cutoff/full-or-half request, and reuses identical views and CSR conversions.
+Filtering reuses master distances and compacts each mask once. NEP reads CSR
+directly, avoiding a repeated query and per-step capacity download.
+Verlet safety checks govern rebuilding; "once" does not mean once for the whole
+trajectory. Cell deformation, wrapping, PBC, atom count/order and species remain
+part of correctness checks. Returned arrays are read-only by contract. Use one
+service per trajectory and bind before running; incompatible sampling geometry
+or capacity still raises an error rather than silently dropping neighbors.
+
+The current PyDyn Verlet implementation still reads the small box/PBC on the
+host for validation and deformation bounds, once per geometry refresh. The NEP
+external interface itself needs no host box. Filtering, snapshots and native
+layout conversion also cost time, so sharing is not automatically faster than
+GPUMD. Widely separated cutoffs increase candidate memory; measure the actual
+task before choosing one shared service versus separate groups.
+
 ## Dynamics imports
 
 Dynamics drivers, initializers, and ensembles are available from

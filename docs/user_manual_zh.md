@@ -1,5 +1,177 @@
 # PyDyn 用户手册
 
+## 加速 HotPP 简明教程
+
+### 1. 准备环境和模型
+
+需要同一个 Python 环境能导入 CUDA 版 PyTorch、CuPy、ASE、PyDyn 和带
+`hotpp.inference.PreparedInference` 的 HotPP。第一次运行会编译并捕获 CUDA Graph，
+启动可能需要几分钟；这不是每步 MD 的耗时。
+
+加速接口读取 **eager 模型对象**，例如从已正确恢复训练权重的 `model` 导出：
+
+```python
+torch.save(model.cpu().eval(), "model.eager.pt")
+```
+
+仅改文件扩展名不能把 `.ckpt` 或 TorchScript 变成 eager 模型。
+如果手头只有 `.ckpt`，先用对应训练配置恢复模型并严格加载权重，再导出；不要猜网络参数。
+旧 TorchScript 文件继续使用 `MiaoForceModel(neighbor, model_file="model.pt")`。
+两种接口对照时必须使用同一权重，不能仅因文件同名就认为模型相同。
+
+### 2. 先运行小体系
+
+在仓库根目录运行；`--structure` 使用 ASE 可读取的结构文件：
+
+```bash
+python examples/hotpp_dynamics.py --model model.eager.pt --structure model.xyz \
+  --ensemble nve --steps 20 --dt-fs 0.25 --outdir outputs/hotpp-nve
+```
+
+默认初温 300 K、随机种子 1234，每运行 5 步暂停 1 秒，以避免持续占用 GPU。
+输出 `thermo.csv` 和 `final.xyz`。温度初始化会重新生成动量，不沿用输入速度。
+请在已安装兼容 CUDA、PyTorch、CuPy 和 HotPP 的 Python 环境中执行上述命令。
+正式运行可设 `--pause 0`，但须先验证模型、
+结构和时间步；示例默认值不是所有材料的推荐生产参数。
+
+切换到 NVT 或 NPT：
+
+```bash
+python examples/hotpp_dynamics.py --model model.eager.pt --structure model.xyz \
+  --ensemble nvt --steps 20 --temperature 300 --t-tau-ps 0.1 --outdir outputs/hotpp-nvt
+python examples/hotpp_dynamics.py --model model.eager.pt --structure model.xyz \
+  --ensemble npt --steps 20 --temperature 300 --pressure-gpa 0 \
+  --t-tau-ps 0.1 --p-tau-ps 1 --outdir outputs/hotpp-npt
+```
+
+| 模式 | 积分器 | 加速模型固定输出 |
+|---|---|---|
+| NVE | `OptimizedVelocityVerlet` | 能量、力 |
+| NVT | `NVTNoseHoover` | 能量、力 |
+| NPT | `MTTKNPT`，三轴耦合 `xyz` | 能量、力、virial |
+
+### 3. 嵌入自己的脚本
+
+```python
+import torch
+from pydyn import ForceEvaluator, OptimizedMiaoForceModel, VerletCudaNeighborList
+from pydyn.dynamics import OptimizedVelocityVerlet
+
+torch.set_float32_matmul_precision("highest")
+model = torch.load("model.eager.pt", map_location="cuda", weights_only=False)
+neighbor = VerletCudaNeighborList(state.N, 64, float(model.cutoff), skin=0.5)
+provider = OptimizedMiaoForceModel(
+    neighbor, model, runtime_properties=("potential_energy", "forces", "virial")
+)
+evaluator = ForceEvaluator.from_model(provider)
+ensemble = OptimizedVelocityVerlet(evaluator)  # 仅固定盒子 NVE 快速积分器
+```
+
+这里的 `64` 是邻居初始容量提示，不是截断邻居数。`skin` 只影响候选邻居复用，
+物理 cutoff 必须与模型一致。必须使用完整有向邻居表；PyDyn 几何保留 FP64。
+Graph 的输出属性在构造时固定，NPT 必须提前包含 `virial`。
+外部修改位置、盒子或元素后调用 `simulation.invalidate_caches({"r", "box", "atomic_number"})`，
+只列出实际改动字段；不确定时用 `simulation.invalidate_caches()`。
+如果要留存历史输出，使用 `.copy()`；不要依赖 Graph 缓冲区在后续调用中保持不变。
+
+### 4. 对自己的模型复核
+
+```bash
+python tests/gpu_checks/hotpp_consistency.py --model model.eager.pt \
+  --structure small.xyz --output outputs/hotpp-check.json --steps 20 --pause 2
+```
+
+该检查限定不超过 256 原子，比较普通接口、编译加速接口和独立 ASE 邻居表＋FP64
+原始模型，并逐步比较 NVE/NVT/NPT。若有**同权重、未冻结**的 TorchScript 导出，
+加 `--torchscript model.script.pt`，脚本会先逐张量核对权重，再走实际普通部署接口。
+不传该选项时，普通接口使用同一 eager 权重，避免混用不同 checkpoint。
+
+这里的使用范围是普通、冻结权重的短程 MiaoNet。电荷条件、长程、自旋等扩展不在此
+教程和验证范围内。短轨迹一致性说明加速接入没有引入超出容差的偏差，不能代替
+长时间能量漂移、温压分布、结构稳定性或模型本身准确性的检验。
+
+## 原生 GPUMD NEP 接口
+
+`NEPForceModel` 直接调用 GPUMD CUDA 内核，支持普通 NEP3/4/5 及 ZBL 模型。
+Linux/WSL 下从外部 GPUMD 源码构建可选库，需要 `nvcc`；`--arch` 应匹配 GPU：
+
+```bash
+python tools/build_nep_backend.py --gpumd-source /path/to/GPUMD --arch 89
+python examples/nep_nve.py --structure model.xyz --model nep.txt \
+  --library build/nep/libpydyn_nep.so --steps 1000
+```
+
+```python
+from pydyn import NEPForceModel, ForceEvaluator
+from pydyn.dynamics import OptimizedVelocityVerlet
+model = NEPForceModel("nep.txt", library="build/nep/libpydyn_nep.so", fixed_cell=True)
+ensemble = OptimizedVelocityVerlet(ForceEvaluator.from_model(model))
+```
+
+也可用 `PYDYN_NEP_LIBRARY` 指定动态库。输出为 GPU 上的总能量（eV）、
+`(N,3)` 力（eV/Å）和完整 `(3,3)` virial（eV，等于 `-体积×应力`）。
+坐标须为当前设备上的连续 FP64 CuPy 数组，调用须使用 CUDA legacy default stream。
+力数组借用原生缓冲区，下次计算会覆盖；保存历史结果时须 `.copy()`。
+
+普通调用现在对完全相同的几何复用完整能量/力/virial，不会因分开请求而重算。
+NPT 仅更新变化的元数据，元素不变时不下载、不重新映射。重新运行
+`tools/build_nep_backend.py` 构建动态库，可进一步避免变盒时重新上传类型；旧库仍
+可使用缓存的主机类型映射。现有采样和 NPT 脚本无需修改。
+`publish_fresh_cache=True` 允许普通调用复用 `compute_fresh` 的结果，代价是额外快照。
+
+重建库后，默认 `neighbor_backend="auto"` 选择 PyDyn 的 `VerletCudaNeighborList`；
+旧库则回退到 GPUMD 内部搜索。显式 `neighbor_backend="pydyn"` 要求新接口，
+`"gpumd"` 保留原生对照。PyDyn 提供有向邻居和周期像位移，GPUMD 保留径向／角向
+筛选及描述符、能量和力内核。更新接口后须重新构建动态库。
+
+仅对 `"gpumd"` 路径，`device_box=True` 使当前设备上的连续 FP64 CuPy 盒子、逆矩阵
+和小盒子扩展矩阵驻留 GPU。用 `model.uses_device_box` 确认；旧库自动使用主机路径，
+也可用 `device_box=False` 显式对照。GPU 验证盒子后仍返回 5 个控制整数（20 字节），
+用于错误处理、大小盒分支和邻居网格分配，因此并非无同步后端。仅在改变时传输
+PBC 和元素；盒子更新会保守地重建邻居表。
+
+`fixed_cell=True` 表示两次普通 `compute` 调用之间，`compute_fresh` 可假定
+元素、盒子和 PBC 不变，以省去元数据同步。NPT 或可变元数据应保持默认 `False`。
+外部修改几何后须通知驱动器/积分器。单个模型实例不支持并发调用或多 GPU 分摊。
+不支持电荷、自旋、温度依赖 NEP，也不隐式读取 `run.in` 或启用 DFT-D3。
+链接的 GPUMD 后端遵循 GPL-3.0-or-later。
+
+旧库可能在工作目录写入 `neighbor.out`；重建后的库禁用该诊断及其邻居计数下载，
+仍在引擎创建时打印模型信息。仓库忽略旧诊断文件及整个 `benchmarks/` 验证输出目录。
+建议在独立运行目录保存输出。
+PyDyn 近邻路径检查坐标和盒子的有限性；原生 GPUMD 路径不扫描坐标。
+两条路径均不扫描全部输出的 NaN/Inf，调用方仍须按需检查返回结果。
+
+### 多力场与 sampling 共享近邻
+
+先创建所有组件，再在任何计算或模拟初始化之前收集需求并绑定：
+
+```python
+from pydyn.neighbors import SharedNeighborList
+
+# nep = NEPForceModel(..., neighbor_backend="pydyn")
+# hotpp 为普通或加速 HotPP 实例
+neighbors = SharedNeighborList.bind({"nep": nep, "hotpp": hotpp}, skin=0.3)
+# 原有物理力合成和 ForceEvaluator 配置继续使用。
+```
+
+其他 NEP、普通／加速 HotPP 实例可作为额外条目加入字典。各组件通过
+`neighbor_request()` 声明需求；隐藏内部近邻、没有此约定的后端会明确拒绝。
+这个服务只共享近邻，不改变多个物理势的合成规则。其他组件实现相同的需求声明
+和近邻接口即可参与；sampling 适配器及示例在独立的 `sampling` 分支开发。
+
+服务按最大 cutoff 加 skin 建立完整候选表，同一构型只刷新一次几何，再在 GPU
+按各 cutoff 和 full／half 要求筛选；相同需求复用视图及 CSR 转换。
+筛选复用主表距离，只压缩一次掩码；NEP 直接读取 CSR，避免重复查询及逐步容量下载。
+“一次”指同一构型共享，整个轨迹仍按 Verlet 安全条件重建。变盒、坐标包裹、PBC、
+原子数／顺序和元素变化均须校验。返回数组按只读约定使用，每个轨迹独占服务；
+sampling 自身的几何和容量限制仍保留，不能静默截断或合并不同周期像。
+
+当前 PyDyn Verlet 仍会在每次几何刷新时读取小型盒子／PBC 到主机，用于验证和
+形变安全界；NEP 外部求值入口本身不再需要主机盒子。筛选、快照及原生格式转换
+仍有开销，共享不保证比 GPUMD 更快。cutoff 相差很大时最大候选表会占更多内存，
+应以实际任务短跑决定统一共享还是分组共享。
+
 [English](user_manual.md) | 中文
 
 geometry-only、无约束和无 hook 的运行可使用
