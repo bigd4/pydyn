@@ -2,6 +2,8 @@
 
 ## Repository hygiene and documentation
 
+- Support Python 3.10 and later. Keep packaging metadata and installation guidance consistent with this minimum; use syntax and runtime APIs available on Python 3.10.
+
 - Keep only portable project skills in the repository; personal environment setup skills and machine-specific paths stay outside the project.
 
 - Keep generated output, logs, model weights/checkpoints, private-model artifacts, and machine-specific validation evidence untracked.
@@ -28,11 +30,15 @@
 
 ## Force cache invariants
 
+- The legacy `CudaNeighborList` extension launches on CUDA's default stream. Bridge nondefault CuPy streams before coordinate search and after output conversion.
+- Candidate rows and images may persist until rebuild, while distances and exact geometry validity must be refreshed against current coordinates and cell. Native NEP applies its physical cutoffs to the whole candidate graph, including skin and larger shared requests. Preserve every image edge, row capacity and current-stream ownership.
+
 - Shared neighbors are explicit and trajectory-local. Collect component cutoffs
   before execution, build at max cutoff plus skin, and preserve full/half and
   periodic-image semantics during filtering. Never deduplicate distinct images
-  by atom pair. Identical views are borrowed read-only arrays; retain independent
-  consumer geometry/capacity checks and exact geometry invalidation. External
+  by atom pair. Identical views are borrowed read-only arrays; enforce consumer
+  geometry/capacity contracts directly or through exact built-in checked views,
+  with exact geometry invalidation. Unknown providers retain full checks. External
   NEP uses PyDyn search and native descriptor/force kernels; keep the GPUMD
   search route for compatibility and parity checks. Sharing search is not a
   claim of faster total MD or a change to force composition.
