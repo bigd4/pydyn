@@ -4,7 +4,7 @@ PyDyn is a GPU-accelerated molecular dynamics simulation framework leveraging CU
 
 ## Prerequisites
 
-- Python 3.8 or higher
+- Python 3.10 or higher
 - CUDA Toolkit 11.0 or later
 - NVIDIA GPU with compute capability 8.0 or higher (Ampere architecture and newer)
 - CMake 3.15 or later

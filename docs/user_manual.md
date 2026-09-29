@@ -1,5 +1,7 @@
 # PyDyn User Manual
 
+PyDyn requires Python 3.10 or later and a compatible CuPy/CUDA runtime.
+
 English | [中文](user_manual_zh.md)
 
 An optional [accelerated HotPP NVE example](../examples/hotpp_optimized_nve.py)
@@ -675,3 +677,12 @@ input boundary when convenient.
 - Reusing a `State` with a different thermostat or barostat configuration can
   raise a `ValueError`. Remove or recreate the relevant state extension before
   starting a physically different run.
+
+### Neighbor rebuild default
+
+The default `cell_policy` of `SharedNeighborList` and `VerletCudaNeighborList`
+has changed from `"deformation"` to `"lammps"`. Large fully periodic cells use
+the cell-corner motion skin bound; nonperiodic cells use Cartesian displacement.
+Small cells, multiple-image domains and mixed PBC retain the affine safety
+fallback. Pass `cell_policy="deformation"` explicitly to retain the previous
+policy. Atom windings remain fixed at rebuild, so whole-cell motion is checked.
