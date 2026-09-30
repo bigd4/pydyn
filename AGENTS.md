@@ -67,6 +67,10 @@
 
 ## Dynamics package boundaries
 
+- Defer automatic cyclic garbage collection while Python submits a CUDA graph
+  capture; old CUDA resource destructors must run outside capture. Restore
+  the caller's GC setting on success, begin/end errors and body failures.
+
 - Optional execution integrations register immutable exact-class adapters from
   their own package. Core provider/hook probes must not import optional packages.
   Freeze registrations in prepared signatures; unknown overrides retain checked
@@ -75,7 +79,7 @@
   fresh restoration; native counters advance only after commit validation.
 
 - Prepared execution is explicit and instance-local. Freeze operator structure and routing, but keep numeric arrays and thermodynamic targets live. Revalidate at public run/direct-step entry and after opaque callbacks; preserve request scopes, operation order, geometry notifications, failure locking and checkpoint restoration without plans. Trust built-in operators only against definition-time method identities; class and instance overrides must remain checked boundaries before subsequent work.
-- Plain provider eligibility must work without importing the optional sampling or Torch stack. Native resident execution owns its buffers, warms up independent data, and reports resident, hybrid and fallback coverage separately. Unknown operators remain checked Python boundaries; graph submissions are not kernel counts or throughput evidence.
+- Plain provider eligibility must work without importing the optional sampling or Torch stack. Plain ensembles may omit force_evaluator; device eligibility and opaque-boundary invalidation must preserve this contract. Device routes are identity-deduplicated from op_list; the ensemble evaluator only supplements compatibility checks and invalidation. Hybrid nodes retain their own evaluators. Resident binding requires exactly one actual operator evaluator and reports missing/multiple routes before allocation; preserve these reasons in hybrid preparation reports. Freeze the optional compatibility route in prepared signatures. Native resident execution owns its buffers, warms up independent data, and reports resident, hybrid and fallback coverage separately. Unknown operators remain checked Python boundaries; graph submissions are not kernel counts or throughput evidence.
 
 - Fused chain kernels preserve fourth-order weights, subloops, dummy endpoints,
   operator order and device-owned checkpoint state. Keep the reference recurrence
