@@ -723,3 +723,15 @@ unrelated old CuPy allocation during capture can invalidate that CUDA graph.
 The guard terminates capture on a body failure and restores the caller's GC
 setting after capture, including begin/end failures. Warm-up, numerical
 operations and ownership of captured temporaries remain unchanged.
+
+## UFM provider contract
+
+UFM owns immutable pair parameters keyed by unordered atomic numbers and
+includes the energy-shift flag in its parameter cache key. It requires half
+neighbors covering its maximum cutoff. Explicit image edges remain distinct;
+periodic self-image edges are counted once. Unknown neighbor providers receive
+full index, FP64-offset, image and duplicate-edge checks. Only the exact built-in
+checked `NeighborView` may reuse its current-geometry packet checks. Species
+snapshots are compared exactly before the single-species fast path is selected.
+The energy shift changes neither force nor virial. UFM remains an ordinary
+ForceModel with no TI or dynamics lifecycle dependency.
