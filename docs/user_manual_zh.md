@@ -725,3 +725,93 @@ PyDyn 内部保持一套统一的单位约定，并在边界处进行转换。
 `component_result(name, property)` 读取分量结果，历史数据须显式复制；组合结果
 和分量结果拥有独立存储，公开结果应视为只读。共享邻居表显式绑定到子模型。
 权重为不依赖坐标的外部系数；依赖坐标的权重需要额外梯度项，不属于此接口。
+
+
+## 用热力学积分求绝对自由能
+
+热力学积分（TI）把目标体系连到一个自由能已知的体系，再沿两者之间的人工路径积分
+Hamiltonian 的导数：
+
+```
+dF = integral_0^1 <dH/dlambda>_lambda dlambda
+```
+
+平均是**在固定 λ 下**取的，所以每个 λ 都是一次独立模拟、一条独立的平衡轨迹。
+PyDyn 只提供两个构件，刻意不多给：
+
+* `UFMForceModel`——Uhlenbeck--Ford 参考势，在零距离呈对数发散，可从理想气体
+  出发构造参考路径；
+* `LinearCombinationForceModel`——按配置权重相加物理势，并暴露每个分量
+  **未加权**的能量。
+
+### 两条路径
+
+| 路径 | Hamiltonian | 被积函数 | 从 → 到 |
+|---|---|---|---|
+| `reference` | `K + lambda U_ref` | `U_ref` | 理想气体 → 参考流体 |
+| `coupling` | `K + (1-lambda) U_ref + lambda U_target` | `U_target - U_ref` | 参考流体 → 目标体系 |
+
+两条路径都从自由能**已知**的体系（λ=0）走到下一个（λ=1），所以贡献相加：
+
+```
+F_target = F_ideal + dF_reference + dF_coupling
+```
+
+每个 λ 单独构造模型、独立跑一条轨迹：
+
+```python
+from pydyn import UFMParameter, UFMForceModel, LinearCombinationForceModel
+from pydyn.neighbors import SharedNeighborList
+
+ufm = UFMForceModel(None, {(1, 1): UFMParameter.scaled(
+    p=100, temperature=2000, sigma=1.4, cutoff=5.6, shifted=True)})
+SharedNeighborList.bind({"target": target, "reference": ufm}, skin=1.0)
+mixed = LinearCombinationForceModel(
+    {"target": target, "reference": ufm},
+    {"target": lam, "reference": 1.0 - lam},
+    retain_component_energy=True,     # coupling 路径
+)
+```
+
+### API 给了什么、没给什么
+
+`mixed.results` 是驱动动力学的缩放后总量。**被积函数不是它**，而是未缩放分量之差：
+
+```python
+u_target = mixed.component_result("target", "potential_energy")
+u_ref = mixed.component_result("reference", "potential_energy")
+dH_dlambda = u_target - u_ref
+```
+
+把加权总量除回去会在端点附近完全损失有效位数（那里有个权重趋于零），所以即使权重为
+零也会计算该分量。请求的分量结果均为与 mixed packet 同步发布和失效的自有快照；
+若需跨后续求值留存，仍须自行复制。
+
+pair 参数单位为 eV 和 Å，按每个无序原子序数对显式给出，不使用隐式混合规则。
+UFM 默认在 cutoff 处不平移，与未设置 `pair_modify shift yes` 的 LAMMPS
+`pair_style ufm` 一致。设置 `shifted=True` 会减去 cutoff 处的能量，与
+LAMMPS 的 `pair_modify shift yes` 对应；TI 示例采用这个能量连续的选项。
+
+每个窗口都应记录它实际跑的方向，这样积分器可以从元数据（`known_end`）推导每条路径的
+符号，而不是把它硬编码。落在两个积分之外的符号，任何求积检查、端点检查或跨实现对照
+都看不见；逐窗口记录它，才让它变成可检查的而不是靠记忆的。同理也要记录原子质量与规定
+温度——理想气体项同时依赖这两者，而它们都无法从轨迹里事后恢复。
+
+结果是**目标模型在经典、固定 (N, V, T) 系综下的 Helmholtz 自由能，每原子，采用
+Stirling 约定，相对于该模型自身的能量零点**。它在有限 `N` 下并不精确（精确正则配分
+函数的精确修正项为 `ln(N!)/N - ln(N) + 1`），不是 Gibbs 自由能，也不是量子核自由能；单一质量的
+理想气体项只描述单组分体系。
+
+平衡 TI **在每个窗口内保持 λ 固定**，可把各窗口并行到不同进程。
+λ 网格、采样长度、参考势参数都是科学决策，本 API 不代你决定。特别是——**统计误差小
+并不代表求积收敛**：把 λ 上的梯形求积与 `s = sqrt(lambda)` 变换网格上的求积对比，
+只能作诊断，差值不是误差界或收敛证明。还须加密 λ 网格并检查分块长度。
+
+完整工作流（窗口运行器 + 积分器，含一致性检查与两种求积诊断）见
+`examples/dynamics/ti-hotpp-ufm-window`。它们是**示例脚本而非库 API**，因为上面那些
+统计与求积约定并不普适。示例积分器要求每个窗口至少有两个生产样本、两个非空统计块，
+并拒绝非有限的均值或标准误。这只是统计量有定义的最低要求；仍须用更长轨迹检查
+样本独立性与分块长度敏感性。
+
+
+窗口运行时启用 `retain_component_energy=True`，让力请求同时保留未加权分量能量。

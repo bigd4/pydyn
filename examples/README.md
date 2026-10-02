@@ -58,3 +58,8 @@ Auxiliary scripts keep purpose-specific names such as `convert.py`.
 
 Shared input files live under `assets/` so examples do not duplicate model
 weights or material structures.
+
+
+- [Two-path thermodynamic integration](dynamics/ti-hotpp-ufm-window/README.md):
+  fixed-lambda NVT windows with an external eager HotPP model, raw component
+  observables, provenance checks and free-energy analysis.
