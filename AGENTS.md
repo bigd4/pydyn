@@ -14,6 +14,12 @@
 
 ## Testing
 
+- TI example windows record raw component energies, path direction and input/model
+  fingerprints. Analysis checks each sampled Hamiltonian and cadence before
+  integrating. Distinct window seeds and two quadratures do not establish
+  equilibration, independence or convergence. Real HotPP TI validation remains
+  isolated under tests/gpu_checks and uses external, untracked weights.
+
 - Real HotPP integration checks run as standalone scripts under
   `tests/gpu_checks/`: the shared pytest fixtures mock Torch. Compare identical
   weights and retain an independent ASE-neighbor/FP64 reference for E/F/virial.
@@ -124,3 +130,5 @@
 - Fixed-spin `magnetic_moment` means dimensionless normalized magnetization.
   Spin NPT temperature reuses the extension's direction-based estimator and
   zero-denominator handling.
+
+- The TI example analyser requires at least two retained samples and two nonempty blocks in every window, and finite means and standard errors. Reject invalid statistics before reporting free energy; this minimum does not establish independence or convergence.

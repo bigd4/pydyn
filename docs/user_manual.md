@@ -776,3 +776,108 @@ storage. Copy arrays before retaining historical values, and treat exposed
 results as read-only. Bind shared neighbors explicitly to component models.
 The model combines coordinate-independent external coefficients. Coordinate-
 dependent weights require extra gradient terms and are outside this interface.
+
+
+## Absolute free energy by thermodynamic integration
+
+Thermodynamic integration (TI) connects the system of interest to one whose free
+energy is known and integrates the derivative of the Hamiltonian along the
+artificial path between them:
+
+```
+dF = integral_0^1 <dH/dlambda>_lambda dlambda
+```
+
+The average is taken **at fixed lambda**, so each lambda is an independent
+simulation with its own equilibrium trajectory. PyDyn provides two building
+blocks and deliberately nothing more:
+
+* `UFMForceModel`, the Uhlenbeck--Ford reference potential, whose divergence at
+  zero separation is logarithmic and whose reference path starts at an ideal gas;
+* `LinearCombinationForceModel`, which adds physical potentials with configurable
+  weights and exposes each component's **unscaled** energy.
+
+### The two paths
+
+| path | Hamiltonian | integrand | from → to |
+|---|---|---|---|
+| `reference` | `K + lambda U_ref` | `U_ref` | ideal gas → reference fluid |
+| `coupling` | `K + (1-lambda) U_ref + lambda U_target` | `U_target - U_ref` | reference fluid → target |
+
+Each path runs `lambda = 0` on a system whose free energy is known and
+`lambda = 1` on the next one, so the contributions add:
+
+```
+F_target = F_ideal + dF_reference + dF_coupling
+```
+
+Build one model and one trajectory per lambda value:
+
+```python
+from pydyn import UFMParameter, UFMForceModel, LinearCombinationForceModel
+from pydyn.neighbors import SharedNeighborList
+
+ufm = UFMForceModel(None, {(1, 1): UFMParameter.scaled(
+    p=100, temperature=2000, sigma=1.4, cutoff=5.6, shifted=True)})
+SharedNeighborList.bind({"target": target, "reference": ufm}, skin=1.0)
+mixed = LinearCombinationForceModel(
+    {"target": target, "reference": ufm},
+    {"target": lam, "reference": 1.0 - lam},     # coupling path
+    retain_component_energy=True,
+)
+```
+
+### What the API does and does not give you
+
+`mixed.results` holds the independently owned scaled totals that drive the
+dynamics. The integrand is **not** that; it is the difference of the unscaled
+components:
+
+```python
+u_target = mixed.component_result("target", "potential_energy")
+u_ref = mixed.component_result("reference", "potential_energy")
+dH_dlambda = u_target - u_ref
+```
+
+Dividing the weighted total back apart would lose all significance near the
+endpoints, where one weight approaches zero. Components are therefore evaluated
+even at zero weight. All requested component results are owned snapshots
+published and invalidated together with the mixed packet. Copy them before
+retaining them across later evaluations.
+
+Pair parameters use eV and Angstrom and are explicit for every unordered
+atomic-number pair; no implicit mixing rule is applied. The default UFM cutoff
+is unshifted, matching LAMMPS `pair_style ufm` without `pair_modify shift yes`.
+Set `shifted=True` to subtract the energy at the cutoff, matching LAMMPS with
+`pair_modify shift yes`; the TI example uses this continuous-energy option.
+
+Each window writes the direction it actually ran, so an integrator can derive
+each path's sign from the metadata (`known_end`) instead of hard-coding it. A
+sign that lives outside both integrals cannot be caught by any quadrature,
+endpoint or cross-implementation check; recording it per window is what makes it
+checkable rather than remembered. Record the mass and the prescribed temperature
+alongside the samples for the same reason -- the ideal-gas term depends on both,
+and neither can be recovered from the trajectory afterwards.
+
+The result is a **classical fixed-(N, V, T) Helmholtz free energy of the target
+model, per atom, in the Stirling convention, relative to that model's energy
+zero.** It is not exact at finite `N` (the exact canonical correction is
+`ln(N!)/N - ln(N) + 1`), not a Gibbs free energy, and not a quantum-nuclear one.
+A single-mass ideal-gas term also describes a one-component system only.
+
+Equilibrium TI holds **lambda fixed within each window**. Parallelize independent
+windows across processes and treat
+the choice of lambda grid, sampling length and reference parameters as scientific
+decisions that this API does not make for you. In particular, quadrature
+convergence is not implied by a small statistical error: comparing a trapezoid in
+`lambda` against one over an `s = sqrt(lambda)` grid is a diagnostic, not an
+error bound or convergence test. Compare a finer grid and test block lengths.
+
+The complete workflow — a window runner and an integrator, with the consistency
+checks and the two-quadrature diagnostic — is in
+`examples/dynamics/ti-hotpp-ufm-window`; both are example scripts rather than
+library APIs, because the statistics and quadrature conventions above are not
+universal. The example integrator requires at least two production samples
+and two nonempty blocks per window and rejects nonfinite statistics. These
+are minimum validity checks; assess independence and block-length sensitivity
+with longer trajectories.
