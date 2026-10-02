@@ -33,6 +33,13 @@
 - The legacy `CudaNeighborList` extension launches on CUDA's default stream. Bridge nondefault CuPy streams before coordinate search and after output conversion.
 - Candidate rows and images may persist until rebuild, while distances and exact geometry validity must be refreshed against current coordinates and cell. Native NEP applies its physical cutoffs to the whole candidate graph, including skin and larger shared requests. Preserve every image edge, row capacity and current-stream ownership.
 
+- Linear force composition owns scaled totals and unscaled component snapshots.
+  Copy each child's borrowed arrays before invoking the next. Weight updates are
+  atomic between completed steps and belong in cache parameter keys; coefficient
+  changes invalidate wrapper and child result packets. Invalidation, failures, fresh
+  calls and batch boundaries still reach all children. Extra component energy
+  is opt-in; unknown providers retain checked execution.
+
 - UFM pair parameters are immutable and explicit by unordered atomic-number
   pair. Include its optional energy shift in cache keys; shifting energy must
   not change force or virial. Preserve distinct image edges and full validation

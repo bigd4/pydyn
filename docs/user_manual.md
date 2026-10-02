@@ -738,3 +738,41 @@ The default `shifted=False` uses the unshifted cutoff. `shifted=True` subtracts
 `U(cutoff)` so energy approaches zero at the cutoff; the interior force and
 virial are unchanged, and the force itself is not smoothed at the cutoff.
 The potential diverges logarithmically at zero distance; overlaps are rejected.
+
+
+## Linear combinations of physical force models
+
+`LinearCombinationForceModel` adds any nonempty number of named physical
+providers. The same finite signed coefficients scale energy, forces and virial;
+coefficients need not sum to one. Omitted weights default to one. The available
+properties are those shared by every declared component. Unknown capability
+declarations keep runtime result validation.
+
+```python
+from pydyn import LinearCombinationForceModel, ForceEvaluator
+
+mixed = LinearCombinationForceModel({"base": base, "delta": delta})
+evaluator = ForceEvaluator.from_model(mixed)
+# Between completed steps, change the correction strength:
+mixed.set_weights({"base": 1.0, "delta": 0.5})
+```
+
+A delta model must predict the residual relative to the baseline. For a TI
+coupling window, supply `{"reference": 1-lam, "target": lam}`. Component names
+and providers are fixed; `weights` is read-only and `set_weights()` atomically
+validates and replaces the full coefficient mapping. It clears the combined
+packet, component snapshots and child results. Independent neighbor resources
+stay with their providers. Existing
+optimized Verlet parameter checks refresh their saved forces automatically.
+Update coefficients between completed integration steps; changing a time-dependent
+Hamiltonian does work and does not itself constitute equilibrium TI.
+
+Force-only calls compute forces only by default. Set
+`retain_component_energy=True` when an observer also needs unscaled component
+energies from that force evaluation. Every component, including a zero-weight
+one, is evaluated for requested properties. Read unscaled results through
+`mixed.component_result(name, property)`; totals and component arrays have owned
+storage. Copy arrays before retaining historical values, and treat exposed
+results as read-only. Bind shared neighbors explicitly to component models.
+The model combines coordinate-independent external coefficients. Coordinate-
+dependent weights require extra gradient terms and are outside this interface.

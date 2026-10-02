@@ -735,3 +735,21 @@ checked `NeighborView` may reuse its current-geometry packet checks. Species
 snapshots are compared exactly before the single-species fast path is selected.
 The energy shift changes neither force nor virial. UFM remains an ordinary
 ForceModel with no TI or dynamics lifecycle dependency.
+
+
+## Linear force composition contract
+
+Composition is a ForceModel boundary; ForceRegistry continues to route each
+property to one provider. Providers and their order are fixed, weights are
+read-only and updated atomically between completed steps. Parameter keys include
+all coefficients and child parameter keys; updating coefficients invalidates
+wrapper and child packets. External invalidation and failures still reach every
+child. Exact component dependencies determine wrapper caching and geometry-only
+eligibility. Optional component-energy retention is fixed at construction.
+Snapshot each child's requested outputs before another provider can overwrite
+borrowed backend storage, then accumulate owned totals. Validate both children
+and totals for FP64 shape/device/finiteness. Fresh calls and batch notifications
+propagate to every unique child, including zero-weight ones. Unknown providers
+keep checked execution; no native or resident eligibility is inferred for this
+wrapper. Keep current ForceEvaluator helper identities intact when reusing shared
+validation utilities; they participate in prepared execution signatures.
