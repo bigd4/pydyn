@@ -10,6 +10,7 @@ import inspect
 import time
 
 from ..forces.cache import normalize_fields
+from ..forces.ownership import component_evaluators, distinct_evaluators
 
 from ..observers import (
     CallbackObserver,
@@ -200,12 +201,19 @@ class Simulation:
         if hasattr(self.ensemble, "validate_state"):
             self.ensemble.validate_state(self.state)
 
-        if hasattr(self.ensemble, "required_properties") and hasattr(
-            self.ensemble, "force_evaluator"
-        ):
-            self.ensemble.force_evaluator.validate_properties(
-                self.ensemble.required_properties
-            )
+        operators = getattr(self.ensemble, "op_list", ())
+        if operators:
+            for op, _ in operators:
+                properties = getattr(op, "required_properties", ())
+                evaluator = getattr(op, "force_evaluator", None)
+                if evaluator is None:
+                    evaluator = getattr(self.ensemble, "force_evaluator", None)
+                if properties and evaluator is not None:
+                    evaluator.validate_properties(properties)
+        else:
+            evaluator = getattr(self.ensemble, "force_evaluator", None)
+            if evaluator is not None:
+                evaluator.validate_properties(getattr(self.ensemble, "required_properties", ()))
 
         for constraint in conditions.constraints:
             constraint.apply(self.state, conditions)
@@ -381,6 +389,13 @@ class Simulation:
                 observer(self)
                 self._execution_plan.validate()
 
+    def force_evaluators(self):
+        """All declared force routes owned by this simulation's components."""
+        owners = (*(op for op, _ in getattr(self.ensemble, "op_list", ())),
+                  self.ensemble, *self.hooks, *self.updaters)
+        return distinct_evaluators(evaluator for owner in owners
+                                   for evaluator in component_evaluators(owner))
+
     def invalidate_caches(self, fields=None):
         """Notify caches after external writes; None denotes unknown changes."""
         fields = normalize_fields(fields)
@@ -389,17 +404,7 @@ class Simulation:
         callback = getattr(self.ensemble, "on_state_modified", None)
         if callable(callback):
             callback(fields)
-        owners = [self.ensemble, *(op for op, _ in getattr(self.ensemble, "op_list", ()))]
-        for updater in self.updaters:
-            energy = getattr(getattr(updater, "sampler", None), "energy", None)
-            if energy is not None:
-                owners.append(energy)
-        seen = set()
-        for owner in owners:
-            evaluator = getattr(owner, "force_evaluator", None)
-            if evaluator is None or id(evaluator) in seen:
-                continue
-            seen.add(id(evaluator))
+        for evaluator in self.force_evaluators():
             invalidate = getattr(evaluator, "invalidate", None)
             if callable(invalidate):
                 invalidate(fields, state=self.state, context=self.conditions)

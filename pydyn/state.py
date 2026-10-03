@@ -801,6 +801,14 @@ class MTTKBarostatExtension(Extension):
         self.reference_hydrostatic_pressure = reference_hydrostatic_pressure
         self.reference_deviatoric_sigma = reference_deviatoric_sigma
 
+    def state_dict(self, state, conditions):
+        """Own every chain/barostat variable and its reference metadata."""
+        return _extension_state_dict(self)
+
+    def load_state_dict(self, payload, state, conditions):
+        """Validate configured layout before replacing dynamic variables."""
+        _load_extension_state(self, payload, ('components', 'component_taus', 'pressure_dof'))
+
     def copy(self) -> "MTTKBarostatExtension":
         """Create a copy of this extension.
         创建此扩展的副本。
@@ -946,6 +954,14 @@ class NHThermostatExtension(Extension):
             None if particle_dof is None else int(particle_dof)
         )
 
+    def state_dict(self, state, conditions):
+        """Own every chain/barostat variable and its reference metadata."""
+        return _extension_state_dict(self)
+
+    def load_state_dict(self, payload, state, conditions):
+        """Validate configured layout before replacing dynamic variables."""
+        _load_extension_state(self, payload, ('t_tau', 'tchain', 'reference_target_temp', 'particle_dof'))
+
     def copy(self) -> "NHThermostatExtension":
         """Create a copy of this extension.
         创建此扩展的副本。
@@ -1077,3 +1093,30 @@ class TSPINNHThermostatExtension(Extension):
             )
         )
         return float(energy)
+
+
+def _extension_state_dict(extension):
+    from .checkpoint import copy_payload
+    return copy_payload(vars(extension))
+
+
+def _load_extension_state(extension, payload, configuration):
+    from .checkpoint import copy_payload
+    if not isinstance(payload, dict) or set(payload) != set(vars(extension)):
+        raise ValueError("Extension checkpoint fields differ")
+    owned = copy_payload(payload)
+    for name, current in vars(extension).items():
+        incoming = owned[name]
+        if name in configuration and incoming != current:
+            raise ValueError(f"Extension checkpoint configuration differs: {name}")
+        if isinstance(current, cp.ndarray):
+            candidate = cp.asarray(incoming)
+            if candidate.shape != current.shape or candidate.dtype != current.dtype:
+                raise ValueError(f"Extension checkpoint array layout differs: {name}")
+            if not bool(cp.isfinite(candidate).all()) or (name in ("Q", "W")
+                    and not bool((candidate > 0).all())):
+                raise ValueError(f"Invalid extension checkpoint values: {name}")
+            owned[name] = candidate.copy()
+        elif (current is None) != (incoming is None):
+            raise ValueError(f"Extension checkpoint optional field differs: {name}")
+    vars(extension).update(owned)

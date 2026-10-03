@@ -1,5 +1,12 @@
 # PyDyn Examples
 
+For Python assembly and periodic callbacks, open the [MD frontend notebook](notebooks/md_frontend.ipynb) and [frontend reference](../docs/python_frontend_zh.md). Run All uses a generated Cu/EMT example; an optional profile accepts original NEP and pyGAS artifacts. Use a GPU kernel with PyDyn installed.
+
+For native NEP + a Python-defined CV umbrella, use
+[`nep_sampling.py`](nep_sampling.py). All scientific settings are explicit;
+the script runs biased NVE and saves a paired MD/sampling checkpoint. See the
+[sampling user manual](../docs/user_manual.md#native-pygas-sampling).
+
 `dynamics/operator-compiler/run.py` demonstrates supported immutable pointwise CUDA programs and compares generated regions with independent kernels. It uses no private model. Run on a GPU with `python examples/dynamics/operator-compiler/run.py --steps 10`; the damping expression is a composition example, not an equilibrium thermostat.
 
 For a small accelerated HotPP NVE/NVT/NPT run, use
@@ -59,6 +66,7 @@ Auxiliary scripts keep purpose-specific names such as `convert.py`.
 Shared input files live under `assets/` so examples do not duplicate model
 weights or material structures.
 
+`dynamics/operator-compiler/run.py` demonstrates freely composed pointwise operators, prints generated CUDA regions, and compares fused execution against independent kernels. Run on a GPU with `python examples/dynamics/operator-compiler/run.py --steps 10`; no private model is needed. The damping operator is a composition example, not an equilibrium thermostat.
 
 - [Two-path thermodynamic integration](dynamics/ti-hotpp-ufm-window/README.md):
   fixed-lambda NVT windows with an external eager HotPP model, raw component
