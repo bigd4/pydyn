@@ -1,0 +1,1225 @@
+"""Strict checkpoints for path-integral runs.
+路径积分运行的严格检查点。
+
+A checkpoint here means "resume and get the same trajectory", not "save the arrays".
+That needs the run clock, the RNG behind every stochastic operator, the thermostat
+and barostat internal state, and the frozen reference parameters -- a bead snapshot
+alone silently restarts at step 0 with a fresh noise stream.
+
+这里的检查点指"续跑得到同一条轨迹"，而不是"把数组存下来"。因此需要运行时钟、每个随机算子
+背后的 RNG、恒温与恒压器的内部状态，以及冻结的参考参数——只存 bead 快照会在第 0 步静默重启并
+换一条噪声流。
+
+.. note::
+   **Restart is verified to single precision.**  A GPU round-trip (continuous 10+10
+   steps versus 10 steps, checkpoint, resume 10) reproduces the clock and the
+   centroid exactly and the trajectory to ``1.7e-8`` in positions and ``8.9e-7`` in
+   momenta -- a few float32 epsilons.  The RNG is not serialised at all: the seeded
+   PILE operator draws from ``(seed, draw_index)``, so restoring two integers
+   reproduces the stream on any backend.  Serialising the generator's internals was
+   tried first and failed three different ways across NumPy and CuPy.
+
+   **续跑已验证到单精度。** GPU 往返（连续 10+10 步 vs 10 步→检查点→续跑 10 步）精确复现
+   时钟与质心，轨迹位置差 ``1.7e-8``、动量差 ``8.9e-7``，即若干 float32 epsilon。RNG 完全
+   不序列化：带种子的 PILE 算子从 ``(seed, draw_index)`` 抽样，恢复两个整数即可在任何后端复现
+   噪声流。先试过序列化生成器内部状态，在 NumPy 与 CuPy 上以三种方式失败。
+
+   The guarantee is scoped: same backend, same code, same configuration.  Nothing
+   here promises cross-backend bit equality.
+
+   保证范围：同后端、同代码、同配置。不承诺跨后端的逐位一致。
+
+Two properties are load-bearing:
+
+- **Nothing is written until everything validates.** A half-restored state that looks
+  resumable is worse than a refusal, because the run continues from a mixture of two
+  trajectories.
+- **Nothing is instantiated from the checkpoint.** It carries arrays and plain
+  scalars only, never a class path or a device pointer.
+
+两条关键性质：**校验全部通过之前不写入任何东西**（半恢复的状态比拒绝更糟，因为运行会从两条
+轨迹的混合物继续）；**检查点不实例化任何东西**（只含数组与普通标量，不含类路径或设备指针）。
+"""
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+
+from .beadforce import _array_module
+
+#: Bumped whenever the layout changes incompatibly.
+#: 布局发生不兼容变化时递增。
+FORMAT_VERSION = 1
+
+#: Keys the runtime arrays must provide.
+#: 运行时数组必须提供的键。
+_REQUIRED_STATE = ("r", "p", "m", "box", "atomic_number", "pbc")
+_REQUIRED_EXTENSION = ("bead_r", "bead_p", "P", "T_ref", "nm_factor", "coupling")
+
+
+def _to_numpy(value):
+    """Copy an array to host memory regardless of its array module.
+    把数组拷贝到主机内存，不依赖其数组模块。
+
+    ``np.array`` on a CuPy array raises rather than converting: CuPy refuses
+    implicit device-to-host copies.  The first GPU run of this module died here,
+    which no CPU test could have caught.
+
+    对 CuPy 数组调用 ``np.array`` 会抛异常而不是转换：CuPy 拒绝隐式的设备到主机拷贝。本模块
+    第一次 GPU 运行就死在这里，而任何 CPU 测试都抓不到。
+    """
+    getter = getattr(value, "get", None)
+    if callable(getter):
+        return np.array(getter(), copy=True)
+    return np.array(value, copy=True)
+
+
+def _jsonable(value):
+    """Convert array-like leaves to lists so the state survives JSON.
+    把类似数组的叶子转成列表，使其能通过 JSON。
+
+    A CuPy generator's state holds device arrays; ``json.dumps`` would either fail
+    or silently stringify them, and the restored generator would then be wrong.
+    CuPy 生成器的状态含设备数组；``json.dumps`` 要么失败要么悄悄字符串化，恢复出的生成器
+    就是错的。
+    """
+    if isinstance(value, dict):
+        return {key: _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if hasattr(value, "tolist"):
+        return value.tolist()
+    return value
+
+
+def _rng_state(rng):
+    """Serialise the state of a random source, or ``None`` if unsupported.
+
+    NumPy and CuPy expose their generator state differently: NumPy's
+    ``bit_generator.state`` is a property returning a dict, CuPy's is a *method*
+    returning the raw keys, and older RandomState objects use ``get_state``.  The
+    accessor that worked is recorded, because restoring needs the same one.
+
+    NumPy 与 CuPy 暴露生成器状态的方式不同：NumPy 的 ``bit_generator.state`` 是返回 dict 的
+    属性，CuPy 的是返回裸密钥的**方法**，更老的 RandomState 用 ``get_state``。记录哪一种访问器
+    生效，因为恢复时要用同一种。
+
+    Args:
+        rng: Random source. / 随机源。
+
+    Returns:
+        ``{"kind": ..., "state": ...}`` or ``None``.
+    """
+    if rng is None:
+        return None
+
+    get_state = getattr(rng, "get_state", None)
+    if callable(get_state):
+        try:
+            return {"kind": "get_state", "state": _jsonable(get_state())}
+        except Exception:
+            pass
+
+    bit_generator = getattr(rng, "bit_generator", None)
+    if bit_generator is not None:
+        attribute = getattr(bit_generator, "state", None)
+        if isinstance(attribute, dict):
+            return {"kind": "property", "state": _jsonable(attribute)}
+        if callable(attribute):
+            try:
+                return {"kind": "method", "state": _jsonable(attribute())}
+            except Exception:
+                pass
+    return None
+
+
+def _restore_rng_state(rng, payload):
+    """Restore a serialised random source, refusing an unknown kind.
+
+    Args:
+        rng: Random source to restore into. / 要恢复的随机源。
+        payload: Output of :func:`_rng_state`. / :func:`_rng_state` 的输出。
+
+    Raises:
+        ValueError: If the recorded kind cannot be applied to this object.
+    """
+    if payload is None:
+        return
+    kind = payload.get("kind")
+    state = payload.get("state")
+
+    if kind == "get_state":
+        setter = getattr(rng, "set_state", None)
+        if not callable(setter):
+            raise ValueError("checkpoint used get_state but the target has no set_state")
+        setter(tuple(state))
+        return
+
+    bit_generator = getattr(rng, "bit_generator", None)
+    if bit_generator is None:
+        raise ValueError(f"cannot restore {kind!r} into {type(rng).__name__}")
+    if kind == "property":
+        restored = dict(state)
+        if isinstance(restored.get("state"), dict):
+            inner = dict(restored["state"])
+            if isinstance(inner.get("state"), list):
+                inner["state"] = np.asarray(inner["state"], dtype=np.uint64)
+            restored["state"] = inner
+        bit_generator.state = restored
+        return
+    if kind == "method":
+        setter = getattr(bit_generator, "state", None)
+        try:
+            bit_generator.state = np.asarray(state, dtype=np.uint64)
+            return
+        except Exception:
+            pass
+        raise ValueError(
+            "the checkpoint recorded a method-form generator state but the target "
+            "accepts no setter for it"
+        )
+    raise ValueError(f"unknown random source kind in checkpoint: {kind!r}")
+
+
+def _random_operator_state(operator):
+    """Record how to reproduce an operator's noise stream.
+
+    A counter-based record ``(seed, draws)`` is preferred over serialising the
+    generator: it is portable across array modules and it is what actually
+    guarantees that a resumed run continues the same trajectory.  Operators built
+    without a seed fall back to the opaque generator state, which restores on the
+    same backend only.
+
+    优先记录 ``(seed, draws)`` 这样的计数器，而不是序列化生成器：它跨数组模块可移植，且真正
+    保证续跑延续同一条轨迹。未用种子构造的算子退回不透明的生成器状态，仅在同后端可恢复。
+
+    Args:
+        operator: Object that may hold ``seed``/``draws`` or an ``rng``.
+            / 可能持有 ``seed``/``draws`` 或 ``rng`` 的对象。
+
+    Returns:
+        A JSON-able dict.
+    """
+    seed = getattr(operator, "seed", None)
+    if seed is not None:
+        # The stream id is part of the identity: two operators may share a seed and
+        # still draw from different streams, and restoring only (seed, draws) would
+        # silently put the piston back on the particles' stream.
+        # 流标识是身份的一部分：两个算子可以共用 seed 却来自不同流，只恢复 (seed, draws)
+        # 会静默把活塞放回粒子的流上。
+        return {
+            "seed": int(seed),
+            "stream_id": int(getattr(operator, "stream_id", 0)),
+            "draws": int(getattr(operator, "draws", 0)),
+        }
+    return {"rng": _rng_state(getattr(operator, "rng", None))}
+
+
+#: Signature fields a strict capture must freeze.  Anything that changes the
+#: trajectory belongs here; the values come from the caller because the checkpoint
+#: cannot see the driver's ensemble, propagator or targets.
+#: 严格采集必须冻结的签名字段。任何会改变轨迹的东西都属于这里；取值由调用方提供，因为检查点
+#: 看不到 driver 的系综、传播子或目标条件。
+SIGNATURE_FIELDS = (
+    "ensemble",
+    "bead_count",
+    "temperature",
+    "dt_ps",
+    "propagator",
+    "coupling",
+    "tau",
+    "pilescale",
+    "pressure_gpa",
+    "tau_p",
+    "piston_mass",
+    "model_fingerprint",
+    "provider",
+    "operators",
+)
+
+#: Optional provenance fields.  They describe *which objects* the run used (provider
+#: weights, operator implementations) rather than its dynamics, so they are captured
+#: and compared only when a caller asks for them.  The core signature -- the fields a
+#: driver can read directly -- always applies.
+#: 可选的 provenance 字段。它们描述运行用了**哪些对象**（provider 权重、算子实现）而不是它的
+#: 动力学，因此只在调用方要求时采集与比较。核心签名（driver 能直接读到的字段）始终生效。
+PROVENANCE_FIELDS = ("provider", "operators")
+
+#: Fields a strict capture/restore *must* provide, per ensemble.  Comparing only
+#: the fields a caller happens to supply is not a signature: omitting a field would
+#: skip its comparison and still report success.
+#: 严格采集/恢复**必须**提供的字段，按系综区分。只比较调用方恰好提供的字段不构成签名：
+#: 少给一项就会跳过该比较却仍报成功。
+SIGNATURE_SCHEMA = {
+    "nvt": (
+        "ensemble",
+        "bead_count",
+        "temperature",
+        "dt_ps",
+        "propagator",
+        "coupling",
+        "tau",
+    ),
+    "npt": (
+        "ensemble",
+        "bead_count",
+        "temperature",
+        "dt_ps",
+        "propagator",
+        "coupling",
+        "tau",
+        "pressure_gpa",
+        "tau_p",
+        "piston_mass",
+    ),
+}
+
+
+def require_signature(signature, ensemble=None):
+    """Validate a signature against the required schema for an ensemble.
+
+    Args:
+        signature: Caller-supplied signature dict. / 调用方提供的签名字典。
+        ensemble: ``"nvt"`` or ``"npt"``; taken from the signature when omitted.
+            / 系综；省略时取自签名。
+
+    Returns:
+        The normalized signature. / 归一化后的签名。
+
+    Raises:
+        ValueError: If the ensemble is unsupported, a required field is missing, or
+            the signature carries a field that is not declared to affect the
+            trajectory.
+    """
+    signature = dict(signature or {})
+    if ensemble is None:
+        ensemble = signature.get("ensemble")
+    if ensemble is None:
+        raise ValueError("a strict signature must provide 'ensemble'")
+    if ensemble not in SIGNATURE_SCHEMA:
+        raise ValueError(
+            f"no strict signature schema for ensemble {ensemble!r}; supported: "
+            f"{sorted(SIGNATURE_SCHEMA)}"
+        )
+    required = SIGNATURE_SCHEMA[ensemble]
+    missing = [field for field in required if field not in signature]
+    if missing:
+        raise ValueError(
+            f"a strict {ensemble.upper()} signature must provide {missing}; "
+            "omitting a field would skip its comparison"
+        )
+    if signature.get("ensemble") != ensemble:
+        raise ValueError(
+            f"signature says ensemble {signature.get('ensemble')!r} but the strict "
+            f"check is for {ensemble!r}"
+        )
+    unknown = [field for field in signature if field not in SIGNATURE_FIELDS]
+    if unknown:
+        raise ValueError(
+            f"unknown signature field(s) {unknown}; add them to SIGNATURE_FIELDS if "
+            "they change the trajectory"
+        )
+    return dict(signature)
+
+
+def capture(state, extension, *, step, time, thermostat=None, barostat=None,
+            extra=None, signature=None):
+    """Low-level snapshot: the caller lists every piece itself.
+
+    Prefer :func:`capture_simulation` for a driver, which cannot silently omit a noise
+    stream.  This form stays for array snapshots and tests.
+
+    低层快照：由调用方自行列出每一部分。对 driver 请优先用 :func:`capture_simulation`，
+    它不会静默漏掉噪声流。本形式保留给数组快照与测试。
+    """
+    """Collect everything needed to resume this run exactly.
+    收集精确续跑所需的全部内容。
+
+    Args:
+        state: Simulation state. / 模拟状态。
+        extension: Ring-polymer extension. / 环聚合物扩展。
+        step: Completed step count. / 已完成步数。
+        time: Elapsed time in picoseconds. / 已过时间（ps）。
+        thermostat: Operator owning the stochastic source, if any.
+            / 拥有随机源的算子（如有）。
+        barostat: Operator owning the piston state, if any.
+            / 拥有活塞状态的算子（如有）。
+        extra: Additional JSON-able metadata. / 额外可 JSON 化的元数据。
+
+    Returns:
+        A payload dict of arrays and plain scalars.
+
+    Raises:
+        ValueError: If a required field is missing or a value is not finite.
+    """
+    payload = {
+        "version": FORMAT_VERSION,
+        "clock": {"step": int(step), "time": float(time)},
+        "state": {
+            "r": _to_numpy(state.r),
+            "p": _to_numpy(state.p),
+            "m": _to_numpy(state.m),
+            "box": _to_numpy(state.box),
+            "atomic_number": _to_numpy(state.atomic_number),
+            "pbc": _to_numpy(state.pbc),
+        },
+        "extension": {
+            "bead_r": _to_numpy(extension.bead_r),
+            "bead_p": _to_numpy(extension.bead_p),
+            "P": int(extension.P),
+            "T_ref": float(extension.T_ref),
+            "nm_factor": _to_numpy(extension.nm_factor),
+            "coupling": str(extension.coupling),
+        },
+        "signature": require_signature(signature, signature["ensemble"])
+        if signature and "ensemble" in signature
+        else dict(signature or {}),
+        "extra": dict(extra or {}),
+    }
+    if thermostat is not None:
+        payload["thermostat"] = _random_operator_state(thermostat)
+    if barostat is not None:
+        payload["barostat"] = {
+            **_random_operator_state(barostat),
+            "velocity": float(getattr(barostat, "velocity", 0.0)),
+            "mass": getattr(barostat, "mass", None),
+            "tau_p": float(getattr(barostat, "tau_p", 0.0)),
+        }
+    for section in ("state", "extension"):
+        for name, value in payload[section].items():
+            if isinstance(value, np.ndarray) and not np.all(np.isfinite(value)):
+                raise ValueError(f"non-finite value in {section}.{name}")
+    return payload
+
+
+def validate(payload, state, extension, *, signature=None, allow_opaque=False,
+             compare_fields=None):
+    """Check a payload against a target before anything is written.
+
+    Args:
+        payload: Output of :func:`capture`. / :func:`capture` 的输出。
+        state: Target state. / 目标状态。
+        extension: Target extension. / 目标扩展。
+
+    Raises:
+        ValueError: On a version, key, shape, dtype or parameter mismatch.
+    """
+    version = payload.get("version")
+    if version != FORMAT_VERSION:
+        raise ValueError(
+            f"checkpoint format {version!r} does not match {FORMAT_VERSION}"
+        )
+    # The run signature is compared field by field so a mismatch names the cause
+    # instead of surfacing later as a divergent trajectory.
+    # 运行签名逐字段比较，使不匹配能指出原因，而不是之后表现为轨迹发散。
+    recorded_signature = payload.get("signature") or {}
+    if compare_fields is not None:
+        recorded_signature = {
+            field: value for field, value in recorded_signature.items()
+            if field in compare_fields
+        }
+        if signature is not None:
+            signature = {
+                field: value for field, value in signature.items()
+                if field in compare_fields
+            }
+    if signature is not None:
+        # Symmetric: a field the checkpoint recorded but the target omits is a
+        # bypass, not an omission.  Comparing only the target's keys let a caller
+        # drop the model fingerprint and still pass.
+        # 对称比较：检查点记录了、而目标省略的字段是绕过而非遗漏。只比较目标给出的键，
+        # 会让调用方删掉模型指纹仍通过。
+        missing = [field for field in recorded_signature if field not in signature]
+        if missing:
+            raise ValueError(
+                f"the checkpoint recorded {missing} but the target signature omits "
+                "them; an identity cannot be dropped by leaving it out"
+            )
+        for field, current in signature.items():
+            if field not in recorded_signature:
+                raise ValueError(
+                    f"the checkpoint did not freeze {field!r}; a strict restore "
+                    "requires the full signature"
+                )
+            saved = recorded_signature[field]
+            if isinstance(current, float) or isinstance(saved, float):
+                same = math.isclose(
+                    float(saved), float(current), rel_tol=1e-12, abs_tol=0.0
+                )
+            else:
+                same = saved == current
+            if not same:
+                raise ValueError(
+                    f"checkpoint {field} is {saved!r} but the target is {current!r}; "
+                    "a different configuration cannot be resumed"
+                )
+    for field in recorded_signature:
+        if field not in SIGNATURE_FIELDS:
+            raise ValueError(
+                f"unknown signature field {field!r}; add it to SIGNATURE_FIELDS if it "
+                "changes the trajectory"
+            )
+
+    for section, required in (
+        ("state", _REQUIRED_STATE), ("extension", _REQUIRED_EXTENSION)
+    ):
+        block = payload.get(section)
+        if not isinstance(block, dict):
+            raise ValueError(f"checkpoint has no {section!r} section")
+        missing = [key for key in required if key not in block]
+        if missing:
+            raise ValueError(f"{section} is missing {missing}")
+
+    if int(payload["extension"]["P"]) != int(extension.P):
+        raise ValueError(
+            f"checkpoint has P={payload['extension']['P']} but the target has "
+            f"P={extension.P}; beads cannot be re-interpreted"
+        )
+    if not math.isclose(
+        float(payload["extension"]["T_ref"]), float(extension.T_ref),
+        rel_tol=1e-12,
+    ):
+        raise ValueError(
+            "checkpoint T_ref differs from the target; the spring constants would "
+            "change under the resumed trajectory"
+        )
+    if str(payload["extension"]["coupling"]) != str(extension.coupling):
+        raise ValueError("checkpoint coupling differs from the target")
+
+    for name in ("r", "p"):
+        if payload["state"][name].shape != tuple(getattr(state, name).shape):
+            raise ValueError(
+                f"state.{name} shape {payload['state'][name].shape} does not match "
+                f"{tuple(getattr(state, name).shape)}"
+            )
+    # The full physical configuration, not just the shapes.  Two states can have
+    # identical layouts and describe different systems: masses, species, boundary
+    # conditions and the virtual-mass factors all change the physics, and restoring
+    # coordinates into a different system produces a plausible-looking run that is
+    # not the continuation.
+    # 完整物理配置，而不只是形状。两个状态可以布局相同却描述不同体系：质量、物种、边界条件与
+    # 虚拟质量因子都会改变物理，把坐标恢复进另一个体系会产出看似合理、却不是延续的运行。
+    def _require_equal(field, saved, current, exact=True):
+        # ``np.asarray`` on a CuPy array raises rather than converting, the same
+        # trap as the capture path; go through ``_to_numpy`` there too.
+        # 对 CuPy 数组调用 ``np.asarray`` 会抛异常而不是转换，与采集路径同一个坑；这里也走
+        # ``_to_numpy``。
+        saved_host = _to_numpy(saved)
+        current_host = _to_numpy(current)
+        if exact:
+            same = np.array_equal(saved_host, current_host)
+        else:
+            same = np.allclose(saved_host, current_host, rtol=1e-12, atol=0.0)
+        if not same:
+            raise ValueError(
+                f"checkpoint {field} differs from the target; refusing to restore "
+                "coordinates into a different physical system"
+            )
+
+    _require_equal("mass", payload["state"]["m"], getattr(state, "m"))
+    _require_equal(
+        "atomic_number",
+        payload["state"]["atomic_number"],
+        getattr(state, "atomic_number"),
+    )
+    _require_equal("pbc", payload["state"]["pbc"], getattr(state, "pbc"))
+    _require_equal(
+        "nm_factor",
+        payload["extension"]["nm_factor"],
+        getattr(extension, "nm_factor"),
+        exact=False,
+    )
+    for section, name in (("state", "r"), ("state", "p"),
+                          ("extension", "bead_r"), ("extension", "bead_p")):
+        saved_dtype = np.asarray(payload[section][name]).dtype
+        target = getattr(state, name) if section == "state" else getattr(extension, name)
+        current_dtype = np.dtype(getattr(target, "dtype", np.float64))
+        if saved_dtype.kind != current_dtype.kind:
+            raise ValueError(
+                f"checkpoint {section}.{name} is {saved_dtype}, the target is "
+                f"{current_dtype}; the restored run would change precision"
+            )
+
+    # The bead shape is derived from the checkpoint's own P and the target's atom
+    # count, not from ``extension.bead_r``: a resume driver has never been
+    # initialized, so its bead arrays are still ``None`` and cannot serve as a
+    # reference.  Comparing the payload against the declared geometry is the
+    # stronger check anyway.
+    # bead 形状由检查点自己的 P 与目标的原子数推导，而不是拿 ``extension.bead_r`` 当参照：
+    # 续跑 driver 从未初始化，其 bead 数组仍是 ``None``，不能做基准。用声明的几何去校验载荷
+    # 反而是更强的检查。
+    atoms = int(state.m.shape[0])
+    beads = int(extension.P)
+    expected = (beads, atoms, 3)
+    for name in ("bead_r", "bead_p"):
+        recorded = payload["extension"][name].shape
+        if recorded != expected:
+            raise ValueError(
+                f"extension.{name} has shape {recorded}, but P={beads} and "
+                f"N={atoms} imply {expected}"
+            )
+
+
+def _check_operator_state(operator, block, allow_opaque=False):
+    """Verify a recorded noise stream can be applied, without applying it.
+
+    Args:
+        operator: Target operator. / 目标算子。
+        block: Recorded block. / 记录的块。
+
+    Raises:
+        ValueError: If the record and the target cannot reproduce the same stream.
+    """
+    if block is None:
+        return
+
+    # The *mode* is part of the identity.  A seeded operator ignores ``self.rng``
+    # entirely and draws from (seed, stream, draws), so restoring an opaque
+    # generator state into it succeeds and then has no effect -- the next step uses
+    # a different stream while the checkpoint looked accepted.
+    # 模式本身是身份的一部分。带种子的算子完全忽略 ``self.rng``，改用
+    # (seed, stream, draws) 抽样，因此把不透明生成器状态恢复进去会"成功"且毫无作用——
+    # 下一步用的仍是另一条流，而检查点看起来被接受了。
+    if "seed" not in block and not allow_opaque:
+        # Restoring an opaque generator state is only portable on the same backend
+        # and the same generator type, which the checkpoint cannot verify.  The
+        # supported surface is the seeded one; anything else is refused before a
+        # single array is written.
+        # 恢复不透明生成器状态只有在同后端、同生成器类型下才可移植，而检查点无法验证这些。
+        # 支持面是带种子的那一种；其余在任何数组被写入之前拒绝。
+        raise ValueError(
+            "this checkpoint records an opaque generator state; the supported "
+            "surface is a seeded operator. Pass allow_opaque=True only if you can "
+            "guarantee the same backend and generator type"
+        )
+
+    target_seeded = getattr(operator, "seed", None) is not None
+    recorded_seeded = "seed" in block
+    if target_seeded != recorded_seeded:
+        raise ValueError(
+            "the checkpoint recorded a "
+            f"{'seeded' if recorded_seeded else 'generator-state'} noise source but "
+            f"the target operator is {'seeded' if target_seeded else 'unseeded'}; "
+            "the random mode cannot be changed by restoring"
+        )
+
+    if "seed" in block:
+        target_seed = getattr(operator, "seed", None)
+        if target_seed is None:
+            raise ValueError(
+                "the checkpoint records a seeded noise stream but the target "
+                "operator was built without a seed; the stream cannot be reproduced"
+            )
+        target_stream = int(getattr(operator, "stream_id", 0))
+        if "stream_id" in block and int(block["stream_id"]) != target_stream:
+            raise ValueError(
+                f"checkpoint stream {block['stream_id']} differs from the target "
+                f"stream {target_stream}; the same noise stream cannot be reproduced"
+            )
+        if int(target_seed) != int(block["seed"]):
+            raise ValueError(
+                f"checkpoint seed {block['seed']} differs from the target seed "
+                f"{target_seed}; the same noise stream cannot be reproduced"
+            )
+        draws = block.get("draws")
+        if not isinstance(draws, int) or draws < 0:
+            raise ValueError(
+                f"checkpoint draws must be a non-negative int, got {draws!r}"
+            )
+        return
+    rng = getattr(operator, "rng", None)
+    if rng is None:
+        raise ValueError(
+            "the checkpoint records an opaque generator state but the target "
+            "operator has no random source to apply it to"
+        )
+
+    # Actually try it, then put the generator back.  Checking ``hasattr`` says
+    # nothing about whether a PCG64 state can be installed on a Philox generator;
+    # that failure used to surface only after the arrays had been written.
+    # 真的试一次再放回去。查 ``hasattr`` 完全不能说明 PCG64 的状态能否装到 Philox 上；那个
+    # 失败原本要等数组写完才暴露。
+    saved = block.get("rng")
+    if saved is None:
+        return
+    previous = _rng_state(rng)
+    try:
+        _restore_rng_state(rng, saved)
+    except Exception as error:
+        raise ValueError(
+            f"the recorded generator state cannot be applied to "
+            f"{type(rng).__name__}: {error}"
+        ) from error
+    finally:
+        if previous is not None:
+            try:
+                _restore_rng_state(rng, previous)
+            except Exception as error:
+                # A failed rollback leaves the operator in an unknown state.  Saying
+                # nothing would let a caller continue from it; raise a distinct
+                # error so the failure cannot be mistaken for a clean refusal.
+                # 回滚失败会让算子处于未知状态。静默会让调用方从它继续；抛出独立错误，使这个失败
+                # 不会被误认为一次干净的拒绝。
+                raise ValueError(
+                    "the recorded generator state could not be applied and the "
+                    "operator could not be rolled back; this driver must be "
+                    "discarded, not resumed"
+                ) from error
+
+
+def _prepare_barostat_state(block):
+    """Convert and validate every piston field before anything is committed.
+
+    ``float(mass)`` used to happen after the arrays and the noise state had been
+    written, so a malformed payload left a half-restored state; a NaN or negative
+    mass was never checked at all.
+
+    所有活塞字段在提交前转换与校验。``float(mass)`` 原本发生在数组与噪声状态已写之后，畸形
+    载荷会留下半恢复状态；NaN 或负极质量则完全没检查。
+
+    Args:
+        block: Recorded barostat block. / 记录的活塞块。
+
+    Returns:
+        A dict with converted ``velocity``, ``mass`` (or ``None``) and the block
+        for :func:`_apply_operator_state`.
+
+    Raises:
+        ValueError: If a field is missing, non-numeric or physically invalid.
+    """
+    # ``velocity`` is required.  A default of 0.0 silently rewrote a recorded
+    # -0.2437 into 0 and the restore still reported success, which is a lost piece of
+    # run history rather than an absent optional field.
+    # ``velocity`` 是必需字段。默认 0.0 会把记录到的 -0.2437 静默改成 0 而恢复仍报成功——
+    # 那是丢失运行历史，不是缺个可选字段。
+    if "velocity" not in block:
+        raise ValueError(
+            "the checkpoint has no piston velocity; a complete barostat state is "
+            "required to resume an NPT run"
+        )
+    velocity = block["velocity"]
+    try:
+        velocity = float(velocity)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"barostat velocity is not a number: {velocity!r}") from error
+    if not math.isfinite(velocity):
+        raise ValueError(f"barostat velocity is not finite: {velocity!r}")
+
+    mass = block.get("mass")
+    if mass is not None:
+        try:
+            mass = float(mass)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"barostat mass is not a number: {mass!r}") from error
+        if not math.isfinite(mass) or mass <= 0.0:
+            raise ValueError(
+                f"barostat mass must be finite and positive, got {mass!r}"
+            )
+
+    tau_p = block.get("tau_p")
+    if tau_p is not None:
+        try:
+            tau_p = float(tau_p)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"barostat tau_p is not a number: {tau_p!r}") from error
+        if not math.isfinite(tau_p) or tau_p <= 0.0:
+            raise ValueError(
+                f"barostat tau_p must be finite and positive, got {tau_p!r}"
+            )
+
+    return {"velocity": velocity, "mass": mass, "tau_p": tau_p, "block": block}
+
+
+def _apply_operator_state(operator, block):
+    """Restore a recorded noise stream onto ``operator``.
+
+    Args:
+        operator: Target operator. / 目标算子。
+        block: Output of :func:`_random_operator_state`. / :func:`_random_operator_state`
+            的输出。
+
+    Raises:
+        ValueError: If the operator was recorded with a seed but has none now, or
+            if the recorded generator state cannot be applied.
+    """
+    if block is None:
+        return
+    if "seed" in block:
+        operator.draws = int(block["draws"])
+        return
+    _restore_rng_state(getattr(operator, "rng", None), block.get("rng"))
+
+
+def restore(payload, state, extension, *, thermostat=None, barostat=None,
+            signature=None, allow_opaque=False, compare_fields=None):
+    """Validate, then write the payload into ``state`` and ``extension``.
+
+    Args:
+        payload: Output of :func:`capture`. / :func:`capture` 的输出。
+        state: Target state. / 目标状态。
+        extension: Target extension. / 目标扩展。
+        thermostat: Operator whose random source should be restored.
+            / 需要恢复随机源的算子。
+        barostat: Operator whose piston state should be restored.
+            / 需要恢复活塞状态的算子。
+
+    Returns:
+        The restored clock ``{"step": int, "time": float}``.
+
+    Raises:
+        ValueError: Propagated from :func:`validate`; nothing is written then.
+    """
+    validate(
+        payload, state, extension,
+        signature=signature, allow_opaque=allow_opaque,
+        compare_fields=compare_fields,
+    )
+
+    # Everything that can still fail is checked *before* the first write.  The
+    # earlier version wrote the arrays and only then discovered a seed mismatch, so
+    # a failure left a half-restored state that a caller could resume from.
+    # 所有仍可能失败的检查都在第一次写入之前完成。早先的版本先写数组、之后才发现 seed 不匹配，
+    # 于是失败会留下半恢复状态，调用方还能从它继续跑。
+    clock = payload.get("clock") or {}
+    step = clock.get("step")
+    time = clock.get("time")
+    if not isinstance(step, int) or step < 0:
+        raise ValueError(f"checkpoint clock step is not a non-negative int: {step!r}")
+    if not isinstance(time, (int, float)) or not math.isfinite(float(time)):
+        raise ValueError(f"checkpoint clock time is not finite: {time!r}")
+
+    if thermostat is not None and "thermostat" in payload:
+        _check_operator_state(
+            thermostat, payload["thermostat"], allow_opaque=allow_opaque
+        )
+    prepared_barostat = None
+    if barostat is not None and "barostat" in payload:
+        _check_operator_state(barostat, payload["barostat"], allow_opaque=allow_opaque)
+        prepared_barostat = _prepare_barostat_state(payload["barostat"])
+
+    # Only past this point is anything mutated.  The payload is stored as plain
+    # numpy for portability, so it has to be moved back onto whatever array module
+    # the target uses -- writing numpy into a CuPy state would produce a state that
+    # looks restored and fails at the first kernel.
+    # 只有越过这里才会改动任何东西。载荷为可移植性以纯 numpy 保存，必须搬回目标所用的数组
+    # 模块——把 numpy 写进 CuPy 状态会得到一个"看起来恢复了"却在第一次 kernel 就失败的状态。
+    xp = _array_module(state.r, state.p)
+    # Copies, not views.  ``asarray`` on a NumPy payload returns the payload's own
+    # buffer, so two targets restored from one checkpoint shared memory with each
+    # other and with the payload: writing to one silently changed the others.
+    # 复制而非视图。NumPy 载荷上的 ``asarray`` 返回载荷自己的缓冲区，于是从同一检查点恢复的
+    # 两个目标彼此、以及与载荷共享内存：改一个会静默改掉其它。
+    def _owned(values):
+        return xp.array(xp.asarray(values), copy=True)
+
+    state.r = _owned(payload["state"]["r"])
+    state.p = _owned(payload["state"]["p"])
+    state.box = _owned(payload["state"]["box"])
+    extension.bead_r = _owned(payload["extension"]["bead_r"])
+    extension.bead_p = _owned(payload["extension"]["bead_p"])
+    extension.sync_from_beads(state)
+
+    if thermostat is not None and "thermostat" in payload:
+        _apply_operator_state(thermostat, payload["thermostat"])
+    if prepared_barostat is not None:
+        _apply_operator_state(barostat, prepared_barostat["block"])
+        barostat.velocity = prepared_barostat["velocity"]
+        if prepared_barostat["mass"] is not None:
+            barostat.mass = prepared_barostat["mass"]
+
+    return {"step": int(clock["step"]), "time": float(clock["time"])}
+
+
+def save(payload, directory):
+    """Write ``checkpoint.npz`` and ``checkpoint.json``, refusing to overwrite.
+
+    Args:
+        payload: Output of :func:`capture`. / :func:`capture` 的输出。
+        directory: Target directory. / 目标目录。
+
+    Raises:
+        FileExistsError: If the directory already holds a checkpoint.
+    """
+    directory = Path(directory)
+    npz_path = directory / "checkpoint.npz"
+    meta_path = directory / "checkpoint.json"
+    if directory.exists() and (npz_path.exists() or meta_path.exists()):
+        raise FileExistsError(
+            f"{directory} already holds a checkpoint; use a fresh directory"
+        )
+    directory.mkdir(parents=True, exist_ok=True)
+
+    arrays, meta = {}, {
+        "version": FORMAT_VERSION,
+        "clock": payload["clock"],
+        # The signature is the run's identity; dropping it on the way to disk made
+        # a strict restore fail with "the checkpoint did not freeze ..." even though
+        # capture had recorded it.
+        # 签名是运行身份；写盘时丢掉它，会让严格恢复报"检查点未冻结…"，尽管采集时确实记了。
+        "signature": payload.get("signature", {}),
+    }
+    for section in ("state", "extension"):
+        meta[section] = {}
+        for name, value in payload[section].items():
+            if isinstance(value, np.ndarray):
+                arrays[f"{section}__{name}"] = value
+            else:
+                meta[section][name] = value
+    # The operator blocks carry either a counter (``seed``/``draws``) or an opaque
+    # generator state.  Only the latter needs the array workaround, and treating the
+    # whole block uniformly used to drop the counter on the floor -- the checkpoint
+    # then restored no noise state at all, and the resumed run silently diverged.
+    # 算子块要么带计数器（``seed``/``draws``），要么带不透明生成器状态。只有后者需要数组
+    # 变通；早先统一处理整块会把计数器丢掉——检查点因此完全没有恢复噪声状态，续跑静默发散。
+    for section in ("thermostat", "barostat"):
+        if section not in payload:
+            continue
+        block = dict(payload[section])
+        rng = block.pop("rng", None)
+        meta[section] = block
+        if rng is None:
+            continue
+        if rng["kind"] == "property":
+            meta[f"{section}_rng"] = rng
+        else:
+            meta[f"{section}_rng_kind"] = rng["kind"]
+            arrays[f"{section}_rng"] = np.asarray(rng["state"], dtype=object)
+    meta["extra"] = payload.get("extra", {})
+
+    np.savez_compressed(npz_path, **arrays)
+    meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True,
+                                    default=str) + "\n")
+
+
+def load(directory):
+    """Read a checkpoint written by :func:`save`.
+
+    Args:
+        directory: Directory holding the checkpoint. / 含检查点的目录。
+
+    Returns:
+        The payload dict, in the same shape :func:`capture` produced.
+
+    Raises:
+        FileNotFoundError: If the directory holds no checkpoint.
+    """
+    directory = Path(directory)
+    npz_path = directory / "checkpoint.npz"
+    meta_path = directory / "checkpoint.json"
+    if not npz_path.is_file() or not meta_path.is_file():
+        raise FileNotFoundError(f"{directory} holds no checkpoint")
+    meta = json.loads(meta_path.read_text())
+    payload = {
+        "version": meta["version"],
+        "clock": meta["clock"],
+        "state": dict(meta["state"]),
+        "extension": dict(meta["extension"]),
+        "signature": meta.get("signature", {}),
+        "extra": meta.get("extra", {}),
+    }
+    with np.load(npz_path) as arrays:
+        for key in arrays.files:
+            if key.endswith("_rng"):
+                continue
+            section, name = key.split("__", 1)
+            payload[section][name] = arrays[key]
+    for section in ("thermostat", "barostat"):
+        if section in meta:
+            payload[section] = dict(meta[section])
+        if f"{section}_rng" in meta:
+            payload.setdefault(section, {})["rng"] = meta[f"{section}_rng"]
+    return payload
+
+
+# Public aliases: the module's verbs read better at a call site than as bare noun
+# functions, and the driver-level entry points get a stable name to import.
+# 公开别名：调用点读起来更顺，也给 driver 层一个稳定的导入名。
+capture_checkpoint = capture
+restore_checkpoint = restore
+save_checkpoint = save
+load_checkpoint = load
+
+
+def _resolve_noise_operators(simulation, payload, thermostat, barostat):
+    """Match the recorded noise blocks to the driver's own operators.
+
+    The drivers hold their random operators as attributes, so asking the caller to
+    pass them again meant a default call could report success while restoring
+    nothing: the arrays and the clock came back, the noise stream did not, and the
+    continued trajectory was a different one.
+
+    driver 自己就持有随机算子，要求调用方再传一遍，会让默认调用"成功"却什么都没恢复：
+    数组和时钟回来了、噪声流没有，续跑的是另一条轨迹。
+
+    Args:
+        simulation: The driver being restored into. / 被恢复的 driver。
+        payload: The checkpoint payload. / 检查点载荷。
+        thermostat: Caller-supplied thermostat, or ``None``.
+            / 调用方提供的恒温器，或 ``None``。
+        barostat: Caller-supplied barostat, or ``None``.
+
+    Returns:
+        ``(thermostat, barostat)`` taken from the driver.
+
+    Raises:
+        ValueError: If the caller named an operator the driver does not have, if the
+            driver has one the checkpoint did not record, or if the checkpoint
+            recorded one the driver does not have.
+    """
+    ensemble = getattr(simulation, "ensemble", None)
+    actual = {}
+    for name in ("thermostat", "barostat"):
+        operator = getattr(ensemble, name, None)
+        if operator is not None:
+            actual[name] = operator
+
+    for name, given in (("thermostat", thermostat), ("barostat", barostat)):
+        if given is None:
+            continue
+        if actual.get(name) is not given:
+            raise ValueError(
+                f"the supplied {name} is not the operator this driver runs; pass "
+                "None and let the restore use the driver's own operator"
+            )
+
+    for name in actual:
+        if name not in payload:
+            raise ValueError(
+                f"the driver has a {name} but the checkpoint recorded no state for "
+                "it; the noise stream cannot be reproduced"
+            )
+    for name in ("thermostat", "barostat"):
+        if name in payload and name not in actual:
+            raise ValueError(
+                f"the checkpoint recorded a {name} but the driver has none"
+            )
+    return actual.get("thermostat"), actual.get("barostat")
+
+
+def capture_simulation(simulation, *, signature=None, model_fingerprint=None,
+                       require_weights=False, provenance=False):
+    """Capture a checkpoint from a driver, without hand-listing its parts.
+
+    The low-level :func:`capture` asks the caller to pass the state, the extension,
+    the clock and each random operator.  Forgetting one produced a payload that only
+    failed at restore time -- the checkpoint looked complete.  This mirrors
+    :func:`restore_simulation`: it reads those pieces from the driver itself, so a
+    payload built here always carries the noise streams the driver actually runs.
+
+    低层 :func:`capture` 要求调用方逐个传入 state、extension、时钟与每个随机算子。漏一个就会
+    产出只在恢复时才失败的载荷——而检查点看起来是完整的。本函数与 :func:`restore_simulation`
+    对称：从 driver 自身读取这些部件，因此这里产出的载荷必然带有 driver 实际运行的噪声流。
+
+    Args:
+        simulation: Driver that has finished the steps being checkpointed.
+            / 已完成待存步数的 driver。
+        signature: Optional run signature; derived from the driver when omitted.
+            / 可选运行签名；省略时从 driver 派生。
+        model_fingerprint: Optional caller-supplied artifact identity.
+            / 可选的外部 artifact 身份。
+        require_weights: Demand a weight or declared-parameter identity from the
+            provider. / 要求 provider 提供权重或声明参数身份。
+
+    Returns:
+        The checkpoint payload. / 检查点载荷。
+
+    Raises:
+        ValueError: If the driver has no ring-polymer extension, or the signature
+            cannot be built.
+    """
+    from ..state import RingPolymerExtension
+    from .pimd_signature import build_signature
+
+    # A driver that failed mid-step holds a half step: the thermostat may have drawn
+    # noise and moved the momenta while the clock still reports the previous step.
+    # Capturing that would produce a checkpoint that cannot be continued honestly.
+    # 在一步中途失败的 driver 处于"半步"：恒温器可能已抽噪声并改动动量，而时钟仍报上一步。
+    # 采集它会产生一个无法诚实续跑的检查点。
+    if getattr(simulation, "_failed", False):
+        raise ValueError(
+            "the driver has failed, so its state may be a half step (noise drawn, "
+            "clock not advanced); a checkpoint cannot be taken from it"
+        )
+
+    state = simulation.state
+    getter = getattr(state, "get_extension", None)
+    extension = (
+        getter(RingPolymerExtension.descriptor, required=False)
+        if callable(getter) else None
+    )
+    if extension is None:
+        raise ValueError(
+            "the driver state has no ring-polymer extension; there is nothing to "
+            "checkpoint"
+        )
+
+    ensemble = getattr(simulation, "ensemble", None)
+    if signature is None:
+        signature = build_signature(
+            simulation, model_fingerprint=model_fingerprint,
+            require_weights=require_weights, provenance=provenance,
+        )
+
+    payload = capture(
+        state, extension,
+        step=int(simulation.step_count), time=float(simulation.time),
+        thermostat=getattr(ensemble, "thermostat", None),
+        barostat=getattr(ensemble, "barostat", None),
+        signature=signature,
+    )
+
+    # Fail here, not at restore.  An unseeded operator records an opaque generator
+    # state, which the supported restore refuses -- so a checkpoint taken from such a
+    # driver is unusable, and the user would only discover that when trying to resume,
+    # possibly hours later.  Naming the fix at capture time is the difference between a
+    # dead end and a one-line change.
+    # 在这里失败，而不是在恢复时。无种子算子记录的是不透明生成器状态，受支持的恢复会拒绝它——
+    # 于是这样采出的检查点不可用，而用户要等到续跑时才会发现，可能已是几小时之后。在采集时指出
+    # 改法，这是"死路"与"改一行"的区别。
+    opaque = [
+        name for name in ("thermostat", "barostat")
+        if name in payload and "seed" not in payload[name]
+    ]
+    if opaque:
+        raise ValueError(
+            f"the driver's {opaque} use an opaque random source, so this checkpoint "
+            "could not be restored. Construct the ensemble with seed=<int> instead of "
+            "rng=<generator>; the initializer's own rng is unaffected."
+        )
+    return payload
+
+
+def restore_simulation(payload, simulation, *, thermostat=None, barostat=None,
+                       signature=None, allow_opaque=False, strict=True,
+                       provenance=False):
+    """Restore a checkpoint into a ``Simulation``, clock included.
+
+    Restoring the arrays and *returning* the clock is not the same as resuming: a
+    driver that keeps ``step_count`` at zero looks correct in bead space and
+    silently breaks every time-dependent feature -- temperature ramps, observer
+    cadence, output cadence.
+
+    恢复数组并**返回**时钟并不等于续跑：driver 的 ``step_count`` 停在零时，bead 空间看起来
+    正确，而所有依赖时间的功能（温度 ramp、observer 节奏、输出节奏）都会静默出错。
+
+    Args:
+        payload: Output of :func:`capture`. / :func:`capture` 的输出。
+        simulation: ``Simulation``-like object with ``state``, ``step_count``,
+            ``time`` and optionally ``invalidate_caches``.
+            / 具有 ``state``、``step_count``、``time`` 及可选 ``invalidate_caches``
+            的对象。
+        thermostat: Operator whose noise stream should be restored.
+            / 需要恢复噪声流的算子。
+        barostat: Operator whose piston state should be restored.
+            / 需要恢复活塞状态的算子。
+
+    Returns:
+        The restored clock dict.
+
+    Raises:
+        ValueError: If the simulation's state has no ring-polymer extension, or
+            propagated from :func:`restore`.
+    """
+    from ..state import RingPolymerExtension
+
+    # A driver that failed mid-step holds a half step: the thermostat may have drawn
+    # noise and moved the momenta while the clock still reports the previous step.
+    # Capturing that would produce a checkpoint that cannot be continued honestly.
+    # 在一步中途失败的 driver 处于"半步"：恒温器可能已抽噪声并改动动量，而时钟仍报上一步。
+    # 采集它会产生一个无法诚实续跑的检查点。
+    if getattr(simulation, "_failed", False):
+        raise ValueError(
+            "the driver has failed, so its state may be a half step (noise drawn, "
+            "clock not advanced); a checkpoint cannot be taken from it"
+        )
+
+    state = simulation.state
+    getter = getattr(state, "get_extension", None)
+    extension = getter(RingPolymerExtension.descriptor, required=False) \
+        if callable(getter) else None
+    if extension is None:
+        raise ValueError(
+            "the simulation state has no ring-polymer extension; this checkpoint "
+            "cannot be applied to it"
+        )
+
+    # A fresh driver that still carries initializers will run them on the next
+    # step, because ``_initialized`` is False -- re-drawing the beads and silently
+    # overwriting everything just restored.  Refuse rather than flip the flag: the
+    # initializer is not the only component with a lifecycle.
+    # 仍带初始化器的 fresh driver 会在下一步重跑它们（``_initialized`` 为 False）——重抽 bead
+    # 并静默覆盖刚恢复的一切。拒绝而不是去翻那个标志位：初始化器不是唯一有生命周期的组件。
+    if not getattr(simulation, "_initialized", True):
+        initializer = getattr(simulation, "initializer", None)
+        if initializer:
+            raise ValueError(
+                "this Simulation is not initialized and still carries "
+                f"{len(initializer)} initializer(s); the next step would re-draw the "
+                "beads and overwrite the restored state. Construct the resume driver "
+                "with initializer=[] and restore into it."
+            )
+
+    # Core checks run on every call, strict or not.  ``strict=False`` used to skip the
+    # noise-operator binding and the missing-block protection, which meant the
+    # "simple" path could silently restore a run without its noise streams.
+    # 核心检查在每次调用都执行，无论 strict 与否。``strict=False`` 原本会跳过随机算子绑定与
+    # 缺块保护，于是"简单"路径会静默恢复出没有噪声流的运行。
+    from .pimd_signature import build_signature, require_supported_components
+
+    if allow_opaque:
+        raise ValueError(
+            "the supported surface is a seeded noise source; an opaque generator "
+            "state is refused"
+        )
+    require_supported_components(simulation)
+    thermostat, barostat = _resolve_noise_operators(
+        simulation, payload, thermostat, barostat
+    )
+
+    if not getattr(simulation, "_initialized", True):
+        initializer = getattr(simulation, "initializer", None)
+        if initializer:
+            raise ValueError(
+                "this Simulation is not initialized and still carries "
+                f"{len(initializer)} initializer(s); the next step would re-draw the "
+                "beads and overwrite the restored state. Construct the resume driver "
+                "with initializer=[] and restore into it."
+            )
+
+    compare_fields = None
+    if strict:
+        # The target signature is derived from the driver, never taken from the
+        # caller: a restore into a driver with a different timestep must fail even
+        # when the caller passes the source's dictionary.
+        # 目标签名由 driver 派生，绝不取自调用方：目标 dt 不同的恢复必须失败，即使调用方传了
+        # 源的字典。
+        artifact = None
+        if signature is not None:
+            artifact = signature.get("model_fingerprint")
+        derived = build_signature(
+            simulation, model_fingerprint=artifact, provenance=provenance
+        )
+        signature = require_signature(derived, derived["ensemble"])
+        # Provenance fields are only compared when they were asked for.
+        # provenance 字段只在被要求时比较。
+        compare_fields = set(signature)
+    else:
+        signature = None
+
+    clock = restore(
+        payload, state, extension, thermostat=thermostat, barostat=barostat,
+        signature=signature, allow_opaque=allow_opaque,
+        compare_fields=compare_fields,
+    )
+    simulation.step_count = clock["step"]
+    simulation.time = clock["time"]
+    invalidate = getattr(simulation, "invalidate_caches", None)
+    if callable(invalidate):
+        invalidate()
+    return clock
+
+
+restore_simulation_checkpoint = restore_simulation
+capture_simulation_checkpoint = capture_simulation

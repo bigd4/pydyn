@@ -11,7 +11,40 @@ _LAZY_EXPORTS.update({
     "VelocityInitializer": ".initializer",
     "MaxwellBoltzmannDistribution": ".initializer",
     "TSPINMaxwellBoltzmannDistribution": ".initializer",
+    # Path-integral molecular dynamics.  Exported here so a user never has to
+    # reach into pydyn.dynamics.ensembles.pimd or construct operators by hand.
+    # 路径积分分子动力学。在此导出，使用户不必深入 ensembles.pimd 或手工拼装算子。
+    "RingPolymerInitializer": ".initializer",
+    "BeadForceEvaluator": ".beadforce",
+    "PIMDBase": ".ensembles.pimd",
+    "PIMDNVE": ".ensembles.pimd",
+    "PIMDNVT": ".ensembles.pimd",
+    "PIMDNPT": ".ensembles.pimd",
+    "PILELangevinOp": ".ensembles.pimd",
+    "CentroidDriftOp": ".ensembles.pimd",
+    "BeadKickOp": ".ensembles.pimd",
+    "ModePropagationOp": ".ensembles.pimd",
+    "BZPBarostatOUOp": ".ensembles.pimd",
+    "BZPBarostatKickOp": ".ensembles.pimd",
+    "BZPCentroidCellOp": ".ensembles.pimd",
+    "ScalarRecorder": ".pimd_record",
+    "capture_checkpoint": ".pimd_checkpoint",
+    "capture_simulation": ".pimd_checkpoint",
+    "capture_simulation_checkpoint": ".pimd_checkpoint",
+    "require_signature": ".pimd_checkpoint",
+    "matching_signature": ".pimd_signature",
+    "build_signature": ".pimd_signature",
+    "restore_checkpoint": ".pimd_checkpoint",
+    "restore_simulation_checkpoint": ".pimd_checkpoint",
+    "save_checkpoint": ".pimd_checkpoint",
+    "load_checkpoint": ".pimd_checkpoint",
 })
+
+#: Estimator names returned by ``PIMDBase.get_estimators``.
+#: ``PIMDBase.get_estimators`` 返回的估计量名称。
+ESTIMATOR_KEYS = (
+    "K_cv", "K_prim", "K_vir", "p_cv", "p_prim", "V_spring",
+)
 
 __all__ = list(_LAZY_EXPORTS)
 

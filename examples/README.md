@@ -40,6 +40,18 @@ Auxiliary scripts keep purpose-specific names such as `convert.py`.
   HOTPP graphite slab under nonhydrostatic in-plane pressure with the vacuum
   direction fixed.
 
+## Path-Integral MD
+
+- [dynamics/pimd-nvt-npt](dynamics/pimd-nvt-npt/README.md): PIMD (RPMD) in NVE, PILE-L
+  NVT or isotropic NPT. Usage: `python examples/dynamics/pimd-nvt-npt/run.py
+  --ensemble nvt --beads 8`.
+- [dynamics/pimd-restart](dynamics/pimd-restart/README.md): checkpoint a run, resume it
+  from disk, and check that the resumed trajectory is a continuation. Runs as an
+  acceptance program: a broken resume exits non-zero.
+
+Both take `--model-file` and `--structure`. PIMD needs the bead count and, for NPT, the
+pressure target; the restart example also takes `--run-steps`/`--resume-steps`.
+
 ## Spin
 
 - [spin/llg-vse2](spin/llg-vse2/README.md): VSe2 spin dynamics with LLG.

@@ -1262,3 +1262,25 @@ These short engineering fixtures do not establish convergence or throughput
 for larger production systems.
 
 Portable WSL tools require caller-selected environments; site-packages is derived from the active Python version. ABI audits take an explicit C++ loader. Deterministic vendoring omits the upstream developer validation archive, retains pinned guide links and records this exclusion; algorithm sources remain unchanged.
+
+## Path-Integral MD
+
+Conventions / 约定:
+
+- bead mass is the physical `m`; the spring constant of mode `k` is `m*omega_k^2` with
+  `omega_k = P*sqrt(lambda_k)/(beta*hbar)`, `lambda_k = 4*sin^2(pi*k/P)`;
+- `State.p` is the **centroid** momentum at the physical temperature; the bead momenta
+  live in `RingPolymerExtension.bead_p`;
+- estimators: `K_cv` (centroid-virial, quote this one), `K_prim`, `K_vir`.
+
+Betad mass / 单位: Angstrom, amu, ps, eV.  Note `omega_max = 2P/(beta*hbar)`, so the
+stable timestep shrinks as `1/P`: holding `omega_max*dt` fixed is the usual rule.
+
+Recovery guarantee / 恢复保证: seeded noise sources only, same code/backend/model, no
+unknown dynamical components, resume driver built with `initializer=[]`.  Model identity
+is the caller's responsibility; an optional `model_fingerprint` is recorded verbatim.
+The engine does not certify P/dt convergence, equilibration or property accuracy.
+
+Tests / 测试: `tests/test_ringpolymer*.py` (math), `test_pimd_ops.py` / `test_pimd_npt.py`
+(ensembles), `test_pimd_checkpoint.py` + `test_pimd_resume_end_to_end.py` (restore),
+`test_pimd_harmonic_reference.py` (finite-P reference).

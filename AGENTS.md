@@ -277,3 +277,33 @@
 - Portable WSL helpers require caller-selected environments and derive site-packages from the active Python version. Vendor algorithm/user resources deterministically; keep machine-specific upstream validation archives out of the tree and retain pinned source links.
 
 - The TI example analyser requires at least two retained samples and two nonempty blocks in every window, and finite means and standard errors. Reject invalid statistics before reporting free energy; this minimum does not establish independence or convergence.
+
+## Path-integral MD invariants
+
+- Bead mass is the physical `m`; the spring constant of mode `k` is `m*omega_k^2` with
+  `omega_k = P*sqrt(lambda_k)/(beta*hbar)` and `lambda_k = 4*sin^2(pi*k/P)`. `State.r`
+  and `State.p` hold the **centroid**; the bead arrays live in
+  `RingPolymerExtension.bead_r`/`bead_p`. Anything that writes one representation must
+  reconcile the other or the first kick restores momentum a constraint removed.
+
+- `omega_max = 2P/(beta*hbar)`, so the stable timestep shrinks as `1/P`; holding
+  `omega_max*dt` fixed is the convention when comparing bead counts.
+
+- Quote `K_cv` as the kinetic energy. `K_prim` and `K_vir` are comparison estimators;
+  `K_prim` may be negative for few beads. Every estimator carries a finite-bead
+  discretisation error that grows with `beta*hbar*omega`, so a value is only meaningful
+  after a bead-convergence check for the system at hand. The engine does not decide
+  whether that has been done.
+
+- Checkpoint/restore supports seeded NVT/NPT only. Construct ensembles with `seed=`;
+  an opaque `rng=` cannot be restored and `capture_simulation` refuses it at capture
+  time. The engine records what a driver can read (`dt`, ensemble, bead count,
+  temperature, propagator, coupling, `tau`, plus NPT pressure/`tau_p`/piston mass) and
+  refuses a mismatch; it does **not** hash model weights, so model identity remains the
+  caller's responsibility. Drivers carrying constraints, observers, updaters or hooks
+  are outside the restore surface. A resume driver is built with `initializer=[]`.
+
+- `Simulation._failed` means the clock and the state disagree (a half step), not that
+  something raised. The commit boundary is explicit: physics, clock, updaters and
+  `after_step` hooks must all succeed before a later exception counts as observation
+  only. Capture and further steps are refused on a failed driver.

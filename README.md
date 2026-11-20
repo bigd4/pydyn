@@ -155,3 +155,84 @@ ensemble = MTTKNPT(
 ```
 
 Here `z`, `xz`, and `yz` are fixed, so the vacuum layer cannot collapse.
+
+## Path-Integral MD (PIMD)
+
+RPMD with physical bead masses. Three ensembles, all reachable through the standard
+`Simulation`:
+
+| Ensemble | Class | Notes |
+|---|---|---|
+| NVE | `PIMDNVE` | no thermostat; **runs, but is not in the checkpoint schema** |
+| NVT | `PIMDNVT` | PILE-L, seeded noise |
+| NPT | `PIMDNPT` | isotropic BZP, seeded particle **and** piston noise |
+
+```python
+from pydyn.dynamics import PIMDNVT, RingPolymerInitializer, Simulation
+
+ensemble = PIMDNVT(bead_evaluator, tau=0.1, seed=2026)   # seed=, not rng=
+simulation = Simulation(
+    state, context, dt_ps,
+    [RingPolymerInitializer(rng=cp.random.default_rng(2026))],
+    ensemble,
+)
+simulation.run(steps)
+```
+
+Runnable examples: [pimd-nvt-npt](examples/dynamics/pimd-nvt-npt/README.md) covers all
+three ensembles, and [pimd-restart](examples/dynamics/pimd-restart/README.md) covers
+checkpoint and resume.
+
+### Checkpoint and resume
+
+```python
+from pydyn.dynamics import (capture_simulation, save_checkpoint, load_checkpoint,
+                            restore_simulation_checkpoint)
+
+save_checkpoint(capture_simulation(simulation), "run.ckpt")     # after any number of steps
+
+# Rebuild the state, the extension and the ensemble: the checkpoint describes them,
+# it does not hand back the live objects.  Reusing a running driver's objects would
+# restore into a trajectory that is still being integrated.
+# 重建 state、extension 与系综：检查点描述它们，但不返回活对象。复用正在运行的 driver 的
+# 对象会恢复进一条仍在积分的轨迹。
+resume = Simulation(state, context, dt_ps, [], ensemble)        # no initializers
+restore_simulation_checkpoint(load_checkpoint("run.ckpt"), resume)
+resume.run(more_steps)                                          # continues, it does not restart
+```
+
+`capture_simulation` and `restore_simulation_checkpoint` both work from the driver, so a
+checkpoint cannot silently miss a noise stream. What is guaranteed:
+
+- **seeded noise sources only.** Construct the ensemble with `seed=`; an opaque
+  `rng=<generator>` cannot be restored and `capture_simulation` refuses it at capture
+  time rather than at resume time.
+- **same code, same backend, same model.** The engine records the fields a driver can
+  read (`dt`, ensemble, bead count, temperature, propagator, coupling, `tau`, and for
+  NPT the pressure, `tau_p` and piston mass) and refuses a restore whose values differ.
+  It does **not** hash model weights or operator implementations: keeping the model the
+  same is the caller's responsibility. An optional `model_fingerprint=` string is
+  recorded and compared verbatim if you want a reminder.
+- **no unknown dynamical components.** A driver carrying constraints, observers,
+  updaters or hooks is refused, because none of them is captured.
+- **the resume driver is built with `initializer=[]`.** A driver that still carries
+  initializers would re-run them on the first step and overwrite the restore.
+- Restoration includes the clock, both noise streams and the piston state; restored
+  arrays are independent copies, not views of the checkpoint.
+
+Starting a *new* stage from an old state (changing `dt` or `T`) is a different operation
+and does not reproduce the original trajectory; construct a fresh stage explicitly.
+
+### Estimating quantum kinetic energy
+
+`get_estimators()` returns `K_cv`, `K_prim`, `K_vir` and the pressure. `K_cv` is the one
+to quote; `K_prim` is noisier and may be negative for a few beads. All three carry a
+finite-bead discretisation error: the number of beads needed grows with
+`beta * hbar * omega`, so a value is only meaningful once a bead-convergence check has
+been done for *your* system and temperature. This engine does not decide that for you.
+
+### What output is not
+
+`TrajectoryWriter` and `State.to_atoms()` write the **centroid** structure, not the full
+bead path. A full PIMD restart needs the dedicated checkpoint above, not an atomic
+trajectory file.

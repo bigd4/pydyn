@@ -746,6 +746,76 @@ input boundary when convenient.
   starting a physically different run.
 
 
+## Path-integral MD (PIMD)
+
+RPMD with physical bead masses. Three ensembles are available through the standard
+`Simulation`:
+
+| Ensemble | Class | Notes |
+|---|---|---|
+| NVE | `PIMDNVE` | no thermostat |
+| NVT | `PIMDNVT` | PILE-L; construct with `seed=` |
+| NPT | `PIMDNPT` | isotropic BZP; particle **and** piston noise are seeded |
+
+```python
+from pydyn.dynamics import PIMDNVT, RingPolymerInitializer, Simulation
+
+ensemble = PIMDNVT(bead_evaluator, tau=0.1, seed=2026)     # seed=, not rng=
+simulation = Simulation(
+    state, context, dt_ps,
+    [RingPolymerInitializer(rng=cp.random.default_rng(2026))],
+    ensemble,
+)
+simulation.run(steps)
+```
+
+`get_estimators()` returns `K_cv`, `K_prim`, `K_vir`, `V_spring`, `PE`, `stress_cv`,
+`p_prim` and `p_cv`. Quote **`K_cv`**: it is the physical kinetic energy and has the
+smallest variance; `K_prim` is noisier and can come out negative with few beads.
+Every estimator carries a finite-bead discretisation error whose size grows with
+`beta * hbar * omega`, so the value is only meaningful once a bead-convergence check has
+been done for your system and temperature. The engine does not decide that for you.
+
+Run `python examples/dynamics/pimd-nvt-npt/run.py --ensemble nvt --beads 8` for a
+working start.
+
+### Checkpoint and resume
+
+```python
+from pydyn.dynamics import (capture_simulation, save_checkpoint, load_checkpoint,
+                            restore_simulation_checkpoint)
+
+save_checkpoint(capture_simulation(simulation), "run.ckpt")
+
+resume = Simulation(state, context, dt_ps, [], ensemble)   # rebuild, no initializers
+restore_simulation_checkpoint(load_checkpoint("run.ckpt"), resume)
+resume.run(more_steps)                                     # continues, does not restart
+```
+
+Both entry points work from the driver, so a checkpoint cannot silently miss a noise
+stream. What is guaranteed:
+
+- **Seeded noise sources only.** Build the ensemble with `seed=`; an opaque
+  `rng=<generator>` cannot be restored, and `capture_simulation` refuses it at capture
+  time rather than at resume time.
+- **Same code, backend and model.** The engine records what a driver can read (`dt`,
+  ensemble, bead count, temperature, propagator, coupling, `tau`, and for NPT the
+  pressure, `tau_p` and piston mass) and refuses a restore whose values differ. It does
+  **not** hash model weights; keeping the model the same is your responsibility. An
+  optional `model_fingerprint=` string is recorded and compared verbatim.
+- **No unknown dynamical components.** A driver carrying constraints, observers,
+  updaters or hooks is refused, because none of them is captured.
+- **The resume driver is built with `initializer=[]`.** One that still carries
+  initializers would re-run them on the first step and overwrite the restore.
+- The clock, both noise counters and the piston state come back; restored arrays are
+  independent copies, not views of the checkpoint.
+
+Starting a *new* stage from an old state (changing `dt` or `T`) does not reproduce the
+original trajectory; build a fresh stage explicitly.
+
+`TrajectoryWriter` and `State.to_atoms()` write the **centroid** structure, not the bead
+path. A full PIMD restart needs the checkpoint above.
+
 ## Native pyGAS sampling
 
 Install the optional workflow dependencies with `pip install -e ".[sampling,cuda12]"`

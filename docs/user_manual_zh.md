@@ -724,6 +724,64 @@ PyDyn 内部保持一套统一的单位约定，并在边界处进行转换。
   在开始物理设置不同的模拟之前，请移除或重新创建相应的模拟状态扩展。
 
 
+## 路径积分分子动力学（PIMD）
+
+RPMD，bead 质量为物理质量。三个系综都走标准 `Simulation`：
+
+| 系综 | 类 | 说明 |
+|---|---|---|
+| NVE | `PIMDNVE` | 无恒温器 |
+| NVT | `PIMDNVT` | PILE-L；用 `seed=` 构造 |
+| NPT | `PIMDNPT` | 各向同性 BZP；粒子与活塞噪声都带种子 |
+
+```python
+from pydyn.dynamics import PIMDNVT, RingPolymerInitializer, Simulation
+
+ensemble = PIMDNVT(bead_evaluator, tau=0.1, seed=2026)     # 用 seed=，不要用 rng=
+simulation = Simulation(
+    state, context, dt_ps,
+    [RingPolymerInitializer(rng=cp.random.default_rng(2026))],
+    ensemble,
+)
+simulation.run(steps)
+```
+
+`get_estimators()` 返回 `K_cv`、`K_prim`、`K_vir`、`V_spring`、`PE`、`stress_cv`、
+`p_prim`、`p_cv`。**引用 `K_cv`**：它是物理动能且方差最小；`K_prim` 噪声更大，bead 少时
+可能为负。所有估计量都带有限 bead 离散化误差，量级随 `beta * hbar * omega` 增长，因此
+必须针对你的体系与温度做过 bead 收敛检查后才有意义——引擎不替使用者做这个判断。
+
+可直接运行 `python examples/dynamics/pimd-nvt-npt/run.py --ensemble nvt --beads 8`。
+
+### 检查点与续跑
+
+```python
+from pydyn.dynamics import (capture_simulation, save_checkpoint, load_checkpoint,
+                            restore_simulation_checkpoint)
+
+save_checkpoint(capture_simulation(simulation), "run.ckpt")
+
+resume = Simulation(state, context, dt_ps, [], ensemble)   # 重建，不带初始化器
+restore_simulation_checkpoint(load_checkpoint("run.ckpt"), resume)
+resume.run(more_steps)                                     # 是继续，不是重新开始
+```
+
+两个入口都从 driver 取数，因此检查点不会静默漏掉噪声流。保证范围：
+
+- **只支持带种子的噪声源**：用 `seed=` 构造；不透明 `rng=<generator>` 无法恢复，
+  `capture_simulation` 会在**采集时**就拒绝并提示改法；
+- **同代码、同后端、同模型**：引擎记录 driver 能读到的字段（`dt`、系综、bead 数、温度、
+  传播子、耦合、`tau`，NPT 另加压强、`tau_p`、活塞质量），不符即拒绝。引擎**不哈希权重**，
+  模型一致由使用者负责；可选 `model_fingerprint=` 原样记录并比较；
+- **不支持未知动力学组件**：带 constraints/observers/updaters/hooks 的 driver 拒绝恢复；
+- **续跑 driver 必须用 `initializer=[]`**，否则第一步会重跑初始化器覆盖恢复内容；
+- 时钟、两路噪声计数与活塞状态都会恢复；恢复出的数组是**独立副本**，不是检查点的视图。
+
+从旧状态开启**新阶段**（改 `dt` 或 `T`）不会复现原轨迹，需要显式新建阶段。
+
+`TrajectoryWriter` 与 `State.to_atoms()` 写的是**质心**结构，不是 bead 路径；完整 PIMD
+重启要用上面的检查点。
+
 ## 原生 pyGAS 采样
 
 在匹配的 Python 3.10+ CUDA 环境中运行 `pip install -e ".[sampling,cuda12]"`。

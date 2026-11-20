@@ -1,0 +1,128 @@
+"""Undefined-name check for the scripts the CPU suite never imports.
+对 CPU 套件从不导入的脚本做未定义名检查。
+
+The GPU scripts are invisible to everything else: ``py_compile`` cannot see a
+NameError inside a function, the CPU suite does not import them, and a GPU job only
+finds one after paying for a full sampling run.  Three such defects reached jobs
+before this check existed.
+
+**Scope**: the top level of ``tests/gpu_checks`` only; the glob does not recurse.
+**范围**：仅 ``tests/gpu_checks`` 顶层；glob 不递归。
+
+**What it covers**: a name that is *loaded* somewhere in the module but never bound
+anywhere in it -- not by assignment, import, function or class definition, argument,
+``for``/``with``/comprehension target, exception handler, or ``global``/``nonlocal``
+declaration.  That is exactly the shape of the failures observed.
+
+**What it does not cover**: it is not a scope analyser.  A name bound in one function
+and used in another counts as bound, so an out-of-scope use can slip through; and it
+cannot see runtime semantics at all -- a CuPy implicit conversion or a wrong dtype is
+outside its reach.  A mature linter (ruff/pyflakes) would do better and is not
+installed in the project environment.
+
+GPU 脚本对其他检查手段都是盲区：``py_compile`` 看不见函数体内的 NameError，CPU 套件不导入
+它们，GPU 作业要付完一整段采样才发现。在本检查出现之前，已有三个这样的缺陷跑进了作业。
+
+**覆盖**：模块中某处被**读取**、却在模块内任何位置都没有被绑定的名字——赋值、导入、函数或类
+定义、参数、``for``/``with``/推导式目标、异常处理器、``global``/``nonlocal`` 声明都算绑定。
+这正是观测到的失败形态。
+
+**不覆盖**：它不是作用域分析器。在一个函数里绑定、在另一个函数里使用的名字会被算作已绑定，
+因此跨作用域误用可能漏过；它也完全看不到运行期语义——CuPy 隐式转换或 dtype 错误不在其能力
+范围内。成熟 linter（ruff/pyflakes）会更好，但项目环境里没有安装。
+"""
+
+import ast
+import builtins
+from pathlib import Path
+
+import pytest
+
+#: Top-level scripts in ``tests/gpu_checks``.  The scan does not recurse, so a
+#: script placed in a subdirectory would escape it -- state the scope rather than
+#: call it "every script".
+#: ``tests/gpu_checks`` 顶层的脚本。扫描不递归，放进子目录的脚本会逃过检查——如实写明
+#: 范围，而不是声称"全部脚本"。
+SCRIPTS = sorted(Path(__file__).resolve().parent.joinpath("gpu_checks").glob("*.py"))
+
+
+def _bound_names(tree):
+    """Every name the module binds anywhere, by any construct.
+    模块中任何构造所绑定的全部名字。
+    """
+    bound = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bound.add(node.id)
+        elif isinstance(node, ast.arg):
+            bound.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.Global):
+            bound.update(node.names)
+        elif isinstance(node, ast.Nonlocal):
+            bound.update(node.names)
+    return bound
+
+
+def _loaded_names(tree):
+    """Every name the module reads.
+    模块读取的全部名字。
+    """
+    return {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+
+
+def _undefined(path):
+    tree = ast.parse(path.read_text())
+    available = _bound_names(tree) | set(dir(builtins)) | {"__file__", "__name__"}
+    return sorted(_loaded_names(tree) - available)
+
+
+@pytest.mark.parametrize("script", SCRIPTS, ids=lambda path: path.name)
+def test_no_undefined_names(script):
+    """A script that names something it never binds would crash at that line."""
+    missing = _undefined(script)
+    assert not missing, (
+        f"{script.name} loads names it never binds: {missing}. py_compile cannot "
+        "see this and a GPU job would find it only after sampling."
+    )
+
+
+def test_the_checker_would_catch_a_real_omission(tmp_path):
+    """The checker must fail on the defect it exists for, not just pass."""
+    broken = tmp_path / "broken.py"
+    broken.write_text(
+        "def main():\n"
+        "    value = 1\n"
+        "    return value + missing_name\n"
+    )
+    assert _undefined(broken) == ["missing_name"]
+
+
+def test_the_checker_accepts_handler_and_comprehension_names(tmp_path):
+    """Names bound by ``except ... as`` and comprehensions are legitimate."""
+    fine = tmp_path / "fine.py"
+    fine.write_text(
+        "def main():\n"
+        "    try:\n"
+        "        pass\n"
+        "    except ValueError as error:\n"
+        "        print(str(error))\n"
+        "    return [item * 2 for item in range(3)]\n"
+    )
+    assert _undefined(fine) == []
+
+
+def test_every_gpu_script_is_covered():
+    """A new script must not silently escape the check."""
+    names = {path.name for path in SCRIPTS}
+    assert {"pimd_acceptance.py", "pimd_rejudge.py", "pimd_restart_smoke.py"} <= names

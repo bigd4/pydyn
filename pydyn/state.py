@@ -6,8 +6,87 @@ atomic positions, momenta, masses, and auxiliary properties like spins
 and thermostat/barostat variables.
 """
 
+import math
 from typing import Optional, Dict, Any, Union
-import cupy as cp
+import contextlib
+
+import cupy as _cupy
+import numpy as _numpy
+
+
+class _ArrayModule:
+    """Proxy that lets ``State`` target cupy or numpy without touching call sites.
+
+    ``State`` uses ``cp.X`` in 128 places.  Rewriting them all to take an ``xp``
+    argument would touch the production GPU path for a testing convenience, so the
+    module-level name is a proxy whose target can be switched.  The default is cupy,
+    which is what every production path gets.
+
+    ``State`` 里有 128 处 ``cp.X``。为了测试便利而把它们全部改成 ``xp`` 参数，会动到生产的
+    GPU 路径，因此这里用一个可切换目标的模块级代理。默认是 cupy，即生产路径得到的行为。
+    """
+
+    def __init__(self, xp):
+        object.__setattr__(self, "_xp", xp)
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_xp"), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_xp"), name, value)
+
+
+cp = _ArrayModule(_cupy)
+
+_BACKENDS = {"cupy": _cupy, "numpy": _numpy}
+
+
+def set_backend(name):
+    """Select the array module used by ``State``.
+
+    .. warning::
+       This is a **testing** switch, not a supported multi-backend promise.  It is
+       process-global, so concurrent mixed backends are not safe; arrays already
+       created keep the backend they were made with; ``to_atoms`` needs
+       ``cupy.asnumpy`` and therefore fails under ``"numpy"``; and ``cupy`` is still
+       imported, so this does not remove the GPU dependency.
+
+       这是**测试**开关，不是正式的多后端承诺：它是进程全局的，并发混用后端不安全；已创建的
+       数组保持建立时的后端；``to_atoms`` 依赖 ``cupy.asnumpy``，在 ``"numpy"`` 下会失败；
+       且仍然导入 ``cupy``，因此并未移除 GPU 依赖。
+
+    Args:
+        name: ``"cupy"`` (default, production) or ``"numpy"`` (CPU tests).
+            / ``"cupy"``（默认，生产）或 ``"numpy"``（CPU 测试）。
+
+    Raises:
+        ValueError: If the name is unknown.
+    """
+    if name not in _BACKENDS:
+        raise ValueError(f"unknown backend {name!r}; choose from {sorted(_BACKENDS)}")
+    object.__setattr__(cp, "_xp", _BACKENDS[name])
+
+
+def get_backend():
+    """Name of the active backend. / 当前后端名。"""
+    for name, module in _BACKENDS.items():
+        if module is object.__getattribute__(cp, "_xp"):
+            return name
+    return "unknown"
+
+
+@contextlib.contextmanager
+def use_backend(name):
+    """Run a block with a chosen backend, restoring the previous one after.
+    在指定后端下运行一段代码，结束后恢复原后端。
+    """
+    previous = get_backend()
+    set_backend(name)
+    try:
+        yield
+    finally:
+        set_backend(previous)
+import numpy as np
 from .constants import Constants
 from ase import Atoms
 
@@ -1093,6 +1172,435 @@ class TSPINNHThermostatExtension(Extension):
             )
         )
         return float(energy)
+
+
+class RingPolymerExtension(Extension):
+    """Bead-resolved coordinates and momenta for path-integral MD.
+    路径积分分子动力学的 bead 坐标与动量扩展。
+
+    The bead arrays are the primary storage; ``State.r`` and ``State.p`` hold
+    their arithmetic mean, i.e. the physical centroid.  Every operator that
+    touches bead data must leave the state restored through
+    :meth:`sync_from_beads`, and every external write to ``State.r``/``State.p``
+    must go through :meth:`broadcast_centroid`.
+
+    bead 数组是主存储；``State.r`` 与 ``State.p`` 保存它们的算术平均，也就是物理质心。
+    凡是改动 bead 数据的算子，退出前都必须通过 :meth:`sync_from_beads` 恢复状态；凡是
+    外部对 ``State.r``/``State.p`` 的写入，都必经 :meth:`broadcast_centroid`。
+
+    Attributes:
+        bead_r: Bead coordinates, shape ``(P, N, 3)``, in Angstrom.
+            / bead 坐标，形状 ``(P, N, 3)``，单位 Å。
+        bead_p: Bead momenta, shape ``(P, N, 3)``, in ``amu*Angstrom/ps``.
+            / bead 动量，形状 ``(P, N, 3)``，单位 ``amu·Å/ps``。
+        P: Number of beads, ``>= 1``.
+            / bead 数，``>= 1``。
+        T_ref: Temperature the spring constants and thermostat targets were
+            built from, in kelvin.  Frozen at initialisation so that mass and
+            chain parameters do not drift under a temperature ramp.
+            / 构建弹簧常数与恒温目标所用的温度（K）。在初始化时冻结，避免在温度斜坡下
+            质量与链参数漂移。
+        nm_factor: Per-mode virtual-mass factor, shape ``(P,)``.  All ones for
+            RPMD; other couplings (TRPMD, CMD) are not implemented.
+            / 逐模虚拟质量因子，形状 ``(P,)``。RPMD 下全为 1；其他耦合（TRPMD、CMD）
+            尚未实现。
+        coupling: Coupling scheme identifier.
+            / 耦合方案标识。
+    """
+
+    descriptor: str = "ring_polymer"
+
+    #: Coupling schemes this extension currently supports.
+    #: 本扩展当前支持的耦合方案。
+    SUPPORTED_COUPLINGS = ("rpmd",)
+
+    def _xp(self):
+        """Array module of the stored bead arrays, defaulting to CuPy.
+        返回已存 bead 数组所属的数组模块，默认 CuPy。
+
+        Production always holds CuPy arrays here; NumPy is what the CPU-only
+        verification path uses.  The two modules are interchangeable for every
+        operation this extension performs.
+        生产中这里总是 CuPy 数组；NumPy 只用于无 GPU 的验证路径。本扩展用到的每个运算
+        在两个模块中语义一致。
+        """
+        for array in (self.bead_r, self.bead_p, self.nm_factor):
+            if array is not None and type(array).__module__.split(".")[0] == "numpy":
+                return np
+        return cp
+
+    def __init__(
+        self,
+        bead_r: Optional[cp.ndarray] = None,
+        bead_p: Optional[cp.ndarray] = None,
+        P: Optional[int] = None,
+        T_ref: Optional[float] = None,
+        nm_factor: Optional[cp.ndarray] = None,
+        coupling: str = "rpmd",
+    ) -> None:
+        """Initialize the ring-polymer extension.
+        初始化环聚合物扩展。
+
+        Args:
+            bead_r: Bead coordinates ``(P, N, 3)`` in Angstrom.
+                / bead 坐标 ``(P, N, 3)``，单位 Å。
+            bead_p: Bead momenta ``(P, N, 3)`` in ``amu*Angstrom/ps``.
+                / bead 动量 ``(P, N, 3)``，单位 ``amu·Å/ps``。
+            P: Number of beads; inferred from the arrays when omitted.
+                / bead 数；省略时从数组推断。
+            T_ref: Reference temperature in kelvin.
+                / 参考温度（K）。
+            nm_factor: Per-mode virtual-mass factor ``(P,)``; defaults to ones.
+                / 逐模虚拟质量因子 ``(P,)``；默认全 1。
+            coupling: Coupling scheme; only ``"rpmd"`` is implemented.
+                / 耦合方案；目前只实现 ``"rpmd"``。
+
+        Raises:
+            ValueError: If the described layout is inconsistent.
+            TypeError: If ``P`` is not an integer.
+        """
+        xp = np if any(
+            a is not None and type(a).__module__.split(".")[0] == "numpy"
+            for a in (bead_r, bead_p, nm_factor)
+        ) else cp
+        if coupling not in self.SUPPORTED_COUPLINGS:
+            raise ValueError(
+                f"coupling={coupling!r} is not implemented; supported: "
+                f"{self.SUPPORTED_COUPLINGS}. TRPMD/CMD belong to later milestones."
+            )
+
+        if bead_r is not None:
+            if bead_r.ndim != 3:
+                raise ValueError(
+                    f"bead_r must be rank 3 (P, N, 3), got rank {bead_r.ndim}"
+                )
+            if int(bead_r.shape[-1]) != 3:
+                raise ValueError(
+                    f"bead_r last axis is {int(bead_r.shape[-1])}, expected 3"
+                )
+            if P is None:
+                P = int(bead_r.shape[0])
+            elif int(bead_r.shape[0]) != int(P):
+                raise ValueError(
+                    f"bead_r leading axis is {int(bead_r.shape[0])}, "
+                    f"expected P={int(P)}"
+                )
+        if bead_p is not None:
+            if bead_p.ndim != 3:
+                raise ValueError(
+                    f"bead_p must be rank 3 (P, N, 3), got rank {bead_p.ndim}"
+                )
+            if int(bead_p.shape[-1]) != 3:
+                raise ValueError(
+                    f"bead_p last axis is {int(bead_p.shape[-1])}, expected 3"
+                )
+            if P is None:
+                P = int(bead_p.shape[0])
+            elif int(bead_p.shape[0]) != int(P):
+                raise ValueError(
+                    f"bead_p leading axis is {int(bead_p.shape[0])}, "
+                    f"expected P={int(P)}"
+                )
+        if bead_r is not None and bead_p is not None:
+            if bead_r.shape != bead_p.shape:
+                raise ValueError(
+                    f"bead_r shape {tuple(bead_r.shape)} differs from "
+                    f"bead_p shape {tuple(bead_p.shape)}"
+                )
+        if P is not None:
+            if isinstance(P, bool) or P != int(P):
+                raise TypeError(f"P must be an integer, got {type(P).__name__}")
+            P = int(P)
+            if P < 1:
+                raise ValueError(f"P must be >= 1, got {P}")
+        if T_ref is not None:
+            T_ref = float(T_ref)
+            if not math.isfinite(T_ref) or T_ref <= 0.0:
+                raise ValueError(f"T_ref must be finite and > 0, got {T_ref}")
+
+        if nm_factor is not None:
+            nm_factor = xp.asarray(nm_factor)
+            if nm_factor.ndim != 1:
+                raise ValueError(
+                    f"nm_factor must be rank 1 (P,), got rank {nm_factor.ndim}"
+                )
+            if P is not None and int(nm_factor.shape[0]) != P:
+                raise ValueError(
+                    f"nm_factor length is {int(nm_factor.shape[0])}, expected P={P}"
+                )
+            if P is None:
+                P = int(nm_factor.shape[0])
+        elif P is not None:
+            nm_factor = xp.ones(P, dtype=xp.float64)
+
+        self.bead_r: Optional[cp.ndarray] = bead_r
+        self.bead_p: Optional[cp.ndarray] = bead_p
+        self.P: Optional[int] = P
+        self.T_ref: Optional[float] = T_ref
+        self.nm_factor: Optional[cp.ndarray] = nm_factor
+        self.coupling: str = coupling
+        self.validate_physical_parameters(xp)
+
+    def validate_physical_parameters(self, xp=None) -> None:
+        """Re-check the physical metadata, including after public mutation.
+        重新校验物理元数据，也覆盖公开字段被外部修改之后的情况。
+
+        ``nm_factor`` is part of the system identity: it enters checkpoint
+        comparison and would change the mass scaling if it were honoured.  With
+        ``coupling='rpmd'`` the only meaningful value is all ones, so any other
+        value is rejected instead of being recorded and then ignored by the
+        sampler and the integrator.
+
+        ``nm_factor`` 属于体系身份：它参与 checkpoint 比较，一旦被采纳就会改变质量标度。
+        ``coupling='rpmd'`` 下唯一有意义的值是全 1，因此其他值一律拒绝，而不是记录下来却被
+        采样器与积分器忽略。
+
+        Args:
+            xp: Array module; inferred from the stored arrays when omitted.
+                / 数组模块；省略时从已存数组推断。
+
+        Raises:
+            ValueError: If ``nm_factor`` is non-finite, non-positive or not all
+                ones under the rpmd coupling.
+        """
+        if self.nm_factor is None:
+            return
+        xp = xp if xp is not None else self._xp()
+        nm_factor = xp.asarray(self.nm_factor)
+        if not bool(xp.all(xp.isfinite(nm_factor))) or not bool(
+            xp.all(nm_factor > 0)
+        ):
+            raise ValueError("nm_factor must be finite and strictly positive")
+        if self.coupling == "rpmd" and not bool(xp.all(nm_factor == 1)):
+            raise ValueError(
+                "coupling='rpmd' requires nm_factor all ones; virtual-mass "
+                "couplings (TRPMD/CMD) are not implemented"
+            )
+
+    # ------------------------------------------------------------------
+    # Centroid <-> bead coupling
+    # ------------------------------------------------------------------
+    def centroid_r(self) -> cp.ndarray:
+        """Arithmetic mean of the bead coordinates, shape ``(N, 3)``.
+        bead 坐标的算术平均，形状 ``(N, 3)``。
+
+        Returns:
+            Centroid coordinates in Angstrom.
+        """
+        return self.bead_r.mean(axis=0)
+
+    def centroid_p(self) -> cp.ndarray:
+        """Arithmetic mean of the bead momenta, shape ``(N, 3)``.
+        bead 动量的算术平均，形状 ``(N, 3)``。
+
+        Returns:
+            Centroid momentum in ``amu*Angstrom/ps``.
+        """
+        return self.bead_p.mean(axis=0)
+
+    def sync_from_beads(self, state: "State") -> None:
+        """Refresh ``State.r``/``State.p`` from the bead arrays.
+        用 bead 数组刷新 ``State.r``/``State.p``。
+
+        Call this at the end of every operator that touches bead coordinates or
+        momenta.  The centroid is the arithmetic mean, so the two
+        representations never drift apart by more than rounding.
+
+        每个改动 bead 坐标或动量的算子在出口处都要调用。质心就是算术平均，因此两种表示
+        之间只会差浮点舍入。
+
+        Args:
+            state: State to refresh.
+                / 要刷新的状态。
+        """
+        self._check_state_layout(state)
+        state.r = self.centroid_r()
+        state.p = self.centroid_p()
+
+    def _check_state_layout(self, state: "State") -> None:
+        """Refuse to write bead arrays that do not fit the attached state.
+        拒绝把与所附加状态不匹配的 bead 数组写回去。
+
+        ``sync_from_beads`` assigns into ``State.r``/``State.p``, so a bead array
+        whose atom count or last axis disagrees with the state would silently
+        rewrite the core layout of the simulation.  Checking here keeps the
+        failure at the write boundary instead of the next force call.
+
+        ``sync_from_beads`` 会写入 ``State.r``/``State.p``，因此原子数或末轴与状态不一致的
+        bead 数组会静默改写模拟的核心布局。在这里检查可以把失败留在写入边界，而不是拖到下一次
+        力评估。
+
+        Args:
+            state: State that is about to be written.
+
+        Raises:
+            ValueError: If the bead and state layouts disagree.
+        """
+        if self.bead_r is None or self.bead_p is None:
+            raise ValueError("bead arrays are not populated")
+        n_beads = int(self.bead_r.shape[1])
+        state_n = int(getattr(state, "N", state.r.shape[0]))
+        if n_beads != state_n:
+            raise ValueError(
+                f"bead atom count is {n_beads}, state has {state_n}"
+            )
+        if tuple(self.bead_r.shape[-1:]) != (3,) or tuple(
+            self.bead_p.shape[-1:]
+        ) != (3,):
+            raise ValueError("bead arrays must have three Cartesian components")
+        if int(state.m.shape[0]) != state_n:
+            raise ValueError(
+                f"state.m has {int(state.m.shape[0])} entries, expected N={state_n}"
+            )
+
+    def broadcast_centroid(
+        self,
+        state: "State",
+        *,
+        r: Optional[cp.ndarray] = None,
+        p: Optional[cp.ndarray] = None,
+    ) -> None:
+        """Write a new centroid and propagate it to every bead.
+        写入新质心并把它传播到所有 bead。
+
+        Shifting every bead by the same vector leaves the internal modes
+        untouched, which is exactly what a centroid move should do.  This is the
+        only supported way to move ``State.r``/``State.p`` while a ring polymer
+        is registered: assigning those attributes directly would desynchronise
+        the two representations.
+
+        把每个 bead 平移同一个矢量不会改变内部模，这正是质心移动应有的效果。这是注册了
+        环聚合物时移动 ``State.r``/``State.p`` 的唯一受支持方式：直接给这两个属性赋值会让
+        两种表示失同步。
+
+        Args:
+            state: State to update.
+                / 要更新的状态。
+            r: New centroid coordinates ``(N, 3)`` in Angstrom, or ``None``.
+                / 新质心坐标 ``(N, 3)``，单位 Å，或 ``None``。
+            p: New centroid momentum ``(N, 3)`` in ``amu*Angstrom/ps``, or ``None``.
+                / 新质心动量 ``(N, 3)``，单位 ``amu·Å/ps``，或 ``None``。
+        """
+        self._check_state_layout(state)
+        xp = self._xp()
+        if r is not None:
+            shift = xp.asarray(r) - self.centroid_r()
+            self.bead_r = self.bead_r + shift[None, :, :]
+            state.r = self.centroid_r()
+        if p is not None:
+            shift = xp.asarray(p) - self.centroid_p()
+            self.bead_p = self.bead_p + shift[None, :, :]
+            state.p = self.centroid_p()
+
+    def centroid_mismatch(self, state: "State") -> tuple:
+        """Largest gap between the state and the bead means.
+        状态与 bead 均值之间的最大差距。
+
+        Intended for debug invariant checks: two values near zero mean the two
+        representations agree.
+
+        供 debug 不变量检查使用：两个值都接近零表示两种表示一致。
+
+        Args:
+            state: State to compare against.
+                / 用于比较的状态。
+
+        Returns:
+            ``(max|state.r - mean(bead_r)|, max|state.p - mean(bead_p)|)``.
+        """
+        xp = self._xp()
+        return (
+            float(xp.abs(state.r - self.centroid_r()).max()),
+            float(xp.abs(state.p - self.centroid_p()).max()),
+        )
+
+    # ------------------------------------------------------------------
+    # Extension protocol
+    # ------------------------------------------------------------------
+    def state_dict(self, state, conditions):
+        """Own every bead array and its reference metadata."""
+        return _extension_state_dict(self)
+
+    def load_state_dict(self, payload, state, conditions):
+        """Validate the configured layout before replacing bead arrays.
+        在替换 bead 数组之前校验配置与布局。
+
+        ``nm_factor`` is compared explicitly: the shared loader treats
+        configuration fields as scalars, and an elementwise comparison of two
+        arrays has no single truth value.  A changed virtual-mass scaling is a
+        different physical system, so it must refuse to load rather than be
+        silently overwritten.
+
+        ``nm_factor`` 单独比较：共享加载器按标量处理配置字段，而两个数组的逐元素比较没有
+        单一真值。质量标度改变意味着不同的物理体系，因此必须拒绝加载，而不是静默覆盖。
+        """
+        if isinstance(payload, dict) and "nm_factor" in payload:
+            incoming = payload["nm_factor"]
+            if self.nm_factor is not None and incoming is not None:
+                xp = self._xp()
+                if not bool(xp.array_equal(xp.asarray(incoming), self.nm_factor)):
+                    raise ValueError(
+                        "Extension checkpoint configuration differs: nm_factor"
+                    )
+        _load_extension_state(self, payload, ("P", "T_ref", "coupling"))
+
+    def copy(self) -> "RingPolymerExtension":
+        """Create a copy of this extension.
+        创建此扩展的副本。
+
+        The arrays are copied, not aliased: bead data is scientific state and
+        must not be shared between two Simulation objects.
+
+        数组是复制而非别名：bead 数据属于科学状态，不能在两个 Simulation 之间共享。
+
+        Returns:
+            New RingPolymerExtension object.
+        """
+        return self.__class__(
+            bead_r=self.bead_r.copy() if self.bead_r is not None else None,
+            bead_p=self.bead_p.copy() if self.bead_p is not None else None,
+            P=self.P,
+            T_ref=self.T_ref,
+            nm_factor=(
+                self.nm_factor.copy() if self.nm_factor is not None else None
+            ),
+            coupling=self.coupling,
+        )
+
+    def configure_same_as(self, other: "RingPolymerExtension") -> bool:
+        """Check whether another extension describes the same ring polymer.
+        检查另一个扩展是否描述同一个环聚合物。
+
+        ``P``, ``T_ref``, ``nm_factor`` and the coupling scheme are part of the
+        system identity: changing the bead count or the mass scaling changes the
+        physics, so an existing extension must not be silently reused.
+
+        ``P``、``T_ref``、``nm_factor`` 与耦合方案属于体系身份：改变 bead 数或质量标度
+        就改变了物理，因此不能静默复用已有扩展。
+
+        Args:
+            other: Extension to compare with.
+                / 要比较的扩展。
+
+        Returns:
+            True when the configuration metadata matches.
+        """
+        if not isinstance(other, RingPolymerExtension):
+            return False
+        if (self.P, self.T_ref, self.coupling) != (
+            other.P,
+            other.T_ref,
+            other.coupling,
+        ):
+            return False
+        if (self.nm_factor is None) != (other.nm_factor is None):
+            return False
+        if self.nm_factor is not None:
+            if self.nm_factor.shape != other.nm_factor.shape:
+                return False
+            if not bool(cp.array_equal(self.nm_factor, other.nm_factor)):
+                return False
+        return True
 
 
 def _extension_state_dict(extension):

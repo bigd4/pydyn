@@ -11,6 +11,9 @@ This directory contains the project-level manuals for PyDyn.
 
 Useful entry points:
 
+- PIMD (path-integral MD): [English](user_manual.md#path-integral-md-pimd) |
+  [中文](user_manual_zh.md#路径积分分子动力学pimd) — ensembles, estimators and the
+  checkpoint/resume contract.
 - Accelerated HotPP tutorial: [English](user_manual.md#accelerated-hotpp-quick-start) | [中文](user_manual_zh.md#加速-hotpp-简明教程)
 
 - [Project README](../README.md)

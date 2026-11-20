@@ -17,6 +17,7 @@ _LAZY_EXPORTS = {
     # Core classes
     "State": ".state",
     "CanonicalSpinExtension": ".state",
+    "RingPolymerExtension": ".state",
     "TSPINNHThermostatExtension": ".state",
     "SimulationContext": ".context",
     "ResolvedSimulationContext": ".context",

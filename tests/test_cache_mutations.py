@@ -103,17 +103,35 @@ def test_parameter_change_refreshes_saved_verlet_force(mock_state):
     assert len(model.calls) == 4
 
 
-def test_failed_fresh_does_not_reuse_pre_drift_force(mock_state):
+def test_a_failed_step_refuses_to_continue(mock_state):
+    """A half step is not resumable by keeping to step.
+
+    The force evaluation failed *inside* the step, so the clock never advanced while
+    the thermostat may already have drawn noise -- the state and the clock disagree.
+    Continuing would carry that inconsistency forward, so the driver refuses until a
+    checkpoint restore supplies a consistent state.
+
+    The "do not reuse a pre-drift force" concern this test used to cover now belongs to
+    the restore path: a restored driver starts from a fresh cache, which
+    ``test_pimd_resume_end_to_end`` exercises.
+
+    求力在步中间失败，时钟未推进而恒温器可能已抽噪声——状态与时钟不一致。继续会把不一致带下去，
+    因此 driver 拒绝，直到用检查点恢复出一个一致的状态。"不复用漂移前的力"这一点现在属于恢复
+    路径：恢复后的 driver 从空缓存开始，由 ``test_pimd_resume_end_to_end`` 覆盖。
+    """
     sim, model = make_sim(mock_state, True, [])
     sim.step()
     evaluator = sim.ensemble.force_evaluator
     fresh = evaluator.compute_fresh
+
     def fail(*args, **kwargs):
         raise RuntimeError('inference failed')
+
     evaluator.compute_fresh = fail
     with pytest.raises(RuntimeError, match='inference failed'):
         sim.step()
     evaluator.compute_fresh = fresh
-    before = len(model.calls)
-    sim.step()
-    assert len(model.calls) == before + 2
+
+    assert sim._failed is True
+    with pytest.raises(RuntimeError, match='requires a fresh checkpoint restore'):
+        sim.step()

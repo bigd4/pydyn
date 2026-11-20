@@ -1102,3 +1102,25 @@ PLUMED 距离图都须等于完整 MIC 截断图。偏置能量使用同帧 PLUM
 短工程测例不代表科学收敛，也不代表大型生产体系的吞吐。
 
 可移植 WSL 工具显式接收调用者环境，按当前 Python 版本推导 site-packages；ABI 审查显式传入 C++ loader。确定性导入排除上游开发验证档案，保留固定提交的指南链接并记录排除项；算法源码不变。
+
+## 路径积分分子动力学（PIMD）
+
+Conventions / 约定:
+
+- bead mass is the physical `m`; the spring constant of mode `k` is `m*omega_k^2` with
+  `omega_k = P*sqrt(lambda_k)/(beta*hbar)`, `lambda_k = 4*sin^2(pi*k/P)`;
+- `State.p` is the **centroid** momentum at the physical temperature; the bead momenta
+  live in `RingPolymerExtension.bead_p`;
+- estimators: `K_cv` (centroid-virial, quote this one), `K_prim`, `K_vir`.
+
+Betad mass / 单位: Angstrom, amu, ps, eV.  Note `omega_max = 2P/(beta*hbar)`, so the
+stable timestep shrinks as `1/P`: holding `omega_max*dt` fixed is the usual rule.
+
+Recovery guarantee / 恢复保证: seeded noise sources only, same code/backend/model, no
+unknown dynamical components, resume driver built with `initializer=[]`.  Model identity
+is the caller's responsibility; an optional `model_fingerprint` is recorded verbatim.
+The engine does not certify P/dt convergence, equilibration or property accuracy.
+
+Tests / 测试: `tests/test_ringpolymer*.py` (math), `test_pimd_ops.py` / `test_pimd_npt.py`
+(ensembles), `test_pimd_checkpoint.py` + `test_pimd_resume_end_to_end.py` (restore),
+`test_pimd_harmonic_reference.py` (finite-P reference).

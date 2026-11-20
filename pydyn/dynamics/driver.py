@@ -96,6 +96,7 @@ class Simulation:
         if len({id(hook) for hook in self.hooks}) != len(self.hooks):
             raise ValueError("The same simulation hook cannot be registered twice")
         self._failed = False
+        self._step_committed = False
 
         self._initialized: bool = False
         self._execution_plan = None
@@ -136,8 +137,21 @@ class Simulation:
                     if not trusted_hook(hook):
                         self._execution_plan.validate()
 
-    def _hook_error(self, error):
-        if self.hooks and not self._failed:
+    def _hook_error(self, error, committed=False):
+        # "Failed" means the clock and the state disagree -- a half step.  The
+        # thermostat may have drawn noise and moved bead_p while the clock still
+        # reports the previous step, so neither capturing nor continuing from that
+        # state is honest.
+        #
+        # A callback that raises *after* the step committed is different: the physics
+        # finished and the clock advanced, so the trajectory is consistent and only the
+        # observer broke.  Distinguishing them is what keeps an observer bug from
+        # poisoning a run that is otherwise fine.
+        # "失败"指时钟与状态不一致——半步。恒温器可能已抽噪声并改动 bead_p，而时钟仍报上一步，
+        # 此时既不能采集也不能继续。而一步**提交之后**才抛异常的 callback 不同：物理已完成、
+        # 时钟已推进，轨迹是一致的，坏的只是 observer。区分两者，才不至于让 observer 的 bug
+        # 污染本来正常的运行。
+        if not committed and not self._failed:
             self._failed = True
             for hook in self.hooks:
                 callback = getattr(hook, "on_error", None)
@@ -191,6 +205,35 @@ class Simulation:
 
         conditions = self._resolve_conditions()
 
+        # Two generic hooks let an ensemble whose state replicates data (a ring
+        # polymer keeps the centroid in the beads too) keep the representations
+        # consistent.  They are optional, so nothing changes for ensembles that do
+        # not define them.
+        #
+        # The first runs before the initializers, which is the earliest point the
+        # constraints are known: an unsupported configuration then costs nothing and
+        # leaves the state untouched.  The second runs after the constraints so the
+        # two representations agree before the caches are cleared and the first step
+        # is taken.
+        #
+        # 两个通用钩子让"状态含副本"的系综（环聚合物在 bead 里也保存质心）保持一致。它们是
+        # 可选的，未定义的系综行为不变。第一个在初始化器之前运行——那是已知约束的最早时刻，因此
+        # 不支持的配置不付出任何代价、也不改动状态。第二个在约束之后运行，使两种表示在清缓存、
+        # 迈第一步之前一致。
+        checker = getattr(self.ensemble, "check_constraints", None)
+        if checker is not None:
+            checker(conditions.constraints)
+
+        # An ensemble may also need to validate the target conditions themselves --
+        # an NPT ensemble whose pressure comes from its constructor has to reconcile
+        # that with any stress schedule the context carries, and it has to happen
+        # before the first physical write.
+        # 系综也可能需要校验目标条件本身——由构造器给出压强的 NPT 系综必须与 context 携带的
+        # 应力 schedule 对齐，而这必须发生在第一次物理写入之前。
+        context_checker = getattr(self.ensemble, "check_context", None)
+        if callable(context_checker):
+            context_checker(conditions)
+
         for init in self.initializer:
             init.initialize(self.state, conditions)
 
@@ -217,6 +260,10 @@ class Simulation:
 
         for constraint in conditions.constraints:
             constraint.apply(self.state, conditions)
+
+        reconcile = getattr(self.ensemble, "reconcile_after_constraints", None)
+        if reconcile is not None:
+            reconcile(self.state, conditions)
 
         self.invalidate_caches()
         for updater in self.updaters:
@@ -330,14 +377,22 @@ class Simulation:
             raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
         if self._execution_plan is not None and not self._prepared_run_depth:
             self._execution_plan.validate()
+        self._step_committed = False
         try:
             native = getattr(self._execution_plan, "resident_execution", None)
             if native is not None:
+                # The resident loop owns its own commit boundary and notifies
+                # observers inside it; this driver cannot tell its phases apart, so
+                # its exceptions keep the pre-existing rule rather than being treated
+                # as a half step.
+                # 常驻循环有自己的提交边界，并在内部调用 observers；本 driver 无法区分它的
+                # 阶段，因此它的异常沿用既有规则，而不按"半步"处理。
                 native.run(1)
+                self._step_committed = True
             else:
                 self._step()
         except BaseException as error:
-            self._hook_error(error)
+            self._hook_error(error, committed=self._step_committed)
             raise
 
     def _step(self) -> None:
@@ -382,6 +437,13 @@ class Simulation:
                 self._execution_plan.validate()
 
         self._call_hooks("after_step", self)
+        # Everything that can change science state has now finished: physics, the
+        # clock, the updaters and the after_step commit hooks.  Past this point only
+        # observation output remains, so a failure here says nothing about the
+        # trajectory's consistency.
+        # 所有能改变科学状态的步骤到此结束：物理、时钟、updaters 与 after_step 提交钩子。
+        # 之后只剩观察输出，此处的失败与轨迹一致性无关。
+        self._step_committed = True
         if self._execution_plan is None:
             notify_observers(self.observers, self)
         else:
