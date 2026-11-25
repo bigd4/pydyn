@@ -50,12 +50,22 @@ class HarmonicUmbrella:
 
     def __init__(self, k: float = 2.0, center: Optional[Any] = None) -> None:
         self.k = float(k)
-        self.center = None if center is None else np.asarray(center, dtype=float)
+        # Keep the centre on the caller's device, but resolve the cache identity once:
+        # ``parameters`` is consulted on every geometry check, and turning a device
+        # array into a tuple there would force a host sync per kick.
+        # 质心保留在调用方的设备上，但把缓存身份解析一次：``parameters`` 每次几何检查都会用到，
+        # 在那里把设备数组转成元组会让每次 kick 强制一次主机同步。
+        if center is None:
+            self.center = None
+            self._parameters = {"k": self.k, "center": None}
+        else:
+            host = np.asarray(center, dtype=float)
+            self.center = center
+            self._parameters = {"k": self.k, "center": tuple(host.ravel().tolist())}
 
     def parameters(self) -> dict:
         """Cache identity. / 缓存身份。"""
-        center = None if self.center is None else tuple(self.center.ravel().tolist())
-        return {"k": self.k, "center": center}
+        return self._parameters
 
     def evaluate(self, positions: Any, cell: Any = None) -> dict:
         """Return ``V``, ``-grad V`` and the outer-product virial at ``positions``.
