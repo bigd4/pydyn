@@ -127,6 +127,12 @@ class CentroidBiasBeadEvaluator:
     def __init__(self, evaluator: Any, bias: Any) -> None:
         self.evaluator = evaluator
         self.bias = bias
+        # The ensembles inspect the declared superset before running (they need the
+        # potential energy for the conserved quantity), so the wrapper has to expose the
+        # inner evaluator's declarations rather than look like a provider with none.
+        # 系综在运行前会检查声明的超集（守恒量需要势能），因此包装层必须转达内层声明，
+        # 而不是看起来像一个什么都没声明的新 provider。
+        self.properties = tuple(getattr(evaluator, "properties", ()))
         self._cache_key: Optional[tuple] = None
         self._cache: Optional[BeadForcePacket] = None
 

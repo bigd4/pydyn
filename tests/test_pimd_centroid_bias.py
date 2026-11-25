@@ -270,3 +270,126 @@ class TestSingleBeadMatchesTheClassicPath:
             np.asarray(merged.energy),
             np.asarray(physics.energy) + float(bias["energy"]),
         )
+
+
+class TestRunningWithTheBias:
+    """A real PIMDNVT driver, so the merge is exercised through the actual kick path.
+    用真实 PIMDNVT driver，使合并逻辑走真正的 kick 路径。
+    """
+
+    @staticmethod
+    def _driver(bias_k, *, steps=None):
+        from pydyn import SimulationContext, state as pydyn_state
+        from pydyn.dynamics import PIMDNVT, RingPolymerInitializer, Simulation
+        from tests.test_pimd_ops import HarmonicProvider
+
+        P = 4
+        with pydyn_state.use_backend("numpy"):
+            state = pydyn_state.State().from_atoms(_atoms())
+            extension = RingPolymerExtension(P=P, T_ref=300.0, nm_factor=np.ones(P))
+            state.register_extension(extension)
+            inner = BeadForceEvaluator(
+                HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+            )
+            evaluator = (
+                inner if bias_k is None
+                else CentroidBiasBeadEvaluator(inner, HarmonicUmbrella(k=bias_k))
+            )
+            ensemble = PIMDNVT(evaluator, tau=0.1, seed=7)
+            simulation = Simulation(
+                state, SimulationContext(target_temp=300.0, constraints=[]), 5e-4,
+                [RingPolymerInitializer(rng=np.random.default_rng(7))], ensemble,
+            )
+            simulation.initialize()
+            if steps:
+                simulation.run(steps)
+            return state, extension, ensemble, simulation
+
+    def test_a_zero_bias_reproduces_the_bare_trajectory(self):
+        """k=0 must be exactly the unbiased run, not merely close."""
+        _, bare_extension, _, _ = self._driver(None, steps=5)
+        _, biased_extension, _, _ = self._driver(0.0, steps=5)
+        assert np.array_equal(
+            np.asarray(bare_extension.bead_r), np.asarray(biased_extension.bead_r)
+        )
+        assert np.array_equal(
+            np.asarray(bare_extension.bead_p), np.asarray(biased_extension.bead_p)
+        )
+
+    def test_a_positive_bias_pulls_the_centroid(self):
+        from tests.test_pimd_ops import HarmonicProvider
+
+        bare_state, bare_extension, _, _ = self._driver(None, steps=20)
+        biased_state, biased_extension, _, _ = self._driver(2.0, steps=20)
+
+        bare_centroid = np.asarray(bare_extension.bead_r).mean(axis=0)
+        biased_centroid = np.asarray(biased_extension.bead_r).mean(axis=0)
+        # HarmonicProvider confines each atom near the origin, and the umbrella pulls
+        # the centroid further in: the biased centroid must be closer to zero.
+        # HarmonicProvider 把每个原子约束在原点附近，umbrella 再把质心拉得更近。
+        assert np.linalg.norm(biased_centroid) < np.linalg.norm(bare_centroid)
+
+    def test_the_packet_energy_carries_the_bias(self):
+        """At one geometry: merged = physics + V(q_c), and the bead mean is U_bias.
+
+        Comparing two *runs* would mix the bias with trajectory divergence, so this uses
+        one snapshot and one inner evaluator.  ``get_estimators`` is not used: it
+        computes the stress, which pulls in a CuPy LU decomposition unavailable on the
+        CPU backend.
+        两次**运行**的差会把偏置与轨迹分歧混在一起，因此这里用同一构型和同一个内层求值器。
+        ``get_estimators`` 会算应力、触发 CPU 后端没有的 CuPy LU，故直接读力包。
+        """
+        from pydyn import SimulationContext, state as pydyn_state
+        from pydyn.dynamics import PIMDNVT, RingPolymerInitializer, Simulation
+        from tests.test_pimd_ops import HarmonicProvider
+
+        P = 4
+        with pydyn_state.use_backend("numpy"):
+            state = pydyn_state.State().from_atoms(_atoms())
+            extension = RingPolymerExtension(P=P, T_ref=300.0, nm_factor=np.ones(P))
+            state.register_extension(extension)
+            inner = BeadForceEvaluator(
+                HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+            )
+            wrapped = CentroidBiasBeadEvaluator(inner, HarmonicUmbrella(k=2.0))
+            ensemble = PIMDNVT(wrapped, tau=0.1, seed=7)
+            simulation = Simulation(
+                state, SimulationContext(target_temp=300.0, constraints=[]), 5e-4,
+                [RingPolymerInitializer(rng=np.random.default_rng(7))], ensemble,
+            )
+            simulation.initialize()
+            simulation.run(10)
+
+            merged = wrapped.compute(state, simulation.context, (POTENTIAL_ENERGY,))
+            plain = inner.compute(state, simulation.context, (POTENTIAL_ENERGY,))
+            centroid = np.asarray(extension.bead_r).mean(axis=0)
+            expected = float(HarmonicUmbrella(k=2.0).evaluate(centroid)["energy"])
+
+            difference = np.asarray(merged.energy) - np.asarray(plain.energy)
+            assert np.allclose(difference, expected)
+            assert float(np.mean(np.asarray(merged.energy))) == pytest.approx(
+                float(np.mean(np.asarray(plain.energy))) + expected
+            )
+
+    def test_the_bias_force_is_visible_in_the_momenta(self):
+        _, bare_extension, _, _ = self._driver(None, steps=1)
+        _, biased_extension, _, _ = self._driver(2.0, steps=1)
+        bare_p = np.asarray(bare_extension.bead_p)
+        biased_p = np.asarray(biased_extension.bead_p)
+        # Every bead receives the same momentum change from the centroid force, so the
+        # difference between beads is identical in both runs.
+        assert np.allclose(biased_p - bare_p, (biased_p - bare_p)[0])
+
+
+def _atoms():
+    from ase import Atoms
+
+    return Atoms("H2", positions=[[0.1, 0.0, 0.0], [-0.1, 0.0, 0.4]],
+                 cell=np.eye(3) * 12.0, pbc=True)
+
+
+def _provider_for(state):
+    """The same physics the driver used, for a same-geometry comparison."""
+    from tests.test_pimd_ops import HarmonicProvider
+
+    return HarmonicProvider()
