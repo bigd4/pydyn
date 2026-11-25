@@ -1,0 +1,168 @@
+"""Device check for the centroid bias (route B).
+质心偏置（路线 B）的设备验证。
+
+Confirms four things that only a real backend can settle:
+
+* the actual dtypes of ``state.r``, ``bead_r`` and ``box`` on the CUDA path (the plan
+  left this open: the geometry ABI is FP64, and ML internals being FP32 does not change
+  that);
+* a k=0 umbrella reproduces the unbiased run exactly, so the merge adds nothing;
+* a positive umbrella changes the trajectory and pulls the centroid;
+* the reported ``U_bias`` matches ``V(q_c)`` evaluated independently.
+
+只有真实后端能定的四件事：CUDA 路径上 ``state.r``/``bead_r``/``box`` 的实际 dtype（计划里
+留作待确认：几何 ABI 是 FP64，模型内部 FP32 不改变这一点）；k=0 与无偏运行逐位相同；正偏置
+改变轨迹并拉动质心；报告的 ``U_bias`` 与独立计算的 ``V(q_c)`` 一致。
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+import cupy as cp
+import numpy as np
+import torch
+from ase.io import read
+
+from pydyn import (
+    ForceEvaluator,
+    OptimizedMiaoForceModel,
+    RingPolymerExtension,
+    SimulationContext,
+    State,
+    VerletCudaNeighborList,
+)
+from pydyn.bias.centroid import CentroidBiasBeadEvaluator, HarmonicUmbrella
+from pydyn.dynamics import (
+    BeadForceEvaluator,
+    PIMDNVT,
+    RingPolymerInitializer,
+    Simulation,
+)
+from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-file", required=True)
+    parser.add_argument("--structure", required=True)
+    parser.add_argument("--beads", type=int, default=4)
+    parser.add_argument("--temperature", type=float, default=300.0)
+    parser.add_argument("--dt-fs", type=float, default=0.5)
+    parser.add_argument("--steps", type=int, default=40)
+    parser.add_argument("--skin", type=float, default=0.5)
+    parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--outdir", required=True)
+    args = parser.parse_args()
+
+    outdir = Path(args.outdir)
+    if (outdir / "finished").exists() or (outdir / "summary.json").exists():
+        parser.error(f"{outdir} already holds a run; use a fresh --outdir")
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    torch.set_num_threads(1)
+    torch.set_float32_matmul_precision("highest")
+    model = torch.load(args.model_file, map_location="cuda", weights_only=False)
+    atoms = read(args.structure)
+    neighbor = VerletCudaNeighborList(
+        atoms.get_global_number_of_atoms(), 64, float(model.cutoff), skin=args.skin
+    )
+    provider = OptimizedMiaoForceModel(
+        neighbor, model, runtime_properties=(POTENTIAL_ENERGY, FORCES, VIRIAL)
+    )
+    evaluator = ForceEvaluator.from_model(provider)
+
+    def run(umbrella_k):
+        cp.random.seed(args.seed)
+        state = State().from_atoms(atoms)
+        extension = RingPolymerExtension(
+            P=args.beads, T_ref=args.temperature, nm_factor=cp.ones(args.beads)
+        )
+        state.register_extension(extension)
+        context = SimulationContext(target_temp=args.temperature, constraints=[])
+        inner = BeadForceEvaluator(evaluator, (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        wrapped = CentroidBiasBeadEvaluator(
+            inner, HarmonicUmbrella(k=umbrella_k)
+        )
+        use = inner if umbrella_k is None else wrapped
+        ensemble = PIMDNVT(use, tau=0.1, seed=args.seed)
+        simulation = Simulation(
+            state, context, args.dt_fs * 0.001,
+            [RingPolymerInitializer(rng=cp.random.default_rng(args.seed))],
+            ensemble,
+        )
+        simulation.run(args.steps)
+
+        packet = use.compute(state, context)
+        # The inner packet at the same geometry never carries the bias, so the
+        # difference is U_bias rather than a comparison between two trajectories.
+        # 同一几何下内层力包不含偏置，差值就是 U_bias，而不是两条轨迹的比较。
+        physical = inner.compute(state, context)
+        centroids = cp.asarray(extension.bead_r).mean(axis=0)
+        return {
+            "physical_mean": float(cp.mean(physical.energy)),
+            "bead_r": cp.asarray(extension.bead_r, copy=True),
+            "bead_p": cp.asarray(extension.bead_p, copy=True),
+            "centroid": centroids,
+            "energy_mean": float(cp.mean(packet.energy)),
+            "dtypes": {
+                "state.r": str(cp.asarray(state.r).dtype),
+                "bead_r": str(cp.asarray(extension.bead_r).dtype),
+                "bead_p": str(cp.asarray(extension.bead_p).dtype),
+                "box": str(cp.asarray(state.box).dtype),
+                "forces": str(cp.asarray(packet.forces).dtype),
+                "energy": str(cp.asarray(packet.energy).dtype),
+            },
+        }
+
+    bare = run(None)
+    zero = run(0.0)
+    biased = run(5.0)
+
+    failures = []
+    if not cp.array_equal(bare["bead_r"], zero["bead_r"]):
+        failures.append("k=0 changed the bead positions")
+    if not cp.array_equal(bare["bead_p"], zero["bead_p"]):
+        failures.append("k=0 changed the bead momenta")
+
+    if cp.array_equal(bare["bead_r"], biased["bead_r"]):
+        failures.append("a positive umbrella did not change the trajectory")
+
+    zero_norm = float(cp.linalg.norm(bare["centroid"]))
+    biased_norm = float(cp.linalg.norm(biased["centroid"]))
+    if not biased_norm < zero_norm:
+        failures.append(
+            f"the umbrella did not pull the centroid: {biased_norm:.6e} vs {zero_norm:.6e}"
+        )
+
+    expected = float(
+        HarmonicUmbrella(k=5.0).evaluate(np.asarray(cp.asnumpy(biased["centroid"])))["energy"]
+    )
+    measured = biased["energy_mean"] - biased["physical_mean"]
+    if abs(measured - expected) > 1e-9 * max(1.0, abs(expected)):
+        failures.append(
+            f"U_bias mismatch: composed-physical={measured:.9e}, V(q_c)={expected:.9e}"
+        )
+
+    report = {
+        "beads": args.beads,
+        "steps": args.steps,
+        "dtypes": bare["dtypes"],
+        "centroid_norm_bare": zero_norm,
+        "centroid_norm_biased": biased_norm,
+        "measured_u_bias": measured,
+        "expected_u_bias": expected,
+        "failures": failures,
+    }
+    (outdir / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2))
+    if failures:
+        print("CENTROID BIAS SMOKE FAILED")
+        return 1
+    (outdir / "finished").write_text("ok\n")
+    print("CENTROID BIAS SMOKE OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
