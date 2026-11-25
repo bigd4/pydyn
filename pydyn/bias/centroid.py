@@ -147,6 +147,15 @@ class CentroidBiasBeadEvaluator:
         self._cache: Optional[BeadForcePacket] = None
 
     # -- identity ---------------------------------------------------------------
+    def bias_component_name(self) -> str:
+        """Marker the checkpoint guard looks for. / 检查点守卫查找的标记。
+
+        The dynamics core must not import this package, so it cannot test the class;
+        it asks for this name instead.
+        dynamics 核心不 import 本包，因此无法直接判断类型，改为询问这个名字。
+        """
+        return type(self.bias).__name__
+
     def validate_properties(self, properties: Optional[Any] = None) -> None:
         """Delegate to the inner evaluator. / 交给内层求值器。"""
         validate = getattr(self.evaluator, "validate_properties", None)

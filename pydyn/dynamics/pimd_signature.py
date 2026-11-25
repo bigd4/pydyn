@@ -498,12 +498,45 @@ def require_supported_components(simulation):
     constraints = getattr(context, "constraints", None) if context else None
     if constraints:
         unsupported.append("context.constraints")
+    # A bias is not a driver component: it hides inside the ensemble's force evaluator
+    # as a wrapper, so it passes every check above while changing the Hamiltonian.  A
+    # checkpoint written from such a run would restore the physics and silently drop the
+    # bias, which is exactly the failure this guard exists to prevent.
+    # 偏置不是 driver 组件：它作为包装层藏在系综的力求值器里，因此能通过上面所有检查，却在
+    # 改变哈密顿量。从这种运行写出的检查点会恢复物理、静默丢掉偏置——正是本守卫要防的事。
+    bias = _bias_component(simulation)
+    if bias is not None:
+        unsupported.append(f"bias({bias})")
     if unsupported:
         raise ValueError(
             f"the driver carries {sorted(set(unsupported))}, which the restore "
             "protocol does not capture; a strict restore is refused rather than "
             "silently ignoring them"
         )
+
+
+
+def _bias_component(simulation):
+    """Name the bias wrapper on the ensemble's evaluator, or ``None``.
+
+    The wrapper is recognised by a marker attribute rather than by importing the bias
+    package: the dynamics core must not depend on the sampling stack.
+    通过标记属性识别该包装层，而不 import 偏置包：dynamics 核心不得依赖采样栈。
+    """
+    ensemble = getattr(simulation, "ensemble", None)
+    if ensemble is None:
+        return None
+    evaluator = getattr(ensemble, "force_evaluator", None)
+    # Look through nested wrappers so a bias inside another adapter is still found.
+    # 穿透多层包装，使套在其它适配器里的偏置也能被找到。
+    seen = set()
+    while evaluator is not None and id(evaluator) not in seen:
+        seen.add(id(evaluator))
+        name = getattr(evaluator, "bias_component_name", None)
+        if callable(name):
+            return name()
+        evaluator = getattr(evaluator, "evaluator", None)
+    return None
 
 
 def build_signature(simulation, *, model_fingerprint=None, require_weights=False,

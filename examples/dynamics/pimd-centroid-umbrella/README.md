@@ -55,9 +55,9 @@ potential energy.
 
 - **NPT.** The barostat consumes the force *and* the virial through an affine cell path;
   a biased NPT run needs its own strain derivative and neighbour-timing verification.
-- **Checkpoint / restart.** The PIMD restore surface refuses drivers carrying hooks or
-  bias components, and the capture entry refuses them rather than writing a checkpoint
-  that silently omits the bias.
+- **Checkpoint / restart.** `capture_simulation` refuses the run **at capture time**,
+  not at restore: a checkpoint that omits the bias must never be written in the first
+  place, or the file could be handed on and the omission discovered much later.
 - **Adaptive biasing** (metadynamics, OPES) and **per-bead bias** (route A). Both are
   separate milestones; this example is the static centroid slice only.
 - Equilibrium, convergence and any free-energy estimate: those are the user's scientific

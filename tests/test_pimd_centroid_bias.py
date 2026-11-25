@@ -393,3 +393,96 @@ def _provider_for(state):
     from tests.test_pimd_ops import HarmonicProvider
 
     return HarmonicProvider()
+
+
+class TestCheckpointIsRefusedAtCapture:
+    """S4a: a biased run must not produce a checkpoint that omits the bias.
+
+    Refusing only at restore would let the file exist, so a caller could hand it to
+    someone else and discover the omission much later.  The refusal happens where the
+    incomplete artefact would be created.
+
+    S4a：带偏置的运行不得产出漏掉偏置的检查点。只在恢复时拒绝会让文件先存在，调用方可能把它
+    交给别人、很久以后才发现缺失。拒绝发生在"不完整产物即将被创建"的地方。
+    """
+
+    def test_capture_refuses_a_biased_driver(self):
+        from pydyn.dynamics import capture_simulation
+        from tests.test_pimd_ops import HarmonicProvider
+        from pydyn.dynamics import BeadForceEvaluator, PIMDNVT, RingPolymerInitializer
+        from pydyn import SimulationContext, state as pydyn_state
+        from pydyn.dynamics import Simulation
+
+        with pydyn_state.use_backend("numpy"):
+            state = pydyn_state.State().from_atoms(_atoms())
+            state.register_extension(
+                RingPolymerExtension(P=4, T_ref=300.0, nm_factor=np.ones(4))
+            )
+            context = SimulationContext(target_temp=300.0, constraints=[])
+            inner = BeadForceEvaluator(
+                HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+            )
+            biased = CentroidBiasBeadEvaluator(inner, HarmonicUmbrella(k=2.0))
+            simulation = Simulation(
+                state, context, 5e-4,
+                [RingPolymerInitializer(rng=np.random.default_rng(7))],
+                PIMDNVT(biased, tau=0.1, seed=7),
+            )
+            simulation.initialize()
+            simulation.run(3)
+
+            with pytest.raises(ValueError, match="bias"):
+                capture_simulation(simulation)
+
+    def test_capture_still_accepts_the_unbiased_driver(self):
+        """The guard must not block the supported path."""
+        from pydyn.dynamics import capture_simulation
+        from tests.test_pimd_ops import HarmonicProvider
+        from pydyn.dynamics import BeadForceEvaluator, PIMDNVT, RingPolymerInitializer
+        from pydyn import SimulationContext, state as pydyn_state
+        from pydyn.dynamics import Simulation
+
+        with pydyn_state.use_backend("numpy"):
+            state = pydyn_state.State().from_atoms(_atoms())
+            state.register_extension(
+                RingPolymerExtension(P=4, T_ref=300.0, nm_factor=np.ones(4))
+            )
+            context = SimulationContext(target_temp=300.0, constraints=[])
+            inner = BeadForceEvaluator(
+                HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+            )
+            simulation = Simulation(
+                state, context, 5e-4,
+                [RingPolymerInitializer(rng=np.random.default_rng(7))],
+                PIMDNVT(inner, tau=0.1, seed=7),
+            )
+            simulation.initialize()
+            simulation.run(3)
+            capture = capture_simulation(simulation)
+            assert capture is not None
+
+    def test_the_guard_finds_a_bias_nested_in_another_wrapper(self):
+        """A bias inside an adapter is still found; the walk descends."""
+        from pydyn.bias.centroid import CentroidBiasBeadEvaluator, HarmonicUmbrella
+        from pydyn.dynamics.pimd_signature import _bias_component
+        from tests.test_pimd_ops import HarmonicProvider
+        from pydyn.dynamics import BeadForceEvaluator
+
+        class Outer:
+            """Adapter that only forwards to the wrapped evaluator."""
+
+            def __init__(self, evaluator):
+                self.evaluator = evaluator
+
+            def compute(self, *args, **kwargs):
+                return self.evaluator.compute(*args, **kwargs)
+
+        plain = BeadForceEvaluator(
+            HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+        )
+        nested = Outer(CentroidBiasBeadEvaluator(plain, HarmonicUmbrella(k=1.0)))
+
+        class _Sim:
+            ensemble = type("E", (), {"force_evaluator": nested})()
+
+        assert _bias_component(_Sim()) == "HarmonicUmbrella"
