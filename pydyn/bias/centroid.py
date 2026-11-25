@@ -1,0 +1,223 @@
+"""Centroid bias for path-integral runs (route B).
+质心偏置（路线 B）。
+
+In a ring polymer the physical coordinate is the centroid ``q_c = mean_b(q_b)``.  Route
+B adds the bias potential to the ring Hamiltonian as ``P * V(q_c)``, so every bead feels
+the *same* force ``-grad V(q_c)`` and the per-bead energy is ``V(q_c)``.  Averaged over
+beads that is exactly ``V(q_c)``, which is the effective bias ``U_bias = H_bias / P``
+used for reweighting.
+
+环聚合物里物理坐标是质心 ``q_c = mean_b(q_b)``。路线 B 把偏置势以 ``P * V(q_c)`` 加进环
+哈密顿量，因此每个 bead 感受到**同一个**力 ``-grad V(q_c)``，而每个 bead 的能量是
+``V(q_c)``。对 bead 取平均正好是 ``V(q_c)``，也就是重加权所用的有效偏置 ``H_bias / P``。
+
+The force is **not** divided by ``P`` again: the chain rule ``dq_c/dq_b = 1/P`` is already
+cancelled by the ``P`` in the ring term.  Dividing twice would scale every bias force by
+``1/P`` and silently change the sampled distribution.
+
+力**不再**除以 ``P``：链式法则的 ``dq_c/dq_b = 1/P`` 已被环势里的 ``P`` 抵消。再除一次会让
+每个偏置力缩小 ``P`` 倍，静默改变所采的分布。
+
+This module deliberately has no Torch or pyGAS dependency: it is the generic ring-level
+merge.  The sampling adapter builds on it.
+本模块刻意不依赖 Torch 或 pyGAS：它只是环级的通用合并层，采样适配在其上构建。
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Optional
+
+import numpy as np
+
+from ..constants import Constants
+from ..dynamics.beadforce import BeadForcePacket
+from ..dynamics.ringpolymer import _array_module
+from ..forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+
+
+class HarmonicUmbrella:
+    """``V(q) = 0.5 * k * |q - center|^2`` on every atom.
+    逐原子的 ``V(q) = 0.5 * k * |q - center|^2``。
+
+    The first slice needs one static bias and nothing more, so this is deliberately the
+    simplest thing that has an analytic derivative: a finite-difference check can be done
+    by hand and the anchor values in the plan can be reproduced exactly.
+
+    首个切片只需要一个静态偏置，因此这里刻意取最简单、且导数可解析的形式：可以手算有限差分，
+    并精确复现计划里的锚点数值。
+    """
+
+    def __init__(self, k: float = 2.0, center: Optional[Any] = None) -> None:
+        self.k = float(k)
+        self.center = None if center is None else np.asarray(center, dtype=float)
+
+    def parameters(self) -> dict:
+        """Cache identity. / 缓存身份。"""
+        center = None if self.center is None else tuple(self.center.ravel().tolist())
+        return {"k": self.k, "center": center}
+
+    def evaluate(self, positions: Any, cell: Any = None) -> dict:
+        """Return ``V``, ``-grad V`` and the outer-product virial at ``positions``.
+
+        Args:
+            positions: ``(N, 3)`` coordinates in Angstrom. / ``(N,3)`` 坐标，单位 Å。
+            cell: Unused for this bias. / 本偏置不使用盒子。
+
+        Returns:
+            ``{"energy": float, "forces": (N,3), "virial": (3,3)}``.
+        """
+        xp = _array_module(positions)
+        q = xp.asarray(positions)
+        center = self.center
+        if center is None:
+            displacement = q
+        else:
+            displacement = q - xp.asarray(center, dtype=q.dtype)
+        energy = 0.5 * self.k * float(xp.sum(displacement * displacement))
+        forces = -self.k * displacement
+        virial = xp.einsum("na,nb->ab", q, forces)
+        return {
+            "energy": energy,
+            "forces": forces,
+            "virial": virial,
+        }
+
+
+def centroid_of(bead_r: Any) -> Any:
+    """Per-atom centroid ``mean_b(q_b)``; PBC-agnostic by design.
+
+    Beads are not independently wrapped before averaging: the engine keeps a consistent
+    ring geometry, and re-wrapping each bead first would fold a spread ring onto a
+    different centroid.
+
+    逐原子质心 ``mean_b(q_b)``；刻意不做 PBC 处理。各 bead 不会在取平均前被各自 wrap：
+    引擎维持一致的环几何，先 wrap 会把展开的环折到另一个质心上。
+
+    Args:
+        bead_r: ``(P, N, 3)`` bead coordinates. / ``(P,N,3)`` bead 坐标。
+
+    Returns:
+        ``(N, 3)`` centroid. / ``(N,3)`` 质心。
+    """
+    xp = _array_module(bead_r)
+    return xp.mean(xp.asarray(bead_r), axis=0)
+
+
+class CentroidBiasBeadEvaluator:
+    """Wrap a bead evaluator with a centroid bias (route B).
+    用质心偏置（路线 B）包装 bead 求值器。
+
+    The physics stays per bead and untouched; the bias is evaluated **once per geometry**
+    at the centroid and broadcast to every bead.  The returned packet is a new, owned
+    object: the wrapped evaluator's cached packet is never modified, because that cache
+    would otherwise carry the bias into the next ring at the same geometry.
+
+    物理力仍逐 bead、不被改写；偏置**每个几何只求一次**（在质心上），再广播到每个 bead。
+    返回的是新建、独立拥有的力包：被包装求值器的缓存力包永不修改，否则该缓存会把偏置带到
+    同一几何的下一次调用。
+
+    Args:
+        evaluator: Inner bead evaluator. / 内层 bead 求值器。
+        bias: Object with ``evaluate(positions, cell)`` and ``parameters()``.
+            / 具有 ``evaluate`` 与 ``parameters`` 的对象。
+        properties: Requested properties. / 请求的属性。
+    """
+
+    def __init__(self, evaluator: Any, bias: Any) -> None:
+        self.evaluator = evaluator
+        self.bias = bias
+        self._cache_key: Optional[tuple] = None
+        self._cache: Optional[BeadForcePacket] = None
+
+    # -- identity ---------------------------------------------------------------
+    def validate_properties(self, properties: Optional[Any] = None) -> None:
+        """Delegate to the inner evaluator. / 交给内层求值器。"""
+        validate = getattr(self.evaluator, "validate_properties", None)
+        if callable(validate):
+            validate(properties)
+
+    def invalidate(self, *args: Any, **kwargs: Any) -> None:
+        """Drop the merged packet and invalidate the inner one. / 丢弃合并力包并连带失效内层。"""
+        self._cache_key = None
+        self._cache = None
+        invalidate = getattr(self.evaluator, "invalidate", None)
+        if callable(invalidate):
+            invalidate(*args, **kwargs)
+
+    # -- evaluation -------------------------------------------------------------
+    def _geometry_key(self, extension: Any, state: Any, xp: Any) -> tuple:
+        """Exact geometry plus the bias parameters; no step numbers, no tolerances.
+
+        精确几何加偏置参数；不使用步号，也不使用容差。
+        """
+        bead_r = xp.asarray(extension.bead_r)
+        box = xp.asarray(state.box)
+        return (
+            bead_r.tobytes(),
+            box.tobytes(),
+            tuple(bead_r.shape),
+            repr(sorted(self.bias.parameters().items())),
+        )
+
+    def compute(
+        self,
+        state: Any,
+        context: Any = None,
+        properties: Optional[Any] = None,
+    ) -> BeadForcePacket:
+        """Return the merged packet, evaluating the bias once per exact geometry.
+
+        Args:
+            state: Simulation state with a populated extension. / 具有已填充扩展的状态。
+            context: Forwarded to the inner evaluator. / 传给内层求值器。
+            properties: Requested properties. / 请求的属性。
+
+        Returns:
+            A new packet whose arrays are owned by it. / 一个数组归自身拥有的新力包。
+
+        Raises:
+            ValueError: If the extension is missing.
+        """
+        extension = state.get_extension("ring_polymer")
+        if extension is None or extension.bead_r is None:
+            raise ValueError(
+                "the centroid bias needs a populated ring-polymer extension"
+            )
+        xp = _array_module(extension.bead_r, state.r)
+        key = self._geometry_key(extension, state, xp)
+        if self._cache is not None and self._cache_key == key:
+            return self._cache
+
+        packet = self.evaluator.compute(state, context, properties)
+        bead_r = xp.asarray(extension.bead_r)
+        P = int(bead_r.shape[0])
+        q_c = centroid_of(bead_r)
+        bias = self.bias.evaluate(q_c, getattr(state, "box", None))
+        bias_energy = float(bias["energy"])
+        bias_forces = xp.asarray(bias["forces"])
+        bias_virial = xp.asarray(bias["virial"])
+
+        available = list(packet.available)
+        forces = energy = virial = None
+        if packet.forces is not None:
+            # Owned copy: the inner packet is a cache and must not be touched.
+            forces = xp.array(packet.forces, copy=True) + bias_forces[None, :, :]
+        if packet.energy is not None:
+            # Per-bead energy V(q_c): its bead average is U_bias and its bead sum is
+            # P*V(q_c) = H_bias.  P 个 bead 的均值是 U_bias，求和是 H_bias。
+            energy = xp.array(packet.energy, copy=True) + bias_energy
+        if packet.virial is not None:
+            virial = xp.array(packet.virial, copy=True) + bias_virial[None, :, :]
+
+        merged = BeadForcePacket(
+            forces=forces,
+            energy=energy,
+            virial=virial,
+            available=available,
+            P=packet.P,
+            N=packet.N,
+        )
+        self._cache_key = key
+        self._cache = merged
+        return merged

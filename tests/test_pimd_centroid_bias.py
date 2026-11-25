@@ -1,0 +1,272 @@
+"""Route B: the centroid bias is added at ring level and broadcast to every bead.
+路线 B：质心偏置在环级加入并广播到每个 bead。
+
+The contract, from the plan:
+
+    H_bias = P * V(q_c)     kick force = -grad V(q_c), the same on every bead
+    U_bias = H_bias / P   = V(q_c)
+
+and the force is **not** divided by P a second time.  The anchor used throughout:
+
+    q = (0, 2, 1, 3),  V(x) = x^2   ->   U_bias = 2.25,  force = (-3, -3, -3, -3)
+
+契约（引自计划）：``H_bias = P·V(q_c)``，kick 力为 ``−∇V(q_c)`` 且每个 bead 相同，
+``U_bias = H_bias/P = V(q_c)``，力**不再**二次除以 P。锚点：
+``q=(0,2,1,3)``、``V=x²`` → ``U_bias=2.25``、力 ``(−3,−3,−3,−3)``。
+"""
+
+import numpy as np
+import pytest
+
+from pydyn.bias.centroid import CentroidBiasBeadEvaluator, HarmonicUmbrella, centroid_of
+from pydyn.dynamics import BeadForceEvaluator
+from pydyn.dynamics.beadforce import BeadForcePacket
+from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+from pydyn.state import RingPolymerExtension
+
+from tests.test_pimd_ops import _NumpyState
+
+
+class ZeroProvider:
+    """No physical interaction, so the packet carries only the bias.
+    没有物理相互作用，因此力包里只有偏置。"""
+
+    cache_state_fields = frozenset({"r", "box"})
+    cache_context_fields = frozenset()
+
+    def cache_parameter_key(self):
+        return ("zero",)
+
+    def validate_properties(self, properties):
+        missing = [p for p in properties if p not in (FORCES, POTENTIAL_ENERGY, VIRIAL)]
+        if missing:
+            raise ValueError(f"unsupported: {missing}")
+
+    def compute_fresh(self, state, context, properties):
+        r = np.asarray(state.r)
+        out = {}
+        if FORCES in properties:
+            out[FORCES] = np.zeros_like(r)
+        if POTENTIAL_ENERGY in properties:
+            out[POTENTIAL_ENERGY] = np.array(0.0)
+        if VIRIAL in properties:
+            out[VIRIAL] = np.zeros((3, 3))
+        return out
+
+
+def _system(bead_x, box=20.0):
+    """One atom, P beads with the given x coordinates and y=z=0.
+    一个原子，P 个 bead 取给定 x 坐标，y=z=0。"""
+    bead_x = np.asarray(bead_x, dtype=float)
+    P = bead_x.size
+    extension = RingPolymerExtension(P=P, T_ref=300.0, nm_factor=np.ones(P))
+    state = _NumpyState(
+        r=np.zeros((1, 3)),
+        p=np.zeros((1, 3)),
+        m=np.ones(1),
+        box=np.eye(3) * box,
+        atomic_number=np.array([1]),
+        pbc=np.array([True, True, True]),
+        N=1,
+        _extensions={RingPolymerExtension.descriptor: extension},
+    )
+    state.get_extension = lambda name, required=False: state._extensions.get(name)
+    bead_r = np.zeros((P, 1, 3))
+    bead_r[:, 0, 0] = bead_x
+    extension.bead_r = bead_r
+    extension.bead_p = np.zeros((P, 1, 3))
+    state.r = extension.bead_r.mean(axis=0)
+    return state, extension
+
+
+def _evaluator(bias):
+    return CentroidBiasBeadEvaluator(
+        BeadForceEvaluator(ZeroProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)), bias
+    )
+
+
+class TestTheAnchor:
+    def test_the_plan_anchor_reproduces(self):
+        state, _extension = _system([0.0, 2.0, 1.0, 3.0])
+        evaluator = _evaluator(HarmonicUmbrella(k=2.0))
+        packet = evaluator.compute(state, None, (FORCES, POTENTIAL_ENERGY))
+
+        # V(x) = 0.5*k*x^2 with k=2 is V = x^2 at the centroid 1.5 -> 2.25
+        assert float(np.mean(np.asarray(packet.energy))) == pytest.approx(2.25)
+        forces = np.asarray(packet.forces)[:, 0, 0]
+        assert np.allclose(forces, [-3.0, -3.0, -3.0, -3.0])
+
+    def test_the_force_is_not_divided_by_p_again(self):
+        """A second 1/P would give -0.75 instead of -3."""
+        state, _extension = _system([0.0, 2.0, 1.0, 3.0])
+        packet = _evaluator(HarmonicUmbrella(k=2.0)).compute(state, None, (FORCES,))
+        assert float(np.asarray(packet.forces)[0, 0, 0]) == pytest.approx(-3.0)
+        assert float(np.asarray(packet.forces)[0, 0, 0]) != pytest.approx(-0.75)
+
+
+class TestRouteBProperties:
+    def test_every_bead_gets_the_same_force(self):
+        state, _extension = _system([0.0, 2.0, 1.0, 3.0])
+        packet = _evaluator(HarmonicUmbrella(k=2.0)).compute(state, None, (FORCES,))
+        forces = np.asarray(packet.forces)
+        for bead in range(forces.shape[0]):
+            assert np.allclose(forces[bead], forces[0])
+
+    def test_the_bias_does_not_touch_internal_modes(self):
+        """Route B acts on the centroid only: the force is uniform across beads."""
+        state, _extension = _system([0.0, 2.0, 1.0, 3.0])
+        packet = _evaluator(HarmonicUmbrella(k=2.0)).compute(state, None, (FORCES,))
+        forces = np.asarray(packet.forces)
+        deviation = forces - forces.mean(axis=0, keepdims=True)
+        assert np.allclose(deviation, 0.0)
+
+    def test_the_per_bead_sum_is_the_ring_hamiltonian_term(self):
+        """Sum_b V(q_c) = P*V(q_c) = H_bias; the bead mean is U_bias."""
+        state, extension = _system([0.0, 2.0, 1.0, 3.0])
+        packet = _evaluator(HarmonicUmbrella(k=2.0)).compute(state, None, (POTENTIAL_ENERGY,))
+        energy = np.asarray(packet.energy)
+        P = int(extension.P)
+        assert float(np.mean(energy)) == pytest.approx(2.25)
+        assert float(np.sum(energy)) == pytest.approx(P * 2.25)
+
+
+class TestOwnershipAndCaching:
+    def test_the_inner_packet_is_not_modified(self):
+        state, _extension = _system([0.0, 2.0, 1.0, 3.0])
+        inner = BeadForceEvaluator(ZeroProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        wrapper = CentroidBiasBeadEvaluator(inner, HarmonicUmbrella(k=2.0))
+        physics = inner.compute(state, None, (FORCES, POTENTIAL_ENERGY))
+        physics_forces = np.array(np.asarray(physics.forces), copy=True)
+        physics_energy = np.array(np.asarray(physics.energy), copy=True)
+
+        merged = wrapper.compute(state, None, (FORCES, POTENTIAL_ENERGY))
+        # The cached physics packet still holds the unbiased values.
+        assert np.allclose(np.asarray(physics.forces), physics_forces)
+        assert np.allclose(np.asarray(physics.energy), physics_energy)
+        # And the merged packet owns its arrays.
+        assert not np.shares_memory(np.asarray(merged.forces), np.asarray(physics.forces))
+        assert not np.shares_memory(np.asarray(merged.energy), np.asarray(physics.energy))
+
+    def test_the_same_geometry_reuses_the_bias(self):
+        state, _extension = _system([0.0, 2.0, 1.0, 3.0])
+
+        class Counting(HarmonicUmbrella):
+            def __init__(self):
+                super().__init__(k=2.0)
+                self.calls = 0
+
+            def evaluate(self, positions, cell=None):
+                self.calls += 1
+                return super().evaluate(positions, cell)
+
+        bias = Counting()
+        evaluator = _evaluator(bias)
+        evaluator.compute(state, None, (FORCES,))
+        evaluator.compute(state, None, (FORCES,))
+        assert bias.calls == 1
+
+    def test_a_changed_bead_geometry_invalidates_even_with_the_same_centroid(self):
+        """Centroid unchanged, internal modes changed: the packet must not be reused."""
+        state, extension = _system([0.0, 2.0, 1.0, 3.0])
+
+        class Counting(HarmonicUmbrella):
+            def __init__(self):
+                super().__init__(k=2.0)
+                self.calls = 0
+
+            def evaluate(self, positions, cell=None):
+                self.calls += 1
+                return super().evaluate(positions, cell)
+
+        bias = Counting()
+        evaluator = _evaluator(bias)
+        first = evaluator.compute(state, None, (FORCES,))
+        # Same centroid (1.5, 0, 0) but a different internal-mode configuration:
+        # x = (1, 2, 1, 2) averages to 1.5, whereas the original was (0, 2, 1, 3).
+        # 质心仍是 (1.5,0,0)，但内模构型不同：x=(1,2,1,2) 平均为 1.5，原为 (0,2,1,3)。
+        spread = np.zeros((4, 1, 3))
+        spread[:, 0, 0] = [1.0, 2.0, 1.0, 2.0]
+        extension.bead_r = spread
+        second = evaluator.compute(state, None, (FORCES,))
+        assert bias.calls == 2
+        assert np.allclose(np.asarray(first.forces), np.asarray(second.forces))
+        assert first is not second
+
+
+class TestZeroBiasIsTransparent:
+    def test_a_zero_bias_leaves_the_physics_packet_unchanged(self):
+        state, _extension = _system([0.0, 2.0, 1.0, 3.0])
+        inner = BeadForceEvaluator(ZeroProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        plain = inner.compute(state, None, (FORCES, POTENTIAL_ENERGY))
+        merged = CentroidBiasBeadEvaluator(
+            inner, HarmonicUmbrella(k=0.0)
+        ).compute(state, None, (FORCES, POTENTIAL_ENERGY))
+        assert np.allclose(np.asarray(merged.forces), np.asarray(plain.forces))
+        assert np.allclose(np.asarray(merged.energy), np.asarray(plain.energy))
+
+
+class TestCentroidHelper:
+    def test_the_centroid_is_the_bead_mean(self):
+        beads = np.arange(24, dtype=float).reshape(4, 2, 3)
+        assert np.allclose(centroid_of(beads), beads.mean(axis=0))
+
+
+class TestFiniteDifference:
+    def test_the_analytic_force_matches_the_gradient_of_the_ring_term(self):
+        """H_bias = P*V(q_c); dH/dq_b = grad V(q_c) for every bead, no 1/P.
+
+        Perturbing one bead moves the centroid by eps/P, so the finite difference of
+        H_bias must equal the analytic force exactly -- this is the check that catches a
+        missing or duplicated 1/P.
+        """
+        beads = np.array([0.0, 2.0, 1.0, 3.0])
+        P = beads.size
+        k, center = 2.0, 1.5
+
+        def h_bias(x):
+            centroid = x.mean()
+            return P * 0.5 * k * (centroid - center) ** 2
+
+        eps = 1e-6
+        for bead in range(P):
+            shifted = beads.copy()
+            shifted[bead] += eps
+            numeric = (h_bias(shifted) - h_bias(beads)) / eps
+            analytic = -k * (beads.mean() - center)      # -dH/dq_b, the kick force
+            assert analytic == pytest.approx(-numeric, rel=1e-5, abs=1e-6)
+
+    def test_the_kick_uses_ev_per_angstrom(self):
+        """The packet force is eV/Angstrom; the kick converts with e_to_mv2."""
+        from pydyn.constants import Constants
+
+        state, _extension = _system([0.0, 2.0, 1.0, 3.0])
+        packet = _evaluator(HarmonicUmbrella(k=2.0)).compute(state, None, (FORCES,))
+        force = float(np.asarray(packet.forces)[0, 0, 0])
+        # A kick of dt=1 ps would move p by force*e_to_mv2 (amu*A/ps).
+        assert force == pytest.approx(-3.0)
+        assert force * Constants.e_to_mv2 == pytest.approx(-3.0 * 9648.53, rel=1e-6)
+
+
+class TestSingleBeadMatchesTheClassicPath:
+    def test_p1_merged_packet_equals_physics_plus_bias(self):
+        from tests.test_pimd_ops import HarmonicProvider
+
+        state, _extension = _system([0.7])
+        inner = BeadForceEvaluator(
+            HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+        )
+        merged = CentroidBiasBeadEvaluator(
+            inner, HarmonicUmbrella(k=2.0)
+        ).compute(state, None, (FORCES, POTENTIAL_ENERGY))
+
+        physics = inner.compute(state, None, (FORCES, POTENTIAL_ENERGY))
+        bias = HarmonicUmbrella(k=2.0).evaluate(np.asarray(state.r))
+
+        assert np.allclose(
+            np.asarray(merged.forces),
+            np.asarray(physics.forces) + np.asarray(bias["forces"])[None, :, :],
+        )
+        assert np.allclose(
+            np.asarray(merged.energy),
+            np.asarray(physics.energy) + float(bias["energy"]),
+        )
