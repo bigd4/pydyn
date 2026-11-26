@@ -594,3 +594,48 @@ class TestReadingOutputHasNoSideEffects:
 
         third = wrapper.compute(state, None, (FORCES, POTENTIAL_ENERGY))
         assert np.allclose(np.asarray(third.forces), snapshot)
+
+
+class TestZeroBiasAddsExactlyNothing:
+    """The precise claim behind "k=0 is transparent".
+
+    A trajectory comparison cannot carry this: integrating a zero bias still reorders
+    floating-point sums, so two runs separate at rounding level even when the bias adds
+    nothing.  The claim that holds exactly is about one packet: the merged arrays must be
+    bitwise the physics arrays when k=0.
+
+    轨迹比较承担不了这个结论：即使偏置加的是零，积分过程中的求和顺序也会让两次运行在舍入
+    层面分开。真正精确成立的是单个力包：k=0 时合并数组必须与物理数组逐位相同。
+    """
+
+    def test_merged_forces_are_bitwise_the_physics_forces_at_k_zero(self):
+        from tests.test_pimd_ops import HarmonicProvider
+
+        state, _extension = _system([0.0, 2.0, 1.0, 3.0])
+        inner = BeadForceEvaluator(
+            HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+        )
+        wrapper = CentroidBiasBeadEvaluator(inner, HarmonicUmbrella(k=0.0))
+
+        merged = wrapper.compute(state, None, (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        physics = inner.compute(state, None, (FORCES, POTENTIAL_ENERGY, VIRIAL))
+
+        assert np.array_equal(np.asarray(merged.forces), np.asarray(physics.forces))
+        assert np.array_equal(np.asarray(merged.energy), np.asarray(physics.energy))
+        assert np.array_equal(np.asarray(merged.virial), np.asarray(physics.virial))
+
+    def test_a_nonzero_k_does_change_the_forces(self):
+        """The companion assertion: the same test must be able to fail."""
+        from tests.test_pimd_ops import HarmonicProvider
+
+        state, _extension = _system([0.0, 2.0, 1.0, 3.0])
+        inner = BeadForceEvaluator(
+            HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+        )
+        merged = CentroidBiasBeadEvaluator(
+            inner, HarmonicUmbrella(k=2.0)
+        ).compute(state, None, (FORCES,))
+        physics = inner.compute(state, None, (FORCES,))
+        assert not np.array_equal(
+            np.asarray(merged.forces), np.asarray(physics.forces)
+        )
