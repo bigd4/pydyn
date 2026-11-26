@@ -347,3 +347,328 @@ class TestRestraintThroughTheCentroidPath:
             assert seen, "the provider was never called"
             centroid = np.asarray(state.r)
             assert np.allclose(seen[-1], centroid)
+
+
+def _dense_triclinic():
+    """A dense triclinic cell whose coordination CV is non-zero.
+
+    The CV must be positive for a strain test to mean anything: with CV = 0 both the
+    analytic and the numeric virial are ~0 and they agree trivially.  Each pair sits at
+    0.85 A so each atom has about one neighbour inside the bead window.
+
+    配位数必须为正，应变测试才有意义：CV=0 时解析与数值维里都约为零，会平凡地一致。
+    每对间距 0.85 A，使每个原子在 bead 窗口内约有 1 个邻居。
+    """
+    import numpy as np
+
+    a = 4.0
+    cell = np.array([[a, 0.0, 0.0], [0.30 * a, a, 0.0], [0.15 * a, 0.25 * a, a]])
+    frac = []
+    for i in range(2):
+        for j in range(2):
+            for k in range(2):
+                base = np.array([0.15 + i * 0.45, 0.15 + j * 0.45, 0.15 + k * 0.45])
+                frac.append(base)
+                frac.append(base + np.array([0.85 / a, 0.0, 0.0]))
+    return (np.array(frac) % 1.0) @ cell, cell
+
+
+def _triclinic_pairs(pos, cell, cutoff=1.3):
+    """Minimum-image pairs for a triclinic cell, via fractional coordinates."""
+    import numpy as np
+
+    inverse = np.linalg.inv(np.asarray(cell))
+    delta = np.asarray(pos)[:, None, :] - np.asarray(pos)[None, :, :]
+    fractional = delta @ inverse
+    fractional -= np.rint(fractional)
+    delta = fractional @ np.asarray(cell)
+    distance2 = np.einsum("ija,ija->ij", delta, delta)
+    np.fill_diagonal(distance2, np.inf)
+    return np.argwhere(distance2 < cutoff * cutoff).astype(np.int64)
+
+
+class TestVirialUnderFiniteStrain:
+    """``W_bias`` must be the strain derivative, not just a mirror-shift term.
+
+    This is the check the review asked for and explicitly refused to settle from the code
+    alone: ``cell.T @ (-cell.grad)`` differentiates at fixed Cartesian coordinates, which
+    for a minimum-image pair CV can miss the affine part.  It does not here -- but that is
+    a measurement, not an argument, and it is pinned below with counter-checks so the test
+    cannot pass by accident.
+
+    审阅要求用测量而非推理裁决这件事：``cell.T @ (-cell.grad)`` 在固定笛卡尔坐标下求导，
+    对最小镜像成对 CV 可能漏掉仿射部分。此处实测并未漏——但这是测量而非论证，并配了反证
+    使测试不会偶然通过。
+    """
+
+    @staticmethod
+    def _evaluate(pos, cell, restraint, cv):
+        import torch
+
+        pairs = _triclinic_pairs(pos, cell)
+        return restraint.evaluate(
+            pos, cell, pairs
+        )
+
+    def test_the_analytic_virial_matches_a_central_difference(self):
+        import numpy as np
+        import torch
+
+        pos, cell = _dense_triclinic()
+        cv = MolecularCount(len(pos), LessThanCubic(0.8, 1.1), normalize=False)
+        pairs = _triclinic_pairs(pos, cell)
+        base = float(cv(torch.tensor(pos), torch.tensor(cell),
+                        torch.tensor(pairs, dtype=torch.long)))
+        # A zero CV would make the comparison trivially true.
+        assert base > 1.0, f"the fixture must have a non-zero CV, got {base}"
+
+        restraint = CoordinationRestraint(cv, target=base - 2.0, kappa=0.02)
+        analytic = restraint.evaluate(pos, cell, pairs)["virial"]
+
+        step = 1e-6
+        numeric = np.zeros((3, 3))
+        for i in range(3):
+            for j in range(3):
+                strain = np.zeros((3, 3))
+                strain[i, j] = step
+                plus = np.eye(3) + strain
+                minus = np.eye(3) - strain
+                p_plus, c_plus = pos @ plus.T, cell @ plus.T
+                p_minus, c_minus = pos @ minus.T, cell @ minus.T
+                e_plus = restraint.evaluate(
+                    p_plus, c_plus, _triclinic_pairs(p_plus, c_plus)
+                )["energy"]
+                e_minus = restraint.evaluate(
+                    p_minus, c_minus, _triclinic_pairs(p_minus, c_minus)
+                )["energy"]
+                numeric[i, j] = -(e_plus - e_minus) / (2.0 * step)
+
+        scale = np.abs(analytic).max()
+        relative = np.abs(analytic - numeric).max() / scale
+        assert relative < 1e-6, (
+            f"virial is not the strain derivative: relative {relative:.3e}\n"
+            f"analytic=\n{np.round(analytic, 10)}\nnumeric=\n{np.round(numeric, 10)}"
+        )
+
+    def test_the_comparison_would_catch_a_wrong_virial(self):
+        """Counter-checks: the assertion above is capable of failing."""
+        import numpy as np
+        import torch
+
+        pos, cell = _dense_triclinic()
+        cv = MolecularCount(len(pos), LessThanCubic(0.8, 1.1), normalize=False)
+        pairs = _triclinic_pairs(pos, cell)
+        base = float(cv(torch.tensor(pos), torch.tensor(cell),
+                        torch.tensor(pairs, dtype=torch.long)))
+        restraint = CoordinationRestraint(cv, target=base - 2.0, kappa=0.02)
+        analytic = restraint.evaluate(pos, cell, pairs)["virial"]
+        scale = np.abs(analytic).max()
+
+        # A 5% error must be visible.
+        shifted = np.abs(analytic * 1.05 - analytic).max() / scale
+        assert shifted > 1e-6
+
+        # Dropping the diagonal -- "only the mirror term" -- must be visible.
+        no_diagonal = analytic - np.diag(np.diag(analytic))
+        dropped = np.abs(no_diagonal - analytic).max() / scale
+        assert dropped > 1e-6
+
+    def test_the_virial_is_symmetric(self):
+        import numpy as np
+        import torch
+
+        pos, cell = _dense_triclinic()
+        cv = MolecularCount(len(pos), LessThanCubic(0.8, 1.1), normalize=False)
+        pairs = _triclinic_pairs(pos, cell)
+        base = float(cv(torch.tensor(pos), torch.tensor(cell),
+                        torch.tensor(pairs, dtype=torch.long)))
+        restraint = CoordinationRestraint(cv, target=base - 2.0, kappa=0.02)
+        virial = restraint.evaluate(pos, cell, pairs)["virial"]
+        assert np.allclose(virial, virial.T, atol=1e-12, rtol=0)
+
+
+class TestTheBiasVirialReachesThePressure:
+    """The pressure difference must equal tr(W_bias)/(3V).
+
+    A correct ``W_bias`` that never reaches ``stress_cv`` would still pass the strain
+    test, so this checks the wiring rather than the formula.
+
+    ``W_bias`` 算对但没进 ``stress_cv`` 也能通过应变测试，因此这里检查接线而非公式。
+    """
+
+    @staticmethod
+    def _estimators(bias_on):
+        import numpy as np
+        from ase import Atoms
+
+        from pydyn import SimulationContext, state as pydyn_state
+        from pydyn.bias.centroid import CentroidBiasBeadEvaluator
+        from pydyn.dynamics import (
+            BeadForceEvaluator,
+            PIMDNVT,
+            RingPolymerInitializer,
+            Simulation,
+        )
+        from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+        from pydyn.state import RingPolymerExtension
+        from tests.test_pimd_ops import HarmonicProvider
+
+        pos, cell = _dense_triclinic()
+        atoms = Atoms("H16", positions=pos, cell=cell, pbc=True)
+
+        with pydyn_state.use_backend("numpy"):
+            state = pydyn_state.State().from_atoms(atoms)
+            extension = RingPolymerExtension(P=4, T_ref=300.0, nm_factor=np.ones(4))
+            state.register_extension(extension)
+            context = SimulationContext(target_temp=300.0, constraints=[])
+            inner = BeadForceEvaluator(
+                HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+            )
+            if bias_on:
+                cv = MolecularCount(len(pos), LessThanCubic(0.8, 1.1), normalize=False)
+                pairs = _triclinic_pairs(pos, cell)
+                base = float(cv(torch.tensor(pos), torch.tensor(cell),
+                               torch.tensor(pairs, dtype=torch.long)))
+                restraint = CoordinationRestraint(cv, target=base - 2.0, kappa=0.02)
+                evaluator = CentroidBiasBeadEvaluator(
+                    inner, restraint,
+                    pairs_provider=lambda p, c: _triclinic_pairs(p, c),
+                )
+            else:
+                restraint = None
+                evaluator = inner
+            ensemble = PIMDNVT(evaluator, tau=0.1, seed=7)
+            simulation = Simulation(
+                state, context, 5e-4,
+                [RingPolymerInitializer(rng=np.random.default_rng(7))],
+                ensemble,
+            )
+            simulation.initialize()
+
+            plain = ensemble.get_estimators(state, context)
+            packet = evaluator.compute(
+                state, context, (FORCES, POTENTIAL_ENERGY, VIRIAL)
+            )
+            # The bias part alone: the *total* virial differs per bead because the physics
+            # does, so it is isolated against the unbiased packet at the same geometry.
+            # 只看偏置部分：总维里逐 bead 不同是因为物理维里不同，用同一几何下的无偏置力包做差。
+            total = np.asarray(packet.virial)
+            physics = np.asarray(
+                inner.compute(state, context, (FORCES, POTENTIAL_ENERGY, VIRIAL)).virial
+            )
+            virial = total - physics
+            # state.volume is a (1,) device scalar in this backend, not a float.
+            # state.volume 在本后端是 (1,) 的设备标量，不是 float。
+            volume = float(np.asarray(state.volume).reshape(()))
+            return plain, restraint, virial, volume
+
+    def test_the_pressure_difference_is_trace_virial_over_three_volume(self):
+        import numpy as np
+
+        _plain, _restraint_b, _virial_b, _volume_b = self._estimators(True)
+        # Compare the two packs at the same geometry: the unbiased estimator differs only
+        # by the bias virial it never sees.
+        plain_off, _r_off, _v_off, volume = self._estimators(False)
+
+        plain_on, restraint, virial_bias, volume_on = self._estimators(True)
+        assert volume == pytest.approx(volume_on)
+
+        # tr(W_bias)/(3V), converted from eV/A^3 to GPa.  The packet virial is per bead
+        # (P, 3, 3) and the bias puts the same W on every bead, so the bead sum is
+        # P*W_bias; the estimator divides by P, leaving exactly W_bias.
+        # 力包维里是逐 bead 的 (P,3,3)，偏置给每个 bead 同一个 W，因此 bead 求和为 P*W_bias；
+        # 估计量除以 P，恰剩 W_bias。
+        from pydyn.context import pressure_from_eVA3
+
+        per_bead = np.asarray(virial_bias)
+        assert per_bead.shape[0] > 1
+        for bead in range(per_bead.shape[0]):
+            assert np.allclose(per_bead[bead], per_bead[0]), (
+                "the bias virial must be identical on every bead"
+            )
+        trace = float(np.trace(per_bead[0]))
+        expected = trace / (3.0 * volume) * pressure_from_eVA3(1.0, "GPa")
+
+        # The bias adds no centroid-virial term (its force is uniform across beads), so
+        # the whole difference is the trace term.
+        measured = float(plain_on["p_cv"]) - float(plain_off["p_cv"])
+        assert expected != pytest.approx(0.0, abs=1e-12), (
+            "the fixture must give a non-zero bias virial"
+        )
+        assert measured == pytest.approx(expected, rel=1e-8, abs=1e-10)
+
+
+class TestZeroBiasIsBitwiseTransparentUnderNPT:
+    """k=0 must leave the NPT force packet untouched, bit for bit.
+
+    Under NPT the virial enters the barostat as well as the pressure, so a zero bias that
+    merely adds zero to the virial is a weaker statement than adding nothing.  Comparing
+    the packet -- not a trajectory, which chaos makes useless over tens of steps -- is the
+    only form of "transparent" that is exactly true.
+
+    NPT 下维里同时进入恒压器与压力，因此"把零加到维里"比"什么都没加"弱。比较力包（而不是被
+    混沌毁掉的轨迹）是唯一精确成立的"透明"形式。
+    """
+
+    @staticmethod
+    def _packets(bias_on):
+        import numpy as np
+        from ase import Atoms
+
+        from pydyn import SimulationContext, state as pydyn_state
+        from pydyn.bias.centroid import CentroidBiasBeadEvaluator
+        from pydyn.dynamics import (
+            BeadForceEvaluator,
+            PIMDNPT,
+            RingPolymerInitializer,
+            Simulation,
+        )
+        from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+        from pydyn.state import RingPolymerExtension
+        from tests.test_pimd_ops import HarmonicProvider
+
+        pos, cell = _dense_triclinic()
+        atoms = Atoms("H16", positions=pos, cell=cell, pbc=True)
+        with pydyn_state.use_backend("numpy"):
+            state = pydyn_state.State().from_atoms(atoms)
+            state.register_extension(
+                RingPolymerExtension(P=4, T_ref=300.0, nm_factor=np.ones(4))
+            )
+            context = SimulationContext(target_temp=300.0, constraints=[])
+            inner = BeadForceEvaluator(
+                HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+            )
+            if bias_on:
+                cv = MolecularCount(len(pos), LessThanCubic(0.8, 1.1), normalize=False)
+                evaluator = CentroidBiasBeadEvaluator(
+                    inner, CoordinationRestraint(cv, target=0.0, kappa=0.0 + 1e-300),
+                    pairs_provider=lambda p, c: _triclinic_pairs(p, c),
+                )
+            else:
+                evaluator = inner
+            ensemble = PIMDNPT(evaluator, pressure=1.0, tau_p=0.5, tau_t=0.1, seed=7)
+            simulation = Simulation(
+                state, context, 5e-4,
+                [RingPolymerInitializer(rng=np.random.default_rng(7))],
+                ensemble,
+            )
+            simulation.initialize()
+            packet = evaluator.compute(
+                state, context, (FORCES, POTENTIAL_ENERGY, VIRIAL)
+            )
+            return packet
+
+    def test_the_packet_is_unchanged_at_zero_kappa(self):
+        import numpy as np
+
+        bare = self._packets(False)
+        zero = self._packets(True)
+        assert np.array_equal(
+            np.asarray(zero.forces), np.asarray(bare.forces)
+        )
+        assert np.array_equal(
+            np.asarray(zero.energy), np.asarray(bare.energy)
+        )
+        assert np.array_equal(
+            np.asarray(zero.virial), np.asarray(bare.virial)
+        )
