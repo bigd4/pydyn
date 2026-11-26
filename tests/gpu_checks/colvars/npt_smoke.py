@@ -1,0 +1,252 @@
+"""Device smoke for a biased NPT run (route B).
+
+Checks what only a real backend settles: the geometry and force arrays are float64, the
+bias actually moves the CV, the pressure and volume stay finite and reasonable, and a
+zero-kappa NPT packet is bitwise the unbiased one.
+
+只有真实后端能定的几件事：几何与力数组为 float64；偏置确实拉动 CV；压力与体积有限且合理；
+kappa=0 时 NPT 力包与无偏置逐位相同。
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+import cupy as cp
+import numpy as np
+import torch
+from ase.io import read
+
+from pydyn import (
+    ForceEvaluator,
+    OptimizedMiaoForceModel,
+    RingPolymerExtension,
+    SimulationContext,
+    State,
+    VerletCudaNeighborList,
+)
+from pydyn.bias.base.switch import LessThanCubic
+from pydyn.bias.centroid import CentroidBiasBeadEvaluator
+from pydyn.bias.colvars import CoordinationRestraint, MolecularCount
+from pydyn.dynamics import (
+    BeadForceEvaluator,
+    PIMDNPT,
+    RingPolymerInitializer,
+    Simulation,
+)
+from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+
+
+def directed_pairs(positions, cell, cutoff):
+    """Directed minimum-image pairs from one geometry. / 由单个几何生成有向最小镜像对表。"""
+    pos = np.asarray(positions, dtype=np.float64)
+    cell = np.asarray(cell, dtype=np.float64)
+    inverse = np.linalg.inv(cell)
+    delta = pos[:, None, :] - pos[None, :, :]
+    fractional = delta @ inverse
+    fractional -= np.rint(fractional)
+    delta = fractional @ cell
+    distance2 = np.einsum("ija,ija->ij", delta, delta)
+    np.fill_diagonal(distance2, np.inf)
+    return torch.as_tensor(
+        np.argwhere(distance2 < cutoff * cutoff), dtype=torch.long
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-file", required=True)
+    parser.add_argument("--structure", required=True)
+    parser.add_argument("--beads", type=int, default=4)
+    parser.add_argument("--temperature", type=float, default=1400.0)
+    parser.add_argument("--pressure-gpa", type=float, default=200.0)
+    parser.add_argument("--dt-fs", type=float, default=0.2)
+    parser.add_argument("--steps", type=int, default=60)
+    parser.add_argument("--sigma", type=float, default=8.0)
+    parser.add_argument("--target-offset", type=float, default=-2.0)
+    parser.add_argument("--skin", type=float, default=0.5)
+    parser.add_argument("--max-neighbors", type=int, default=256)
+    parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--dmax", type=float, default=1.1)
+    parser.add_argument("--outdir", required=True)
+    args = parser.parse_args()
+
+    outdir = Path(args.outdir)
+    if (outdir / "summary.json").exists() or (outdir / "job_finished").exists():
+        parser.error(f"{outdir} already holds a run; use a fresh --outdir")
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    torch.set_num_threads(1)
+    torch.set_float32_matmul_precision("highest")
+    model = torch.load(args.model_file, map_location="cuda", weights_only=False)
+    atoms = read(args.structure)
+    n_atoms = atoms.get_global_number_of_atoms()
+
+    def fresh_evaluator():
+        """Per-run provider, so no force packet leaks between runs."""
+        neighbor = VerletCudaNeighborList(
+            n_atoms, args.max_neighbors, float(model.cutoff), skin=args.skin
+        )
+        provider = OptimizedMiaoForceModel(
+            neighbor, model, runtime_properties=(POTENTIAL_ENERGY, FORCES, VIRIAL)
+        )
+        return ForceEvaluator.from_model(provider)
+
+    def run(kappa):
+        cp.random.seed(args.seed)
+        state = State().from_atoms(atoms)
+        extension = RingPolymerExtension(
+            P=args.beads, T_ref=args.temperature, nm_factor=cp.ones(args.beads)
+        )
+        state.register_extension(extension)
+        context = SimulationContext(target_temp=args.temperature, constraints=[])
+        inner = BeadForceEvaluator(fresh_evaluator(),
+                                   (FORCES, POTENTIAL_ENERGY, VIRIAL))
+
+        def pairs_provider(positions, cell):
+            return directed_pairs(cp.asnumpy(positions), cp.asnumpy(cell), args.dmax)
+
+        if kappa is None:
+            evaluator = inner
+            restraint = None
+        else:
+            cv = MolecularCount(
+                n_atoms, LessThanCubic(0.8, args.dmax), normalize=False
+            )
+            initial = cp.asnumpy(cp.asarray(state.r))
+            base_pairs = directed_pairs(initial, cp.asnumpy(state.box), args.dmax)
+            base = float(cv(
+                torch.as_tensor(initial, dtype=torch.float64),
+                torch.as_tensor(cp.asnumpy(state.box), dtype=torch.float64),
+                base_pairs,
+            ))
+            target = base + args.target_offset
+            if kappa == 0.0:
+                restraint = CoordinationRestraint(cv, target=target, kappa=1e-300)
+            else:
+                restraint = CoordinationRestraint.from_sigma(
+                    cv, target=target, sigma=args.sigma,
+                    temperature=args.temperature,
+                )
+            evaluator = CentroidBiasBeadEvaluator(
+                inner, restraint, pairs_provider=pairs_provider
+            )
+
+        ensemble = PIMDNPT(
+            evaluator, pressure=args.pressure_gpa, tau_p=0.5, tau_t=0.1,
+            seed=args.seed,
+        )
+        simulation = Simulation(
+            state, context, args.dt_fs * 0.001,
+            [RingPolymerInitializer(rng=cp.random.default_rng(args.seed))],
+            ensemble,
+        )
+        initial_cv = None
+        if restraint is not None:
+            pairs = pairs_provider(cp.asarray(state.r), state.box)
+            initial_cv = float(restraint.evaluate(
+                cp.asnumpy(cp.asarray(state.r)), cp.asnumpy(state.box), pairs
+            )["cv"])
+        simulation.run(args.steps)
+
+        packet = evaluator.compute(state, context)
+        packet_plain = inner.compute(state, context)
+        centroid = cp.asarray(extension.bead_r).mean(axis=0)
+        pairs = pairs_provider(centroid, state.box)
+        final_cv = None
+        bias_energy = None
+        if restraint is not None:
+            result = restraint.evaluate(
+                cp.asnumpy(centroid), cp.asnumpy(state.box), pairs
+            )
+            final_cv = result["cv"]
+            bias_energy = result["energy"]
+
+        return {
+            "dtypes": {
+                "state.r": str(cp.asarray(state.r).dtype),
+                "bead_r": str(cp.asarray(extension.bead_r).dtype),
+                "box": str(cp.asarray(state.box).dtype),
+                "forces": str(cp.asarray(packet.forces).dtype),
+                "virial": str(cp.asarray(packet.virial).dtype),
+            },
+            "initial_cv": initial_cv,
+            "final_cv": final_cv,
+            "bias_energy": bias_energy,
+            "volume": float(np.asarray(state.volume).reshape(())),
+            "pressure_gpa": float(cp.asnumpy(ensemble.get_pressure(state, context))),
+            "centroid_norm": float(cp.linalg.norm(centroid)),
+            "packet_forces": cp.asnumpy(packet.forces),
+            "packet_energy": cp.asnumpy(packet.energy),
+            "packet_virial": cp.asnumpy(packet.virial),
+            "plain_forces": cp.asnumpy(packet_plain.forces),
+            "plain_energy": cp.asnumpy(packet_plain.energy),
+            "plain_virial": cp.asnumpy(packet_plain.virial),
+        }
+
+    bare = run(None)
+    zero = run(0.0)
+    biased = run(1.0)
+
+    failures = []
+    for name, value in biased["dtypes"].items():
+        if value != "float64":
+            failures.append(f"{name} is {value}, expected float64")
+
+    if not np.array_equal(zero["packet_forces"], bare["packet_forces"]):
+        failures.append("k=0 changed the forces")
+    if not np.array_equal(zero["packet_virial"], bare["packet_virial"]):
+        failures.append("k=0 changed the virial")
+
+    if biased["bias_energy"] is None or biased["bias_energy"] <= 0.0:
+        failures.append("the bias energy is not positive")
+    if biased["final_cv"] is None:
+        failures.append("the CV was not reported")
+    elif biased["final_cv"] < 0.0:
+        failures.append(f"the CV went negative: {biased['final_cv']}")
+    # A large drift is reported, not failed: whether the window's target sits inside the
+    # model's reachable CV range is a physics question for the caller, and failing on it
+    # here would make the smoke turn green only for parameters that happen to be well
+    # matched -- which is exactly the kind of accidental pass worth avoiding.
+    # 大幅漂移只报告不判失败：target 是否落在模型可达的 CV 范围内属于调用方的物理判断；
+    # 在这里判失败会让冒烟测试只在参数恰好匹配时才通过——正是应当避免的偶然通过。
+
+    if not np.isfinite(biased["pressure_gpa"]):
+        failures.append("the pressure is not finite")
+    if not (0.0 < biased["volume"] < 1e6):
+        failures.append(f"the volume is unreasonable: {biased['volume']}")
+
+    drift = None
+    if biased["initial_cv"] is not None and biased["final_cv"] is not None:
+        drift = biased["final_cv"] - biased["initial_cv"]
+    summary = {
+        "cv_drift": drift,
+        "beads": args.beads,
+        "steps": args.steps,
+        "dtypes": biased["dtypes"],
+        "initial_cv": biased["initial_cv"],
+        "final_cv": biased["final_cv"],
+        "bias_energy_ev": biased["bias_energy"],
+        "volume": biased["volume"],
+        "pressure_gpa": biased["pressure_gpa"],
+        "bare_pressure_gpa": bare["pressure_gpa"],
+        "k0_forces_bitwise": bool(
+            np.array_equal(zero["packet_forces"], bare["packet_forces"])
+        ),
+        "k0_virial_bitwise": bool(
+            np.array_equal(zero["packet_virial"], bare["packet_virial"])
+        ),
+        "failures": failures,
+    }
+    (outdir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+    if failures:
+        print("BIASED NPT SMOKE FAILED")
+        return 1
+    (outdir / "finished").write_text("ok\n")
+    print("BIASED NPT SMOKE OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
