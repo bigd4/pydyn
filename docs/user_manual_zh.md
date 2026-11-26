@@ -753,7 +753,34 @@ simulation.run(steps)
 
 可直接运行 `python examples/dynamics/pimd-nvt-npt/run.py --ensemble nvt --beads 8`。
 
-### 检查点与续跑
+### 质心偏置（路线 B）
+
+环聚合物的物理坐标是质心 `q_c = mean_b(q_b)`。受支持的偏置以如下形式加入环哈密顿量：
+
+```
+H_bias = P * V(q_c)      kick 力 = -grad V(q_c)，每个 bead 相同
+U_bias = H_bias / P = V(q_c)        有效偏置，供重加权使用
+```
+
+力**不再**二次除以 `P`：`dq_c/dq_b` 的链式 `1/P` 已被环势里的 `P` 抵消；再除一次会让每个
+力缩小 `P` 倍，改变所采的分布。
+
+```python
+from pydyn.bias.centroid import CentroidBiasBeadEvaluator, HarmonicUmbrella
+
+inner = BeadForceEvaluator(evaluator, (FORCES, POTENTIAL_ENERGY, VIRIAL))
+ensemble = PIMDNVT(
+    CentroidBiasBeadEvaluator(inner, HarmonicUmbrella(k=5.0)), tau=0.1, seed=2026
+)
+```
+
+当前支持：**固定盒 NVT 加一个静态 umbrella**。不支持：NPT（恒压器需要偏置的应变导数）、
+检查点/续跑（`capture_simulation` 在采集时即拒绝）、自适应偏置、逐 bead 偏置（路线 A）。
+
+能量必须分开报告：合成力包的 `PE` 是物理能加 `U_bias`；重加权用 `U_bias`，绝不要把合成值
+当作物理势能。
+
+### Checkpoint and resume
 
 ```python
 from pydyn.dynamics import (capture_simulation, save_checkpoint, load_checkpoint,

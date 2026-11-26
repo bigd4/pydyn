@@ -779,7 +779,38 @@ been done for your system and temperature. The engine does not decide that for y
 Run `python examples/dynamics/pimd-nvt-npt/run.py --ensemble nvt --beads 8` for a
 working start.
 
+### Centroid bias (route B)
+
+A ring polymer's physical coordinate is the centroid `q_c = mean_b(q_b)`.  The supported
+bias adds to the ring Hamiltonian as
+
+```
+H_bias = P * V(q_c)      kick force = -grad V(q_c), identical on every bead
+U_bias = H_bias / P = V(q_c)        the effective bias, for reweighting
+```
+
+The force is **not** divided by `P` a second time: the chain-rule `1/P` from
+`dq_c/dq_b` is already cancelled by the `P` in the ring term, and dividing twice would
+shrink every force by `P` and change the sampled distribution.
+
+```python
+from pydyn.bias.centroid import CentroidBiasBeadEvaluator, HarmonicUmbrella
+
+inner = BeadForceEvaluator(evaluator, (FORCES, POTENTIAL_ENERGY, VIRIAL))
+ensemble = PIMDNVT(
+    CentroidBiasBeadEvaluator(inner, HarmonicUmbrella(k=5.0)), tau=0.1, seed=2026
+)
+```
+
+Supported today: **fixed-box NVT with a static umbrella**.  Not supported: NPT (the
+barostat needs the bias strain derivative), checkpoint/restart (`capture_simulation`
+refuses the run at capture time), adaptive biasing, and per-bead bias (route A).
+
+Report the energies separately.  The composed packet's `PE` is physical plus `U_bias`;
+use `U_bias` for reweighting and never report the composed value as the potential energy.
+
 ### Checkpoint and resume
+
 
 ```python
 from pydyn.dynamics import (capture_simulation, save_checkpoint, load_checkpoint,

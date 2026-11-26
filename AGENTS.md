@@ -307,3 +307,15 @@
   something raised. The commit boundary is explicit: physics, clock, updaters and
   `after_step` hooks must all succeed before a later exception counts as observation
   only. Capture and further steps are refused on a failed driver.
+- A centroid bias (route B) adds ``P*V(q_c)`` to the ring Hamiltonian, so every bead
+  feels the same force ``-grad V(q_c)`` and each bead carries ``V(q_c)``. Do **not**
+  divide the kick force by ``P`` again: the chain-rule ``1/P`` from ``dq_c/dq_b`` is
+  already cancelled by the ``P`` in the ring term. ``U_bias = H_bias/P = V(q_c)`` is the
+  quantity for reweighting; the composed packet's PE is physical plus ``U_bias`` and must
+  not be reported as the potential energy. ``V(mean_b(s_b))`` is a different quantity.
+
+- Biased PIMD is outside the checkpoint surface. ``capture_simulation`` must refuse it at
+  capture time, not at restore, so a file that omits the bias is never written. A bias is
+  a wrapper inside the ensemble's force evaluator -- not one of constraints, observers,
+  updaters or hooks -- so component guards must look for it explicitly, through nested
+  wrappers, without making the dynamics core import the bias package.
