@@ -103,6 +103,20 @@ class GaussianBead(torch.nn.Module):
         )
 
 
+
+def _switch_parameters(coord: Any) -> dict:
+    """Capture a switch module's numbers, so a changed window is detectable."""
+    switch = getattr(coord, "switch", None)
+    if switch is None:
+        return {}
+    captured = {}
+    for name in ("d0", "dmax", "r0", "d_0"):
+        value = getattr(switch, name, None)
+        if isinstance(value, (int, float)):
+            captured[name] = float(value)
+    return captured
+
+
 def _check_directed(side_array: torch.Tensor, n_atoms: int) -> None:
     """Refuse a half pair list before it halves the CV without saying so.
 
@@ -186,6 +200,25 @@ class MolecularCount(torch.nn.Module):
         self.vectors = PCVectorLB(internal_dtype=internal_dtype)
         self.coord = CoordNum(self.n_atoms, bond_switch, internal_dtype=internal_dtype)
         self.bead = GaussianBead(lower, upper, smear)
+
+    def parameters(self) -> dict:
+        """Everything needed to rebuild this CV from numbers alone.
+
+        A checkpoint records these and compares them key by key on restore; a missing key
+        would let a run resume with a different CV while claiming the same configuration.
+        检查点记录这些字段并在恢复时逐键比较；缺一个键就可能让运行以不同的 CV 恢复却声称配置
+        相同。
+        """
+        return {
+            "type": type(self).__name__,
+            "n_atoms": self.n_atoms,
+            "normalize": self.normalize,
+            "lower": self.bead.lower,
+            "upper": self.bead.upper,
+            "smear": self.bead.smear,
+            "switch": type(getattr(self.coord, "switch", None)).__name__,
+            "switch_parameters": _switch_parameters(self.coord),
+        }
 
     def forward(
         self, pos: torch.Tensor, cell: torch.Tensor, side_array: torch.Tensor
@@ -298,12 +331,31 @@ class CoordinationRestraint:
         return restraint
 
     # -- bias protocol ----------------------------------------------------------
+    #: Declares that this bias carries no runtime state, so a checkpoint may restore it
+    #: by rebuilding it from parameters.  Anything without this flag is treated as
+    #: stateful and refused at capture time, so a new bias must opt in explicitly rather
+    #: than be assumed stateless.
+    #: 声明本偏置没有运行时状态，因此检查点可以按参数重建。未声明者一律按"有状态"在采集时
+    #: 拒绝——新偏置必须显式选择加入，而不是被默认为无状态。
+    checkpoint_static = True
+
     def parameters(self) -> dict:
-        """Cache identity for the merged packet. / 合并力包的缓存身份。"""
+        """Cache identity and checkpoint identity. / 缓存身份与检查点身份。
+
+        Covers the CV layer as well: resuming with the same ``kappa`` but a different
+        bead window would reproduce the same signature while sampling a different
+        Hamiltonian.
+        覆盖 CV 层：``kappa`` 相同但 bead 窗口不同的恢复会产生相同签名，却在采样不同的
+        哈密顿量。
+        """
+        cv_parameters = None
+        if hasattr(self.cv, "parameters"):
+            cv_parameters = self.cv.parameters()
         return {
             "target": self.target,
             "kappa": self.kappa,
             "type": type(self).__name__,
+            "cv": cv_parameters,
         }
 
     def evaluate(self, positions: Any, cell: Any = None, side_array: Any = None) -> dict:

@@ -485,7 +485,14 @@ class TestCheckpointIsRefusedAtCapture:
         class _Sim:
             ensemble = type("E", (), {"force_evaluator": nested})()
 
-        assert _bias_component(_Sim()) == "HarmonicUmbrella"
+        # The guard now returns both the name and whether the bias opted in to static
+        # checkpoints.  ``HarmonicUmbrella`` does not declare ``checkpoint_static``, so a
+        # run using it is still refused -- that is asserted below.
+        # 守卫现在同时返回名字与是否选择加入静态检查点。``HarmonicUmbrella`` 未声明
+        # ``checkpoint_static``，因此使用它的运行仍被拒绝——下面断言这一点。
+        name, static = _bias_component(_Sim())
+        assert name == "HarmonicUmbrella"
+        assert static is False
 
 
 class TestTheBiasRejectsAmbiguousConfiguration:

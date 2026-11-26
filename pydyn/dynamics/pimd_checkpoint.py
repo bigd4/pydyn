@@ -237,6 +237,7 @@ SIGNATURE_FIELDS = (
     "model_fingerprint",
     "provider",
     "operators",
+    "bias",
 )
 
 #: Optional provenance fields.  They describe *which objects* the run used (provider
@@ -275,6 +276,60 @@ SIGNATURE_SCHEMA = {
         "piston_mass",
     ),
 }
+
+
+
+def compare_bias_signature(expected, actual_parameters):
+    """Compare a recorded bias signature with a caller-supplied bias.
+
+    Values are compared by ``repr``, not with a tolerance: two runs whose ``kappa`` differ
+    in the last bit are sampling different Hamiltonians, and a tolerance would quietly
+    accept that.  The error lists every differing key rather than the first.
+
+    用 ``repr`` 比较而非容差：``kappa`` 最后一位不同的两次运行在采样不同的哈密顿量，容差会
+    静默接受。报错列出所有差异键而不是第一个。
+
+    Args:
+        expected: The recorded ``bias`` block, or ``None``.
+        actual_parameters: ``parameters()`` of the bias the caller passed, or ``None``.
+
+    Returns:
+        The bias block to store (``actual_parameters`` normalized).
+
+    Raises:
+        ValueError: If one side has a bias and the other does not, or the parameters
+            differ in any key.
+    """
+    if expected is None and actual_parameters is None:
+        return None
+    if expected is None:
+        raise ValueError(
+            "the checkpoint carries no bias but a biased ensemble was supplied to the "
+            "restore; refusing to silently drop the bias"
+        )
+    if actual_parameters is None:
+        raise ValueError(
+            "the checkpoint was captured with a bias but the restore received none; "
+            "refusing to resume a different Hamiltonian"
+        )
+
+    differences = []
+
+    def walk(path, left, right):
+        if isinstance(left, dict) and isinstance(right, dict):
+            for key in sorted(set(left) | set(right)):
+                walk(f"{path}.{key}" if path else key, left.get(key), right.get(key))
+            return
+        if repr(left) != repr(right):
+            differences.append(f"{path}: recorded {left!r} vs supplied {right!r}")
+
+    walk("", expected, actual_parameters)
+    if differences:
+        raise ValueError(
+            "the bias parameters differ from the recorded ones, so this is a different "
+            "Hamiltonian:\n  " + "\n  ".join(differences)
+        )
+    return actual_parameters
 
 
 def require_signature(signature, ensemble=None):
@@ -1144,6 +1199,26 @@ def restore_simulation(payload, simulation, *, thermostat=None, barostat=None,
             "the simulation state has no ring-polymer extension; this checkpoint "
             "cannot be applied to it"
         )
+
+    # The bias is part of the Hamiltonian.  Route B restores it by having the caller
+    # rebuild the object and passing it in; the engine only compares parameters, so it
+    # never instantiates a class chosen by a checkpoint.
+    # 偏置是哈密顿量的一部分。方案乙让调用方重建对象并传入；引擎只比较参数，因此绝不会去
+    # 实例化一个由检查点指定的类。
+    from .pimd_signature import _find_bias as _locate_bias
+
+    recorded_bias = None
+    payload_signature = payload.get("signature") if isinstance(payload, dict) else None
+    if isinstance(payload_signature, dict):
+        recorded_bias = payload_signature.get("bias")
+    ensemble = getattr(simulation, "ensemble", None)
+    supplied_bias = _locate_bias(getattr(ensemble, "force_evaluator", None))
+    supplied_parameters = None
+    if supplied_bias is not None:
+        parameters = getattr(supplied_bias, "parameters", None)
+        if callable(parameters):
+            supplied_parameters = parameters()
+    compare_bias_signature(recorded_bias, supplied_parameters)
 
     # A fresh driver that still carries initializers will run them on the next
     # step, because ``_initialized`` is False -- re-drawing the beads and silently

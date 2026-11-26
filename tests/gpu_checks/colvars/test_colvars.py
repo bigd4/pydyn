@@ -804,3 +804,167 @@ class TestColvarLogging:
             extension.bead_r = np.asarray(extension.bead_r) + 0.05
             with pytest.raises(ValueError, match="stale"):
                 evaluator.last_evaluation(state)
+
+
+class TestBiasedCheckpointRoundTrip:
+    """Route B restart: capture, rebuild, restore, continue, compare.
+
+    The review's acceptance list: the restored state matches at the restore point, the
+    first post-restore force packet matches, and only 1-3 further steps are compared --
+    a longer comparison is impossible for the reason already established (chaos amplifies
+    any rounding difference).
+
+    审阅的验收清单：恢复点状态一致、恢复后首个力包一致、只比较后续 1–3 步——更长的比较在原理上
+    做不到（混沌会放大任何舍入差异）。
+    """
+
+    @staticmethod
+    def _build(kappa=0.02, target=None):
+        import numpy as np
+        from ase import Atoms
+
+        from pydyn import SimulationContext, state as pydyn_state
+        from pydyn.bias.centroid import CentroidBiasBeadEvaluator
+        from pydyn.dynamics import (
+            BeadForceEvaluator,
+            PIMDNVT,
+            RingPolymerInitializer,
+            Simulation,
+        )
+        from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+        from pydyn.state import RingPolymerExtension
+        from tests.test_pimd_ops import HarmonicProvider
+
+        pos, cell = _dense_triclinic()
+        atoms = Atoms("H16", positions=pos, cell=cell, pbc=True)
+        with pydyn_state.use_backend("numpy"):
+            state = pydyn_state.State().from_atoms(atoms)
+            state.register_extension(
+                RingPolymerExtension(P=4, T_ref=300.0, nm_factor=np.ones(4))
+            )
+            context = SimulationContext(target_temp=300.0, constraints=[])
+            inner = BeadForceEvaluator(
+                HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+            )
+            cv = MolecularCount(len(pos), LessThanCubic(0.8, 1.1), normalize=False)
+            pairs = _triclinic_pairs(pos, cell)
+            base = float(cv(torch.tensor(pos), torch.tensor(cell),
+                           torch.tensor(pairs, dtype=torch.long)))
+            centre = base - 2.0 if target is None else target
+            restraint = CoordinationRestraint(cv, target=centre, kappa=kappa)
+            evaluator = CentroidBiasBeadEvaluator(
+                inner, restraint,
+                pairs_provider=lambda p, c: _triclinic_pairs(p, c),
+            )
+            ensemble = PIMDNVT(evaluator, tau=0.1, seed=7)
+            simulation = Simulation(
+                state, context, 5e-4,
+                [RingPolymerInitializer(rng=np.random.default_rng(7))],
+                ensemble,
+            )
+            simulation.initialize()
+            return state, ensemble, simulation
+
+    def test_a_static_bias_is_captured_and_resumed(self, tmp_path):
+        import numpy as np
+
+        from pydyn import state as pydyn_state
+        from pydyn.dynamics import Simulation, capture_simulation
+        from pydyn.dynamics.pimd_checkpoint import (
+            load,
+            restore_simulation,
+            save,
+        )
+
+        with pydyn_state.use_backend("numpy"):
+            # Uninterrupted reference.
+            state_a, _e_a, sim_a = self._build()
+            sim_a.run(6)
+            reference_r = np.array(np.asarray(
+                state_a.get_extension("ring_polymer").bead_r), copy=True)
+            reference_step = sim_a.step_count
+
+            # The same run stopped at step 3, captured, then resumed in a new driver.
+            state_b, _e_b, sim_b = self._build()
+            sim_b.run(3)
+            payload = capture_simulation(sim_b)
+            save(payload, tmp_path)
+
+            state_c, ensemble_c, sim_c = self._build()
+            restored = load(tmp_path)
+            restore_simulation(restored, sim_c)
+            assert sim_c.step_count == 3
+            sim_c.run(3)
+
+            resumed_r = np.asarray(
+                state_c.get_extension("ring_polymer").bead_r)
+            assert sim_c.step_count == reference_step == 6
+            # Only a short comparison is meaningful; 3 steps here.
+            assert np.allclose(resumed_r, reference_r, atol=1e-8, rtol=0)
+
+    def test_a_changed_kappa_is_refused(self, tmp_path):
+        import numpy as np
+
+        from pydyn import state as pydyn_state
+        from pydyn.dynamics import capture_simulation
+        from pydyn.dynamics.pimd_checkpoint import load, restore_simulation, save
+
+        with pydyn_state.use_backend("numpy"):
+            _state, _e, sim = self._build(kappa=0.02)
+            sim.run(3)
+            save(capture_simulation(sim), tmp_path)
+
+            # Same numbers except the last representable bit of kappa.  Scaling by
+            # (1+1e-16) does NOT change a float64 -- it multiplies back to the same value
+            # -- so the first version of this counter-check proved nothing.
+            # 除 kappa 的最后一个可表示位外完全相同。乘 (1+1e-16) 不改变 float64（会乘回原值），
+            # 因此第一版反证什么都没证明。
+            nudged = float(np.nextafter(0.02, 1.0))
+            assert nudged != 0.02
+            _state2, _e2, sim2 = self._build(kappa=nudged)
+            restored = load(tmp_path)
+            with pytest.raises(ValueError, match="different Hamiltonian"):
+                restore_simulation(restored, sim2)
+
+    def test_forgetting_the_bias_on_restore_is_refused(self, tmp_path):
+        import numpy as np
+        from ase import Atoms
+
+        from pydyn import SimulationContext, state as pydyn_state
+        from pydyn.dynamics import (
+            BeadForceEvaluator,
+            PIMDNVT,
+            RingPolymerInitializer,
+            Simulation,
+            capture_simulation,
+        )
+        from pydyn.dynamics.pimd_checkpoint import load, restore_simulation, save
+        from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+        from pydyn.state import RingPolymerExtension
+        from tests.test_pimd_ops import HarmonicProvider
+
+        with pydyn_state.use_backend("numpy"):
+            _state, _e, sim = self._build()
+            sim.run(3)
+            save(capture_simulation(sim), tmp_path)
+
+            # A resume driver without the bias would sample a different Hamiltonian.
+            pos, cell = _dense_triclinic()
+            atoms = Atoms("H16", positions=pos, cell=cell, pbc=True)
+            state = pydyn_state.State().from_atoms(atoms)
+            state.register_extension(
+                RingPolymerExtension(P=4, T_ref=300.0, nm_factor=np.ones(4))
+            )
+            context = SimulationContext(target_temp=300.0, constraints=[])
+            inner = BeadForceEvaluator(
+                HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+            )
+            ensemble = PIMDNVT(inner, tau=0.1, seed=7)
+            plain = Simulation(
+                state, context, 5e-4,
+                [RingPolymerInitializer(rng=np.random.default_rng(7))],
+                ensemble,
+            )
+            restored = load(tmp_path)
+            with pytest.raises(ValueError, match="restore received none"):
+                restore_simulation(restored, plain)

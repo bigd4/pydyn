@@ -504,8 +504,13 @@ def require_supported_components(simulation):
     # bias, which is exactly the failure this guard exists to prevent.
     # 偏置不是 driver 组件：它作为包装层藏在系综的力求值器里，因此能通过上面所有检查，却在
     # 改变哈密顿量。从这种运行写出的检查点会恢复物理、静默丢掉偏置——正是本守卫要防的事。
-    bias = _bias_component(simulation)
-    if bias is not None:
+    bias, static = _bias_component(simulation)
+    if bias is not None and not static:
+        # A bias that carries runtime state (metadynamics hills, an OPES history) cannot be
+        # rebuilt from parameters, so restoring it would silently drop that history.  Only
+        # an explicit ``checkpoint_static = True`` opts in; the default is refusal.
+        # 带运行时状态的偏置（MetaD 的 hill、OPES 的历史）无法按参数重建，恢复会静默丢掉该
+        # 历史。只有显式 ``checkpoint_static = True`` 才算选择加入，默认拒绝。
         unsupported.append(f"bias({bias})")
     if unsupported:
         raise ValueError(
@@ -514,6 +519,18 @@ def require_supported_components(simulation):
             "silently ignoring them"
         )
 
+
+
+
+def _find_bias(evaluator):
+    """Walk the evaluator chain to the bias object itself, or ``None``."""
+    seen = set()
+    while evaluator is not None and id(evaluator) not in seen:
+        seen.add(id(evaluator))
+        if hasattr(evaluator, "bias_component_name"):
+            return getattr(evaluator, "bias", None)
+        evaluator = getattr(evaluator, "evaluator", None)
+    return None
 
 
 def _bias_component(simulation):
@@ -525,7 +542,7 @@ def _bias_component(simulation):
     """
     ensemble = getattr(simulation, "ensemble", None)
     if ensemble is None:
-        return None
+        return None, False
     evaluator = getattr(ensemble, "force_evaluator", None)
     # Look through nested wrappers so a bias inside another adapter is still found.
     # 穿透多层包装，使套在其它适配器里的偏置也能被找到。
@@ -534,9 +551,11 @@ def _bias_component(simulation):
         seen.add(id(evaluator))
         name = getattr(evaluator, "bias_component_name", None)
         if callable(name):
-            return name()
+            bias = getattr(evaluator, "bias", None)
+            static = bool(getattr(bias, "checkpoint_static", False))
+            return name(), static
         evaluator = getattr(evaluator, "evaluator", None)
-    return None
+    return None, False
 
 
 def build_signature(simulation, *, model_fingerprint=None, require_weights=False,
@@ -595,6 +614,22 @@ def build_signature(simulation, *, model_fingerprint=None, require_weights=False
         "propagator": _propagator_kind(ensemble),
         "coupling": _COUPLING,
     }
+
+    # A static bias is part of the Hamiltonian, so its parameters belong in the signature.
+    # A non-static bias never reaches here: require_supported_components refused it.
+    # 静态偏置是哈密顿量的一部分，参数应进签名。非静态偏置到不了这里——
+    # require_supported_components 已拒绝。
+    bias_name, bias_static = _bias_component(simulation)
+    if bias_name is not None and bias_static:
+        evaluator = getattr(ensemble, "force_evaluator", None)
+        bias_object = _find_bias(evaluator)
+        parameters = getattr(bias_object, "parameters", None)
+        if not callable(parameters):
+            raise ValueError(
+                f"the bias {bias_name} opted in to static checkpoints but does not expose "
+                "parameters(); a static bias must be rebuildable from numbers alone"
+            )
+        signature["bias"] = parameters()
 
     thermostat = getattr(ensemble, "thermostat", None)
     if thermostat is not None:
