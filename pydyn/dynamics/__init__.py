@@ -20,6 +20,7 @@ _LAZY_EXPORTS.update({
     "PIMDNVE": ".ensembles.pimd",
     "PIMDNVT": ".ensembles.pimd",
     "PIMDNPT": ".ensembles.pimd",
+    "PIMDMTKNPT": ".ensembles.pimd_mtk",
     "PILELangevinOp": ".ensembles.pimd",
     "CentroidDriftOp": ".ensembles.pimd",
     "BeadKickOp": ".ensembles.pimd",
