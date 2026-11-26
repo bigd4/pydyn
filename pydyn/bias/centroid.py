@@ -181,6 +181,13 @@ class CentroidBiasBeadEvaluator:
         self.properties = tuple(getattr(evaluator, "properties", ()))
         self._cache_key: Optional[tuple] = None
         self._cache: Optional[BeadForcePacket] = None
+        # The most recent evaluation, with the geometry it belongs to.  An observer must
+        # report the values the committed step actually used, so reading them has to be
+        # tied to a geometry key -- otherwise a callback can silently report the previous
+        # step's number after the state moved.
+        # 最近一次求值及其所属几何。observer 必须报告已提交步真正用到的值，因此读取必须绑定
+        # 几何键——否则状态变化后回调会静默报告上一步的数。
+        self._last: Optional[dict] = None
 
     # -- identity ---------------------------------------------------------------
     def bias_component_name(self) -> str:
@@ -235,6 +242,38 @@ class CentroidBiasBeadEvaluator:
             P=packet.P,
             N=packet.N,
         )
+
+
+    def last_evaluation(self, state: Any) -> dict:
+        """Return the CV and bias energy of the most recent evaluation.
+
+        Raises if the geometry no longer matches, so a caller cannot report a stale
+        number after the state moved.
+
+        返回最近一次求值的 CV 与偏置能量。几何已变化时抛错，使调用方无法在状态变动后报告
+        过期的数值。
+
+        Args:
+            state: Current simulation state. / 当前模拟状态。
+
+        Returns:
+            ``{"cv": float, "energy": float}`` in eV.
+
+        Raises:
+            ValueError: If nothing has been evaluated, or the geometry changed.
+        """
+        if self._last is None:
+            raise ValueError("the bias has not been evaluated yet")
+        extension = state.get_extension("ring_polymer")
+        xp = _array_module(getattr(extension, "bead_r", None), state.r)
+        current = self._geometry_key(extension, state, xp)
+        if current != self._last["key"]:
+            raise ValueError(
+                "the bias values are stale: the ring-polymer geometry changed since they "
+                "were computed. Report them from the step that committed them, not after "
+                "the state moved."
+            )
+        return {"cv": self._last["cv"], "energy": self._last["energy"]}
 
     def compute(
         self,
@@ -308,4 +347,9 @@ class CentroidBiasBeadEvaluator:
         )
         self._cache_key = key
         self._cache = merged
+        self._last = {
+            "key": key,
+            "cv": float(bias.get("cv", float("nan"))) if "cv" in bias else None,
+            "energy": bias_energy,
+        }
         return merged

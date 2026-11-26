@@ -672,3 +672,135 @@ class TestZeroBiasIsBitwiseTransparentUnderNPT:
         assert np.array_equal(
             np.asarray(zero.virial), np.asarray(bare.virial)
         )
+
+
+class TestColvarLogging:
+    """Every frame must carry the values the committed step actually used.
+
+    每一帧必须携带已提交步真正用到的数值。
+    """
+
+    @staticmethod
+    def _run(tmp_path, stride, steps=20):
+        import numpy as np
+        from ase import Atoms
+
+        from pydyn import SimulationContext, state as pydyn_state
+        from pydyn.bias.centroid import CentroidBiasBeadEvaluator
+        from pydyn.bias.colvar_log import ColvarLogger, EV_TO_KJMOL
+        from pydyn.dynamics import (
+            BeadForceEvaluator,
+            PIMDNVT,
+            RingPolymerInitializer,
+            Simulation,
+        )
+        from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+        from pydyn.state import RingPolymerExtension
+        from tests.test_pimd_ops import HarmonicProvider
+
+        pos, cell = _dense_triclinic()
+        atoms = Atoms("H16", positions=pos, cell=cell, pbc=True)
+        path = tmp_path / "COLVAR"
+        with pydyn_state.use_backend("numpy"):
+            state = pydyn_state.State().from_atoms(atoms)
+            state.register_extension(
+                RingPolymerExtension(P=4, T_ref=300.0, nm_factor=np.ones(4))
+            )
+            context = SimulationContext(target_temp=300.0, constraints=[])
+            inner = BeadForceEvaluator(
+                HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+            )
+            cv = MolecularCount(len(pos), LessThanCubic(0.8, 1.1), normalize=False)
+            pairs = _triclinic_pairs(pos, cell)
+            base = float(cv(torch.tensor(pos), torch.tensor(cell),
+                           torch.tensor(pairs, dtype=torch.long)))
+            restraint = CoordinationRestraint(cv, target=base - 2.0, kappa=0.02)
+            evaluator = CentroidBiasBeadEvaluator(
+                inner, restraint,
+                pairs_provider=lambda p, c: _triclinic_pairs(p, c),
+            )
+            ensemble = PIMDNVT(evaluator, tau=0.1, seed=7)
+            simulation = Simulation(
+                state, context, 5e-4,
+                [RingPolymerInitializer(rng=np.random.default_rng(7))],
+                ensemble,
+            )
+            logger = ColvarLogger(path, evaluator, interval=stride)
+            simulation.attach(logger, interval=1)
+            simulation.initialize()
+            simulation.run(steps)
+            return path, EV_TO_KJMOL, float(restraint.target), float(restraint.kappa)
+
+    def test_the_header_matches_plumeds_colvar(self, tmp_path):
+        path, *_ = self._run(tmp_path, 1, steps=5)
+        first = path.read_text().splitlines()[0]
+        assert first == "#! FIELDS time cnb umb.bias"
+
+    def test_one_row_per_stride_step(self, tmp_path):
+        path, *_ = self._run(tmp_path, 5, steps=20)
+        rows = [ln for ln in path.read_text().splitlines() if not ln.startswith("#!")]
+        assert len(rows) == 4, rows      # steps 5, 10, 15, 20
+        times = [float(r.split()[0]) for r in rows]
+        assert times == pytest.approx([5 * 5e-4 * k for k in (1, 2, 3, 4)])
+
+    def test_the_bias_column_is_in_kj_per_mol(self, tmp_path):
+        """The energy must equal 0.5*kappa*(CV-target)^2 in kJ/mol.
+
+        The CV drifts from its initial value within a few steps, so the expected energy is
+        derived from the logged CV rather than from the starting configuration -- assuming
+        the initial offset still holds is what made the first version of this test fail.
+        CV 会在几步内偏离初始值，因此期望能量由记录的 CV 反算，而不是沿用初始偏移——第一版
+        测试正是因为假设偏移不变而失败。
+        """
+        path, factor, target, kappa = self._run(tmp_path, 1, steps=3)
+        rows = [ln for ln in path.read_text().splitlines() if not ln.startswith("#!")]
+        cv_value = float(rows[0].split()[1])
+        energy = float(rows[0].split()[2])
+        # Compare against the constraint's own target and kappa, both returned by the
+        # fixture.  Recovering the offset from the logged energy would be circular --
+        # that is what made the previous version of this test compare a number with itself.
+        # 用 fixture 返回的 target 与 kappa 计算期望。由记录能量反推偏移是循环论证——上一版
+        # 测试正是把一个数与它自己相比。
+        expected = 0.5 * kappa * (cv_value - target) ** 2 * factor
+        assert energy == pytest.approx(expected, rel=1e-6)
+
+    def test_reading_a_stale_value_is_refused(self, tmp_path):
+        """The guard that stops a logger reporting the previous step's number."""
+        import numpy as np
+        from ase import Atoms
+
+        from pydyn import SimulationContext, state as pydyn_state
+        from pydyn.bias.centroid import CentroidBiasBeadEvaluator
+        from pydyn.dynamics import BeadForceEvaluator
+        from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+        from pydyn.state import RingPolymerExtension
+        from tests.test_pimd_ops import HarmonicProvider
+
+        pos, cell = _dense_triclinic()
+        atoms = Atoms("H16", positions=pos, cell=cell, pbc=True)
+        with pydyn_state.use_backend("numpy"):
+            state = pydyn_state.State().from_atoms(atoms)
+            extension = RingPolymerExtension(P=4, T_ref=300.0, nm_factor=np.ones(4))
+            state.register_extension(extension)
+            context = SimulationContext(target_temp=300.0, constraints=[])
+            inner = BeadForceEvaluator(
+                HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+            )
+            cv = MolecularCount(len(pos), LessThanCubic(0.8, 1.1), normalize=False)
+            evaluator = CentroidBiasBeadEvaluator(
+                inner, CoordinationRestraint(cv, target=0.0, kappa=0.02),
+                pairs_provider=lambda p, c: _triclinic_pairs(p, c),
+            )
+            # The extension must be populated before any evaluation.
+            # 求值前必须先填充扩展。
+            extension.bead_r = np.repeat(
+                np.asarray(state.r)[None, :, :], 4, axis=0
+            )
+            extension.bead_p = np.zeros_like(extension.bead_r)
+            evaluator.compute(state, context, (FORCES,))
+            first = evaluator.last_evaluation(state)
+
+            # Move one bead: the geometry changes, so the stored values are stale.
+            extension.bead_r = np.asarray(extension.bead_r) + 0.05
+            with pytest.raises(ValueError, match="stale"):
+                evaluator.last_evaluation(state)
