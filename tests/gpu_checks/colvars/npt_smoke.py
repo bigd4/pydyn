@@ -12,6 +12,22 @@ import argparse
 import json
 from pathlib import Path
 
+
+def host(array):
+    """Bring a CuPy or NumPy array to the host, explicitly.
+
+    ``np.asarray`` on a CuPy array raises rather than copying -- device transfer is
+    refused by design -- and that mistake has cost five device jobs in this work.  Every
+    conversion in this file goes through here so there is one place to get it right.
+
+    把 CuPy 或 NumPy 数组显式取回主机。对 CuPy 数组调用 ``np.asarray`` 会抛错（设备传输被
+    刻意禁止），这个错误在本工作中已浪费五个设备作业。本文件所有转换都经由这里，只在一处
+    保证正确。
+    """
+    if hasattr(array, "get") and not isinstance(array, np.ndarray):
+        array = array.get()
+    return np.array(array, copy=True)
+
 import cupy as cp
 import numpy as np
 import torch
@@ -39,8 +55,8 @@ from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 
 def directed_pairs(positions, cell, cutoff):
     """Directed minimum-image pairs from one geometry. / 由单个几何生成有向最小镜像对表。"""
-    pos = np.asarray(positions, dtype=np.float64)
-    cell = np.asarray(cell, dtype=np.float64)
+    pos = host(positions).astype(np.float64)
+    cell = host(cell).astype(np.float64)
     inverse = np.linalg.inv(cell)
     delta = pos[:, None, :] - pos[None, :, :]
     fractional = delta @ inverse
@@ -173,8 +189,8 @@ def main() -> int:
             "initial_cv": initial_cv,
             "final_cv": final_cv,
             "bias_energy": bias_energy,
-            "volume": float(np.asarray(state.volume).reshape(())),
-            "pressure_gpa": float(cp.asnumpy(ensemble.get_pressure(state, context))),
+            "volume": float(host(state.volume).reshape(())),
+            "pressure_gpa": float(host(ensemble.get_pressure(state, context)).reshape(())),
             "centroid_norm": float(cp.linalg.norm(centroid)),
             "packet_forces": cp.asnumpy(packet.forces),
             "packet_energy": cp.asnumpy(packet.energy),

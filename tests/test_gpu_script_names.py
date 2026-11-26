@@ -158,3 +158,54 @@ def test_gpu_scripts_do_not_pass_copy_to_cupy_asarray():
         "cp.asarray does not accept copy=; use cp.array(..., copy=True): "
         + ", ".join(offenders)
     )
+
+
+def test_gpu_scripts_do_not_np_asarray_device_arrays():
+    """Device arrays must be converted explicitly, not with ``np.asarray``.
+
+    Converting with ``np.asarray`` has cost five device jobs in this work: once as
+    ``cp.asarray(copy=True)`` and four times as an implicit CuPy-to-NumPy conversion, one
+    of those after the helper that fixes it already existed.  A CPU rehearsal cannot catch
+    any of them, because on the CPU there is no CuPy object to convert.
+
+    The scan is deliberately narrow.  ``np.asarray`` on a value that is already a NumPy
+    array is correct and common -- the criteria helpers do it on series they just read --
+    so only attribute chains rooted at the state, an extension, a force packet or an
+    ensemble are flagged, because those are the ones that can be device-resident.
+
+    设备数组必须显式转换。用 ``np.asarray`` 在本工作中已浪费五个作业，而 CPU 演练无法发现。
+    扫描刻意收窄：对已是 NumPy 的值调用 ``np.asarray`` 是正确的（判据模块就在这么做），因此
+    只标记以 state / extension / packet / ensemble 为根的属性链——只有这些可能是设备驻留的。
+    """
+    import ast
+    from pathlib import Path
+
+    device_roots = {"state", "extension", "packet", "ensemble", "simulation"}
+    root = Path(__file__).resolve().parent / "gpu_checks"
+    offenders = []
+    for path in root.rglob("*.py"):
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            func = node.func
+            if not (
+                isinstance(func, ast.Attribute)
+                and func.attr == "asarray"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "np"
+            ):
+                continue
+            first = node.args[0]
+            base = first
+            while isinstance(base, (ast.Attribute, ast.Subscript, ast.Call)):
+                base = base.value if isinstance(base, ast.Attribute) else base
+                if isinstance(base, ast.Call):
+                    base = base.func
+            name = getattr(base, "id", None)
+            if name in device_roots:
+                offenders.append(f"{path.relative_to(root)}:{node.lineno}")
+    assert not offenders, (
+        "device arrays must go through an explicit host helper, not np.asarray: "
+        + ", ".join(offenders)
+    )
