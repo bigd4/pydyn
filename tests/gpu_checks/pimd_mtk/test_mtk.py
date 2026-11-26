@@ -27,6 +27,7 @@ from pydyn.context import TargetStress
 from pydyn.dynamics import (
     BeadForceEvaluator,
     PIMDNPT,
+    PIMDMTKNPH,
     PIMDMTKNPT,
     RingPolymerInitializer,
     Simulation,
@@ -93,3 +94,52 @@ class TestScopeIsEnforced:
     def test_unsupported_coupling_is_refused(self):
         with pytest.raises(ValueError, match="couple"):
             PIMDMTKNPT(self._evaluator(), BarostatConfig(("x", "y"), "xy", 0.5))
+
+
+class TestPIMDNPHRemovesOnlyTheParticleThermostat:
+    """NPH keeps the barostat chain and drops the particle thermostat.
+
+    保留恒压器链，去掉粒子恒温器。
+    """
+
+    @staticmethod
+    def _ensemble():
+        from pydyn.dynamics import PIMDMTKNPH
+
+        evaluator = BeadForceEvaluator(
+            HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+        )
+        return PIMDMTKNPH(evaluator, BarostatConfig.aniso(0.5), tau_t=0.1, seed=7)
+
+    def test_no_particle_thermostat_object_remains(self):
+        ensemble = self._ensemble()
+        assert ensemble.thermostat is None
+
+    def test_the_particle_thermostat_operator_is_gone(self):
+        from pydyn.dynamics import PILELangevinOp
+
+        ensemble = self._ensemble()
+        names = [type(op).__name__ for op, _ in ensemble.op_list]
+        assert "PILELangevinOp" not in names
+
+    def test_the_barostat_chain_operator_stays(self):
+        """NPH thermostats the cell but not the particles."""
+        ensemble = self._ensemble()
+        names = [type(op).__name__ for op, _ in ensemble.op_list]
+        assert "MTTKNPTBarostatOp" in names
+
+    def test_the_remaining_operators_keep_their_weights(self):
+        """Dropping a step must not renormalise the others."""
+        from pydyn.dynamics import PIMDMTKNPT
+
+        evaluator = BeadForceEvaluator(
+            HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+        )
+        npt = PIMDMTKNPT(evaluator, BarostatConfig.aniso(0.5), tau_t=0.1, seed=7)
+        nph = PIMDMTKNPH(evaluator, BarostatConfig.aniso(0.5), tau_t=0.1, seed=7)
+        npt_kept = [
+            (type(op).__name__, w) for op, w in npt.op_list
+            if type(op).__name__ != "PILELangevinOp"
+        ]
+        nph_names = [(type(op).__name__, w) for op, w in nph.op_list]
+        assert nph_names == npt_kept

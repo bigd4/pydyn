@@ -48,7 +48,7 @@ from .pimd import (
 )
 from .nhc import NoseHooverChainThermostatOp  # noqa: F401  (kept for symmetry)
 
-__all__ = ["PIMDMTKNPT"]
+__all__ = ["PIMDMTKNPT", "PIMDMTKNPH"]
 
 #: Adaptive flow of the centroid and the cell, driven by a per-component box rate.
 #: 由逐分量盒速率驱动的质心与盒子仿射流。
@@ -316,6 +316,46 @@ class PIMDMTKNPT(PIMDBase):
         self.prepare_barostat(state, context)
         super().step(state, context, dt, hooks=hooks)
 
+    def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:
+        """Extended enthalpy for the MTK barostat, without a particle thermostat term.
+
+        Mirrors :meth:`MTTKNPT.get_conserved_energy` term for term -- barostat chain,
+        piston kinetic energy, external work -- on top of the ring-polymer Hamiltonian.
+        The particle thermostat block is absent because this ensemble has none; an NPT
+        subclass that adds one must add its own term, which is why this lives here rather
+        than in a shared helper.
+
+        逐项对应 :meth:`MTTKNPT.get_conserved_energy`（恒压器链、活塞动能、外部功），叠在
+        环聚合物哈密顿量之上。粒子恒温器块不存在，因为本系综没有；若 NPT 子类补上恒温器，必须
+        补上自己那一项——这正是它放在此处而非共享辅助函数的原因。
+
+        Args:
+            state: Simulation state. / 模拟状态。
+            context: Resolved simulation context. / 已解析的模拟环境。
+
+        Returns:
+            The conserved enthalpy, or ``None`` when the target stress is not static.
+        """
+        from .barostat_work import external_work_energy
+
+        internal = PIMDBase.get_conserved_energy(self, state, context)
+        if internal is None:
+            return None
+        barostat = state.get_extension("mttk_barostat", required=True)
+        work = barostat.static_external_work()
+        if not getattr(context, "target_stress_is_static", False) or work is None:
+            return None
+        kT = Constants.kB * float(context.target_temp)
+        xp = _array_module(barostat.box_p, barostat.W)
+        chain = (
+            xp.sum(barostat.p_xi**2 / barostat.R) / 2
+            + barostat.pressure_dof * kT * barostat.xi[0]
+            + kT * xp.sum(barostat.xi[1:])
+        )
+        piston = xp.sum(barostat.box_p**2 / barostat.W) / 2
+        external = external_work_energy(work, state.box)
+        return float(internal + chain + piston + external)
+
     def get_pressure(self, state: Any, context: Any) -> Optional[float]:
         """Centroid-virial pressure in GPa. / 质心-维里压力（GPa）。"""
         return self.get_estimators(state, context)["p_cv"]
@@ -328,3 +368,35 @@ class PIMDMTKNPT(PIMDBase):
         if unit == "GPa":
             return stress
         return stress / pressure_from_eVA3(1.0, "GPa") * pressure_from_eVA3(1.0, unit)
+
+
+class PIMDMTKNPH(PIMDMTKNPT):
+    """Isenthalpic-isobaric PIMD: the MTK cell without a particle thermostat.
+
+    环聚合物的等焓等压系综：没有粒子恒温器的 MTK 盒子。
+
+    LAMMPS's ``fix pimd/langevin ensemble nph`` is exactly this pairing --
+    ``tstat_flag = 0`` with ``pstat_flag = 1`` -- so the definition matches the reference
+    implementation rather than being inferred from the classical case.
+
+    LAMMPS 的 ``fix pimd/langevin ensemble nph`` 正是这一组合——``tstat_flag=0`` 且
+    ``pstat_flag=1``——因此该定义对齐参考实现，而不是从经典情形推断而来。
+
+    The operator list is the parent's with the PILE-L thermostat step removed.  The
+    barostat chain stays: it thermostats the cell degrees of freedom, which is a different
+    object from the particle thermostat and is present in NPH.
+
+    算子链是父类的链去掉 PILE-L 恒温器那一步。恒压器链保留：它给盒子自由度调温，与粒子恒温器
+    是不同的对象，在 NPH 中存在。
+    """
+
+    def __init__(self, force_evaluator: Any, barostat: BarostatConfig, **kwargs: Any) -> None:
+        super().__init__(force_evaluator, barostat, **kwargs)
+        # Drop only the particle thermostat operators; every other step keeps its place.
+        # 只去掉粒子恒温器算子，其余步骤位置不变。
+        self.op_list = [
+            (op, weight)
+            for op, weight in self.op_list
+            if not isinstance(op, PILELangevinOp)
+        ]
+        self.thermostat = None
