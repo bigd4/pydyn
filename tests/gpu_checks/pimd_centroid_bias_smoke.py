@@ -104,8 +104,8 @@ def main() -> int:
         centroids = cp.asarray(extension.bead_r).mean(axis=0)
         return {
             "physical_mean": float(cp.mean(physical.energy)),
-            "bead_r": cp.asarray(extension.bead_r, copy=True),
-            "bead_p": cp.asarray(extension.bead_p, copy=True),
+            "bead_r": cp.array(extension.bead_r, copy=True),
+            "bead_p": cp.array(extension.bead_p, copy=True),
             "centroid": centroids,
             "energy_mean": float(cp.mean(packet.energy)),
             "dtypes": {

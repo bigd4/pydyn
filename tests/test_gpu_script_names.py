@@ -126,3 +126,35 @@ def test_every_gpu_script_is_covered():
     """A new script must not silently escape the check."""
     names = {path.name for path in SCRIPTS}
     assert {"pimd_acceptance.py", "pimd_rejudge.py", "pimd_restart_smoke.py"} <= names
+
+
+def test_gpu_scripts_do_not_pass_copy_to_cupy_asarray():
+    """``cp.asarray(x, copy=True)`` does not exist; ``cp.array(x, copy=True)`` does.
+
+    This is not style policing.  Two device jobs were spent discovering it: the call
+    raises TypeError only once a GPU is allocated and the first run has already been
+    paid for, while a local import would have answered immediately.  The regression keeps
+    the sixth occurrence from costing another job.
+
+    这不是风格检查。已经为此花了两次设备作业：该调用只在分配到 GPU 后才抛 TypeError，
+    而本地一次导入就能回答。加这条回归，避免第六次再花一个作业。
+    """
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent / "gpu_checks"
+    offenders = []
+    for path in root.glob("*.py"):
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not isinstance(func, ast.Attribute) or func.attr != "asarray":
+                continue
+            if any(keyword.arg == "copy" for keyword in node.keywords):
+                offenders.append(f"{path.name}:{node.lineno}")
+    assert not offenders, (
+        "cp.asarray does not accept copy=; use cp.array(..., copy=True): "
+        + ", ".join(offenders)
+    )
