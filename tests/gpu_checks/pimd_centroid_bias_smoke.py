@@ -105,7 +105,14 @@ def main() -> int:
             [RingPolymerInitializer(rng=cp.random.default_rng(args.seed))],
             ensemble,
         )
-        simulation.run(args.steps)
+        # Record the state after the very first step: it separates "the two runs were
+        # never equal" from "they drifted apart over 40 steps", which the final
+        # comparison alone cannot tell.
+        # 记录第一步之后的状态：区分"两次运行从一开始就不同"与"40 步里逐渐分开"，
+        # 只看最终比较无法分辨。
+        simulation.step()
+        first_step_r = cp.array(extension.bead_r, copy=True)
+        simulation.run(args.steps - 1)
 
         packet = use.compute(state, context)
         # The inner packet at the same geometry never carries the bias, so the
@@ -114,6 +121,7 @@ def main() -> int:
         physical = inner.compute(state, context)
         centroids = cp.asarray(extension.bead_r).mean(axis=0)
         return {
+            "first_step_r": first_step_r,
             "physical_mean": float(cp.mean(physical.energy)),
             "bead_r": cp.array(extension.bead_r, copy=True),
             "bead_p": cp.array(extension.bead_p, copy=True),
@@ -134,8 +142,13 @@ def main() -> int:
     biased = run(5.0)
 
     failures = []
-    if not cp.array_equal(bare["bead_r"], zero["bead_r"]):
-        failures.append("k=0 changed the bead positions")
+    if not cp.array_equal(bare["first_step_r"], zero["first_step_r"]):
+        failures.append(
+            "k=0 differed after the FIRST step: "
+            f"max|d|={float(cp.max(cp.abs(bare['first_step_r'] - zero['first_step_r']))):.3e}"
+        )
+    elif not cp.array_equal(bare["bead_r"], zero["bead_r"]):
+        failures.append("k=0 matched at step 1 but diverged later")
     if not cp.array_equal(bare["bead_p"], zero["bead_p"]):
         failures.append("k=0 changed the bead momenta")
 
