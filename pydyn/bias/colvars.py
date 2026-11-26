@@ -93,11 +93,20 @@ def _check_directed(side_array: torch.Tensor, n_atoms: int) -> None:
         raise ValueError(
             f"side_array must have shape (M, 2), got {tuple(side_array.shape)}"
         )
-    covered = torch.unique(side_array[:, 0]).numel()
-    if covered != n_atoms:
+    if side_array.numel() == 0:
+        return  # nothing interacts; every CV is zero and that is a real situation.
+    # Coverage alone cannot be the test: an isolated atom legitimately never appears as a
+    # first index, and refusing that would reject a valid sparse configuration.  What
+    # distinguishes a half list is that pairs appear in one orientation only, so the check
+    # is on symmetry: for every (i, j) there must be a (j, i).
+    # 仅看覆盖不成立：孤立原子本来就不会出现在第一列，拒绝它等于拒绝合法的稀疏构型。
+    # 半表的特征是"只出现一个方向"，因此检查对称性：每个 (i,j) 都必须有对应的 (j,i)。
+    forward = set(map(tuple, side_array.tolist()))
+    missing = [(j, i) for (i, j) in forward if (j, i) not in forward]
+    if missing:
         raise ValueError(
-            f"side_array is not directed: only {covered} of {n_atoms} atoms appear as "
-            "the first index. A half (i<j) list halves the coordination number and "
+            f"side_array is not directed: {len(missing)} pairs have no reverse entry "
+            f"(e.g. {missing[0]}). A half (i<j) list halves the coordination number and "
             "raises nothing, so this is refused instead."
         )
 
