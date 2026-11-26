@@ -486,3 +486,20 @@ class TestCheckpointIsRefusedAtCapture:
             ensemble = type("E", (), {"force_evaluator": nested})()
 
         assert _bias_component(_Sim()) == "HarmonicUmbrella"
+
+
+class TestTheBiasRejectsAmbiguousConfiguration:
+    def test_k_none_is_refused_with_a_usable_message(self):
+        """``k=None`` is not "no bias"; not wrapping is."""
+        with pytest.raises(TypeError, match="do not wrap"):
+            HarmonicUmbrella(k=None)
+
+    def test_a_negative_k_is_still_accepted_by_the_umbrella(self):
+        """The bias itself does not police the sign; that belongs to the caller.
+
+        A caller-facing guard (the example) rejects a negative spring, but the physics
+        object stays neutral so a future inverted well is possible.
+        偏置本身不检查符号，那是调用方的事（示例会拒绝负弹簧）；物理对象保持中性。
+        """
+        umbrella = HarmonicUmbrella(k=-1.0)
+        assert umbrella.k == -1.0

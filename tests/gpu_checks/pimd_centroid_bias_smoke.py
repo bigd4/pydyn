@@ -81,10 +81,13 @@ def main() -> int:
         state.register_extension(extension)
         context = SimulationContext(target_temp=args.temperature, constraints=[])
         inner = BeadForceEvaluator(evaluator, (FORCES, POTENTIAL_ENERGY, VIRIAL))
-        wrapped = CentroidBiasBeadEvaluator(
-            inner, HarmonicUmbrella(k=umbrella_k)
-        )
-        use = inner if umbrella_k is None else wrapped
+        # The bare run has no umbrella at all; building one with k=None would fail in
+        # float() before the first step and waste the whole job.
+        # 裸运行根本没有 umbrella；用 k=None 去构造会在第一步之前就挂在 float()，白跑整个作业。
+        if umbrella_k is None:
+            use = inner
+        else:
+            use = CentroidBiasBeadEvaluator(inner, HarmonicUmbrella(k=umbrella_k))
         ensemble = PIMDNVT(use, tau=0.1, seed=args.seed)
         simulation = Simulation(
             state, context, args.dt_fs * 0.001,

@@ -49,6 +49,16 @@ class HarmonicUmbrella:
     """
 
     def __init__(self, k: float = 2.0, center: Optional[Any] = None) -> None:
+        # ``k=None`` is the shape a caller reaches for meaning "no bias", and it used to
+        # surface as a bare TypeError from float() deep in a device run.  Say what is
+        # wrong instead: an absent bias is expressed by not wrapping, not by k=None.
+        # ``k=None`` 是调用方表达"不要偏置"时的直觉写法，原先会在设备运行深处抛出一个
+        # 无上下文的 float() TypeError。改为明确报错：无偏置应当不包装，而不是 k=None。
+        if k is None:
+            raise TypeError(
+                "a bias needs a numeric k; to run without a bias, do not wrap the "
+                "evaluator at all"
+            )
         self.k = float(k)
         # Keep the centre on the caller's device, but resolve the cache identity once:
         # ``parameters`` is consulted on every geometry check, and turning a device
