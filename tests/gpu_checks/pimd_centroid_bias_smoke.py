@@ -208,6 +208,9 @@ def main() -> int:
         "centroid_norm_biased": biased_norm,
         "measured_u_bias": measured,
         "expected_u_bias": expected,
+        "u_bias_within_tolerance": abs(measured - expected)
+        <= 1e-9 * max(1.0, abs(expected)),
+        "u_bias_absolute_gap": abs(measured - expected),
         "k0_relative_gap_r": gap,
         "k0_relative_gap_p": gap_p,
         "failures": failures,
