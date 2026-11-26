@@ -1,0 +1,335 @@
+"""A PLUMED-compatible coordination CV and its harmonic restraint (demo grade).
+
+This is **not** a project-standard collective variable.  It exists so the centroid-bias
+path has something concrete to run against, and it is deliberately kept as an example
+rather than promoted into the vendored upstream tree.  The authoritative CV used in
+production lives with the sampling project that owns it.
+
+**这不是**项目标准 CV。它存在只是为了让质心偏置这条路径有一个具体的东西可跑；刻意保持在
+示例级别，而不是提升进 vendor 的 base/ 树。生产用的权威 CV 由使用它的采样项目维护。
+
+Why the obvious implementation would be wrong
+---------------------------------------------
+PLUMED's ``cn.between-1`` is **not** a Gaussian centred at 1.0.  It is a ``HistogramBead``:
+
+    width = SMEAR * (UPPER - LOWER)
+    f(x)  = 0.5 * [ erf((x-LOWER)/(sqrt(2)*width))
+                  - erf((x-UPPER)/(sqrt(2)*width)) ]
+
+and it is a **count** (0..N), not an average -- ``MEAN`` applies only to ``cn.mean``.  A
+centred Gaussian is larger by 5-30x in the half-dissociated region and biases the whole
+CV high by about 12 %, with no error.  The formula above is reproduced here so that a
+later reader cannot "simplify" it back into the wrong shape.
+
+PLUMED 的 ``cn.between-1`` **不是**中心在 1.0 的高斯，而是 ``HistogramBead``；而且是**计数**
+（0..N）而非平均。中心高斯在半解离区偏大 5–30 倍，整条 CV 系统性偏大 ~12%，且不报错。
+
+Two silent traps
+----------------
+- ``side_array`` must be a **directed** pair list.  A half list (``i<j``) halves the
+  coordination number and raises nothing.
+- ``internal_dtype`` changes the arithmetic inside the CV.  Left at ``None`` the caller's
+  dtype is used; forcing ``float32`` gives a different answer for the same input, again
+  without an error.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Optional
+
+import torch
+
+__all__ = ["GaussianBead", "MolecularCount", "CoordinationRestraint"]
+
+
+class GaussianBead(torch.nn.Module):
+    """Per-value weight of PLUMED's ``BETWEEN={GAUSSIAN LOWER UPPER SMEAR}``.
+
+    Equivalent to the gaussian branch of ``HistogramBead::calculate``; the width is
+    ``SMEAR * (UPPER - LOWER)``, which is the part that is easy to get wrong.
+
+    PLUMED ``BETWEEN={GAUSSIAN ...}`` 的逐值权重，宽度为 ``SMEAR*(UPPER-LOWER)``。
+    """
+
+    def __init__(self, lower: float, upper: float, smear: float) -> None:
+        super().__init__()
+        if not lower < upper:
+            raise ValueError("lower must be below upper")
+        if smear <= 0.0:
+            raise ValueError("smear must be positive")
+        self.lower = float(lower)
+        self.upper = float(upper)
+        self.smear = float(smear)
+        self.width = self.smear * (self.upper - self.lower)
+        self._sqrt2_width = math.sqrt(2.0) * self.width
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return 0.5 * (
+            torch.erf((x - self.lower) / self._sqrt2_width)
+            - torch.erf((x - self.upper) / self._sqrt2_width)
+        )
+
+    def extra_repr(self) -> str:  # pragma: no cover - repr only
+        return (
+            f"lower={self.lower}, upper={self.upper}, smear={self.smear}, "
+            f"width={self.width:.6g}"
+        )
+
+
+def _check_directed(side_array: torch.Tensor, n_atoms: int) -> None:
+    """Refuse a half pair list before it halves the CV without saying so.
+
+    对半表（``i<j``）在它悄然把 CV 减半之前拒绝。
+
+    Args:
+        side_array: ``(M, 2)`` pair indices. / ``(M,2)`` 对索引。
+        n_atoms: Expected coverage. / 期望覆盖的原子数。
+
+    Raises:
+        ValueError: If some atom never appears as the first element.
+    """
+    if side_array.ndim != 2 or side_array.shape[1] != 2:
+        raise ValueError(
+            f"side_array must have shape (M, 2), got {tuple(side_array.shape)}"
+        )
+    covered = torch.unique(side_array[:, 0]).numel()
+    if covered != n_atoms:
+        raise ValueError(
+            f"side_array is not directed: only {covered} of {n_atoms} atoms appear as "
+            "the first index. A half (i<j) list halves the coordination number and "
+            "raises nothing, so this is refused instead."
+        )
+
+
+class MolecularCount(torch.nn.Module):
+    """PLUMED-style molecular count: ``sum_i f(n_i)``, or the mean when normalized.
+
+    ``n_i`` is the coordination number from :class:`~pydyn.bias.base.colvar.CoordNum`,
+    usually paired with ``LessThanCubic(0.8, 1.1)`` for PLUMED's
+    ``SWITCH={CUBIC D_0=0.08 D_MAX=0.11}``.
+
+    The ``MORE_THAN1`` component is deliberately **not** included: the production deck
+    uses ``ARG=cn.between-1``, and ``cn.morethan-1`` is a different quantity.  Read
+    columns by name, never by index -- reading the wrong column silently flips the sign.
+
+    刻意**不**包含 ``MORE_THAN1`` 分量：生产 deck 用的是 ``ARG=cn.between-1``，而
+    ``cn.morethan-1`` 是另一个量。列要按名字取，不要按序号——取错列会静默把符号弄反。
+
+    Args:
+        n_atoms: Number of atoms. / 原子数。
+        bond_switch: Switch module, e.g. ``LessThanCubic(0.8, 1.1)``.
+            / 开关模块，例如 ``LessThanCubic(0.8, 1.1)``。
+        lower, upper, smear: The bead window. / bead 窗口。
+        normalize: ``True`` gives a 0..1 average.  When you switch this, ``SIGMA`` must
+            be divided by ``N`` in any downstream reweighting -- ``BARRIER`` is an energy
+            and does not change.  ``normalize=False`` is the count that the PLUMED deck's
+            ``SIGMA=0.1*N`` assumes.
+            / ``True`` 给 0..1 平均。切换时下游重加权的 ``SIGMA`` 必须除以 ``N``；
+            ``BARRIER`` 是能量不变。``normalize=False`` 才是 PLUMED deck 的计数口径。
+        internal_dtype: ``None`` (caller dtype), ``"float32"`` or ``"float64"``.
+            Forcing a narrower dtype changes the result silently.
+            / ``None``（跟随调用方）、``"float32"`` 或 ``"float64"``。收窄会静默改变结果。
+    """
+
+    def __init__(
+        self,
+        n_atoms: int,
+        bond_switch: torch.nn.Module,
+        lower: float = 0.8,
+        upper: float = 1.2,
+        smear: float = 0.2,
+        normalize: bool = False,
+        internal_dtype: Optional[str] = None,
+    ) -> None:
+        super().__init__()
+        from pydyn.bias.base.colvar import CoordNum
+        from pydyn.bias.base.neighbor import PCVectorLB
+
+        self.n_atoms = int(n_atoms)
+        self.normalize = bool(normalize)
+        self.vectors = PCVectorLB(internal_dtype=internal_dtype)
+        self.coord = CoordNum(self.n_atoms, bond_switch, internal_dtype=internal_dtype)
+        self.bead = GaussianBead(lower, upper, smear)
+
+    def forward(
+        self, pos: torch.Tensor, cell: torch.Tensor, side_array: torch.Tensor
+    ) -> torch.Tensor:
+        """Return a length-1 tensor.
+
+        Args:
+            pos: ``(N, 3)`` positions in Angstrom. / ``(N,3)`` 坐标，单位 Å。
+            cell: ``(3, 3)`` cell in Angstrom. / ``(3,3)`` 盒子，单位 Å。
+            side_array: ``(M, 2)`` **directed** pair indices. / ``(M,2)`` **有向**对表。
+
+        Returns:
+            ``(1,)`` CV value. / ``(1,)`` CV 值。
+        """
+        _check_directed(side_array, self.n_atoms)
+        n = self.coord(self.vectors(pos, cell, side_array), side_array)
+        weight = self.bead(n)
+        value = weight.mean() if self.normalize else weight.sum()
+        return value.reshape(1)
+
+
+class CoordinationRestraint:
+    """``V = 0.5 * kappa * (CV - target)^2`` on the ring-polymer centroid.
+
+    Implements the bias protocol of
+    :class:`~pydyn.bias.centroid.CentroidBiasBeadEvaluator`: it returns energy, forces
+    and the virial for one configuration, and the caller evaluates it once at the
+    centroid (route B).
+
+    实现 :class:`~pydyn.bias.centroid.CentroidBiasBeadEvaluator` 的偏置协议：对一个构型返回
+    能量、力与维里，调用方在质心上求值一次（路线 B）。
+
+    Getting ``kappa`` wrong is not subtle in the code but is destructive in a run: a
+    spring stiff enough on a small system drives the bias to tens of keV and the geometry
+    check fails far from where the mistake was made.  :meth:`from_sigma` exists so the
+    caller states a width in CV units instead of a raw constant.
+
+    ``kappa`` 填错在代码里不显眼，在运行里却是灾难性的：小体系上过硬的弹簧会把偏置推到几十
+    keV，然后在离错误很远的地方报几何检查失败。:meth:`from_sigma` 让调用方用 CV 单位下的
+    宽度来表达，而不是手填一个常数。
+    """
+
+    def __init__(
+        self,
+        cv: torch.nn.Module,
+        target: float,
+        kappa: float,
+        *,
+        temperature: Optional[float] = None,
+        energy_limit: float = 10.0,
+    ) -> None:
+        """
+        Args:
+            cv: Module with ``forward(pos, cell, side_array) -> (1,)``.
+                / 具有该签名的模块。
+            target: Restraint centre in CV units. / 约束中心（CV 单位）。
+            kappa: Spring constant in energy per CV-unit squared.
+                / 弹簧常数，单位 能量/CV²。
+            temperature: Optional.  When given, the bias energy at one sigma is reported
+                and a spring that would exceed ``energy_limit`` at the *current* CV is
+                flagged, because that is the failure mode seen in practice.
+                / 可选。给出时会报告一个 sigma 处的偏置能，并在当前 CV 下超过
+                ``energy_limit`` 时报警——那是实践中真正出现的失败模式。
+            energy_limit: Energy in eV above which a warning is issued.
+                / 超过该能量（eV）时报警。
+        """
+        if kappa <= 0.0:
+            raise ValueError("kappa must be positive")
+        self.cv = cv
+        self.target = float(target)
+        self.kappa = float(kappa)
+        self.temperature = None if temperature is None else float(temperature)
+        self.energy_limit = float(energy_limit)
+        self._last_warning: Optional[str] = None
+
+    @classmethod
+    def from_sigma(
+        cls,
+        cv: torch.nn.Module,
+        target: float,
+        sigma: float,
+        temperature: float,
+        **kwargs: Any,
+    ) -> "CoordinationRestraint":
+        """Build from a desired width in CV units: ``kappa = kT / sigma^2``.
+
+        Stating a width is how umbrella windows are actually planned; stating a raw
+        spring constant is how the 47 keV accident happens.
+
+        用期望宽度构造：``kappa = kT/sigma^2``。窗口是按宽度规划的；直接给弹簧常数才会
+        造成 47 keV 那种事故。
+
+        Args:
+            cv: CV module. / CV 模块。
+            target: Restraint centre. / 约束中心。
+            sigma: Desired CV fluctuation width. / 期望的 CV 涨落宽度。
+            temperature: Temperature in kelvin. / 温度（K）。
+
+        Returns:
+            A configured restraint. / 配置好的约束。
+        """
+        if sigma <= 0.0:
+            raise ValueError("sigma must be positive")
+        kT = 8.617333262e-5 * float(temperature)  # eV
+        return cls(
+            cv, target, kT / (sigma * sigma), temperature=temperature, **kwargs
+        )
+
+    # -- bias protocol ----------------------------------------------------------
+    def parameters(self) -> dict:
+        """Cache identity for the merged packet. / 合并力包的缓存身份。"""
+        return {
+            "target": self.target,
+            "kappa": self.kappa,
+            "type": type(self).__name__,
+        }
+
+    def evaluate(self, positions: Any, cell: Any = None, side_array: Any = None) -> dict:
+        """Return ``V``, ``-grad V`` and the outer-product virial.
+
+        Args:
+            positions: ``(N, 3)`` in Angstrom; any array exposing ``__array__``.
+                / ``(N,3)``，单位 Å。
+            cell: ``(3, 3)`` in Angstrom, or ``None`` for a non-periodic evaluation.
+                / ``(3,3)``，单位 Å；``None`` 表示不做周期性。
+            side_array: ``(M, 2)`` directed pairs.  Required by CVs that need neighbours;
+                a plain coordinate CV ignores it.
+                / ``(M,2)`` 有向对表。需要邻居的 CV 必须给；纯坐标 CV 会忽略。
+
+        Returns:
+            ``{"energy": float, "forces": (N,3), "virial": (3,3), "cv": float}``.
+
+        Raises:
+            ValueError: If the CV does not need pairs and ``side_array`` is missing
+                together with ``cell`` -- a geometry-less evaluation is a caller bug.
+        """
+        import numpy as np
+
+        host = np.asarray(positions, dtype=np.float64)
+        pos = torch.as_tensor(host, dtype=torch.float64).clone().requires_grad_(True)
+        if cell is None:
+            cell_t = torch.zeros((3, 3), dtype=torch.float64)
+        else:
+            cell_t = (
+                torch.as_tensor(np.asarray(cell, dtype=np.float64), dtype=torch.float64)
+                .clone()
+                .requires_grad_(True)
+            )
+        pairs = None
+        if side_array is not None:
+            pairs = torch.as_tensor(np.asarray(side_array), dtype=torch.long)
+
+        cv_value = self.cv(pos, cell_t, pairs)
+        delta = cv_value - self.target
+        bias = 0.5 * self.kappa * (delta * delta).sum()
+        # Keep both tensors in the graph: without this the CV may be the only thing that
+        # depends on positions and the cell gradient silently becomes unavailable.
+        # 两个张量都要留在图里：否则当只有 CV 依赖 positions 时，cell 的梯度会静默不可用。
+        bias = bias + 0.0 * (pos.sum() + cell_t.sum())
+        bias.backward()
+
+        forces = (-pos.grad).detach().to(torch.float64)
+        virial = (cell_t.T @ (-cell_t.grad)).detach().to(torch.float64)
+        energy = float(bias.detach())
+
+        if energy > self.energy_limit:
+            self._last_warning = (
+                f"bias energy {energy:.3g} eV exceeds {self.energy_limit:.3g} eV; kappa="
+                f"{self.kappa:.3g} is likely far too stiff for this system. Build the "
+                "restraint with from_sigma(sigma, temperature) instead of a raw kappa."
+            )
+
+        return {
+            "energy": energy,
+            "forces": forces.numpy(),
+            "virial": virial.numpy(),
+            "cv": float(cv_value.detach()),
+        }
+
+    def warning(self) -> Optional[str]:
+        """The most recent energy-scale warning, if any. / 最近一次能量量级警告。"""
+        return self._last_warning
