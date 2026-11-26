@@ -133,6 +133,20 @@ class CentroidBiasBeadEvaluator:
     object: the wrapped evaluator's cached packet is never modified, because that cache
     would otherwise carry the bias into the next ring at the same geometry.
 
+    Note one deliberate difference from ``BeadForceEvaluator``: that evaluator hands back
+    its cached packet by reference, while this wrapper copies on a cache hit.  The engine's
+    convention is "do not write into a packet you received", and the built-in operators
+    obey it; copying here costs one small array per kick and removes the chance that a
+    future caller corrupts the merged cache.  It is a stricter contract, not an accident.
+
+    物理力仍逐 bead、不被改写；偏置**每个几何只求一次**（在质心上），再广播到每个 bead。
+    返回的是新建、独立拥有的力包：被包装求值器的缓存力包永不修改，否则该缓存会把偏置带到
+    同一几何的下一次调用。
+
+    与 ``BeadForceEvaluator`` 有一处刻意不同：它按引用返回缓存力包，本包装层在缓存命中时复制。
+    引擎的约定是"不要写入你收到的力包"，内置算子都遵守；此处的复制每次 kick 只多一个小数组，
+    却消除了未来调用方污染合并缓存的可能。这是更严格的契约，不是疏忽。
+
     物理力仍逐 bead、不被改写；偏置**每个几何只求一次**（在质心上），再广播到每个 bead。
     返回的是新建、独立拥有的力包：被包装求值器的缓存力包永不修改，否则该缓存会把偏置带到
     同一几何的下一次调用。
@@ -195,6 +209,21 @@ class CentroidBiasBeadEvaluator:
             repr(sorted(self.bias.parameters().items())),
         )
 
+
+    @staticmethod
+    def _copy(packet: BeadForcePacket, xp: Any) -> BeadForcePacket:
+        """Copy a packet's arrays so each caller owns what it receives.
+        复制力包数组，使每个调用方拥有自己拿到的东西。
+        """
+        return BeadForcePacket(
+            forces=None if packet.forces is None else xp.array(packet.forces, copy=True),
+            energy=None if packet.energy is None else xp.array(packet.energy, copy=True),
+            virial=None if packet.virial is None else xp.array(packet.virial, copy=True),
+            available=list(packet.available),
+            P=packet.P,
+            N=packet.N,
+        )
+
     def compute(
         self,
         state: Any,
@@ -222,7 +251,12 @@ class CentroidBiasBeadEvaluator:
         xp = _array_module(extension.bead_r, state.r)
         key = self._geometry_key(extension, state, xp)
         if self._cache is not None and self._cache_key == key:
-            return self._cache
+            # Hand back a copy.  A cached packet returned by reference lets a caller that
+            # writes into what it received -- an integrator scaling forces in place, a
+            # diagnostic zeroing an array -- corrupt every later reader at this geometry.
+            # 返回副本。若把缓存力包按引用交出去，任何就地写入的调用方（缩放力的积分器、清零数组
+            # 的诊断）都会污染同一几何下的所有后续读取。
+            return self._copy(self._cache, xp)
 
         packet = self.evaluator.compute(state, context, properties)
         bead_r = xp.asarray(extension.bead_r)

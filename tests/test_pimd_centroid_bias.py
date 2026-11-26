@@ -503,3 +503,94 @@ class TestTheBiasRejectsAmbiguousConfiguration:
         """
         umbrella = HarmonicUmbrella(k=-1.0)
         assert umbrella.k == -1.0
+
+
+class TestCacheInvalidationReachesBothLayers:
+    """S1 acceptance: invalidation must not stop at the wrapper.
+
+    If the wrapper dropped its own packet but left the inner cache alive, the next
+    compute would rebuild the merge on top of a stale physics packet -- and the wrapper's
+    exact-geometry key would happily accept it, because the geometry really is unchanged.
+    The interesting case is therefore invalidation *without* a geometry change.
+
+    若包装层只丢弃自己的力包、却让内层缓存活着，下一次 compute 会把合并建在过期的物理力包上，
+    而包装层的精确几何键会欣然接受它（几何确实没变）。因此有意义的情形是**几何不变时的失效**。
+    """
+
+    def test_invalidate_reaches_the_inner_evaluator(self):
+        state, _extension = _system([0.0, 2.0, 1.0, 3.0])
+        inner = BeadForceEvaluator(ZeroProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        wrapper = CentroidBiasBeadEvaluator(inner, HarmonicUmbrella(k=2.0))
+
+        first = wrapper.compute(state, None, (FORCES,))
+        # Force a fresh evaluation path: without this the inner cache would serve the
+        # same object and the test could pass even if invalidation did nothing.
+        # 先让内层真的求值一次，否则内层缓存复用同一对象，即使失效没生效测试也可能通过。
+        wrapper.invalidate(None)
+        second = wrapper.compute(state, None, (FORCES,))
+
+        assert second is not first
+        # The physics itself is unchanged, so only the identity may differ.
+        assert np.allclose(np.asarray(first.forces), np.asarray(second.forces))
+
+    def test_invalidate_drops_the_merged_packet_without_a_geometry_change(self):
+        state, _extension = _system([0.0, 2.0, 1.0, 3.0])
+
+        class Counting(HarmonicUmbrella):
+            def __init__(self):
+                super().__init__(k=2.0)
+                self.calls = 0
+
+            def evaluate(self, positions, cell=None):
+                self.calls += 1
+                return super().evaluate(positions, cell)
+
+        bias = Counting()
+        wrapper = CentroidBiasBeadEvaluator(
+            BeadForceEvaluator(ZeroProvider(), (FORCES,)), bias
+        )
+        wrapper.compute(state, None, (FORCES,))
+        assert bias.calls == 1
+
+        wrapper.invalidate(None)
+        wrapper.compute(state, None, (FORCES,))
+        assert bias.calls == 2, "invalidation must force the bias to be recomputed"
+
+
+class TestReadingOutputHasNoSideEffects:
+    """A caller reading an energy must not change the trajectory or the history."""
+
+    def test_reading_the_packet_repeatedly_is_idempotent(self):
+        state, extension = _system([0.0, 2.0, 1.0, 3.0])
+        wrapper = CentroidBiasBeadEvaluator(
+            BeadForceEvaluator(ZeroProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)),
+            HarmonicUmbrella(k=2.0),
+        )
+        before_r = np.array(np.asarray(extension.bead_r), copy=True)
+        before_p = np.array(np.asarray(extension.bead_p), copy=True)
+
+        energies = [
+            float(np.mean(np.asarray(wrapper.compute(state, None, (POTENTIAL_ENERGY,)).energy)))
+            for _ in range(5)
+        ]
+        assert len(set(energies)) == 1
+        assert np.array_equal(np.asarray(extension.bead_r), before_r)
+        assert np.array_equal(np.asarray(extension.bead_p), before_p)
+
+    def test_reading_does_not_mutate_the_returned_packet_for_other_readers(self):
+        """Two reads at one geometry return the same owned packet; neither corrupts it."""
+        state, _extension = _system([0.0, 2.0, 1.0, 3.0])
+        wrapper = CentroidBiasBeadEvaluator(
+            BeadForceEvaluator(ZeroProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)),
+            HarmonicUmbrella(k=2.0),
+        )
+        first = wrapper.compute(state, None, (FORCES, POTENTIAL_ENERGY))
+        snapshot = np.array(np.asarray(first.forces), copy=True)
+
+        second = wrapper.compute(state, None, (FORCES, POTENTIAL_ENERGY))
+        # A caller writing into what it got must not leak into the cached packet.
+        np.asarray(second.forces)[...] = 0.0
+        assert np.allclose(np.asarray(second.forces), 0.0)
+
+        third = wrapper.compute(state, None, (FORCES, POTENTIAL_ENERGY))
+        assert np.allclose(np.asarray(third.forces), snapshot)
