@@ -43,6 +43,32 @@ import torch
 __all__ = ["GaussianBead", "MolecularCount", "CoordinationRestraint"]
 
 
+
+def _to_host(array: Any) -> "np.ndarray":
+    """Move an array to the host as float64 without assuming a backend.
+
+    ``np.asarray`` on a CuPy array raises rather than copying -- implicit device-to-host
+    transfer is refused by design -- so the transfer is made explicit here.
+
+    把数组取回主机并转成 float64，不假设后端。对 CuPy 数组调用 ``np.asarray`` 会直接抛错
+    （隐式设备到主机拷贝被刻意禁止），因此这里显式做这个转换。
+    """
+    import numpy as np
+
+    if hasattr(array, "get") and not isinstance(array, np.ndarray):
+        array = array.get()
+    return np.array(array, dtype=np.float64, copy=True)
+
+
+def _to_host_int(array: Any) -> "np.ndarray":
+    """As :func:`_to_host`, keeping integer dtype for pair indices."""
+    import numpy as np
+
+    if hasattr(array, "get") and not isinstance(array, np.ndarray):
+        array = array.get()
+    return np.array(array, dtype=np.int64, copy=True)
+
+
 class GaussianBead(torch.nn.Module):
     """Per-value weight of PLUMED's ``BETWEEN={GAUSSIAN LOWER UPPER SMEAR}``.
 
@@ -233,6 +259,7 @@ class CoordinationRestraint:
         self.kappa = float(kappa)
         self.temperature = None if temperature is None else float(temperature)
         self.energy_limit = float(energy_limit)
+        self.sigma: Optional[float] = None
         self._last_warning: Optional[str] = None
 
     @classmethod
@@ -264,9 +291,11 @@ class CoordinationRestraint:
         if sigma <= 0.0:
             raise ValueError("sigma must be positive")
         kT = 8.617333262e-5 * float(temperature)  # eV
-        return cls(
+        restraint = cls(
             cv, target, kT / (sigma * sigma), temperature=temperature, **kwargs
         )
+        restraint.sigma = float(sigma)
+        return restraint
 
     # -- bias protocol ----------------------------------------------------------
     def parameters(self) -> dict:
@@ -298,19 +327,19 @@ class CoordinationRestraint:
         """
         import numpy as np
 
-        host = np.asarray(positions, dtype=np.float64)
+        host = _to_host(positions)
         pos = torch.as_tensor(host, dtype=torch.float64).clone().requires_grad_(True)
         if cell is None:
             cell_t = torch.zeros((3, 3), dtype=torch.float64)
         else:
             cell_t = (
-                torch.as_tensor(np.asarray(cell, dtype=np.float64), dtype=torch.float64)
+                torch.as_tensor(_to_host(cell), dtype=torch.float64)
                 .clone()
                 .requires_grad_(True)
             )
         pairs = None
         if side_array is not None:
-            pairs = torch.as_tensor(np.asarray(side_array), dtype=torch.long)
+            pairs = torch.as_tensor(_to_host_int(side_array), dtype=torch.long)
 
         cv_value = self.cv(pos, cell_t, pairs)
         delta = cv_value - self.target
@@ -326,11 +355,27 @@ class CoordinationRestraint:
         energy = float(bias.detach())
 
         if energy > self.energy_limit:
-            self._last_warning = (
-                f"bias energy {energy:.3g} eV exceeds {self.energy_limit:.3g} eV; kappa="
-                f"{self.kappa:.3g} is likely far too stiff for this system. Build the "
-                "restraint with from_sigma(sigma, temperature) instead of a raw kappa."
-            )
+            # Report what is actually wrong.  If the call came through from_sigma the
+            # spring is by construction kT/sigma^2, so blaming a raw kappa would send the
+            # reader to fix something that is already right -- the real cause is then a
+            # target far outside the sampled CV range.
+            # 报告真正的问题。若构造来自 from_sigma，弹簧按定义就是 kT/sigma^2，再指责"手填
+            # kappa"会把人引去修一个本来就对的量——真正的原因通常是 target 远离 CV 的采样范围。
+            if self.sigma is not None:
+                self._last_warning = (
+                    f"bias energy {energy:.3g} eV exceeds {self.energy_limit:.3g} eV. "
+                    f"The spring came from from_sigma({self.sigma:.3g}), so kappa="
+                    f"{self.kappa:.3g} matches the requested width; a bias this large "
+                    "means the target sits far outside the sampled CV range. Check the "
+                    "target, not the spring."
+                )
+            else:
+                self._last_warning = (
+                    f"bias energy {energy:.3g} eV exceeds {self.energy_limit:.3g} eV; "
+                    f"kappa={self.kappa:.3g} is likely far too stiff for this system. "
+                    "Build the restraint with from_sigma(sigma, temperature) instead of "
+                    "a raw kappa."
+                )
 
         return {
             "energy": energy,

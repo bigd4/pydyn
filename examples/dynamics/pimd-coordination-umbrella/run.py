@@ -39,16 +39,20 @@ from pydyn.dynamics import (
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 
 
-def directed_pairs(mask, n_atoms):
-    """Directed pair list from a (N, N) boolean mask, in torch int64.
+def directed_pairs(mask):
+    """Directed pair list from an (N, N) boolean array, as torch int64.
 
     A half list would halve the coordination number silently, so both orientations are
-    emitted.
+    emitted -- that is what the mask already contains, since the distance test is applied
+    to every ordered pair.
 
-    由 (N,N) 布尔掩码生成有向对表；半表会把配位数静默减半，所以两个方向都发出。
+    由 (N,N) 布尔数组生成有向对表。半表会静默让配位数减半，所以两个方向都要有——掩码本身
+    就是对每个有序对判距离，因此天然满足。
     """
-    idx = torch.nonzero(mask, as_tuple=False)
-    return idx.to(torch.long)
+    import numpy as np
+
+    indices = np.argwhere(np.asarray(mask))
+    return torch.as_tensor(indices, dtype=torch.long)
 
 
 def main() -> int:
@@ -62,8 +66,14 @@ def main() -> int:
     parser.add_argument("--tau", type=float, default=0.1)
     parser.add_argument("--skin", type=float, default=0.5)
     parser.add_argument("--seed", type=int, default=2026)
-    parser.add_argument("--target", type=float, required=True,
-                        help="restraint centre in CV units (PLUMED: RESTRAINT AT=)")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--target", type=float,
+                       help="restraint centre in CV units (PLUMED: RESTRAINT AT=)")
+    group.add_argument("--target-offset", type=float,
+                       help="centre placed this far (in CV units) from the initial CV. "
+                            "Useful when the CV scale of a new system is unknown: aiming "
+                            "at an absolute number picked from another system can leave "
+                            "the spring at zero bias and verify nothing.")
     parser.add_argument("--sigma", type=float, required=True,
                         help="desired CV width; kappa is derived as kT/sigma^2")
     parser.add_argument("--d0", type=float, default=0.8,
@@ -103,10 +113,6 @@ def main() -> int:
     cv = MolecularCount(
         n_atoms, LessThanCubic(args.d0, args.dmax), normalize=False
     )
-    restraint = CoordinationRestraint.from_sigma(
-        cv, target=args.target, sigma=args.sigma, temperature=args.temperature,
-        energy_limit=10.0,
-    )
 
     def pairs_provider(positions, cell):
         """Pairs for one geometry, directed.
@@ -134,7 +140,48 @@ def main() -> int:
         distance2 = cp.einsum("ija,ija->ij", delta, delta)
         cp.fill_diagonal(distance2, cp.inf)
         mask = distance2 < (args.dmax * args.dmax)
-        return directed_pairs(cp.asnumpy(mask), n_atoms)
+        return directed_pairs(cp.asnumpy(mask))
+
+    if args.target is None:
+        # Resolve the offset against the initial *centroid*.  ``bead_r`` is not populated
+        # until the simulation initializes, and the restraint has to exist before that, so
+        # the centroid comes from ``state.r`` -- which is exactly the centroid the bias
+        # will evaluate at.
+        # 用初始**质心**解析偏移量。``bead_r`` 在模拟初始化前尚未填充，而 restraint 必须在那
+        # 之前存在，因此质心取自 ``state.r``——正是偏置将来求值的位置。
+        initial = cp.asarray(state.r)
+        initial_pairs = pairs_provider(initial, state.box)
+        initial_cv = float(
+            cv(
+                torch.as_tensor(cp.asnumpy(initial), dtype=torch.float64),
+                torch.as_tensor(cp.asnumpy(state.box), dtype=torch.float64),
+                torch.as_tensor(initial_pairs, dtype=torch.long),
+            )
+        )
+        if initial_cv <= 0.0:
+            # A coordination-number CV needs neighbours inside the switch window.  On a
+            # perfect lattice with nearest neighbours beyond D_MAX the CV is identically
+            # zero, and building a target from it produces a meaningless number instead of
+            # an error -- so say what is wrong.
+            # 配位数 CV 需要 switch 窗口内有邻居。最近邻超过 D_MAX 的理想晶格上 CV 恒为零，
+            # 据此构造 target 只会得到一个无意义的数而不是报错，所以这里明说。
+            raise SystemExit(
+                "the coordination CV is zero on the initial centroid, so this restraint "
+                "would do nothing. Two different causes look identical here: (a) no "
+                f"neighbour within the switch upper edge {args.dmax} A, or (b) neighbours "
+                "present but each atom's coordination number falls outside the bead "
+                "window lower=0.8 upper=1.2. Check both -- a dense lattice fails (b) "
+                "while a perfect molecular crystal can fail (a)."
+            )
+        target = initial_cv + args.target_offset
+        print(f"initial CV       : {initial_cv:.4f}  -> target {target:.4f}")
+    else:
+        target = args.target
+
+    restraint = CoordinationRestraint.from_sigma(
+        cv, target=target, sigma=args.sigma, temperature=args.temperature,
+        energy_limit=10.0,
+    )
 
     ensemble = PIMDNVT(
         CentroidBiasBeadEvaluator(
@@ -161,7 +208,7 @@ def main() -> int:
 
     print(f"beads            : {args.beads}")
     print(f"temperature (K)  : {args.temperature}")
-    print(f"target (CV)      : {args.target}")
+    print(f"target (CV)      : {target:.4f}")
     print(f"sigma (CV)       : {args.sigma}")
     print(f"kappa            : {restraint.kappa:.6g} eV/CV^2")
     print()
