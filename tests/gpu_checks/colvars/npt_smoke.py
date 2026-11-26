@@ -198,11 +198,60 @@ def main() -> int:
             "plain_forces": cp.asnumpy(packet_plain.forces),
             "plain_energy": cp.asnumpy(packet_plain.energy),
             "plain_virial": cp.asnumpy(packet_plain.virial),
+            "geometry": (
+                cp.asnumpy(cp.asarray(extension.bead_r)).copy(),
+                cp.asnumpy(cp.asarray(extension.bead_p)).copy(),
+                cp.asnumpy(cp.asarray(state.box)).copy(),
+                cp.asnumpy(cp.asarray(state.r)).copy(),
+            ),
+        }
+
+    def run_at_kappa(geometry, kappa):
+        """Evaluate the packet on a frozen geometry; no dynamics, no divergence.
+
+        在冻结几何上求值：不推进动力学，因此不会出现轨迹分歧。
+        """
+        bead_r, bead_p, box, centroid = geometry
+        cp.random.seed(args.seed)
+        state = State().from_atoms(atoms)
+        extension = RingPolymerExtension(
+            P=args.beads, T_ref=args.temperature, nm_factor=cp.ones(args.beads)
+        )
+        state.register_extension(extension)
+        extension.bead_r = cp.asarray(bead_r)
+        extension.bead_p = cp.asarray(bead_p)
+        state.r = cp.asarray(centroid)
+        state.box = cp.asarray(box)
+        context = SimulationContext(target_temp=args.temperature, constraints=[])
+        inner = BeadForceEvaluator(fresh_evaluator(),
+                                   (FORCES, POTENTIAL_ENERGY, VIRIAL))
+
+        def pairs_provider(positions, cell):
+            return directed_pairs(cp.asnumpy(positions), cp.asnumpy(cell), args.dmax)
+
+        cv = MolecularCount(n_atoms, LessThanCubic(0.8, args.dmax), normalize=False)
+        # target=0 with a denormal kappa: the point is to run the wrapper so its zero
+        # contribution is exercised, not to model any real restraint.
+        # target=0 配次正规 kappa：目的是让包装层运行以便检验其零贡献，不是模拟真实约束。
+        restraint = CoordinationRestraint(cv, target=0.0, kappa=kappa)
+        evaluator = CentroidBiasBeadEvaluator(
+            inner, restraint, pairs_provider=pairs_provider
+        )
+        packet = evaluator.compute(state, context)
+        return {
+            "forces": cp.asnumpy(packet.forces),
+            "virial": cp.asnumpy(packet.virial),
         }
 
     bare = run(None)
-    zero = run(0.0)
     biased = run(1.0)
+
+    # Compare at ONE geometry, not after separate runs.  Two runs diverge at rounding
+    # level almost immediately, so packets taken after 60 steps differ for reasons that
+    # have nothing to do with the bias -- the same trap as comparing trajectories.
+    # 在同一构型上比较，而不是各自跑完之后。两次运行几乎立刻在舍入层面分开，因此跑 60 步后
+    # 取得的力包差异与偏置无关——与此前比较轨迹掉进的是同一个坑。
+    zero = run_at_kappa(bare["geometry"], 1e-300)
 
     failures = []
     for name, value in biased["dtypes"].items():
@@ -218,8 +267,8 @@ def main() -> int:
     # 数而非精确零。"什么都没加"的诚实对照是不包装（CPU 套件已覆盖）。本冒烟只能要求：
     # 次正规 kappa 不把力改变到舍入之上。
     zero_gap = {
-        "forces": float(np.max(np.abs(zero["packet_forces"] - bare["packet_forces"]))),
-        "virial": float(np.max(np.abs(zero["packet_virial"] - bare["packet_virial"]))),
+        "forces": float(np.max(np.abs(zero["forces"] - bare["packet_forces"]))),
+        "virial": float(np.max(np.abs(zero["virial"] - bare["packet_virial"]))),
     }
     scale = max(1.0, float(np.max(np.abs(bare["packet_forces"]))))
     if zero_gap["forces"] / scale > 1e-12:
