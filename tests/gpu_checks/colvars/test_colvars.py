@@ -179,3 +179,171 @@ class TestCoordinationRestraint:
         )
         restraint.evaluate(pos.numpy(), cell.numpy(), side.numpy())
         assert restraint.warning() is None
+
+
+def _directed_pairs_within(positions, cell, cutoff):
+    """A minimal directed pair list for a small periodic system.
+
+    Stands in for the engine's neighbour machinery, which is what production uses.  The
+    point of the test is the interface, not this loop: the bias receives the pairs it
+    needs and nothing more, and the list is directed by construction.
+
+    小周期系统的最小有向对表，替代生产用的引擎邻居机制。这里测的是接口——偏置拿到它需要的
+    对表，且构造上就是有向的。
+    """
+    import numpy as np
+
+    pos = np.asarray(positions, dtype=float)
+    cell = np.asarray(cell, dtype=float)
+    lengths = np.diag(cell)
+    n = pos.shape[0]
+    pairs = []
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                continue
+            d = pos[j] - pos[i]
+            d -= np.rint(d / lengths) * lengths
+            if float(np.dot(d, d)) < cutoff * cutoff:
+                pairs.append((i, j))
+    return np.asarray(pairs, dtype=np.int64)
+
+
+class TestRestraintThroughTheCentroidPath:
+    """M1: the restraint runs inside a real PIMD driver, on the centroid.
+
+    约束在真实 PIMD driver 里、在质心上运行。
+    """
+
+    @staticmethod
+    def _build(kappa, target, pairs_provider):
+        import numpy as np
+        from ase import Atoms
+
+        from pydyn import SimulationContext, state as pydyn_state
+        from pydyn.bias.centroid import CentroidBiasBeadEvaluator
+        from pydyn.dynamics import (
+            BeadForceEvaluator,
+            PIMDNVT,
+            RingPolymerInitializer,
+            Simulation,
+        )
+        from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+        from pydyn.state import RingPolymerExtension
+        from tests.test_pimd_ops import HarmonicProvider
+
+        atoms = Atoms(
+            "H4",
+            positions=[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0],
+                       [0.0, 0.9, 0.0], [0.9, 0.9, 0.0]],
+            cell=np.eye(3) * 12.0, pbc=True,
+        )
+        with pydyn_state.use_backend("numpy"):
+            state = pydyn_state.State().from_atoms(atoms)
+            state.register_extension(
+                RingPolymerExtension(P=4, T_ref=300.0, nm_factor=np.ones(4))
+            )
+            context = SimulationContext(target_temp=300.0, constraints=[])
+            inner = BeadForceEvaluator(
+                HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+            )
+            cv = MolecularCount(4, LessThanCubic(0.8, 1.1), normalize=False)
+            restraint = CoordinationRestraint(cv, target=target, kappa=kappa)
+            wrapped = CentroidBiasBeadEvaluator(
+                inner, restraint, pairs_provider=pairs_provider
+            )
+            simulation = Simulation(
+                state, context, 5e-4,
+                [RingPolymerInitializer(rng=np.random.default_rng(7))],
+                PIMDNVT(wrapped, tau=0.1, seed=7),
+            )
+            simulation.initialize()
+            return state, wrapped, simulation, restraint
+
+    def test_the_cv_and_its_force_reach_the_centroid_kick(self):
+        import numpy as np
+
+        def provider(pos, cell):
+            return _directed_pairs_within(pos, cell, 1.2)
+
+        from pydyn import state as pydyn_state
+
+        # use_backend restores the previous backend on exit, so the driver work has to
+        # happen inside the block or it silently falls back to CuPy and needs a GPU.
+        # use_backend 退出时会恢复原后端，因此 driver 的工作必须在块内进行，否则会静默回落到
+        # CuPy 并要求 GPU。
+        with pydyn_state.use_backend("numpy"):
+            state, wrapped, simulation, restraint = self._build(0.02, 1.0, provider)
+            packet = wrapped.compute(state, simulation.context, ("forces",))
+            forces = np.asarray(packet.forces)
+            assert np.abs(forces).max() > 0.0
+
+            out = restraint.evaluate(
+                np.asarray(state.r),
+                np.asarray(state.box),
+                provider(np.asarray(state.r), np.asarray(state.box)),
+            )
+            assert out["cv"] > 0.0
+            assert np.isfinite(out["energy"])
+
+    def test_the_bias_contribution_is_identical_on_every_bead(self):
+        """Route B: one centroid force, broadcast -- no internal-mode bias force.
+
+        The *total* force differs between beads because the physics does; only the bias
+        part must be uniform, so it is isolated by differencing against an unbiased
+        packet at the same geometry.
+
+        总力逐 bead 不同是因为物理力不同；只有偏置部分必须均匀，因此用同一几何下无偏置力包做
+        差来分离它。
+        """
+        import numpy as np
+
+        def provider(pos, cell):
+            return _directed_pairs_within(pos, cell, 1.2)
+
+        from pydyn import state as pydyn_state
+
+        with pydyn_state.use_backend("numpy"):
+            state, wrapped, simulation, _restraint = self._build(0.02, 1.0, provider)
+            biased = np.asarray(
+                wrapped.compute(state, simulation.context, ("forces",)).forces
+            )
+            unbiased = np.asarray(
+                wrapped.evaluator.compute(state, simulation.context, ("forces",)).forces
+            )
+            bias_only = biased - unbiased
+            # A bare ``> 0`` would pass on 9e-14 of floating-point dust when the spring is
+            # effectively zero, so the threshold is set above the noise floor: the bias
+            # must actually move the force by a physically visible amount.
+            # 弹簧实际为零时 ``> 0`` 会被 9e-14 的浮点尘埃满足，因此阈值设在噪声之上：
+            # 偏置必须真的以可见量级改变力。
+            assert np.abs(bias_only).max() > 1e-6, (
+                "the bias contributed nothing beyond floating-point noise: "
+                f"max {np.abs(bias_only).max():.3e}"
+            )
+            deviation = bias_only - bias_only.mean(axis=0, keepdims=True)
+            assert np.allclose(deviation, 0.0, atol=1e-12)
+
+    def test_the_pairs_provider_sees_the_centroid_not_a_bead(self):
+        """The pair list must be built from the centroid geometry.
+
+        Building it from bead 0 instead would look right on a symmetric ring and be wrong
+        as soon as the beads are not identical.
+        对表必须由质心几何构造。用第 0 个 bead 构造在对称环上看起来正常，但 bead 不同时就错了。
+        """
+        import numpy as np
+
+        seen = []
+
+        def provider(pos, cell):
+            seen.append(np.asarray(pos).copy())
+            return _directed_pairs_within(pos, cell, 1.2)
+
+        from pydyn import state as pydyn_state
+
+        with pydyn_state.use_backend("numpy"):
+            state, wrapped, simulation, _restraint = self._build(0.02, 1.0, provider)
+            wrapped.compute(state, simulation.context, ("forces",))
+            assert seen, "the provider was never called"
+            centroid = np.asarray(state.r)
+            assert np.allclose(seen[-1], centroid)

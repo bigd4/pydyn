@@ -45,6 +45,9 @@ Auxiliary scripts keep purpose-specific names such as `convert.py`.
 - [dynamics/pimd-nvt-npt](dynamics/pimd-nvt-npt/README.md): PIMD (RPMD) in NVE, PILE-L
   NVT or isotropic NPT. Usage: `python examples/dynamics/pimd-nvt-npt/run.py
   --ensemble nvt --beads 8`.
+- [dynamics/pimd-coordination-umbrella](dynamics/pimd-coordination-umbrella/README.md):
+  one umbrella window on a coordination-number CV at the centroid. The CV is
+  demonstration grade; no reweighting, no multi-window, no NPT, no restart.
 - [dynamics/pimd-centroid-umbrella](dynamics/pimd-centroid-umbrella/README.md):
   fixed-box PIMD NVT with a static harmonic bias on the ring-polymer centroid
   (route B). Static bias only; no NPT, no checkpoint, no adaptive biasing.

@@ -77,12 +77,15 @@ class HarmonicUmbrella:
         """Cache identity. / 缓存身份。"""
         return self._parameters
 
-    def evaluate(self, positions: Any, cell: Any = None) -> dict:
+    def evaluate(self, positions: Any, cell: Any = None, side_array: Any = None) -> dict:
         """Return ``V``, ``-grad V`` and the outer-product virial at ``positions``.
 
         Args:
             positions: ``(N, 3)`` coordinates in Angstrom. / ``(N,3)`` 坐标，单位 Å。
             cell: Unused for this bias. / 本偏置不使用盒子。
+            side_array: Ignored.  Present only so the protocol matches biases that need
+                neighbours; a coordinate-only bias must not silently require one.
+                / 忽略。仅为与需要邻居的偏置保持同一协议；纯坐标偏置不应因此被要求提供邻居。
 
         Returns:
             ``{"energy": float, "forces": (N,3), "virial": (3,3)}``.
@@ -158,9 +161,18 @@ class CentroidBiasBeadEvaluator:
         properties: Requested properties. / 请求的属性。
     """
 
-    def __init__(self, evaluator: Any, bias: Any) -> None:
+    def __init__(self, evaluator: Any, bias: Any, *, pairs_provider: Any = None) -> None:
         self.evaluator = evaluator
         self.bias = bias
+        # Some biases -- a coordination number, for instance -- need a neighbour pair
+        # list, and the ring centroid has its own geometry, so the pairs cannot be
+        # borrowed from a bead.  The provider is injected rather than built here: the
+        # engine's neighbour machinery is explicit and checked, and duplicating a cell
+        # list inside a bias would bypass that.
+        # 有些偏置（例如配位数）需要邻居对表，而环质心有它自己的几何，因此不能借用某个 bead
+        # 的对表。这里注入 provider 而不是自建：引擎的邻居机制是显式且带检查的，在偏置里另起
+        # 一份 cell list 会绕开那些检查。
+        self.pairs_provider = pairs_provider
         # The ensembles inspect the declared superset before running (they need the
         # potential energy for the conserved quantity), so the wrapper has to expose the
         # inner evaluator's declarations rather than look like a provider with none.
@@ -262,7 +274,14 @@ class CentroidBiasBeadEvaluator:
         bead_r = xp.asarray(extension.bead_r)
         P = int(bead_r.shape[0])
         q_c = centroid_of(bead_r)
-        bias = self.bias.evaluate(q_c, getattr(state, "box", None))
+        cell = getattr(state, "box", None)
+        side_array = None
+        if self.pairs_provider is not None:
+            side_array = self.pairs_provider(q_c, cell)
+        if side_array is None:
+            bias = self.bias.evaluate(q_c, cell)
+        else:
+            bias = self.bias.evaluate(q_c, cell, side_array)
         bias_energy = float(bias["energy"])
         bias_forces = xp.asarray(bias["forces"])
         bias_virial = xp.asarray(bias["virial"])
