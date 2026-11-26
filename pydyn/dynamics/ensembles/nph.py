@@ -71,6 +71,29 @@ class MTTKNPH(Ensemble):
             (self.barostat_op, 0.5),
         ]
 
+    def get_pressure(self, state: Any, context: Any) -> float:
+        """Instantaneous pressure in GPa. / 瞬时压力（GPa）。
+
+        Delegates to the same centroid-free path MTTKNPT uses: the stress tensor from the
+        virial, traced over three components.
+        与 MTTKNPT 相同的路径：由维里得到的应力张量取三分量之迹。
+        """
+        stress = self.get_stress(state, context, unit="GPa")
+        return float(cp.trace(stress) / 3)
+
+    def get_stress(self, state: Any, context: Any, unit: str = "GPa") -> Any:
+        """Pressure tensor from the virial, positive in compression.
+        由维里得到的压力张量，压缩为正。
+        """
+        from ...context import pressure_from_eVA3
+        from pydyn.forces.properties import VIRIAL
+
+        results = self.force_evaluator.compute(state, context, properties=[VIRIAL])
+        virial = results[VIRIAL]
+        total = virial + state.kinetic_virial
+        conversion = pressure_from_eVA3(1.0, unit)
+        return total / state.volume * conversion
+
     def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:
         """Conserved enthalpy in eV, without the particle thermostat term.
 
@@ -99,7 +122,13 @@ class MTTKNPH(Ensemble):
         potential_energy = results[POTENTIAL_ENERGY]
         barostat = state.get_extension("mttk_barostat", required=True)
         work = barostat.static_external_work()
-        if not context.target_stress_is_static or work is None:
+        # ``target_stress_is_static`` lives on the *resolved* context; a caller holding the
+        # raw SimulationContext does not have it.  A scheduled target has no static work
+        # object anyway, so the missing attribute and the None work mean the same thing.
+        # ``target_stress_is_static`` 属于**已解析**的 context；持有原始 SimulationContext
+        # 的调用方没有这个属性。可调度目标本来就没有静态 work 对象，因此"属性缺失"与
+        # "work 为 None"是同一件事。
+        if not getattr(context, "target_stress_is_static", False) or work is None:
             return None
         external_energy = external_work_energy(work, state.box)
         barostat_energy = (

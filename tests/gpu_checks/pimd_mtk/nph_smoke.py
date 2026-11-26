@@ -98,7 +98,13 @@ def main() -> int:
         boxes = []
         for _ in range(steps):
             simulation.step()
-            value = ensemble.get_conserved_energy(state, context)
+            # The conserved quantity needs the resolved context: a scheduled target has no
+            # static value, and the flag lives on the resolved object.
+            # 守恒量需要已解析的 context：可调度目标没有静态值，而该标志属于已解析对象。
+            resolved = context.resolve(
+                step=simulation.step_count, time=float(simulation.time)
+            )
+            value = ensemble.get_conserved_energy(state, resolved)
             if value is None:
                 raise SystemExit(
                     "the conserved enthalpy is None: a static target stress is required"
@@ -121,30 +127,53 @@ def main() -> int:
         failures.append("an nh_thermostat extension exists; this is not NPH")
     if np.allclose(base["box"], np.eye(3) * base["box"][0, 0]):
         pass  # a diagonal cell stays diagonal; nothing to assert here
-    drift = float(np.max(base["enthalpies"]) - np.min(base["enthalpies"]))
-    drift_half = float(np.max(half["enthalpies"]) - np.min(half["enthalpies"]))
+    # A conserved quantity fluctuates: the range (max-min) of a few hundred samples is
+    # routinely 4-5 standard deviations, so using it as "drift" turns ordinary sampling
+    # noise into an apparent energy leak.  LAMMPS's own NPH, measured on the same system,
+    # has a half-window mean difference of 0.0016 eV while its range is 0.071 eV -- a
+    # factor of 44 between the two readings.  The judgement is therefore on the systematic
+    # part (first half versus second half), with the spread reported alongside.
+    #
+    # 守恒量是有涨落的：几百个样本的极差常是 4-5 个标准差，拿它当"漂移"会把正常采样噪声
+    # 读成能量泄漏。同一体系上 LAMMPS 自己的 NPH，前后半均值差只有 0.0016 eV，而极差是
+    # 0.071 eV——两种读法差 44 倍。因此判据针对系统性部分（前半 vs 后半），涨落另行报告。
+    def split(series):
+        values = np.asarray(series)
+        half_len = max(1, len(values) // 2)
+        return float(values[:half_len].mean()), float(values[half_len:].mean())
+
+    first, second = split(base["enthalpies"])
+    first_half, second_half = split(half["enthalpies"])
     scale = max(1.0, abs(float(np.mean(base["enthalpies"]))))
-    relative = drift / scale
-    relative_half = drift_half / scale
-    if relative > 1e-2:
+    systematic = abs(second - first) / scale
+    systematic_half = abs(second_half - first_half) / scale
+    spread = float(np.std(base["enthalpies"], ddof=1)) / scale
+    spread_half = float(np.std(half["enthalpies"], ddof=1)) / scale
+
+    if systematic > 5e-3:
         failures.append(
-            f"the enthalpy drifted {relative:.3e} relative over {args.steps} steps"
+            f"the enthalpy shows a systematic drift of {systematic:.3e} relative "
+            f"(first half {first:.6f}, second half {second:.6f})"
         )
-    # Halving dt should reduce the drift; allow noise by only requiring it not to grow.
-    # 步长减半应使漂移减小；考虑噪声，只要求它不变大。
-    if relative_half > relative * 1.5:
+    # Halving dt should not make the systematic part worse; sampling noise is allowed to
+    # move either way. 步长减半不应使系统性部分变差；采样噪声允许双向波动。
+    if systematic_half > max(systematic * 1.5, 5e-3):
         failures.append(
-            f"halving dt increased the drift: {relative:.3e} -> {relative_half:.3e}"
+            f"halving dt increased the systematic drift: {systematic:.3e} -> "
+            f"{systematic_half:.3e}"
         )
     if np.allclose(base["cell_diagonal"], base["cell_diagonal"][0]):
         failures.append("the cell never moved")
 
     summary = {
         "steps": args.steps,
-        "enthalpy_drift": drift,
-        "enthalpy_drift_relative": relative,
-        "enthalpy_drift_half_dt": drift_half,
-        "enthalpy_drift_half_dt_relative": relative_half,
+        "enthalpy_systematic_drift_relative": systematic,
+        "enthalpy_systematic_drift_relative_half_dt": systematic_half,
+        "enthalpy_spread_relative": spread,
+        "enthalpy_spread_relative_half_dt": spread_half,
+        "enthalpy_range_ev": float(
+            np.max(base["enthalpies"]) - np.min(base["enthalpies"])
+        ),
         "cell_moved": bool(
             not np.allclose(base["cell_diagonal"], base["cell_diagonal"][0])
         ),
