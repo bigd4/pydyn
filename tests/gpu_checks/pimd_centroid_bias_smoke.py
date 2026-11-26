@@ -64,13 +64,24 @@ def main() -> int:
     torch.set_float32_matmul_precision("highest")
     model = torch.load(args.model_file, map_location="cuda", weights_only=False)
     atoms = read(args.structure)
-    neighbor = VerletCudaNeighborList(
-        atoms.get_global_number_of_atoms(), 64, float(model.cutoff), skin=args.skin
-    )
-    provider = OptimizedMiaoForceModel(
-        neighbor, model, runtime_properties=(POTENTIAL_ENERGY, FORCES, VIRIAL)
-    )
-    evaluator = ForceEvaluator.from_model(provider)
+
+    def fresh_evaluator():
+        """A provider with its own caches, for each of the three runs.
+
+        Sharing one evaluator across runs looks harmless and is not: the force packet is
+        cached against the geometry, so the second run can be served a packet from the
+        first trajectory, and a k=0 run then disagrees with the bare run it is supposed to
+        reproduce exactly.
+        三次运行必须各自持有缓存。共用一个求值器看似无害，实则不然：力包按几何缓存，
+        第二次运行可能拿到第一条轨迹的力包，于是本该与裸运行逐位相同的 k=0 运行反而不同。
+        """
+        neighbor = VerletCudaNeighborList(
+            atoms.get_global_number_of_atoms(), 64, float(model.cutoff), skin=args.skin
+        )
+        provider = OptimizedMiaoForceModel(
+            neighbor, model, runtime_properties=(POTENTIAL_ENERGY, FORCES, VIRIAL)
+        )
+        return ForceEvaluator.from_model(provider)
 
     def run(umbrella_k):
         cp.random.seed(args.seed)
@@ -80,7 +91,7 @@ def main() -> int:
         )
         state.register_extension(extension)
         context = SimulationContext(target_temp=args.temperature, constraints=[])
-        inner = BeadForceEvaluator(evaluator, (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        inner = BeadForceEvaluator(fresh_evaluator(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
         # The bare run has no umbrella at all; building one with k=None would fail in
         # float() before the first step and waste the whole job.
         # 裸运行根本没有 umbrella；用 k=None 去构造会在第一步之前就挂在 float()，白跑整个作业。
