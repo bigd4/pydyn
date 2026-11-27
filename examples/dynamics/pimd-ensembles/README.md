@@ -1,0 +1,62 @@
+# PIMD Ensembles & Restart
+
+Unified path-integral MD (RPMD) example covering all available PIMD ensembles and
+checkpoint/restart verification through the standard `Simulation` interface:
+
+| `--ensemble` | Class | Description | Checkpoint |
+|---|---|---|---|
+| `nve` | `PIMDNVE` | Free ring + physical forces | Not in schema |
+| `nvt` | `PIMDNVT` | PILE-L thermostat (`seed=`) | Supported |
+| `npt` | `PIMDNPT` | Isotropic BZP barostat | Supported |
+| `npt-mtk` | `PIMDMTKNPT` | Anisotropic / coupled / shear MTK barostat + PILE-L | Not yet |
+| `nph` | `PIMDMTKNPH` | Anisotropic / coupled / shear MTK barostat (no particle thermostat) | Not yet |
+
+## Run an ensemble
+
+```bash
+# NVT
+python examples/dynamics/pimd-ensembles/run.py \
+    --ensemble nvt --beads 8 --temperature 300 \
+    --structure cell.xyz --model-file model.pt
+
+# Full triclinic MTK NPT with shear stress
+python examples/dynamics/pimd-ensembles/run.py \
+    --ensemble npt-mtk --barostat tri --pressure-gpa 5.0 --shear-gpa 1.0 \
+    --beads 4 --temperature 300 --dt-fs 0.2 --steps 400 \
+    --structure cell.xyz --model-file model.pt
+
+# Anisotropic MTK NPH
+python examples/dynamics/pimd-ensembles/run.py \
+    --ensemble nph --barostat aniso --pressure-gpa 35.0 \
+    --beads 4 --temperature 300 --dt-fs 0.2 --steps 400 \
+    --structure cell.xyz --model-file model.pt
+```
+
+For `npt-mtk` and `nph`, `--barostat` selects `iso`, `aniso`, `tri`, `xy`, `xz`, `yz`,
+or `z-only`. Quote **`K_cv`** and **`p_cv`** for physical kinetic energy and pressure.
+Note `omega_max = 2P/(beta*hbar)`, so the stable timestep shrinks as `1/P`.
+
+## Checkpoint, resume, and restart verification
+
+For `nvt` and `npt`, you can save and resume explicitly:
+
+```bash
+python examples/dynamics/pimd-ensembles/run.py \
+    --ensemble npt --beads 8 --pressure-gpa 0.5 --steps 100 \
+    --save-checkpoint run.ckpt --structure cell.xyz --model-file model.pt
+
+python examples/dynamics/pimd-ensembles/run.py \
+    --ensemble npt --beads 8 --pressure-gpa 0.5 --steps 100 \
+    --resume-from run.ckpt --structure cell.xyz --model-file model.pt
+```
+
+Or run the self-contained acceptance check (`--verify-restart`), which compares a
+checkpointed-and-resumed trajectory against an uninterrupted run (bead coordinates,
+momenta, cell, clock, noise counters, and mismatched-`dt` refusal):
+
+```bash
+python examples/dynamics/pimd-ensembles/run.py \
+    --ensemble npt --beads 8 --pressure-gpa 0.5 \
+    --steps 100 --resume-steps 20 --verify-restart \
+    --structure cell.xyz --model-file model.pt
+```

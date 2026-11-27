@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[1]
         "examples/dynamics/nvt-nhc-hotpp-carbon/run.py",
         "examples/dynamics/npt-emt-3d-hydro/run.py",
         "examples/dynamics/npt-hotpp-2d-nonhydro-graphite/run.py",
+        "examples/dynamics/pimd-ensembles/run.py",
+        "examples/dynamics/pimd-coordination-umbrella/run.py",
         "examples/spin/llg-vse2/run.py",
         "examples/spin/heisenberg-smoke/run.py",
         "examples/spin/tspin-harmonic/run.py",

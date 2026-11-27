@@ -393,6 +393,19 @@ offset 是 FP64 CuPy 数组，满足
 整数镜像。消费者必须根据自身累加约定选择全表或半表。checkpoint 不保存邻居缓存，
 因此恢复运行时应调用 `invalidate("restart")`。
 
+### 小胞邻居列表
+
+`SmallCellNeighborList`（[`pydyn/neighbors/small_cell_neighbor.py`](../pydyn/neighbors/small_cell_neighbor.py)）
+通过枚举所需晶格镜像平移 `n_k in [-ceil(cutoff / h_k), +ceil(cutoff / h_k)]`（`h_k` 为沿晶矢 `a_k` 方向的垂高）
+来支持边长小于 `2 * cutoff` 的小周期胞。
+
+- **不改写 `state.r` 的周期包裹**：在计算配对位移前，仅沿 `state.pbc` 为 `True` 的周期轴在局部将坐标包裹进
+  `[0, 1)` 分数坐标（`atom_images = floor(r @ inv(box))`，受 `pbc` 掩码控制），`state.r` 本身保持原样。
+- **非包裹坐标下的精确偏移**：返回的 `offset` 补上缠绕差 `(image + atom_images[i] - atom_images[j]) @ box`，
+  使力模型计算 `state.r[j] - state.r[i] + offset` 时，即使动力学过程中原子跨过周期边界，
+  仍能得到与包裹后完全一致的距离及周期自镜像（`i == j` 且 `image != 0`）。
+- 回归用例：`tests/test_neighbors.py::test_small_cell_neighbor_wraps_unwrapped_positions`。
+
 ## 系综与算子协议
 
 一个 `Ensemble` 通常是 `(operator, timestep_fraction)` 的有序列表。
@@ -613,6 +626,9 @@ class MaxForcePrinter:
 - 耦合的法向分量必须使用相同的调度。
 - 静态目标应力可以报告守恒能量；调度的目标应力对守恒能量返回 `None`。
 - 薄层压力仍是以完整晶胞体积归一化的三维应力。
+- 经典 NPH（`MTTKNPH`，[`pydyn/dynamics/ensembles/nph.py`](../pydyn/dynamics/ensembles/nph.py)）
+  保留 `MTTKNPTBarostatOp`（活塞 Nosé-Hoover 链，对齐 LAMMPS `fix nph`），
+  仅去掉粒子恒温器 `NoseHooverChainThermostatOp`，因此不创建 `nh_thermostat` 扩展。
 
 示例与检查：
 
@@ -1105,22 +1121,54 @@ PLUMED 距离图都须等于完整 MIC 截断图。偏置能量使用同帧 PLUM
 
 ## 路径积分分子动力学（PIMD）
 
-Conventions / 约定:
+### 系综与模块划分
 
-- bead mass is the physical `m`; the spring constant of mode `k` is `m*omega_k^2` with
-  `omega_k = P*sqrt(lambda_k)/(beta*hbar)`, `lambda_k = 4*sin^2(pi*k/P)`;
-- `State.p` is the **centroid** momentum at the physical temperature; the bead momenta
-  live in `RingPolymerExtension.bead_p`;
-- estimators: `K_cv` (centroid-virial, quote this one), `K_prim`, `K_vir`.
+- [`pydyn/dynamics/ringpolymer.py`](../pydyn/dynamics/ringpolymer.py)：简正模变换、弹簧能与动能/压力估计量（`K_cv`、`K_prim`、`K_vir`、`stress_cv`）。
+- [`pydyn/dynamics/ensembles/pimd.py`](../pydyn/dynamics/ensembles/pimd.py)：`PIMDNVE`、`PIMDNVT`（PILE-L）与各向同性 BZP `PIMDNPT`。
+- [`pydyn/dynamics/ensembles/pimd_mtk.py`](../pydyn/dynamics/ensembles/pimd_mtk.py)：各向异性 / 全张量 MTK `PIMDMTKNPT` 与 `PIMDMTKNPH`。
 
-Betad mass / 单位: Angstrom, amu, ps, eV.  Note `omega_max = 2P/(beta*hbar)`, so the
-stable timestep shrinks as `1/P`: holding `omega_max*dt` fixed is the usual rule.
+### 核心约定
 
-Recovery guarantee / 恢复保证: seeded noise sources only, same code/backend/model, no
-unknown dynamical components, resume driver built with `initializer=[]`.  Model identity
-is the caller's responsibility; an optional `model_fingerprint` is recorded verbatim.
-The engine does not certify P/dt convergence, equilibration or property accuracy.
+- bead 质量为物理质量 `m`；第 `k` 模弹簧常数为 `m*omega_k^2`，其中
+  `omega_k = P*sqrt(lambda_k)/(beta*hbar)`，`lambda_k = 4*sin^2(pi*k/P)`。
+- `State.p` 存放物理温度下的**质心**动量；bead 动量存放在 `RingPolymerExtension.bead_p`。
+  任何修改 bead 数组的算子出口处都必须调用 `extension.sync_from_beads(state)`。
+- 估计量：物理观测量使用质心-维里估计量 `K_cv` 和 `stress_cv`；`K_prim` 与 `K_vir` 仅作对比诊断。
+- 单位与步长：Å、amu、ps、eV。最高模频率 `omega_max = 2P/(beta*hbar)`，稳定时间步长随 `1/P` 缩小，
+  通常保持 `omega_max*dt` 固定。
 
-Tests / 测试: `tests/test_ringpolymer*.py` (math), `test_pimd_ops.py` / `test_pimd_npt.py`
-(ensembles), `test_pimd_checkpoint.py` + `test_pimd_resume_end_to_end.py` (restore),
-`test_pimd_harmonic_reference.py` (finite-P reference).
+### 各向异性 / 剪切 MTK NPT 与 NPH（`PIMDMTKNPT`、`PIMDMTKNPH`）
+
+- **恒压器支持范围**：支持 `BarostatConfig` 的全部分量（`x`、`y`、`z`、`xy`、`xz`、`yz`）与全部耦合模式
+  （`none`、`xy`、`xz`、`yz`、`xyz`）。`PIMDMTKNPT.validate_context` 委托给 `BarostatConfig.validate_specification`，
+  在初始化阶段即拒绝耦合目标调度不一致的配置。
+- **仅作用于质心的仿射流与动量耦合**：
+  - 盒子变形只耦合到质心，内部 bead 模不随盒子缩放。
+  - `_MTKCentroidCellOp` 解析积分 `dr_c/dt = p_c/m + W^{-1} p_g · r_c` 与 `dh/dt = W^{-1} p_g · h`；
+    `_MTKBeadKickOp` 对所有 bead 施加物理力踢，同时对 `centroid_p` 施加与经典 `MomentumOp` 一致的
+    `-(rate_tensor + mtk_rate * I)` 阻尼耦合，以保证焓守恒并使 `P=1` 精确退化为经典 `MTTKNPT` / `MTTKNPH`。
+  - 纯对角配置走无 `eigh` / 无 NVRTC 的 `_evolve_diagonal_linear`；含剪切分量时走 `_evolve_symmetric_linear`
+    （对激活轴做谱分解积分，跳过未激活直角轴以保持冻结列逐位不变）。
+- **维里驱动与应力口径一致性**：`_MTKBoxMomentumOp` 使用
+  `self.ensemble.get_stress(state, context, unit="eV/A^3") * state.volume`（单位 eV，与
+  `external_work_gradient_tensor` / `volume * target_stress` 及 `active_normal_components` 上的 MTK 动能修正同量纲）
+  驱动 `box_p`。不得另行拼装不同维里或漏乘 `state.volume`，否则活塞会与系综报告的 `stress_cv` 脱钩。
+- **活塞质量与守恒焓 `P` 尺度**：
+  - `prepare_barostat` 在每步前将 `barostat.W` 覆写为 `tau_i^2 * (P * N) * k_B * T_ref`（对齐 i-PI `BaroMTK`），
+    覆盖 `MTTKNPTBarostatOp.extend_state` 用经典公式 `(N + 1) * k_B * T_ref * tau_i^2` 初始化的值。
+  - 由于 `MTTKNPTBarostatOp` 按物理温度 `k_B * T` 给 `box_p` 调温（不同于 BZP 的 `P * k_B * T`），
+    `PIMDMTKNPT.get_conserved_energy` 仅将环聚合物内能除以 `P`：
+    `internal / P + barostat_chain + piston_KE + external_work`。
+- **NPH 定义（`PIMDMTKNPH`）**：继承 `PIMDMTKNPT`，从 `op_list` 中仅剔除 `PILELangevinOp`（不重新归一化其余步长权重），
+  设 `self.thermostat = None` 并保留 `MTTKNPTBarostatOp`（对齐 LAMMPS `fix pimd/langevin ensemble nph`，即 `tstat_flag=0, pstat_flag=1`）。
+
+### 恢复与 checkpoint 边界
+
+- `pydyn/dynamics/pimd_checkpoint.py`：仅支持带种子的随机源，要求相同代码/后端/模型，不允许未知动力学组件，恢复 driver 需传 `initializer=[]`。
+  模型身份由调用方负责，可选 `model_fingerprint` 原样记录。引擎不对 `P`/`dt` 收敛性、平衡态或性质精度做认证。
+- **当前支持缺口**：`PIMDMTKNPT` 与 `PIMDMTKNPH` 尚未接入 `pimd_checkpoint.py`。
+
+### 测试与验证
+
+- CPU / 单元测试：`tests/test_ringpolymer*.py`（代数与估计量）、`test_pimd_ops.py` / `test_pimd_npt.py`（NVE/NVT/BZP 系综）、`test_pimd_checkpoint.py` + `test_pimd_resume_end_to_end.py`（热启动/恢复）、`test_pimd_harmonic_reference.py`（有限 `P` 解析参照）、`tests/gpu_checks/pimd_mtk/test_mtk.py`（MTK 配置与 NPH 算子结构）。
+- GPU 验证脚本（`tests/gpu_checks/pimd_mtk/`）：`mtk_smoke.py`（各向异性、`z-only` 逐位冻结、`xy` 耦合、纯 `xy` 剪切、全 `tri`、`P·N` 质量）、`nph_smoke.py` 与 `nph_lammps_pydyn.py`（经典 NPH 对照 LAMMPS）、`pimd_nph_smoke.py`（`P=4` 焓守恒）、`p1_degenerates_smoke.py`（`P=1` `PIMDMTKNPH` 对照经典 `MTTKNPH`）。

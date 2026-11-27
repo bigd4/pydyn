@@ -42,21 +42,16 @@ Auxiliary scripts keep purpose-specific names such as `convert.py`.
 
 ## Path-Integral MD
 
-- [dynamics/pimd-nvt-npt](dynamics/pimd-nvt-npt/README.md): PIMD (RPMD) in NVE, PILE-L
-  NVT or isotropic NPT. Usage: `python examples/dynamics/pimd-nvt-npt/run.py
-  --ensemble nvt --beads 8`.
+- [dynamics/pimd-ensembles](dynamics/pimd-ensembles/README.md): unified PIMD
+  example covering `nve`, `nvt` (PILE-L), `npt` (isotropic BZP), `npt-mtk`
+  (anisotropic / coupled / shear MTK), `nph` (`PIMDMTKNPH`), plus
+  checkpoint/resume and `--verify-restart`. Usage:
+  `python examples/dynamics/pimd-ensembles/run.py --ensemble npt-mtk --barostat tri --beads 4`.
 - [dynamics/pimd-coordination-umbrella](dynamics/pimd-coordination-umbrella/README.md):
   one umbrella window on a coordination-number CV at the centroid. The CV is
   demonstration grade; no reweighting, no multi-window, no NPT, no restart.
-- [dynamics/pimd-centroid-umbrella](dynamics/pimd-centroid-umbrella/README.md):
-  fixed-box PIMD NVT with a static harmonic bias on the ring-polymer centroid
-  (route B). Static bias only; no NPT, no checkpoint, no adaptive biasing.
-- [dynamics/pimd-restart](dynamics/pimd-restart/README.md): checkpoint a run, resume it
-  from disk, and check that the resumed trajectory is a continuation. Runs as an
-  acceptance program: a broken resume exits non-zero.
 
-Both take `--model-file` and `--structure`. PIMD needs the bead count and, for NPT, the
-pressure target; the restart example also takes `--run-steps`/`--resume-steps`.
+Both take `--model-file` and `--structure`.
 
 ## Spin
 

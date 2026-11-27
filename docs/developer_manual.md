@@ -468,6 +468,24 @@ corresponding integer images. Consumers must choose full or half lists according
 to their own accumulation contract. Cached neighbor data is not checkpointed,
 so restart readers should call `invalidate("restart")`.
 
+### Small-cell neighbor list
+
+`SmallCellNeighborList` ([`pydyn/neighbors/small_cell_neighbor.py`](../pydyn/neighbors/small_cell_neighbor.py))
+handles periodic cells smaller than `2 * cutoff` by enumerating all required
+lattice image shifts `n_k in [-ceil(cutoff / h_k), +ceil(cutoff / h_k)]`, where
+`h_k` is the perpendicular height along lattice vector `a_k`.
+
+- **Non-mutating periodic wrapping**: before building pairwise displacements,
+  coordinates are wrapped locally into fractional `[0, 1)` along periodic axes
+  only (`atom_images = floor(r @ inv(box))` masked by `state.pbc`), while
+  leaving `state.r` untouched.
+- **Exact unwrapped offsets**: returned offsets add the winding difference
+  `(image + atom_images[i] - atom_images[j]) @ box`, so force models
+  computing `state.r[j] - state.r[i] + offset` obtain identical displacements
+  and periodic self-images (`i == j`, nonzero `image`) even after atoms cross
+  cell boundaries during MD.
+- Regression coverage: `tests/test_neighbors.py::test_small_cell_neighbor_wraps_unwrapped_positions`.
+
 ## Ensemble And Operator Protocol
 
 An `Ensemble` is usually an ordered list of `(operator, timestep_fraction)`.
@@ -732,6 +750,10 @@ rules when changing NPT behavior:
 - Static target stress can report a conserved energy; scheduled target stress
   returns `None` for conserved energy.
 - Slab pressure is still a 3D stress normalized by full cell volume.
+- Classical NPH (`MTTKNPH`, [`pydyn/dynamics/ensembles/nph.py`](../pydyn/dynamics/ensembles/nph.py))
+  keeps `MTTKNPTBarostatOp` (the piston Nose-Hoover chain, matching LAMMPS
+  `fix nph`) and omits only `NoseHooverChainThermostatOp` so no `nh_thermostat`
+  extension is created.
 
 Examples and checks:
 
@@ -1265,22 +1287,85 @@ Portable WSL tools require caller-selected environments; site-packages is derive
 
 ## Path-Integral MD
 
-Conventions / 约定:
+### Ensembles and module layout
 
-- bead mass is the physical `m`; the spring constant of mode `k` is `m*omega_k^2` with
-  `omega_k = P*sqrt(lambda_k)/(beta*hbar)`, `lambda_k = 4*sin^2(pi*k/P)`;
-- `State.p` is the **centroid** momentum at the physical temperature; the bead momenta
-  live in `RingPolymerExtension.bead_p`;
-- estimators: `K_cv` (centroid-virial, quote this one), `K_prim`, `K_vir`.
+- [`pydyn/dynamics/ringpolymer.py`](../pydyn/dynamics/ringpolymer.py): normal-mode
+  transforms, spring energies, and kinetic/pressure estimators (`K_cv`, `K_prim`,
+  `K_vir`, `stress_cv`).
+- [`pydyn/dynamics/ensembles/pimd.py`](../pydyn/dynamics/ensembles/pimd.py):
+  `PIMDNVE`, `PIMDNVT` (PILE-L), and isotropic BZP `PIMDNPT`.
+- [`pydyn/dynamics/ensembles/pimd_mtk.py`](../pydyn/dynamics/ensembles/pimd_mtk.py):
+  anisotropic / full-tensor MTK `PIMDMTKNPT` and `PIMDMTKNPH`.
 
-Betad mass / 单位: Angstrom, amu, ps, eV.  Note `omega_max = 2P/(beta*hbar)`, so the
-stable timestep shrinks as `1/P`: holding `omega_max*dt` fixed is the usual rule.
+### Core conventions
 
-Recovery guarantee / 恢复保证: seeded noise sources only, same code/backend/model, no
-unknown dynamical components, resume driver built with `initializer=[]`.  Model identity
-is the caller's responsibility; an optional `model_fingerprint` is recorded verbatim.
-The engine does not certify P/dt convergence, equilibration or property accuracy.
+- Bead mass is the physical `m`; mode `k` has spring constant `m*omega_k^2`
+  with `omega_k = P*sqrt(lambda_k)/(beta*hbar)`, `lambda_k = 4*sin^2(pi*k/P)`.
+- `State.p` holds the **centroid** momentum at the physical temperature; bead
+  momenta live in `RingPolymerExtension.bead_p`. Operators that touch bead
+  arrays must call `extension.sync_from_beads(state)`.
+- Estimators: `K_cv` and `stress_cv` (centroid-virial, quote these for physical
+  observables), plus `K_prim` and `K_vir` for diagnostics.
+- Units: Angstrom, amu, ps, eV. `omega_max = 2P/(beta*hbar)`, so the stable
+  timestep shrinks as `1/P`; holding `omega_max*dt` fixed is the usual rule.
 
-Tests / 测试: `tests/test_ringpolymer*.py` (math), `test_pimd_ops.py` / `test_pimd_npt.py`
-(ensembles), `test_pimd_checkpoint.py` + `test_pimd_resume_end_to_end.py` (restore),
-`test_pimd_harmonic_reference.py` (finite-P reference).
+### Anisotropic / shear MTK NPT and NPH (`PIMDMTKNPT`, `PIMDMTKNPH`)
+
+- **Barostat scope**: supports all `BarostatConfig` components (`x`, `y`, `z`,
+  `xy`, `xz`, `yz`) and coupling modes (`none`, `xy`, `xz`, `yz`, `xyz`).
+  `PIMDMTKNPT.validate_context` delegates to `BarostatConfig.validate_specification`
+  so mismatched coupled schedules fail at initialization.
+- **Centroid-only affine flow and momentum coupling**:
+  - Cell deformation couples only to the centroid; internal bead modes are not
+    scaled by the cell.
+  - `_MTKCentroidCellOp` integrates `dr_c/dt = p_c/m + W^{-1} p_g · r_c` and
+    `dh/dt = W^{-1} p_g · h` analytically; `_MTKBeadKickOp` applies the physical
+    force kick to all beads while evolving `centroid_p` with the classical
+    `MomentumOp` damping `-(rate_tensor + mtk_rate * I)` so enthalpy is conserved
+    and `P=1` reproduces classical `MTTKNPT` / `MTTKNPH`.
+  - Purely diagonal configurations use `_evolve_diagonal_linear` (no `eigh` or
+    NVRTC), while configurations with shear components use `_evolve_symmetric_linear`
+    (spectral integration on active axes, bypassing inactive Cartesian axes so
+    frozen cell columns stay bitwise unchanged).
+- **Consistent virial drive**: `_MTKBoxMomentumOp` drives `box_p` from
+  `self.ensemble.get_stress(state, context, unit="eV/A^3") * state.volume`
+  (in eV, matching `external_work_gradient_tensor` / `volume * target_stress`
+  and the MTK kinetic correction on `active_normal_components`). Driving from a
+  separately assembled virial or omitting the `* volume` factor decouples the
+  piston from the reported centroid-virial pressure.
+- **Piston mass and conserved enthalpy `P` scaling**:
+  - `prepare_barostat` overwrites `barostat.W` before every step with
+    `tau_i^2 * (P * N) * k_B * T_ref` (following i-PI `BaroMTK`), overriding the
+    classical `(N + 1) * k_B * T_ref * tau_i^2` seeded by
+    `MTTKNPTBarostatOp.extend_state`.
+  - Because `MTTKNPTBarostatOp` thermostats `box_p` at physical `k_B * T` (unlike
+    BZP's `P * k_B * T`), `PIMDMTKNPT.get_conserved_energy` divides only the
+    ring-polymer internal Hamiltonian by `P`:
+    `internal / P + barostat_chain + piston_KE + external_work`.
+- **NPH definition (`PIMDMTKNPH`)**: subclasses `PIMDMTKNPT`, removes only
+  `PILELangevinOp` from `op_list` without renormalizing weights, sets
+  `self.thermostat = None`, and retains `MTTKNPTBarostatOp` (matching LAMMPS
+  `fix pimd/langevin ensemble nph` with `tstat_flag=0, pstat_flag=1`).
+
+### Recovery and checkpoint boundaries
+
+- `pydyn/dynamics/pimd_checkpoint.py`: seeded noise sources only, same
+  code/backend/model, no unknown dynamical components, resume driver built with
+  `initializer=[]`. Model identity is the caller's responsibility; an optional
+  `model_fingerprint` is recorded verbatim. The engine does not certify `P`/`dt`
+  convergence, equilibration, or property accuracy.
+- **Current scope gap**: `PIMDMTKNPT` and `PIMDMTKNPH` are not yet integrated into
+  `pimd_checkpoint.py`.
+
+### Tests
+
+- CPU / unit tests: `tests/test_ringpolymer*.py` (math), `test_pimd_ops.py` /
+  `test_pimd_npt.py` (NVE/NVT/BZP ensembles), `test_pimd_checkpoint.py` +
+  `test_pimd_resume_end_to_end.py` (checkpoint/restore),
+  `test_pimd_harmonic_reference.py` (finite-`P` reference),
+  `tests/gpu_checks/pimd_mtk/test_mtk.py` (MTK config & NPH operator structure).
+- GPU verification scripts (`tests/gpu_checks/pimd_mtk/`): `mtk_smoke.py`
+  (aniso, z-only bitwise freeze, `xy` coupling, pure `xy` shear, full `tri`,
+  `P*N` mass), `nph_smoke.py` & `nph_lammps_pydyn.py` (classical NPH vs LAMMPS),
+  `pimd_nph_smoke.py` (`P=4` enthalpy conservation), and `p1_degenerates_smoke.py`
+  (`P=1` `PIMDMTKNPH` vs classical `MTTKNPH`).

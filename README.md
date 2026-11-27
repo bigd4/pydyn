@@ -158,14 +158,16 @@ Here `z`, `xz`, and `yz` are fixed, so the vacuum layer cannot collapse.
 
 ## Path-Integral MD (PIMD)
 
-RPMD with physical bead masses. Three ensembles, all reachable through the standard
+RPMD with physical bead masses. Five ensembles, all reachable through the standard
 `Simulation`:
 
 | Ensemble | Class | Notes |
 |---|---|---|
-| NVE | `PIMDNVE` | no thermostat; **runs, but is not in the checkpoint schema** |
-| NVT | `PIMDNVT` | PILE-L, seeded noise |
-| NPT | `PIMDNPT` | isotropic BZP, seeded particle **and** piston noise |
+| NVE | `PIMDNVE` | no thermostat; **not in the checkpoint schema** |
+| NVT | `PIMDNVT` | PILE-L, seeded noise (checkpoint supported) |
+| NPT (BZP) | `PIMDNPT` | isotropic BZP, seeded particle & piston noise (checkpoint supported) |
+| NPT (MTK) | `PIMDMTKNPT` | anisotropic / coupled / shear MTK + PILE-L (**not yet in checkpoint schema**) |
+| NPH (MTK) | `PIMDMTKNPH` | anisotropic / coupled / shear MTK without particle thermostat (**not yet in checkpoint schema**) |
 
 ```python
 from pydyn.dynamics import PIMDNVT, RingPolymerInitializer, Simulation
@@ -179,9 +181,10 @@ simulation = Simulation(
 simulation.run(steps)
 ```
 
-Runnable examples: [pimd-nvt-npt](examples/dynamics/pimd-nvt-npt/README.md) covers all
-three ensembles, and [pimd-restart](examples/dynamics/pimd-restart/README.md) covers
-checkpoint and resume.
+Runnable examples: [pimd-ensembles](examples/dynamics/pimd-ensembles/README.md) covers all
+five ensembles as well as checkpoint/resume (`--verify-restart`), and
+[pimd-coordination-umbrella](examples/dynamics/pimd-coordination-umbrella/README.md) covers
+coordination-number centroid umbrella sampling.
 
 ### Checkpoint and resume
 

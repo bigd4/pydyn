@@ -432,7 +432,7 @@ HotPP 模型文件必须来自可信来源：优化加载器通过
 
 `HeisenbergForceModel` 默认使用 Python 原子对循环搜索邻居，工作量为 O(N²)，
 并伴随 GPU 标量同步，适合小型冒烟测试。更大体系可传入 `VerletCudaNeighborList`；
-需要显式枚举周期镜像的小晶胞可使用 `SmallCellNeighborList`，并遵守各后端的几何限制。
+边长小于 `2 * cutoff` 且需要显式枚举周期镜像的小晶胞可使用 `SmallCellNeighborList`（其内部沿周期轴自动包裹坐标但不改写 `state.r`），并遵守各后端的几何限制。
 
 ### 系综
 
@@ -441,6 +441,7 @@ HotPP 模型文件必须来自可信来源：优化加载器通过
 - `VelocityVerlet`：类似 NVE 的原子动力学。
 - `NVTNoseHoover`：使用 Nose-Hoover 链恒温器的原子 NVT。
 - `MTTKNPT`：对选定晶胞分量进行 LAMMPS 风格的分方向 NPT。
+- `MTTKNPH`：经典 MTK NPH（保留恒压器链，去掉粒子恒温器）。
 - `SpinLLG`：通过 LLG 进行自旋动力学模拟。
 
 `Simulation` 驱动器负责初始化、步进、时间、步数和观察器通知：
@@ -726,13 +727,15 @@ PyDyn 内部保持一套统一的单位约定，并在边界处进行转换。
 
 ## 路径积分分子动力学（PIMD）
 
-RPMD，bead 质量为物理质量。三个系综都走标准 `Simulation`：
+RPMD，bead 质量为物理质量。五个系综均走标准 `Simulation`：
 
 | 系综 | 类 | 说明 |
 |---|---|---|
-| NVE | `PIMDNVE` | 无恒温器 |
-| NVT | `PIMDNVT` | PILE-L；用 `seed=` 构造 |
-| NPT | `PIMDNPT` | 各向同性 BZP；粒子与活塞噪声都带种子 |
+| NVE | `PIMDNVE` | 无恒温器（不在 checkpoint 范围内） |
+| NVT | `PIMDNVT` | PILE-L；用 `seed=` 构造（支持 checkpoint） |
+| NPT (BZP) | `PIMDNPT` | 各向同性 BZP；粒子与活塞噪声均带种子（支持 checkpoint） |
+| NPT (MTK) | `PIMDMTKNPT` | 各向异性 / 耦合 / 剪切 MTK + PILE-L（暂未接入 checkpoint） |
+| NPH (MTK) | `PIMDMTKNPH` | 各向异性 / 耦合 / 剪切 MTK，无粒子恒温器（暂未接入 checkpoint） |
 
 ```python
 from pydyn.dynamics import PIMDNVT, RingPolymerInitializer, Simulation
@@ -751,7 +754,7 @@ simulation.run(steps)
 可能为负。所有估计量都带有限 bead 离散化误差，量级随 `beta * hbar * omega` 增长，因此
 必须针对你的体系与温度做过 bead 收敛检查后才有意义——引擎不替使用者做这个判断。
 
-可直接运行 `python examples/dynamics/pimd-nvt-npt/run.py --ensemble nvt --beads 8`。
+可直接运行 `python examples/dynamics/pimd-ensembles/run.py --ensemble nvt --beads 8`（也可传 `--ensemble npt-mtk --barostat tri`、`--ensemble nph` 或 `--verify-restart`）。
 
 ### 质心偏置（路线 B）
 

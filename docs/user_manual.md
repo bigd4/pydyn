@@ -435,8 +435,9 @@ can establish file identity, but does not make an untrusted model safe.
 The default `HeisenbergForceModel` neighbor search uses Python pair loops with
 O(N²) work and GPU scalar synchronization; use it for small smoke tests.
 For larger systems, supply `VerletCudaNeighborList`, or `SmallCellNeighborList`
-for periodic cells requiring explicit image enumeration, subject to each
-backend's geometry requirements.
+for periodic cells smaller than `2 * cutoff` requiring explicit image enumeration
+(it wraps coordinates internally along periodic axes without mutating `state.r`),
+subject to each backend's geometry requirements.
 
 ### Ensembles
 
@@ -445,6 +446,7 @@ An ensemble advances a `State` by one time step. Common choices:
 - `VelocityVerlet`: NVE-like atomic dynamics.
 - `NVTNoseHoover`: atomic NVT with a Nose-Hoover chain thermostat.
 - `MTTKNPT`: LAMMPS-style directional NPT with selected cell components.
+- `MTTKNPH`: classical MTK NPH (retains the barostat chain, omits the particle thermostat).
 - `SpinLLG`: spin dynamics through LLG.
 
 The `Simulation` driver owns initialization, stepping, time, step count, and
@@ -748,14 +750,16 @@ input boundary when convenient.
 
 ## Path-integral MD (PIMD)
 
-RPMD with physical bead masses. Three ensembles are available through the standard
+RPMD with physical bead masses. Five ensembles are available through the standard
 `Simulation`:
 
 | Ensemble | Class | Notes |
 |---|---|---|
-| NVE | `PIMDNVE` | no thermostat |
-| NVT | `PIMDNVT` | PILE-L; construct with `seed=` |
-| NPT | `PIMDNPT` | isotropic BZP; particle **and** piston noise are seeded |
+| NVE | `PIMDNVE` | no thermostat (not in checkpoint schema) |
+| NVT | `PIMDNVT` | PILE-L; construct with `seed=` (checkpoint supported) |
+| NPT (BZP) | `PIMDNPT` | isotropic BZP; particle & piston noise are seeded (checkpoint supported) |
+| NPT (MTK) | `PIMDMTKNPT` | anisotropic / coupled / shear MTK + PILE-L (not yet in checkpoint schema) |
+| NPH (MTK) | `PIMDMTKNPH` | anisotropic / coupled / shear MTK without particle thermostat (not yet in checkpoint schema) |
 
 ```python
 from pydyn.dynamics import PIMDNVT, RingPolymerInitializer, Simulation
@@ -776,7 +780,8 @@ Every estimator carries a finite-bead discretisation error whose size grows with
 `beta * hbar * omega`, so the value is only meaningful once a bead-convergence check has
 been done for your system and temperature. The engine does not decide that for you.
 
-Run `python examples/dynamics/pimd-nvt-npt/run.py --ensemble nvt --beads 8` for a
+Run `python examples/dynamics/pimd-ensembles/run.py --ensemble nvt --beads 8` (or
+`--ensemble npt-mtk --barostat tri`, `--ensemble nph`, or `--verify-restart`) for a
 working start.
 
 ### Centroid bias (route B)
