@@ -337,7 +337,6 @@ class CoordinationRestraint:
     #: than be assumed stateless.
     #: 声明本偏置没有运行时状态，因此检查点可以按参数重建。未声明者一律按"有状态"在采集时
     #: 拒绝——新偏置必须显式选择加入，而不是被默认为无状态。
-    checkpoint_static = True
 
     def parameters(self) -> dict:
         """Cache identity and checkpoint identity. / 缓存身份与检查点身份。

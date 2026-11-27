@@ -533,28 +533,33 @@ def _find_bias(evaluator):
     return None
 
 
-def _bias_component(simulation):
-    """Name the bias wrapper on the ensemble's evaluator, or ``None``.
+def _iter_driver_evaluators(ensemble):
+    """Yield the ensemble evaluator and every operator force evaluator."""
+    root = getattr(ensemble, "force_evaluator", None)
+    if root is not None:
+        yield root
+    for entry in getattr(ensemble, "op_list", ()) or ():
+        op = entry[0] if isinstance(entry, tuple) and entry else entry
+        op_eval = getattr(op, "force_evaluator", None)
+        if op_eval is not None:
+            yield op_eval
 
-    The wrapper is recognised by a marker attribute rather than by importing the bias
-    package: the dynamics core must not depend on the sampling stack.
-    通过标记属性识别该包装层，而不 import 偏置包：dynamics 核心不得依赖采样栈。
-    """
+
+def _bias_component(simulation):
+    """Name any bias wrapper on the driver's evaluators, or ``(None, False)``."""
     ensemble = getattr(simulation, "ensemble", None)
     if ensemble is None:
         return None, False
-    evaluator = getattr(ensemble, "force_evaluator", None)
-    # Look through nested wrappers so a bias inside another adapter is still found.
-    # 穿透多层包装，使套在其它适配器里的偏置也能被找到。
     seen = set()
-    while evaluator is not None and id(evaluator) not in seen:
-        seen.add(id(evaluator))
-        name = getattr(evaluator, "bias_component_name", None)
-        if callable(name):
-            bias = getattr(evaluator, "bias", None)
-            static = bool(getattr(bias, "checkpoint_static", False))
-            return name(), static
-        evaluator = getattr(evaluator, "evaluator", None)
+    for root in _iter_driver_evaluators(ensemble):
+        evaluator = root
+        while evaluator is not None and id(evaluator) not in seen:
+            seen.add(id(evaluator))
+            name = getattr(evaluator, "bias_component_name", None)
+            if callable(name):
+                # Biased PIMD checkpoints are deferred; never opt in automatically.
+                return name(), False
+            evaluator = getattr(evaluator, "evaluator", None)
     return None, False
 
 

@@ -955,3 +955,45 @@ class TestRequiredPistonFields:
                     thermostat=_SeededThermostat(seed=11), barostat=barostat)
         assert np.array_equal(extension.bead_r, scrambled)
         assert barostat.velocity == pytest.approx(-0.2436680491)
+
+
+class TestSnapshotBindingAndBypassGuards:
+    """Closeout regressions: JSON/NPZ binding and explicit-signature bypass prevention."""
+
+    def test_swapped_json_and_npz_from_two_checkpoints_is_refused(self, tmp_path):
+        p1, _s1, _e1 = _payload()
+        p2, _s2, e2 = _payload()
+        p2["extension"]["bead_r"] = p2["extension"]["bead_r"] + 1.5
+        dir_a = tmp_path / "a"
+        dir_b = tmp_path / "b"
+        mixed = tmp_path / "mixed"
+        save(p1, dir_a)
+        save(p2, dir_b)
+        mixed.mkdir()
+        (mixed / "checkpoint.json").write_text((dir_a / "checkpoint.json").read_text())
+        (mixed / "checkpoint.npz").write_bytes((dir_b / "checkpoint.npz").read_bytes())
+
+        with pytest.raises(ValueError, match="same snapshot"):
+            load(mixed)
+
+    def test_explicit_signature_cannot_bypass_bias_guard_in_capture_simulation(self):
+        from types import SimpleNamespace
+        from pydyn.bias.centroid import CentroidBiasBeadEvaluator, HarmonicUmbrella
+        from pydyn.dynamics import BeadForceEvaluator, PIMDNVT, capture_simulation
+        from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+        from tests.test_pimd_ops import HarmonicProvider
+
+        _payload_dict, state, _ext = _payload()
+        inner = BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        biased = CentroidBiasBeadEvaluator(inner, HarmonicUmbrella(k=2.0))
+        ens = PIMDNVT(biased, tau=0.1, seed=7)
+        sim = SimpleNamespace(
+            state=state,
+            ensemble=ens,
+            context=SimpleNamespace(target_temp=300.0, constraints=[]),
+            dt=5e-4,
+            step_count=0,
+            time=0.0,
+        )
+        with pytest.raises(ValueError, match="bias"):
+            capture_simulation(sim, signature={"ensemble": "nvt"})

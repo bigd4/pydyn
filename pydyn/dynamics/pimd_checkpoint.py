@@ -41,7 +41,10 @@ Two properties are load-bearing:
 轨迹的混合物继续）；**检查点不实例化任何东西**（只含数组与普通标量，不含类路径或设备指针）。
 """
 
+import hashlib
 import json
+import os
+import tempfile
 import math
 from pathlib import Path
 
@@ -51,7 +54,7 @@ from .beadforce import _array_module
 
 #: Bumped whenever the layout changes incompatibly.
 #: 布局发生不兼容变化时递增。
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 #: Keys the runtime arrays must provide.
 #: 运行时数组必须提供的键。
@@ -943,9 +946,17 @@ def save(payload, directory):
             arrays[f"{section}_rng"] = np.asarray(rng["state"], dtype=object)
     meta["extra"] = payload.get("extra", {})
 
-    np.savez_compressed(npz_path, **arrays)
-    meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True,
-                                    default=str) + "\n")
+    with tempfile.TemporaryDirectory(dir=directory) as stage:
+        stage_dir = Path(stage)
+        stage_npz = stage_dir / "checkpoint.npz"
+        stage_meta = stage_dir / "checkpoint.json"
+        np.savez_compressed(stage_npz, **arrays)
+        meta["npz_sha256"] = hashlib.sha256(stage_npz.read_bytes()).hexdigest()
+        stage_meta.write_text(
+            json.dumps(meta, indent=2, sort_keys=True, default=str) + "\n"
+        )
+        os.replace(stage_npz, npz_path)
+        os.replace(stage_meta, meta_path)
 
 
 def load(directory):
@@ -966,6 +977,12 @@ def load(directory):
     if not npz_path.is_file() or not meta_path.is_file():
         raise FileNotFoundError(f"{directory} holds no checkpoint")
     meta = json.loads(meta_path.read_text())
+    expected_digest = meta.get("npz_sha256")
+    actual_digest = hashlib.sha256(npz_path.read_bytes()).hexdigest()
+    if not expected_digest or expected_digest != actual_digest:
+        raise ValueError(
+            "checkpoint.json and checkpoint.npz do not belong to the same snapshot"
+        )
     payload = {
         "version": meta["version"],
         "clock": meta["clock"],
@@ -1111,11 +1128,21 @@ def capture_simulation(simulation, *, signature=None, model_fingerprint=None,
         )
 
     ensemble = getattr(simulation, "ensemble", None)
+    derived = build_signature(
+        simulation, model_fingerprint=model_fingerprint,
+        require_weights=require_weights, provenance=provenance,
+    )
     if signature is None:
-        signature = build_signature(
-            simulation, model_fingerprint=model_fingerprint,
-            require_weights=require_weights, provenance=provenance,
-        )
+        signature = derived
+    else:
+        for key, value in derived.items():
+            if key in ("model_fingerprint", "provenance"):
+                continue
+            if key in signature and signature[key] != value:
+                raise ValueError(
+                    f"explicit signature field {key!r}={signature[key]!r} disagrees "
+                    f"with driver value {value!r}"
+                )
 
     payload = capture(
         state, extension,
@@ -1178,6 +1205,9 @@ def restore_simulation(payload, simulation, *, thermostat=None, barostat=None,
             propagated from :func:`restore`.
     """
     from ..state import RingPolymerExtension
+    from .pimd_signature import require_supported_components
+
+    require_supported_components(simulation)
 
     # A driver that failed mid-step holds a half step: the thermostat may have drawn
     # noise and moved the momenta while the clock still reports the previous step.
