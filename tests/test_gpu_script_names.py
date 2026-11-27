@@ -180,10 +180,25 @@ def test_gpu_scripts_do_not_np_asarray_device_arrays():
     import ast
     from pathlib import Path
 
-    device_roots = {"state", "extension", "packet", "ensemble", "simulation"}
+    # Match on the *attribute* rather than the variable name: a local alias such as ``st``
+    # slipped past the previous root-name check, and the whole class of "mv quality into
+    # a short name" would keep slipping past it.
+    # 按**属性名**匹配而非变量名：局部别名（如 ``st``）曾绕过先前的根名检查，而"给变量起短名"
+    # 这一类写法会持续绕过它。
+    device_attributes = {
+        "volume", "r", "p", "box", "bead_r", "bead_p", "forces", "energy",
+        "virial", "kinetic_energy", "kinetic_virial", "centroid_p",
+    }
     root = Path(__file__).resolve().parent / "gpu_checks"
     offenders = []
     for path in root.rglob("*.py"):
+        # ``test_*.py`` here run on the NumPy backend (they are the CPU-verifiable half of
+        # each suite), so ``np.asarray`` is correct in them.  Only the scripts that drive a
+        # real device are checked.
+        # 这些目录下的 ``test_*.py`` 跑在 NumPy 后端（它们是各套件中 CPU 可验证的一半），
+        # 其中 ``np.asarray`` 是正确的。只检查真正驱动设备的脚本。
+        if path.name.startswith("test_"):
+            continue
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call) or not node.args:
@@ -197,14 +212,17 @@ def test_gpu_scripts_do_not_np_asarray_device_arrays():
             ):
                 continue
             first = node.args[0]
-            base = first
-            while isinstance(base, (ast.Attribute, ast.Subscript, ast.Call)):
-                base = base.value if isinstance(base, ast.Attribute) else base
-                if isinstance(base, ast.Call):
-                    base = base.func
-            name = getattr(base, "id", None)
-            if name in device_roots:
-                offenders.append(f"{path.relative_to(root)}:{node.lineno}")
+            # Collect every attribute name anywhere in the expression being converted.
+            # 收集被转换表达式中出现的所有属性名。
+            attributes = {
+                child.attr for child in ast.walk(first)
+                if isinstance(child, ast.Attribute)
+            }
+            if attributes & device_attributes:
+                offenders.append(
+                    f"{path.relative_to(root)}:{node.lineno} "
+                    f"({sorted(attributes & device_attributes)})"
+                )
     assert not offenders, (
         "device arrays must go through an explicit host helper, not np.asarray: "
         + ", ".join(offenders)

@@ -12,12 +12,15 @@ solid-liquid coexistence cell changes volume far more than that.
 
 Scope of this module
 --------------------
-Diagonal normal components only (``x``, ``y``, ``z``), with or without coupling.  The
-shear components are accepted by :class:`BarostatConfig` but the PIMD-side affine flow for
-them needs its own derivation, so they are refused rather than silently mis-integrated.
+All :class:`BarostatConfig` components (``x``, ``y``, ``z``, ``xy``, ``xz``, ``yz``) and
+coupling modes (``none``, ``xy``, ``xz``, ``yz``, ``xyz``).  Diagonal-only configurations
+use the exact per-axis exponential flow; configurations with shear components integrate the
+symmetric strain-rate tensor spectrally so coupled/sheared axes evolve together while inactive
+Cartesian axes stay bitwise unchanged.
 
-只支持对角法向分量（``x``/``y``/``z``），可有耦合。剪切分量虽被 :class:`BarostatConfig`
-接受，但 PIMD 侧的仿射流需要另行推导，因此明确拒绝而不是静默错误积分。
+支持 :class:`BarostatConfig` 的全部分量（``x``/``y``/``z``/``xy``/``xz``/``yz``）与耦合模式
+（``none``/``xy``/``xz``/``yz``/``xyz``）。纯对角配置走逐轴精确指数流，含剪切分量时对对称应变率张量
+做谱分解积分，在正确耦合剪切分量的同时保持未激活轴逐位不变。
 
 Box coupling reaches the centroid only.  A quantum fluctuation is not tied to the cell --
 the same scaling range the isotropic implementation fixes -- so the internal modes keep
@@ -34,10 +37,11 @@ from typing import Any, Optional
 
 from ...constants import Constants
 from ...context import pressure_from_eVA3
+from ...forces.properties import FORCES
 from ..beadforce import BeadForceEvaluator
-from .barostat import BarostatConfig, NORMAL_COMPONENTS
+from .barostat import BarostatConfig, COMPONENT_AXES, NORMAL_COMPONENTS
+from .base import Operator
 from .pimd import (
-    BeadKickOp,
     CentroidDriftOp,
     ModePropagationOp,
     PILELangevinOp,
@@ -50,23 +54,86 @@ from .nhc import NoseHooverChainThermostatOp  # noqa: F401  (kept for symmetry)
 
 __all__ = ["PIMDMTKNPT", "PIMDMTKNPH"]
 
+def _exprel(x: Any, xp: Any) -> Any:
+    """Compute ``(exp(x) - 1) / x`` with a stable zero limit."""
+    small = xp.abs(x) < 1e-12
+    safe = xp.where(small, 1.0, x)
+    return xp.where(small, 1.0 + x / 2.0 + x * x / 6.0, xp.expm1(safe) / safe)
+
+
+def _has_shear(config: BarostatConfig) -> bool:
+    return any(component not in NORMAL_COMPONENTS for component in config.components)
+
+
+def _active_axes(config: BarostatConfig) -> tuple[int, ...]:
+    axes = set()
+    for component in config.components:
+        axes.update(COMPONENT_AXES[component])
+    return tuple(sorted(axes))
+
+
+def _evolve_diagonal_linear(
+    rates: Any,
+    array: Any,
+    dt: float,
+    source: Any = None,
+    *,
+    xp: Any,
+) -> Any:
+    """Exact solution of ``dX/dt = diag(rates) * X + source`` per Cartesian axis."""
+    z = rates * dt
+    evolved = array * xp.exp(z)[None, :]
+    if source is not None:
+        evolved = evolved + dt * source * _exprel(z, xp)[None, :]
+    return evolved
+
+
+def _evolve_symmetric_linear(
+    matrix: Any,
+    array: Any,
+    dt: float,
+    source: Any = None,
+    *,
+    active_axes: tuple[int, ...] = (0, 1, 2),
+    xp: Any,
+) -> Any:
+    """Exact solution of ``dX/dt = X @ A + source`` for symmetric ``A``.
+
+    Completely inactive axes bypass eigendecomposition so uncoupled columns
+    stay bitwise unchanged when ``source is None``.
+    """
+    sym = 0.5 * (matrix + matrix.T)
+    eigvals, basis = xp.linalg.eigh(sym)
+    evolved = (array @ basis) * xp.exp(eigvals * dt)[None, :]
+    if source is not None:
+        evolved = evolved + dt * (source @ basis) * _exprel(eigvals * dt, xp)[None, :]
+    result = evolved @ basis.T
+    inactive = [axis for axis in range(3) if axis not in active_axes]
+    if inactive:
+        if source is None:
+            result[:, inactive] = array[:, inactive]
+        else:
+            result[:, inactive] = array[:, inactive] + dt * source[:, inactive]
+    return result
+
+
 #: Adaptive flow of the centroid and the cell, driven by a per-component box rate.
 #: 由逐分量盒速率驱动的质心与盒子仿射流。
 class _MTKCentroidCellOp:
     """Centroid drift under the MTTK box rate, plus the cell update.
 
     ``r_c`` follows ``dr_c/dt = p_c/m + W^{-1} p_g · r_c`` and the cell follows
-    ``dh/dt = W^{-1} p_g · h``, with ``W^{-1} p_g`` the symmetric strain-rate tensor built
-    by :meth:`BarostatConfig.rate_tensor`.  Inactive components get a zero rate, so their
-    cell entries are bitwise unchanged -- not merely small.
+    ``dh/dt = W^{-1} p_g · h``, integrated analytically so inactive axes remain
+    bitwise unchanged.
 
     ``r_c`` 按 ``dr_c/dt = p_c/m + W^{-1} p_g · r_c`` 演化，盒子按 ``dh/dt = W^{-1} p_g · h``
-    演化；``W^{-1} p_g`` 是由 :meth:`BarostatConfig.rate_tensor` 构造的对称应变率张量。
-    未激活分量的速率为零，因此对应的盒分量逐位不变——不是"变化很小"。
+    演化；解析积分保证未激活轴逐位不变。
     """
 
     def __init__(self, config: BarostatConfig) -> None:
         self.config = config
+        self._shear = _has_shear(config)
+        self._axes = _active_axes(config)
 
     def apply(self, state: Any, context: Any, dt: float) -> None:
         barostat = state.get_extension("mttk_barostat", required=True)
@@ -74,23 +141,87 @@ class _MTKCentroidCellOp:
         xp = _array_module(extension.bead_r, state.box)
 
         rates = barostat.box_p / barostat.W
-        rate_tensor = self.config.rate_tensor(rates)
-        identity = xp.eye(3, dtype=rate_tensor.dtype)
-        flow = identity + rate_tensor * dt
-
+        rate_tensor = xp.asarray(self.config.rate_tensor(rates))
         centroid = extension.centroid_r()
         centroid_p = extension.centroid_p()
         mass = xp.asarray(state.m)[:, None]
-        moved = centroid @ flow.T + (centroid_p / mass) * dt
+        box = xp.asarray(state.box)
+
+        if self._shear:
+            moved = _evolve_symmetric_linear(
+                rate_tensor, centroid, dt, centroid_p / mass,
+                active_axes=self._axes, xp=xp,
+            )
+            next_box = _evolve_symmetric_linear(
+                rate_tensor, box, dt, active_axes=self._axes, xp=xp,
+            )
+        else:
+            diag_rates = xp.diagonal(rate_tensor)
+            moved = _evolve_diagonal_linear(
+                diag_rates, centroid, dt, centroid_p / mass, xp=xp
+            )
+            next_box = _evolve_diagonal_linear(diag_rates, box, dt, xp=xp)
 
         # Every bead shifts by the same amount, so the internal modes are untouched.
         # 每个 bead 平移相同的量，因此内部模不受影响。
         delta = moved - centroid
         extension.bead_r = extension.bead_r + delta[None, :, :]
         extension.sync_from_beads(state)
+        state.box = next_box
 
-        state.box = xp.asarray(state.box) @ flow.T
 
+class _MTKBeadKickOp(Operator):
+    """Advance bead momenta by forces, with MTK cell coupling on the centroid.
+
+    用物理力推进每个 bead 的动量，并在质心上施加与经典 ``MomentumOp`` 一致的 MTK 盒速率耦合。
+    """
+
+    planning_mode = "opaque"
+    required_properties = (FORCES,)
+    required_extensions = ("ring_polymer", "mttk_barostat")
+    modifies = ("p", "ring_polymer")
+
+    def __init__(self, force_evaluator: BeadForceEvaluator, config: BarostatConfig) -> None:
+        self.force_evaluator = force_evaluator
+        self.config = config
+        self._shear = _has_shear(config)
+        self._axes = (0, 1, 2) if config.active_normal_components else _active_axes(config)
+
+    def apply(self, state: Any, context: Any, dt: float) -> None:
+        extension = _extension(state)
+        barostat = state.get_extension("mttk_barostat", required=True)
+        packet = self.force_evaluator.compute(state, context, properties=(FORCES,))
+        xp = _array_module(packet.forces, extension.bead_p)
+
+        rates = barostat.box_p / barostat.W
+        rate_tensor = xp.asarray(self.config.rate_tensor(rates))
+        active_normals = self.config.active_normal_components
+        if active_normals:
+            mtk_rate = sum(
+                rates[self.config.components.index(name)]
+                for name in active_normals
+            ) / (len(active_normals) * int(state.N))
+            rate_tensor = rate_tensor + mtk_rate * xp.eye(3, dtype=rate_tensor.dtype)
+
+        forces = xp.asarray(packet.forces)
+        centroid_p = extension.centroid_p()
+        centroid_f = forces.mean(axis=0)
+        internal_p = extension.bead_p - centroid_p[None, :, :]
+        internal_f = forces - centroid_f[None, :, :]
+
+        if self._shear:
+            new_centroid_p = _evolve_symmetric_linear(
+                -rate_tensor, centroid_p, dt, Constants.e_to_mv2 * centroid_f,
+                active_axes=self._axes, xp=xp,
+            )
+        else:
+            new_centroid_p = _evolve_diagonal_linear(
+                -xp.diagonal(rate_tensor), centroid_p, dt,
+                Constants.e_to_mv2 * centroid_f, xp=xp,
+            )
+        new_internal_p = internal_p + dt * internal_f * Constants.e_to_mv2
+        extension.bead_p = new_centroid_p[None, :, :] + new_internal_p
+        extension.sync_from_beads(state)
 
 
 def _target_tensor_from_mapping(values: dict, components: Any, xp: Any) -> Any:
@@ -157,7 +288,8 @@ class _MTKBoxMomentumOp:
         # 使用系综自身的质心-维里应力（eV/Å³，压缩为正）。在此另建一个维里会让驱动与调用方和
         # 诊断所见的压力脱钩——恒压器就会去推一个别人看不到的量。
         stress_eVA3 = self.ensemble.get_stress(state, context, unit="eV/A^3")
-        drives = self.config.component_values(xp.asarray(stress_eVA3))
+        volume = float(state.volume)
+        drives = self.config.component_values(xp.asarray(stress_eVA3) * volume)
         kinetic = xp.asarray(state.kinetic_virial)
 
         work = barostat.static_external_work()
@@ -169,7 +301,6 @@ class _MTKBoxMomentumOp:
             for component in self.config.components:
                 drives[component] -= external[component]
         else:
-            volume = float(state.volume)
             target = getattr(context, "target_stress", {}) or {}
             for component in self.config.components:
                 if component in target:
@@ -216,17 +347,6 @@ class PIMDMTKNPT(PIMDBase):
         kind: str = "exact",
     ) -> None:
         super().__init__(force_evaluator)
-        if barostat.couple not in ("none", "xyz"):
-            raise ValueError(
-                f"PIMD-MTK supports couple='none' or 'xyz', got {barostat.couple!r}; "
-                "the coupled shear modes need a separate derivation"
-            )
-        shear = tuple(c for c in barostat.components if c not in NORMAL_COMPONENTS)
-        if shear:
-            raise ValueError(
-                f"shear components {shear} are not implemented for PIMD; only "
-                f"{NORMAL_COMPONENTS} are supported"
-            )
         self.config = barostat
         self.tau_t = float(tau_t)
         self.pressure = float(pressure)
@@ -254,7 +374,7 @@ class PIMDMTKNPT(PIMDBase):
         self.thermostat = PILELangevinOp(
             tau=self.tau_t, rng=None, seed=self.seed, stream_id=0
         )
-        kick = BeadKickOp(force_evaluator)
+        kick = _MTKBeadKickOp(force_evaluator, barostat)
         propagate = ModePropagationOp(kind)
         affine = _MTKCentroidCellOp(barostat)
         # Order follows the classical MTTKNPT chain: the box momentum is driven at both
@@ -274,6 +394,10 @@ class PIMDMTKNPT(PIMDBase):
             (self.box_momentum, 0.5),
             (self.barostat_op, 0.5),
         ]
+
+    def validate_context(self, context: Any) -> None:
+        """Validate schedule-level barostat requirements."""
+        self.config.validate_specification(context)
 
     def prepare_barostat(self, state: Any, context: Any) -> None:
         """Set the per-component piston masses from the reference temperature.
@@ -353,6 +477,8 @@ class PIMDMTKNPT(PIMDBase):
         """
         from .barostat_work import external_work_energy
 
+        extension = _extension_geometry(state)
+        P = int(extension.P)
         internal = PIMDBase.get_conserved_energy(self, state, context)
         if internal is None:
             return None
@@ -369,7 +495,7 @@ class PIMDMTKNPT(PIMDBase):
         )
         piston = xp.sum(barostat.box_p**2 / barostat.W) / 2
         external = external_work_energy(work, state.box)
-        return float(internal + chain + piston + external)
+        return float(internal / P + chain + piston + external)
 
     def get_pressure(self, state: Any, context: Any) -> Optional[float]:
         """Centroid-virial pressure in GPa. / 质心-维里压力（GPa）。"""

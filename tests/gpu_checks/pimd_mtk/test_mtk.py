@@ -75,10 +75,10 @@ def _build(ensemble_factory, steps, pressure=0.0):
         return state, extension, ensemble, simulation
 
 
-class TestScopeIsEnforced:
-    """The refusals must happen before any dynamics, and name the reason.
+class TestAllBarostatModesAreAccepted:
+    """Full directional and shear BarostatConfig modes are supported.
 
-    拒绝必须发生在任何动力学之前，并说明原因。
+    支持全部方向与剪切 BarostatConfig 模式。
     """
 
     @staticmethod
@@ -87,13 +87,36 @@ class TestScopeIsEnforced:
             HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
         )
 
-    def test_shear_components_are_refused(self):
-        with pytest.raises(ValueError, match="shear components"):
-            PIMDMTKNPT(self._evaluator(), BarostatConfig(("x", "y", "z", "xy"), "none", 0.5))
+    @pytest.mark.parametrize(
+        "config",
+        [
+            BarostatConfig.tri(0.5),
+            BarostatConfig(("xy",), "none", 0.5),
+            BarostatConfig(("x", "y", "z", "xy"), "none", 0.5),
+            BarostatConfig(("x", "y"), "xy", 0.5),
+            BarostatConfig(("x", "z"), "xz", 0.5),
+            BarostatConfig(("y", "z"), "yz", 0.5),
+        ],
+    )
+    def test_shear_and_coupled_configs_construct(self, config):
+        npt = PIMDMTKNPT(self._evaluator(), config)
+        nph = PIMDMTKNPH(self._evaluator(), config)
+        assert npt.config == config
+        assert nph.config == config
 
-    def test_unsupported_coupling_is_refused(self):
-        with pytest.raises(ValueError, match="couple"):
-            PIMDMTKNPT(self._evaluator(), BarostatConfig(("x", "y"), "xy", 0.5))
+    def test_mismatched_coupled_schedules_are_rejected(self):
+        from pydyn.schedules import LinearRamp
+
+        npt = PIMDMTKNPT(self._evaluator(), BarostatConfig(("x", "y"), "xy", 0.5))
+        ctx = SimulationContext(
+            target_temp=300.0,
+            constraints=[],
+            target_stress=TargetStress(
+                {"x": 1.0, "y": LinearRamp(0.0, 5.0, 0.0, 0.1)}, unit="GPa"
+            ),
+        )
+        with pytest.raises(ValueError, match="identical target schedules"):
+            npt.validate_context(ctx)
 
 
 class TestPIMDNPHRemovesOnlyTheParticleThermostat:

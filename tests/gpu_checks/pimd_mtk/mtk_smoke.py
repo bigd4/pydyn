@@ -65,16 +65,16 @@ def _atoms(path):
     return read(path)
 
 
-def run(evaluator_factory, structure, config, pressure, steps, seed=7):
+def run(evaluator_factory, structure, config, pressure, steps, seed=7, target_map=None):
     state = pydyn_state.State().from_atoms(_atoms(structure))
     extension = RingPolymerExtension(P=4, T_ref=300.0, nm_factor=cp.ones(4))
     state.register_extension(extension)
+    if target_map is None:
+        target_map = {c: pressure for c in config.components}
     context = SimulationContext(
         target_temp=300.0,
         constraints=[],
-        target_stress=TargetStress.constant(
-            {"x": pressure, "y": pressure, "z": pressure}, unit="GPa"
-        ),
+        target_stress=TargetStress.constant(target_map, unit="GPa"),
     )
     evaluator = BeadForceEvaluator(
         evaluator_factory(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
@@ -184,6 +184,37 @@ def main() -> int:
             f"piston mass does not carry the P*N factor: ratio {mass_ratio:.6g}"
         )
 
+    # 5) xy coupled: x and y move together while z stays bitwise frozen
+    xy_coupled = run(
+        fresh_evaluator, args.structure, BarostatConfig(("x", "y"), "xy", 0.5),
+        pressure=2.0, steps=args.steps,
+    )
+    if not np.array_equal(xy_coupled["box"][:, 2], initial[:, 2]):
+        failures.append("xy-coupled barostat modified z column")
+    if np.allclose(xy_coupled["box"][0, 0], initial[0, 0]):
+        failures.append("xy-coupled barostat did not move x")
+
+    # 6) pure xy shear: off-diagonal box entries move while z stays bitwise frozen
+    xy_shear = run(
+        fresh_evaluator, args.structure, BarostatConfig(("xy",), "none", 0.5),
+        pressure=5.0, steps=args.steps,
+    )
+    if not np.array_equal(xy_shear["box"][:, 2], initial[:, 2]):
+        failures.append("xy-shear barostat modified z column")
+    if abs(float(xy_shear["box"][0, 1])) <= 1e-7:
+        failures.append(f"xy-shear barostat did not shear box: {xy_shear['box']}")
+
+    # 7) full triclinic: all 6 components active and shearing
+    tri = run(
+        fresh_evaluator, args.structure, BarostatConfig.tri(0.5),
+        pressure=0.0, steps=args.steps,
+        target_map={"x": 2.0, "y": 2.0, "z": 2.0, "xy": 3.0, "xz": -2.0, "yz": 1.5},
+    )
+    if not np.all(np.isfinite(tri["bead_r"])):
+        failures.append("triclinic run produced non-finite bead positions")
+    if np.allclose(tri["box"] - np.diag(np.diag(tri["box"])), 0.0):
+        failures.append("triclinic barostat produced zero off-diagonal shear")
+
     summary = {
         "steps": args.steps,
         "diag": full["diag"],
@@ -196,6 +227,10 @@ def main() -> int:
         "axis_moved_aniso": moved,
         "inactive_axis_bitwise_frozen": frozen,
         "piston_mass_ratio": mass_ratio,
+        "xy_coupled_z_bitwise_frozen": bool(np.array_equal(xy_coupled["box"][:, 2], initial[:, 2])),
+        "xy_shear_01": float(xy_shear["box"][0, 1]),
+        "xy_shear_z_bitwise_frozen": bool(np.array_equal(xy_shear["box"][:, 2], initial[:, 2])),
+        "tri_box_p": tri["box_p"].tolist(),
         "failures": failures,
     }
     (outdir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
