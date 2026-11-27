@@ -1,12 +1,13 @@
 """PIMD with a coordination-number umbrella on the centroid (single window).
 
-The bias multiplies nothing: it adds ``0.5*kappa*(CV - target)^2`` to the ring
-Hamiltonian at the centroid, so every bead receives the same force.  This is the shape of
-one umbrella window; a production free-energy run is many of these plus reweighting,
-which is not done here.
+The bias adds ``H_bias = P * 0.5*kappa*(CV - target)^2`` to the ring Hamiltonian at
+the centroid (so the effective physical bias is ``U_bias = H_bias / P = 0.5*kappa*(CV - target)^2``
+and every bead receives the same centroid force).  This is the shape of one umbrella
+window; a production free-energy run is many of these plus reweighting, which is not done here.
 
-偏置没有额外因子：它以 ``0.5*kappa*(CV−target)^2`` 在质心处加入环哈密顿量，因此每个 bead
-收到同一个力。这是单个 umbrella 窗口的形态；生产的自由能计算是很多个这样的窗口加重加权，
+偏置以 ``H_bias = P * 0.5*kappa*(CV−target)^2`` 加入环哈密顿量的质心项（等效物理偏置能为
+``U_bias = H_bias / P = 0.5*kappa*(CV−target)^2``，因此每个 bead 收到同一个质心力）。
+这是单个 umbrella 窗口的形态；生产的自由能计算是很多个这样的窗口加重加权，
 本示例不做重加权。
 
 Anything reported is one window's sampling statistics, never a free-energy estimate.
@@ -80,6 +81,8 @@ def main() -> int:
                         help="switch lower edge in Angstrom (PLUMED D_0=0.08 nm)")
     parser.add_argument("--dmax", type=float, default=1.1,
                         help="switch upper edge in Angstrom (PLUMED D_MAX=0.11 nm)")
+    parser.add_argument("--energy-limit", type=float, default=10.0,
+                        help="warn if initial bias energy exceeds this value (eV)")
     parser.add_argument("--max-neighbors", type=int, default=256)
     args = parser.parse_args()
 
@@ -102,6 +105,19 @@ def main() -> int:
         neighbor, model, runtime_properties=(POTENTIAL_ENERGY, FORCES, VIRIAL)
     )
     evaluator = ForceEvaluator.from_model(provider)
+
+    import numpy as np
+    pbc_arr = np.asarray(atoms.get_pbc(), dtype=bool)
+    cell_arr = np.asarray(atoms.cell.array, dtype=float)
+    if not bool(np.all(pbc_arr)):
+        raise SystemExit(
+            "pimd-coordination-umbrella requires full 3D PBC (pbc=[True, True, True])."
+        )
+    off_diag = cell_arr - np.diag(np.diag(cell_arr))
+    if np.max(np.abs(off_diag)) > 1e-8 or np.any(np.diag(cell_arr) <= 0.0):
+        raise SystemExit(
+            "pimd-coordination-umbrella's O(N^2) pairs_provider only supports orthogonal positive-diagonal cells."
+        )
 
     state = State().from_atoms(atoms)
     extension = RingPolymerExtension(
@@ -180,7 +196,7 @@ def main() -> int:
 
     restraint = CoordinationRestraint.from_sigma(
         cv, target=target, sigma=args.sigma, temperature=args.temperature,
-        energy_limit=10.0,
+        energy_limit=args.energy_limit,
     )
 
     ensemble = PIMDNVT(

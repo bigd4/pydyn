@@ -1339,9 +1339,17 @@ Portable WSL tools require caller-selected environments; site-packages is derive
     classical `(N + 1) * k_B * T_ref * tau_i^2` seeded by
     `MTTKNPTBarostatOp.extend_state`.
   - Because `MTTKNPTBarostatOp` thermostats `box_p` at physical `k_B * T` (unlike
-    BZP's `P * k_B * T`), `PIMDMTKNPT.get_conserved_energy` divides only the
+    BZP's `P * k_B * T`), `PIMDMTKNPH.get_conserved_energy` divides only the
     ring-polymer internal Hamiltonian by `P`:
-    `internal / P + barostat_chain + piston_KE + external_work`.
+    `internal / P + barostat_chain + piston_KE + external_work`;
+    `PIMDMTKNPT.get_conserved_energy` returns `None` because `PILELangevinOp`
+    exchanges heat with the particle bath.
+  - For 1-axis / 2-axis MTK (`len(active_normal_components) < 3`), `_MTKBeadKickOp`
+    applies `mtk_rate = sum(rates) / (len(active_normals) * state.N)` only on
+    `active_normals` so `(q_c, p_c, V)` phase-space volume is preserved,
+    `BarostatConfig.pressure_dof` equals `len(components) - len(coupled) + 1`
+    when coupled, and `PIMDMTKNPT` rejects `constraints` under partial normal-axis
+    coupling.
 - **NPH definition (`PIMDMTKNPH`)**: subclasses `PIMDMTKNPT`, removes only
   `PILELangevinOp` from `op_list` without renormalizing weights, sets
   `self.thermostat = None`, and retains `MTTKNPTBarostatOp` (matching LAMMPS
@@ -1354,8 +1362,11 @@ Portable WSL tools require caller-selected environments; site-packages is derive
   `initializer=[]`. Model identity is the caller's responsibility; an optional
   `model_fingerprint` is recorded verbatim. The engine does not certify `P`/`dt`
   convergence, equilibration, or property accuracy.
-- **Current scope gap**: `PIMDMTKNPT` and `PIMDMTKNPH` are not yet integrated into
-  `pimd_checkpoint.py`.
+- **Current scope gap**: `PIMDMTKNPT`, `PIMDMTKNPH`, and biased PIMD drivers
+  (`CentroidBiasBeadEvaluator`) are not integrated into `pimd_checkpoint.py` and are
+  unconditionally refused at capture/restore time. `pimd_checkpoint.py`
+  (`FORMAT_VERSION = 2`) atomically stages `checkpoint.json` and `checkpoint.npz`
+  and binds them via `npz_sha256`.
 
 ### Tests
 

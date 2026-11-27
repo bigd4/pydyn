@@ -216,8 +216,10 @@ checkpoint cannot silently miss a noise stream. What is guaranteed:
   It does **not** hash model weights or operator implementations: keeping the model the
   same is the caller's responsibility. An optional `model_fingerprint=` string is
   recorded and compared verbatim if you want a reminder.
-- **no unknown dynamical components.** A driver carrying constraints, observers,
-  updaters or hooks is refused, because none of them is captured.
+- **no unknown dynamical components or bias wrappers.** A driver carrying constraints,
+  observers, updaters, hooks, or `CentroidBiasBeadEvaluator` is refused at capture and
+  restore time (`FORMAT_VERSION = 2` binds `checkpoint.json` and `checkpoint.npz` with
+  `npz_sha256`).
 - **the resume driver is built with `initializer=[]`.** A driver that still carries
   initializers would re-run them on the first step and overwrite the restore.
 - Restoration includes the clock, both noise streams and the piston state; restored

@@ -1157,16 +1157,23 @@ PLUMED 距离图都须等于完整 MIC 截断图。偏置能量使用同帧 PLUM
   - `prepare_barostat` 在每步前将 `barostat.W` 覆写为 `tau_i^2 * (P * N) * k_B * T_ref`（对齐 i-PI `BaroMTK`），
     覆盖 `MTTKNPTBarostatOp.extend_state` 用经典公式 `(N + 1) * k_B * T_ref * tau_i^2` 初始化的值。
   - 由于 `MTTKNPTBarostatOp` 按物理温度 `k_B * T` 给 `box_p` 调温（不同于 BZP 的 `P * k_B * T`），
-    `PIMDMTKNPT.get_conserved_energy` 仅将环聚合物内能除以 `P`：
-    `internal / P + barostat_chain + piston_KE + external_work`。
+    `PIMDMTKNPH.get_conserved_energy` 仅将环聚合物内能除以 `P`：
+    `internal / P + barostat_chain + piston_KE + external_work`；而 `PIMDMTKNPT.get_conserved_energy` 返回 `None`
+    （因 `PILELangevinOp` 与热浴交换热量，不存在守恒哈密顿量）。
+  - 对 1 轴 / 2 轴 MTK（`len(active_normal_components) < 3`），`_MTKBeadKickOp` 仅在 `active_normals` 轴上施加
+    `mtk_rate = sum(rates) / (len(active_normals) * state.N)` 以保持 `(q_c, p_c, V)` 相空间体积不变，
+    `BarostatConfig.pressure_dof` 在耦合模式下为 `len(components) - len(coupled) + 1`，且部分法向轴控压时
+    `PIMDMTKNPT` 拒绝 `constraints`。
 - **NPH 定义（`PIMDMTKNPH`）**：继承 `PIMDMTKNPT`，从 `op_list` 中仅剔除 `PILELangevinOp`（不重新归一化其余步长权重），
   设 `self.thermostat = None` 并保留 `MTTKNPTBarostatOp`（对齐 LAMMPS `fix pimd/langevin ensemble nph`，即 `tstat_flag=0, pstat_flag=1`）。
 
 ### 恢复与 checkpoint 边界
 
 - `pydyn/dynamics/pimd_checkpoint.py`：仅支持带种子的随机源，要求相同代码/后端/模型，不允许未知动力学组件，恢复 driver 需传 `initializer=[]`。
+  `FORMAT_VERSION = 2` 原子暂存 `checkpoint.json` 与 `checkpoint.npz` 并通过 `npz_sha256` 绑定校验。
   模型身份由调用方负责，可选 `model_fingerprint` 原样记录。引擎不对 `P`/`dt` 收敛性、平衡态或性质精度做认证。
-- **当前支持缺口**：`PIMDMTKNPT` 与 `PIMDMTKNPH` 尚未接入 `pimd_checkpoint.py`。
+- **当前支持缺口**：`PIMDMTKNPT`、`PIMDMTKNPH` 以及带偏置的 PIMD（`CentroidBiasBeadEvaluator`）均未接入 `pimd_checkpoint.py`，
+  在 `capture_simulation` 与 `restore_simulation` 阶段一律拒绝。
 
 ### 测试与验证
 
