@@ -122,14 +122,24 @@ def _target_tensor_from_mapping(values: dict, components: Any, xp: Any) -> Any:
 
 
 class _MTKBoxMomentumOp:
-    """Drive the box momentum from the centroid-virial stress.
+    """Drive the box momentum, mirroring the classical MTK formula term for term.
 
-    ``d box_p/dt = V * (p_cv - p_ext)``, evaluated per active component.  The ring
-    polymer's own pressure estimator is the only valid target (the naive pressure carries
-    a ``(P-1)*rho*kT`` offset), so the drive reads it rather than rebuilding a virial.
+    The classical ``BoxMomentumOp`` cannot be reused directly -- it indexes a plain result
+    dict while the bead evaluator returns a packet -- but its *arithmetic* is the
+    reference, so this repeats it on the bead quantities: the physical virial is the bead
+    sum divided by P, and the kinetic term is ``State.kinetic_virial``, which for a ring
+    polymer is built from the centroid momenta.
 
-    由质心-维里应力驱动盒动量，按活跃分量逐项求值。环聚合物只有自己的压力估计量可作为目标
-    （朴素压力带有 ``(P-1)·ρ·kT`` 偏置），因此驱动直接读它，而不是另建一个维里。
+    经典 ``BoxMomentumOp`` 无法直接复用（它对字典取键，而 bead 求值器返回力包），但它的**算术**
+    才是参照，因此这里在 bead 量上重做：物理维里是 bead 求和除以 P，动能项是
+    ``State.kinetic_virial``——对环聚合物而言由质心动量构成。
+
+    The MTK correction on the active normals is not decoration.  Without it the sampled
+    volume does not belong to the ensemble, and that showed up as a 15 % expansion plus a
+    2 % enthalpy drift on a lattice that should sit near equilibrium.
+
+    活跃法向上的 MTK 修正是必需的。缺了它采到的体积不属于该系综——表现为本应接近平衡的晶格
+    膨胀 15%、焓漂移 2%。
     """
 
     def __init__(self, ensemble: Any, config: BarostatConfig) -> None:
@@ -140,39 +150,44 @@ class _MTKBoxMomentumOp:
         barostat = state.get_extension("mttk_barostat", required=True)
         xp = _array_module(barostat.box_p, barostat.W)
 
-        stress_gpa = self.ensemble.get_stress(state, context)  # (3,3), compression +
-        # The extension already holds the resolved target tensor, in eV/A^3; reading it
-        # avoids re-resolving a scheduled target and cannot drift from what the barostat
-        # chain itself is using.
-        # 扩展已持有解析好的目标张量（eV/Å³）；直接读取可避免重新解析可调度目标，也不会与
-        # 恒压器链本身使用的值产生偏差。
-        conversion = pressure_from_eVA3(1.0, "GPa")
-        # Resolve the target here rather than reading the extension: the extension field
-        # is annotated as a tensor but receives the resolved *mapping*, so treating it as
-        # an array fails deep inside float().  Resolving is also the honest source -- it is
-        # the value the barostat chain itself uses for this step.
-        # 在此解析目标而不是读扩展：扩展字段标注为张量，实际收到的却是解析后的**映射**，
-        # 当成数组用会在 float() 深处失败。解析也才是诚实的来源——它就是恒压器链本步所用值。
-        # ``context.target_stress`` is already the resolved mapping (eV/A^3) at the
-        # current clock -- the context resolves it for every step -- so it is used
-        # directly.  Calling ``resolve`` again on it fails: a mapping has no such method.
-        # ``context.target_stress`` 已是当前时钟下解析好的映射（eV/Å³）——context 每步都会
-        # 解析——因此直接使用。再对它调 ``resolve`` 会失败：映射没有该方法。
-        target_stress = getattr(context, "target_stress", None)
-        if target_stress is None:
-            target_gpa = xp.zeros((3, 3), dtype=xp.float64)
+        # Use the ensemble's own centroid-virial stress, in eV/A^3 and positive in
+        # compression.  Building a different virial here would decouple the drive from the
+        # pressure the caller and the diagnostics see -- the barostat would then be pushing
+        # against a quantity nobody else reports.
+        # 使用系综自身的质心-维里应力（eV/Å³，压缩为正）。在此另建一个维里会让驱动与调用方和
+        # 诊断所见的压力脱钩——恒压器就会去推一个别人看不到的量。
+        stress_eVA3 = self.ensemble.get_stress(state, context, unit="eV/A^3")
+        drives = self.config.component_values(xp.asarray(stress_eVA3))
+        kinetic = xp.asarray(state.kinetic_virial)
+
+        work = barostat.static_external_work()
+        if getattr(context, "target_stress_is_static", False) and work is not None:
+            from .barostat_work import external_work_gradient_tensor
+
+            gradient = external_work_gradient_tensor(work, state.box)
+            external = self.config.component_values(gradient)
+            for component in self.config.components:
+                drives[component] -= external[component]
         else:
-            target_gpa = _target_tensor_from_mapping(
-                target_stress, self.config.components, xp
-            ) * conversion
-        volume = float(state.volume)
-        # (GPa - GPa) / (GPa per eV/A^3) * A^3 = eV
-        mismatch = (stress_gpa - target_gpa) * volume / conversion
-        # ``component_values`` returns a mapping; the array must follow the configured
-        # component order, which is what ``box_p`` is laid out in.
-        # ``component_values`` 返回映射；数组必须按配置的分量顺序排列，这正是 ``box_p`` 的布局。
-        active = self.config.component_values(mismatch)
-        ordered = [active[name] for name in self.config.components]
+            volume = float(state.volume)
+            target = getattr(context, "target_stress", {}) or {}
+            for component in self.config.components:
+                if component in target:
+                    drives[component] -= volume * float(target[component])
+
+        # The MTK correction the classical path applies to the active normals.
+        # 经典路径施加于活跃法向的 MTK 修正。
+        active = self.config.active_normal_components
+        if active:
+            normal_kinetic = self.config.component_values(kinetic)
+            correction = sum(normal_kinetic[name] for name in active) / (
+                len(active) * int(state.N)
+            )
+            for component in active:
+                drives[component] += correction
+
+        coupled = self.config.coupled_values(drives)
+        ordered = [coupled[name] for name in self.config.components]
         barostat.box_p += dt * xp.asarray(ordered, dtype=barostat.box_p.dtype)
 
 

@@ -32,6 +32,7 @@ from pydyn import (
 )
 from pydyn.context import TargetStress
 from pydyn.dynamics import (
+    BeadForceEvaluator,
     MaxwellBoltzmannDistribution,
     PIMDMTKNPH,
     RingPolymerInitializer,
@@ -101,8 +102,22 @@ def main() -> int:
         provider = OptimizedMiaoForceModel(
             neighbor, model, runtime_properties=(POTENTIAL_ENERGY, FORCES, VIRIAL)
         )
-        ensemble = PIMDMTKNPH(
+        # The ring-polymer ensemble requires a bead evaluator that declares the potential
+        # energy: it needs PE to define the conserved quantity.  A plain ForceEvaluator
+        # carries no such declaration, so PIMD refuses it -- correctly.
+        # 环聚合物系综要求 bead 求值器声明势能：守恒量需要 PE。普通 ForceEvaluator 没有该
+        # 声明，PIMD 因此拒绝——这是对的。
+        # The evaluator adapts the provider (it supplies validate_properties); wrapping
+        # the raw provider instead fails because providers expose only a private
+        # ``_validate_properties``.
+        # 求值器负责适配 provider（它提供 validate_properties）；直接包原始 provider 会失败，
+        # 因为 provider 只有私有的 ``_validate_properties``。
+        bead_evaluator = BeadForceEvaluator(
             ForceEvaluator.from_model(provider),
+            (FORCES, POTENTIAL_ENERGY, VIRIAL),
+        )
+        ensemble = PIMDMTKNPH(
+            bead_evaluator,
             BarostatConfig.aniso(args.tau_p),
             tau_t=0.1,
             seed=args.seed,
@@ -116,6 +131,13 @@ def main() -> int:
             ensemble,
         )
         simulation.initialize()
+
+        # Pressure and volume at the starting configuration: they separate "the barostat
+        # is wrong" from "the starting cell is far from equilibrium", which the drift
+        # alone cannot distinguish.
+        # 初始构型的压力与体积：用以区分"恒压器错了"与"初始盒子离平衡太远"，单看漂移无法分辨。
+        initial_pressure_gpa = float(ensemble.get_pressure(state, context))
+        initial_volume = float(host(state.volume).reshape(()))
 
         enthalpies = []
         volumes = []
@@ -133,6 +155,8 @@ def main() -> int:
             volumes.append(float(host(state.volume).reshape(())))
 
         return {
+            "initial_pressure_gpa": initial_pressure_gpa,
+            "initial_volume": initial_volume,
             "enthalpies": enthalpies,
             "volumes": volumes,
             "has_thermostat_extension": state.has_extension("nh_thermostat"),
@@ -158,6 +182,8 @@ def main() -> int:
         failures.append("the cell never moved")
 
     summary = {
+        "initial_pressure_gpa": result["initial_pressure_gpa"],
+        "initial_volume": result["initial_volume"],
         "steps": args.steps,
         "beads": args.beads,
         "enthalpy_systematic_drift_relative": systematic,
