@@ -646,3 +646,106 @@ class TestZeroBiasAddsExactlyNothing:
         assert not np.array_equal(
             np.asarray(merged.forces), np.asarray(physics.forces)
         )
+
+
+class TestInnerValidationAndOwnership:
+    """Closeout regressions: inner cache invalidation, ownership, and parameter immutability."""
+
+    def test_parameter_key_change_at_same_geometry_refreshes_forces(self):
+        class ParamProvider:
+            cache_state_fields = ("r", "box")
+            cache_context_fields = ()
+
+            def __init__(self, f0):
+                self.f0 = f0
+                self.results = {}
+
+            def cache_parameter_key(self):
+                return ("ParamProvider", self.f0)
+
+            def compute(self, state, context, properties):
+                n = state.N
+                forces = np.full((n, 3), self.f0, dtype=float)
+                self.results = {
+                    FORCES: forces,
+                    POTENTIAL_ENERGY: 0.0,
+                    VIRIAL: np.zeros((3, 3), dtype=float),
+                }
+                return self.results
+
+            def compute_fresh(self, state, context, properties):
+                return self.compute(state, context, properties)
+
+        state, _ext = _system([0.0, 2.0, 1.0, 3.0])
+        provider = ParamProvider(1.0)
+        wrapper = CentroidBiasBeadEvaluator(
+            BeadForceEvaluator(provider, (FORCES, POTENTIAL_ENERGY, VIRIAL)),
+            HarmonicUmbrella(k=2.0),
+        )
+        first = wrapper.compute(state, None, (FORCES,))
+        np.testing.assert_allclose(np.asarray(first.forces)[:, 0, 0], -2.0)
+
+        provider.f0 = 9.0
+        second = wrapper.compute(state, None, (FORCES,))
+        np.testing.assert_allclose(np.asarray(second.forces)[:, 0, 0], 6.0)
+
+    def test_hot_cache_does_not_bypass_property_validation(self):
+        state, _ext = _system([0.0, 2.0, 1.0, 3.0])
+        wrapper = CentroidBiasBeadEvaluator(
+            BeadForceEvaluator(ZeroProvider(), (FORCES,)),
+            HarmonicUmbrella(k=2.0),
+        )
+        wrapper.compute(state, None, (FORCES,))
+        with pytest.raises(ValueError):
+            wrapper.compute(state, None, (POTENTIAL_ENERGY,))
+
+    def test_first_returned_packet_mutation_does_not_pollute_cache(self):
+        state, _ext = _system([0.0, 2.0, 1.0, 3.0])
+        wrapper = CentroidBiasBeadEvaluator(
+            BeadForceEvaluator(ZeroProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)),
+            HarmonicUmbrella(k=2.0),
+        )
+        first = wrapper.compute(state, None, (FORCES,))
+        expected = np.array(np.asarray(first.forces), copy=True)
+        np.asarray(first.forces)[...] = 123.0
+
+        second = wrapper.compute(state, None, (FORCES,))
+        np.testing.assert_allclose(np.asarray(second.forces), expected)
+
+    def test_harmonic_umbrella_parameters_are_immutable_and_invalidate_clears_last(self):
+        center = np.array([[1.0, 0.0, 0.0]], dtype=float)
+        bias = HarmonicUmbrella(k=2.0, center=center)
+        center[0, 0] = 99.0
+        assert bias.parameters()["center"] == (1.0, 0.0, 0.0)
+        with pytest.raises(AttributeError):
+            bias.k = 5.0
+        with pytest.raises(ValueError):
+            bias.center[0, 0] = 5.0
+
+        state, _ext = _system([0.0, 2.0, 1.0, 3.0])
+        wrapper = CentroidBiasBeadEvaluator(
+            BeadForceEvaluator(ZeroProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)),
+            bias,
+        )
+        wrapper.compute(state, None, (FORCES, POTENTIAL_ENERGY))
+        assert wrapper.last_evaluation(state)["energy"] == pytest.approx(0.25)
+        wrapper.invalidate()
+        with pytest.raises(ValueError, match="not been evaluated"):
+            wrapper.last_evaluation(state)
+
+    def test_pairs_provider_is_not_reused_across_external_state_changes(self):
+        state, _ext = _system([0.0, 2.0, 1.0, 3.0])
+        calls = {"n": 0}
+
+        def provider(q_c, cell):
+            calls["n"] += 1
+            return np.zeros((0, 2), dtype=np.int64)
+
+        wrapper = CentroidBiasBeadEvaluator(
+            BeadForceEvaluator(ZeroProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)),
+            HarmonicUmbrella(k=2.0),
+            pairs_provider=provider,
+        )
+        wrapper.compute(state, None, (FORCES,))
+        wrapper.compute(state, None, (FORCES,))
+        assert calls["n"] == 2

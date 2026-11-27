@@ -59,23 +59,37 @@ class HarmonicUmbrella:
                 "a bias needs a numeric k; to run without a bias, do not wrap the "
                 "evaluator at all"
             )
-        self.k = float(k)
-        # Keep the centre on the caller's device, but resolve the cache identity once:
-        # ``parameters`` is consulted on every geometry check, and turning a device
-        # array into a tuple there would force a host sync per kick.
-        # 质心保留在调用方的设备上，但把缓存身份解析一次：``parameters`` 每次几何检查都会用到，
-        # 在那里把设备数组转成元组会让每次 kick 强制一次主机同步。
+        self._k = float(k)
         if center is None:
-            self.center = None
-            self._parameters = {"k": self.k, "center": None}
+            self._center = None
+            self._parameters = {"k": self._k, "center": None}
         else:
-            host = np.asarray(center, dtype=float)
-            self.center = center
-            self._parameters = {"k": self.k, "center": tuple(host.ravel().tolist())}
+            xp = _array_module(center)
+            owned = xp.array(center, dtype=float, copy=True)
+            if xp is np:
+                owned.setflags(write=False)
+            self._center = owned
+            host = np.asarray(owned.get() if hasattr(owned, "get") else owned, dtype=float)
+            self._parameters = {"k": self._k, "center": tuple(host.ravel().tolist())}
+
+    @property
+    def k(self) -> float:
+        """Spring constant in eV/A^2 (read-only). / 弹簧常数（只读）。"""
+        return self._k
+
+    @property
+    def center(self) -> Optional[Any]:
+        """Reference center (read-only view or owned copy). / 参考中心（只读）。"""
+        if self._center is None:
+            return None
+        xp = _array_module(self._center)
+        if xp is np:
+            return self._center
+        return xp.array(self._center, copy=True)
 
     def parameters(self) -> dict:
-        """Cache identity. / 缓存身份。"""
-        return self._parameters
+        """Cache identity (defensive copy). / 缓存身份（返回副本）。"""
+        return dict(self._parameters)
 
     def evaluate(self, positions: Any, cell: Any = None, side_array: Any = None) -> dict:
         """Return ``V``, ``-grad V`` and the outer-product virial at ``positions``.
@@ -92,7 +106,7 @@ class HarmonicUmbrella:
         """
         xp = _array_module(positions)
         q = xp.asarray(positions)
-        center = self.center
+        center = self._center
         if center is None:
             displacement = q
         else:
@@ -179,24 +193,17 @@ class CentroidBiasBeadEvaluator:
         # 系综在运行前会检查声明的超集（守恒量需要势能），因此包装层必须转达内层声明，
         # 而不是看起来像一个什么都没声明的新 provider。
         self.properties = tuple(getattr(evaluator, "properties", ()))
-        self._cache_key: Optional[tuple] = None
-        self._cache: Optional[BeadForcePacket] = None
-        # The most recent evaluation, with the geometry it belongs to.  An observer must
-        # report the values the committed step actually used, so reading them has to be
-        # tied to a geometry key -- otherwise a callback can silently report the previous
-        # step's number after the state moved.
-        # 最近一次求值及其所属几何。observer 必须报告已提交步真正用到的值，因此读取必须绑定
-        # 几何键——否则状态变化后回调会静默报告上一步的数。
+        # Cache only the bias evaluation at (centroid, box, parameters) when no
+        # external pairs_provider is attached.  The physical packet is always
+        # obtained through ``self.evaluator.compute(...)`` so inner routing,
+        # species/PBC, parameter-key, and property checks never get bypassed, and
+        # the merged packet returned to callers is never shared with any cache.
+        self._bias_cache: Optional[dict] = None
         self._last: Optional[dict] = None
 
     # -- identity ---------------------------------------------------------------
     def bias_component_name(self) -> str:
-        """Marker the checkpoint guard looks for. / 检查点守卫查找的标记。
-
-        The dynamics core must not import this package, so it cannot test the class;
-        it asks for this name instead.
-        dynamics 核心不 import 本包，因此无法直接判断类型，改为询问这个名字。
-        """
+        """Marker the checkpoint guard looks for. / 检查点守卫查找的标记。"""
         return type(self.bias).__name__
 
     def validate_properties(self, properties: Optional[Any] = None) -> None:
@@ -206,68 +213,50 @@ class CentroidBiasBeadEvaluator:
             validate(properties)
 
     def invalidate(self, *args: Any, **kwargs: Any) -> None:
-        """Drop the merged packet and invalidate the inner one. / 丢弃合并力包并连带失效内层。"""
-        self._cache_key = None
-        self._cache = None
+        """Drop cached bias diagnostics and invalidate the inner evaluator."""
+        self._bias_cache = None
+        self._last = None
         invalidate = getattr(self.evaluator, "invalidate", None)
         if callable(invalidate):
             invalidate(*args, **kwargs)
 
-    # -- evaluation -------------------------------------------------------------
-    def _geometry_key(self, extension: Any, state: Any, xp: Any) -> tuple:
-        """Exact geometry plus the bias parameters; no step numbers, no tolerances.
-
-        精确几何加偏置参数；不使用步号，也不使用容差。
-        """
-        bead_r = xp.asarray(extension.bead_r)
-        box = xp.asarray(state.box)
+    @staticmethod
+    def _same_array(left: Any, right: Any, xp: Any) -> bool:
+        if left is None and right is None:
+            return True
+        if left is None or right is None:
+            return False
+        la = xp.asarray(left)
+        ra = xp.asarray(right)
         return (
-            bead_r.tobytes(),
-            box.tobytes(),
-            tuple(bead_r.shape),
-            repr(sorted(self.bias.parameters().items())),
+            la.shape == ra.shape
+            and la.dtype == ra.dtype
+            and bool(xp.array_equal(la, ra))
         )
-
 
     @staticmethod
-    def _copy(packet: BeadForcePacket, xp: Any) -> BeadForcePacket:
-        """Copy a packet's arrays so each caller owns what it receives.
-        复制力包数组，使每个调用方拥有自己拿到的东西。
-        """
-        return BeadForcePacket(
-            forces=None if packet.forces is None else xp.array(packet.forces, copy=True),
-            energy=None if packet.energy is None else xp.array(packet.energy, copy=True),
-            virial=None if packet.virial is None else xp.array(packet.virial, copy=True),
-            available=list(packet.available),
-            P=packet.P,
-            N=packet.N,
-        )
-
+    def _bias_params(bias: Any) -> tuple:
+        return tuple(sorted(bias.parameters().items()))
 
     def last_evaluation(self, state: Any) -> dict:
         """Return the CV and bias energy of the most recent evaluation.
 
-        Raises if the geometry no longer matches, so a caller cannot report a stale
-        number after the state moved.
-
-        返回最近一次求值的 CV 与偏置能量。几何已变化时抛错，使调用方无法在状态变动后报告
-        过期的数值。
-
-        Args:
-            state: Current simulation state. / 当前模拟状态。
-
-        Returns:
-            ``{"cv": float, "energy": float}`` in eV.
-
-        Raises:
-            ValueError: If nothing has been evaluated, or the geometry changed.
+        Raises if invalidated or if bead geometry, box, or bias parameters changed.
         """
         if self._last is None:
             raise ValueError("the bias has not been evaluated yet")
         extension = state.get_extension("ring_polymer")
-        xp = _array_module(getattr(extension, "bead_r", None), state.r)
-        current = self._geometry_key(extension, state, xp)
-        if current != self._last["key"]:
+        if extension is None or extension.bead_r is None:
+            raise ValueError("the bias values are stale: ring_polymer extension missing")
+        xp = _array_module(extension.bead_r, state.r)
+        bead_r = xp.asarray(extension.bead_r)
+        box = getattr(state, "box", None)
+        params = self._bias_params(self.bias)
+        if (
+            not self._same_array(bead_r, self._last["bead_r"], xp)
+            or not self._same_array(box, self._last["box"], xp)
+            or params != self._last["params"]
+        ):
             raise ValueError(
                 "the bias values are stale: the ring-polymer geometry changed since they "
                 "were computed. Report them from the step that committed them, not after "
@@ -281,63 +270,75 @@ class CentroidBiasBeadEvaluator:
         context: Any = None,
         properties: Optional[Any] = None,
     ) -> BeadForcePacket:
-        """Return the merged packet, evaluating the bias once per exact geometry.
-
-        Args:
-            state: Simulation state with a populated extension. / 具有已填充扩展的状态。
-            context: Forwarded to the inner evaluator. / 传给内层求值器。
-            properties: Requested properties. / 请求的属性。
-
-        Returns:
-            A new packet whose arrays are owned by it. / 一个数组归自身拥有的新力包。
-
-        Raises:
-            ValueError: If the extension is missing.
-        """
+        """Return an owned merged packet after running the inner physical evaluator."""
         extension = state.get_extension("ring_polymer")
         if extension is None or extension.bead_r is None:
             raise ValueError(
                 "the centroid bias needs a populated ring-polymer extension"
             )
-        xp = _array_module(extension.bead_r, state.r)
-        key = self._geometry_key(extension, state, xp)
-        if self._cache is not None and self._cache_key == key:
-            # Hand back a copy.  A cached packet returned by reference lets a caller that
-            # writes into what it received -- an integrator scaling forces in place, a
-            # diagnostic zeroing an array -- corrupt every later reader at this geometry.
-            # 返回副本。若把缓存力包按引用交出去，任何就地写入的调用方（缩放力的积分器、清零数组
-            # 的诊断）都会污染同一几何下的所有后续读取。
-            return self._copy(self._cache, xp)
 
+        # Always go through the inner evaluator so routing, species/PBC,
+        # parameter-key, and requested-property checks are never bypassed.
         packet = self.evaluator.compute(state, context, properties)
+
+        xp = _array_module(extension.bead_r, state.r)
         bead_r = xp.asarray(extension.bead_r)
-        P = int(bead_r.shape[0])
         q_c = centroid_of(bead_r)
         cell = getattr(state, "box", None)
-        side_array = None
-        if self.pairs_provider is not None:
-            side_array = self.pairs_provider(q_c, cell)
-        if side_array is None:
-            bias = self.bias.evaluate(q_c, cell)
+        params = self._bias_params(self.bias)
+
+        cached = self._bias_cache
+        if (
+            self.pairs_provider is None
+            and cached is not None
+            and cached["params"] == params
+            and self._same_array(bead_r, cached["bead_r"], xp)
+            and self._same_array(cell, cached["box"], xp)
+        ):
+            bias_energy = cached["energy"]
+            bias_forces = cached["forces"]
+            bias_virial = cached["virial"]
+            cv = cached["cv"]
         else:
-            bias = self.bias.evaluate(q_c, cell, side_array)
-        bias_energy = float(bias["energy"])
-        bias_forces = xp.asarray(bias["forces"])
-        bias_virial = xp.asarray(bias["virial"])
+            side_array = None
+            if self.pairs_provider is not None:
+                side_array = self.pairs_provider(q_c, cell)
+            if side_array is None:
+                bias = self.bias.evaluate(q_c, cell)
+            else:
+                bias = self.bias.evaluate(q_c, cell, side_array)
+            bias_energy = float(bias["energy"])
+            bias_forces = xp.array(bias["forces"], copy=True)
+            bias_virial = xp.array(bias["virial"], copy=True)
+            cv = float(bias["cv"]) if "cv" in bias else None
+            if self.pairs_provider is None:
+                self._bias_cache = {
+                    "bead_r": xp.array(bead_r, copy=True),
+                    "box": None if cell is None else xp.array(cell, copy=True),
+                    "params": params,
+                    "energy": bias_energy,
+                    "forces": bias_forces,
+                    "virial": bias_virial,
+                    "cv": cv,
+                }
 
         available = list(packet.available)
         forces = energy = virial = None
         if packet.forces is not None:
-            # Owned copy: the inner packet is a cache and must not be touched.
             forces = xp.array(packet.forces, copy=True) + bias_forces[None, :, :]
         if packet.energy is not None:
-            # Per-bead energy V(q_c): its bead average is U_bias and its bead sum is
-            # P*V(q_c) = H_bias.  P 个 bead 的均值是 U_bias，求和是 H_bias。
             energy = xp.array(packet.energy, copy=True) + bias_energy
         if packet.virial is not None:
             virial = xp.array(packet.virial, copy=True) + bias_virial[None, :, :]
 
-        merged = BeadForcePacket(
+        self._last = {
+            "bead_r": xp.array(bead_r, copy=True),
+            "box": None if cell is None else xp.array(cell, copy=True),
+            "params": params,
+            "cv": cv,
+            "energy": bias_energy,
+        }
+        return BeadForcePacket(
             forces=forces,
             energy=energy,
             virial=virial,
@@ -345,11 +346,3 @@ class CentroidBiasBeadEvaluator:
             P=packet.P,
             N=packet.N,
         )
-        self._cache_key = key
-        self._cache = merged
-        self._last = {
-            "key": key,
-            "cv": float(bias.get("cv", float("nan"))) if "cv" in bias else None,
-            "energy": bias_energy,
-        }
-        return merged
