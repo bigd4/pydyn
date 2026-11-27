@@ -302,3 +302,62 @@ def test_verlet_empty_edges_and_static_changes():
             state.atomic_number[0] = 7
         else:
             state.pbc[0] = ~state.pbc[0]
+
+
+def test_small_cell_neighbor_wraps_unwrapped_positions():
+    """Unwrapped atoms must yield identical neighbor displacements without mutating state.r."""
+    _require_cuda_device()
+    from pydyn.neighbors.small_cell_neighbor import SmallCellNeighborList
+
+    cell = np.array([[3.0, 0.0, 0.0], [0.8, 3.0, 0.0], [0.0, 0.0, 3.2]])
+    base_pos = np.array([[0.2, 0.3, 0.4], [2.4, 2.7, 1.1]])
+    state_ref = State().from_atoms(
+        Atoms("CC", positions=base_pos, cell=cell, pbc=[True, True, False])
+    )
+    nb = SmallCellNeighborList(cutoff=2.2)
+    i_ref, j_ref, off_ref = nb.find_neighbor(state_ref)
+    dr_ref = cp.asnumpy(state_ref.r[j_ref] - state_ref.r[i_ref] + off_ref)
+    edges_ref = sorted(
+        (int(ii), int(jj), tuple(np.round(vec, 10)))
+        for ii, jj, vec in zip(cp.asnumpy(i_ref), cp.asnumpy(j_ref), dr_ref)
+    )
+    # Periodic self-image must exist because h_0 = 3.0 > 2.2? Wait: test cutoff=3.1 too below.
+    shifts = np.array([3 * cell[0] - 2 * cell[1], -4 * cell[0] + 5 * cell[1]])
+    unwrapped_pos = base_pos + shifts
+    state_unwrapped = State().from_atoms(
+        Atoms("CC", positions=unwrapped_pos, cell=cell, pbc=[True, True, False])
+    )
+    before_r = state_unwrapped.r.copy()
+    i_got, j_got, off_got = nb.find_neighbor(state_unwrapped)
+    cp.testing.assert_array_equal(state_unwrapped.r, before_r)
+    dr_got = cp.asnumpy(state_unwrapped.r[j_got] - state_unwrapped.r[i_got] + off_got)
+    edges_got = sorted(
+        (int(ii), int(jj), tuple(np.round(vec, 10)))
+        for ii, jj, vec in zip(cp.asnumpy(i_got), cp.asnumpy(j_got), dr_got)
+    )
+    assert edges_got == edges_ref
+
+    # Self-images across periodic boundaries when cell < cutoff
+    nb_self = SmallCellNeighborList(cutoff=3.5)
+    si_ref, sj_ref, soff_ref = nb_self.find_neighbor(state_ref)
+    si_got, sj_got, soff_got = nb_self.find_neighbor(state_unwrapped)
+    self_ref = sorted(
+        tuple(np.round(vec, 10))
+        for ii, jj, vec in zip(
+            cp.asnumpy(si_ref),
+            cp.asnumpy(sj_ref),
+            cp.asnumpy(state_ref.r[sj_ref] - state_ref.r[si_ref] + soff_ref),
+        )
+        if ii == jj
+    )
+    self_got = sorted(
+        tuple(np.round(vec, 10))
+        for ii, jj, vec in zip(
+            cp.asnumpy(si_got),
+            cp.asnumpy(sj_got),
+            cp.asnumpy(state_unwrapped.r[sj_got] - state_unwrapped.r[si_got] + soff_got),
+        )
+        if ii == jj
+    )
+    assert len(self_ref) > 0
+    assert self_got == self_ref

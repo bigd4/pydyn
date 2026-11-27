@@ -49,83 +49,85 @@ class SmallCellNeighborList:
                     shape (n_pairs, 3).
                     / 加到 r_j - r_i 上的 PBC 镜像平移量，形状 (n_pairs, 3)。
         """
-        r = state.r           # (N, 3)
-        box = state.box       # (3, 3) — row vectors
-        pbc = state.pbc       # (3,) bool
-        N = state.N
+        import numpy as np
+
+        r = cp.asarray(state.r, dtype=cp.float64)
+        box = cp.asarray(state.box, dtype=cp.float64)
+        pbc_np = cp.asnumpy(cp.asarray(state.pbc, dtype=cp.bool_))
+        if pbc_np.shape != (3,):
+            raise ValueError("state.pbc must have shape (3,)")
+        N = int(state.N)
         rc = self.cutoff
 
-        # --- Determine how many image replicas needed per direction ---
-        # For lattice vector a_k, the perpendicular height h_k = V / |a_i × a_j|.
-        # We need n_k = ceil(cutoff / h_k) replicas in direction k.
+        if N == 0:
+            empty = cp.array([], dtype=cp.int32)
+            return empty, empty, cp.zeros((0, 3), dtype=cp.float64)
+
+        # Wrap periodic coordinates into [0, 1) without mutating state.r.
+        # Image-stencil bounds assume atoms lie within one primary cell; track integer
+        # windings so returned offsets remain exact for unwrapped coordinates.
+        if bool(pbc_np.any()):
+            pbc_mask = cp.asarray(pbc_np, dtype=cp.bool_)
+            inv_box = cp.linalg.inv(box)
+            fractional = r @ inv_box
+            atom_images = cp.where(
+                pbc_mask[None, :], cp.floor(fractional), 0
+            ).astype(cp.int64)
+            r_wrapped = r - atom_images.astype(cp.float64) @ box
+        else:
+            atom_images = cp.zeros((N, 3), dtype=cp.int64)
+            r_wrapped = r
+
         box_np = cp.asnumpy(box)
         a0, a1, a2 = box_np[0], box_np[1], box_np[2]
-        vol = abs(float(cp.linalg.det(box)))
+        vol = abs(float(np.linalg.det(box_np)))
 
-        cross01 = cp.asnumpy(cp.cross(cp.asarray(a0), cp.asarray(a1)))
-        cross12 = cp.asnumpy(cp.cross(cp.asarray(a1), cp.asarray(a2)))
-        cross20 = cp.asnumpy(cp.cross(cp.asarray(a2), cp.asarray(a0)))
+        h0 = vol / float(np.linalg.norm(np.cross(a1, a2)))
+        h1 = vol / float(np.linalg.norm(np.cross(a2, a0)))
+        h2 = vol / float(np.linalg.norm(np.cross(a0, a1)))
 
-        import numpy as np
-        h0 = vol / np.linalg.norm(cross12)
-        h1 = vol / np.linalg.norm(cross20)
-        h2 = vol / np.linalg.norm(cross01)
+        n0 = math.ceil(rc / h0) if pbc_np[0] else 0
+        n1 = math.ceil(rc / h1) if pbc_np[1] else 0
+        n2 = math.ceil(rc / h2) if pbc_np[2] else 0
 
-        n0 = math.ceil(rc / h0) if pbc[0] else 0
-        n1 = math.ceil(rc / h1) if pbc[1] else 0
-        n2 = math.ceil(rc / h2) if pbc[2] else 0
+        range0 = np.arange(-n0, n0 + 1, dtype=np.int64)
+        range1 = np.arange(-n1, n1 + 1, dtype=np.int64)
+        range2 = np.arange(-n2, n2 + 1, dtype=np.int64)
 
-        # --- Build all image shift vectors ---
-        # shifts = n0 * a0 + n1 * a1 + n2 * a2 for all (n0, n1, n2)
-        range0 = cp.arange(-n0, n0 + 1, dtype=cp.float64)
-        range1 = cp.arange(-n1, n1 + 1, dtype=cp.float64)
-        range2 = cp.arange(-n2, n2 + 1, dtype=cp.float64)
-
-        g0, g1, g2 = cp.meshgrid(range0, range1, range2, indexing='ij')
-        # (2n0+1, 2n1+1, 2n2+1) each → flatten
-        n_images = g0.size
-        g0 = g0.ravel()[:, None]  # (n_images, 1)
-        g1 = g1.ravel()[:, None]
-        g2 = g2.ravel()[:, None]
-
-        # shifts: (n_images, 3)
-        shifts = g0 * box[0] + g1 * box[1] + g2 * box[2]
-
-        # --- Compute all pairwise distances across images ---
-        # For each image s, for all (i, j): d = r_j + s - r_i
-        # Use broadcasting: r_j[None, :, :] + shifts[:, None, :] - r_i[None, :, :]
-        # → shape (n_images, N, N, 3) — may be large; process per image for memory
+        g0, g1, g2 = np.meshgrid(range0, range1, range2, indexing="ij")
+        image_indices_np = np.stack([g0.ravel(), g1.ravel(), g2.ravel()], axis=1)
+        image_indices = cp.asarray(image_indices_np, dtype=cp.int64)
+        n_images = len(image_indices_np)
+        shifts = image_indices.astype(cp.float64) @ box
 
         idx_i_list = []
         idx_j_list = []
         offset_list = []
-
         rc_sq = rc * rc
 
         for s in range(n_images):
-            shift = shifts[s]  # (3,)
-            # dr[i, j] = r[j] - r[i] + shift, shape (N, N, 3)
-            dr = r[None, :, :] - r[:, None, :] + shift[None, None, :]  # (N, N, 3)
-            dist_sq = cp.sum(dr * dr, axis=2)  # (N, N)
+            shift = shifts[s]
+            dr = r_wrapped[None, :, :] - r_wrapped[:, None, :] + shift[None, None, :]
+            dist_sq = cp.sum(dr * dr, axis=2)
 
-            # Exclude self-interaction (i==j) in the zero-image cell
-            is_zero_image = (g0[s, 0] == 0) and (g1[s, 0] == 0) and (g2[s, 0] == 0)
+            is_zero_image = (
+                image_indices_np[s, 0] == 0
+                and image_indices_np[s, 1] == 0
+                and image_indices_np[s, 2] == 0
+            )
             if is_zero_image:
                 cp.fill_diagonal(dist_sq, rc_sq + 1.0)
 
-            # Find pairs within cutoff
             mask = dist_sq < rc_sq
             ii, jj = cp.where(mask)
 
             if len(ii) > 0:
                 idx_i_list.append(ii.astype(cp.int32))
                 idx_j_list.append(jj.astype(cp.int32))
-                # Store the PBC image shift only (not the full displacement).
-                # The force model computes r_j - r_i + offset internally.
-                # 仅存储 PBC 镜像偏移（非完整位移），力场模型内部计算 r_j - r_i + offset。
-                offset_list.append(
-                    cp.broadcast_to(shift[None, :], (len(ii), 3)).copy()
+                pair_images = (
+                    image_indices[s][None, :] + atom_images[ii] - atom_images[jj]
                 )
+                offset_list.append(pair_images.astype(cp.float64) @ box)
 
         if len(idx_i_list) == 0:
             empty = cp.array([], dtype=cp.int32)
