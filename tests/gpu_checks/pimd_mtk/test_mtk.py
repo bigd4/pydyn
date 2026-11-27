@@ -166,3 +166,126 @@ class TestPIMDNPHRemovesOnlyTheParticleThermostat:
         ]
         nph_names = [(type(op).__name__, w) for op, w in nph.op_list]
         assert nph_names == npt_kept
+
+
+class TestMeasureAndPartialCoupling:
+    """Closeout regressions: 1/2/3-axis phase-space Jacobian, partial coupling DOF, and API."""
+
+    @pytest.mark.parametrize(
+        "config,expected_dof",
+        [
+            (BarostatConfig.iso(0.5), 1),
+            (BarostatConfig.aniso(0.5), 3),
+            (BarostatConfig.tri(0.5), 6),
+            (BarostatConfig(("x", "y"), "xy", 0.5), 1),
+            (BarostatConfig(("x", "y", "z"), "xy", 0.5), 2),
+            (BarostatConfig(("x", "z"), "xz", 0.5), 1),
+            (BarostatConfig(("y", "z"), "yz", 0.5), 1),
+            (BarostatConfig(("x", "y", "z", "xy"), "xy", 0.5), 3),
+        ],
+    )
+    def test_pressure_dof_counts_independent_piston_modes(self, config, expected_dof):
+        assert config.pressure_dof == expected_dof
+
+    def test_unwired_pressure_argument_is_rejected(self):
+        evaluator = BeadForceEvaluator(
+            HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+        )
+        with pytest.raises(TypeError):
+            PIMDMTKNPT(evaluator, BarostatConfig.iso(0.5), pressure=2.0)
+
+    def test_partial_axis_mtk_rejects_constraints(self):
+        from types import SimpleNamespace
+        from pydyn.constraints import RemoveCOMMomentum
+
+        evaluator = BeadForceEvaluator(
+            HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+        )
+        npt = PIMDMTKNPT(evaluator, BarostatConfig(("x",), "none", 0.5))
+        ctx = SimpleNamespace(
+            target_temp=300.0,
+            constraints=[RemoveCOMMomentum()],
+            target_stress=TargetStress.constant({"x": 1.0}, unit="GPa"),
+        )
+        with pytest.raises(ValueError, match="constraints"):
+            npt.validate_context(ctx)
+
+    @pytest.mark.parametrize(
+        "components",
+        [("x",), ("x", "y"), ("x", "y", "z")],
+    )
+    def test_centroid_cell_and_kick_preserve_phase_space_volume(self, components):
+        """Finite-difference Jacobian of (q_c, p_c, V) under kick + cell flow must be 1."""
+        from types import SimpleNamespace
+        from pydyn.dynamics.ensembles.pimd_mtk import _MTKBeadKickOp, _MTKCentroidCellOp
+
+        class ZeroBeadEval:
+            properties = (FORCES, POTENTIAL_ENERGY, VIRIAL)
+
+            def compute(self, state, context, properties=(FORCES,)):
+                from pydyn.dynamics.beadforce import BeadForcePacket
+                ext = state.get_extension("ring_polymer")
+                P, N, _ = ext.bead_r.shape
+                return BeadForcePacket(
+                    forces=np.zeros((P, N, 3), dtype=float),
+                    energy=np.zeros(P, dtype=float),
+                    virial=np.zeros((P, 3, 3), dtype=float),
+                    available=list(properties),
+                    P=P,
+                    N=N,
+                )
+
+        # Fake rate_tensor with numpy so test runs on CPU node without CUDA driver
+        config = BarostatConfig(components, "none", 0.5)
+        rates_map = {"x": 0.7, "y": -0.4, "z": 0.2}
+        config.rate_tensor = lambda r: np.diag([
+            float(r[components.index(c)]) if c in components else 0.0
+            for c in ("x", "y", "z")
+        ])
+
+        kick = _MTKBeadKickOp(ZeroBeadEval(), config)
+        cell_op = _MTKCentroidCellOp(config)
+        P, N, dt = 4, 2, 0.03
+        box_p_vals = np.array([rates_map[c] for c in components], dtype=float)
+        W_vals = np.ones(len(components), dtype=float)
+
+        def evolve(vec):
+            # vec: [q_c (N*3), p_c (N*3), V (1)]
+            q_c = vec[: N * 3].reshape(N, 3)
+            p_c = vec[N * 3 : 2 * N * 3].reshape(N, 3)
+            vol = float(vec[-1])
+            with pydyn_state.use_backend("numpy"):
+                st = pydyn_state.State(
+                    r=q_c.copy(),
+                    p=p_c.copy(),
+                    m=np.array([1.0, 2.0]),
+                    box=np.diag([vol ** (1.0 / 3.0)] * 3),
+                    pbc=np.array([True, True, True]),
+                )
+                ext = RingPolymerExtension(P=P, T_ref=300.0, nm_factor=np.ones(P))
+                ext.bead_r = np.broadcast_to(q_c[None, :, :], (P, N, 3)).copy()
+                ext.bead_p = np.broadcast_to(p_c[None, :, :], (P, N, 3)).copy()
+                st.register_extension(ext)
+                st.register_extension(
+                    SimpleNamespace(descriptor="mttk_barostat", box_p=box_p_vals, W=W_vals)
+                )
+                kick.apply(st, None, dt)
+                cell_op.apply(st, None, dt)
+                out_q = ext.centroid_r().ravel()
+                out_p = ext.centroid_p().ravel()
+                out_v = np.array([float(np.linalg.det(st.box))])
+                return np.concatenate([out_q, out_p, out_v])
+
+        base = np.concatenate([
+            np.array([0.3, -0.5, 0.2, -0.1, 0.4, -0.6]),
+            np.array([0.8, -0.3, 0.5, -0.7, 0.2, 0.9]),
+            np.array([12.0]),
+        ])
+        eps = 1e-6
+        jac = np.zeros((len(base), len(base)), dtype=float)
+        for j in range(len(base)):
+            dp = np.zeros_like(base)
+            dp[j] = eps
+            jac[:, j] = (evolve(base + dp) - evolve(base - dp)) / (2.0 * eps)
+        det = float(np.linalg.det(jac))
+        assert det == pytest.approx(1.0, abs=1e-7)

@@ -39,7 +39,7 @@ from ...constants import Constants
 from ...context import pressure_from_eVA3
 from ...forces.properties import FORCES
 from ..beadforce import BeadForceEvaluator
-from .barostat import BarostatConfig, COMPONENT_AXES, NORMAL_COMPONENTS
+from .barostat import BarostatConfig, COMPONENT_AXES, COMPONENT_INDICES, NORMAL_COMPONENTS
 from .base import Operator
 from .pimd import (
     CentroidDriftOp,
@@ -185,7 +185,7 @@ class _MTKBeadKickOp(Operator):
         self.force_evaluator = force_evaluator
         self.config = config
         self._shear = _has_shear(config)
-        self._axes = (0, 1, 2) if config.active_normal_components else _active_axes(config)
+        self._axes = _active_axes(config)
 
     def apply(self, state: Any, context: Any, dt: float) -> None:
         extension = _extension(state)
@@ -201,7 +201,9 @@ class _MTKBeadKickOp(Operator):
                 rates[self.config.components.index(name)]
                 for name in active_normals
             ) / (len(active_normals) * int(state.N))
-            rate_tensor = rate_tensor + mtk_rate * xp.eye(3, dtype=rate_tensor.dtype)
+            for name in active_normals:
+                axis = COMPONENT_INDICES[name][0]
+                rate_tensor[axis, axis] = rate_tensor[axis, axis] + mtk_rate
 
         forces = xp.asarray(packet.forces)
         centroid_p = extension.centroid_p()
@@ -331,9 +333,7 @@ class PIMDMTKNPT(PIMDBase):
         force_evaluator: Bead force evaluator. / bead 求力器。
         barostat: A :class:`BarostatConfig`. / 恒压器配置。
         tau_t: Particle thermostat coupling time in ps. / 粒子恒温器耦合时间（ps）。
-        pressure: External pressure in GPa, used when ``barostat`` is isotropic and no
-            tensor target is supplied. / 外压（GPa），仅在各向同性且未给张量目标时使用。
-        seed: Seed for both noise streams. / 两个噪声流的种子。
+        seed: Seed for the particle thermostat stream. / 粒子恒温器种子。
     """
 
     def __init__(
@@ -342,14 +342,12 @@ class PIMDMTKNPT(PIMDBase):
         barostat: BarostatConfig,
         *,
         tau_t: float = 0.1,
-        pressure: float = 0.0,
         seed: Optional[int] = None,
         kind: str = "exact",
     ) -> None:
         super().__init__(force_evaluator)
         self.config = barostat
         self.tau_t = float(tau_t)
-        self.pressure = float(pressure)
         self.seed = None if seed is None else int(seed)
 
         from .nhc import MTTKNPTBarostatOp
@@ -396,8 +394,15 @@ class PIMDMTKNPT(PIMDBase):
         ]
 
     def validate_context(self, context: Any) -> None:
-        """Validate schedule-level barostat requirements."""
+        """Validate schedule-level barostat requirements and constraint compatibility."""
         self.config.validate_specification(context)
+        constraints = tuple(getattr(context, "constraints", ()) or ())
+        normals = self.config.active_normal_components
+        if constraints and 0 < len(normals) < 3:
+            raise ValueError(
+                "projected 1-axis/2-axis PIMD-MTK barostats do not support "
+                "momentum constraints"
+            )
 
     def prepare_barostat(self, state: Any, context: Any) -> None:
         """Set the per-component piston masses from the reference temperature.
@@ -452,50 +457,22 @@ class PIMDMTKNPT(PIMDBase):
 
         判据改为检查数值而非存在性：每步重写质量开销很小，且让这一不变式不依赖扩展如何创建。
         """
+        constraints = tuple(getattr(context, 'constraints', ()) or ())
+        normals = self.config.active_normal_components
+        if constraints and 0 < len(normals) < 3:
+            raise ValueError(
+                'projected 1-axis/2-axis PIMD-MTK barostats do not support '
+                'momentum constraints'
+            )
         self.prepare_barostat(state, context)
         super().step(state, context, dt, hooks=hooks)
 
     def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:
-        """Extended enthalpy for the MTK barostat, without a particle thermostat term.
+        """Return ``None`` because PILE-L exchanges heat without a tracked bath term.
 
-        Mirrors :meth:`MTTKNPT.get_conserved_energy` term for term -- barostat chain,
-        piston kinetic energy, external work -- on top of the ring-polymer Hamiltonian.
-        The particle thermostat block is absent because this ensemble has none; an NPT
-        subclass that adds one must add its own term, which is why this lives here rather
-        than in a shared helper.
-
-        逐项对应 :meth:`MTTKNPT.get_conserved_energy`（恒压器链、活塞动能、外部功），叠在
-        环聚合物哈密顿量之上。粒子恒温器块不存在，因为本系综没有；若 NPT 子类补上恒温器，必须
-        补上自己那一项——这正是它放在此处而非共享辅助函数的原因。
-
-        Args:
-            state: Simulation state. / 模拟状态。
-            context: Resolved simulation context. / 已解析的模拟环境。
-
-        Returns:
-            The conserved enthalpy, or ``None`` when the target stress is not static.
+        返回 ``None``：PILE-L 会与热浴交换热量且未记录累计热量，因此 NPT 无守恒量。
         """
-        from .barostat_work import external_work_energy
-
-        extension = _extension_geometry(state)
-        P = int(extension.P)
-        internal = PIMDBase.get_conserved_energy(self, state, context)
-        if internal is None:
-            return None
-        barostat = state.get_extension("mttk_barostat", required=True)
-        work = barostat.static_external_work()
-        if not getattr(context, "target_stress_is_static", False) or work is None:
-            return None
-        kT = Constants.kB * float(context.target_temp)
-        xp = _array_module(barostat.box_p, barostat.W)
-        chain = (
-            xp.sum(barostat.p_xi**2 / barostat.R) / 2
-            + barostat.pressure_dof * kT * barostat.xi[0]
-            + kT * xp.sum(barostat.xi[1:])
-        )
-        piston = xp.sum(barostat.box_p**2 / barostat.W) / 2
-        external = external_work_energy(work, state.box)
-        return float(internal / P + chain + piston + external)
+        return None
 
     def get_pressure(self, state: Any, context: Any) -> Optional[float]:
         """Centroid-virial pressure in GPa. / 质心-维里压力（GPa）。"""
@@ -541,3 +518,30 @@ class PIMDMTKNPH(PIMDMTKNPT):
             if not isinstance(op, PILELangevinOp)
         ]
         self.thermostat = None
+
+    def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:
+        """Extended enthalpy ``H_RP/P + barostat_chain + piston_KE + external_work`` in eV.
+
+        扩展焓 ``H_RP/P + 恒压器链 + 活塞动能 + 外功``（eV）。
+        """
+        from .barostat_work import external_work_energy
+
+        extension = _extension_geometry(state)
+        P = int(extension.P)
+        internal = PIMDBase.get_conserved_energy(self, state, context)
+        if internal is None:
+            return None
+        barostat = state.get_extension("mttk_barostat", required=True)
+        work = barostat.static_external_work()
+        if not getattr(context, "target_stress_is_static", False) or work is None:
+            return None
+        kT = Constants.kB * float(context.target_temp)
+        xp = _array_module(barostat.box_p, barostat.W)
+        chain = (
+            xp.sum(barostat.p_xi**2 / barostat.R) / 2
+            + barostat.pressure_dof * kT * barostat.xi[0]
+            + kT * xp.sum(barostat.xi[1:])
+        )
+        piston = xp.sum(barostat.box_p**2 / barostat.W) / 2
+        external = external_work_energy(work, state.box)
+        return float(internal / P + chain + piston + external)
