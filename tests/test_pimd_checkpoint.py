@@ -997,3 +997,161 @@ class TestSnapshotBindingAndBypassGuards:
         )
         with pytest.raises(ValueError, match="bias"):
             capture_simulation(sim, signature={"ensemble": "nvt"})
+
+
+class TestFinalCloseoutBypasses:
+    def test_list_pair_kick_only_bias_is_refused_in_capture_and_restore(self, tmp_path):
+        from types import SimpleNamespace
+        from pydyn.bias.centroid import CentroidBiasBeadEvaluator, HarmonicUmbrella
+        from pydyn.dynamics import (
+            BeadForceEvaluator,
+            PIMDNVT,
+            capture_simulation,
+            load_checkpoint,
+            save_checkpoint,
+        )
+        from pydyn.dynamics.pimd_checkpoint import restore_simulation
+        from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+        from tests.test_pimd_ops import HarmonicProvider
+
+        _p, state_bare, _e = _payload()
+        inner = BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        sim_bare = SimpleNamespace(
+            state=state_bare,
+            ensemble=PIMDNVT(inner, tau=0.1, seed=11),
+            context=SimpleNamespace(target_temp=300.0, constraints=[]),
+            dt=5e-4,
+            step_count=1,
+            time=5e-4,
+        )
+        ckpt_dir = tmp_path / "bare.ckpt"
+        save_checkpoint(capture_simulation(sim_bare), ckpt_dir)
+        payload = load_checkpoint(ckpt_dir)
+
+        _p2, state_biased, ext_biased = _payload()
+        orig_bead_p = np.array(ext_biased.bead_r, copy=True)
+        orig_bead_p[:] = ext_biased.bead_p
+        biased_eval = CentroidBiasBeadEvaluator(inner, HarmonicUmbrella(k=5.0))
+        ens_biased = PIMDNVT(inner, tau=0.1, seed=11)
+        ens_biased.op_list = [
+            [type(op)(biased_eval) if hasattr(op, "force_evaluator") else op, w]
+            for op, w in ens_biased.op_list
+        ]
+        sim_biased = SimpleNamespace(
+            state=state_biased,
+            ensemble=ens_biased,
+            context=SimpleNamespace(target_temp=300.0, constraints=[]),
+            dt=5e-4,
+            step_count=7,
+            time=0.0035,
+            _initialized=True,
+        )
+
+        with pytest.raises(ValueError, match="bias"):
+            capture_simulation(sim_biased)
+        with pytest.raises(ValueError, match="bias"):
+            capture_simulation(sim_biased, signature={"ensemble": "nvt"})
+        for strict in (True, False):
+            with pytest.raises(ValueError, match="bias"):
+                restore_simulation(payload, sim_biased, strict=strict)
+            assert sim_biased.step_count == 7
+            assert sim_biased.time == pytest.approx(0.0035)
+            assert np.array_equal(ext_biased.bead_p, orig_bead_p)
+
+    def test_unsupported_mtk_target_refused_regardless_of_strict(self, tmp_path):
+        from types import SimpleNamespace
+        from pydyn.dynamics import (
+            BeadForceEvaluator,
+            PIMDNVT,
+            capture_simulation,
+            load_checkpoint,
+            save_checkpoint,
+        )
+        from pydyn.dynamics.pimd_checkpoint import restore_simulation
+        from pydyn.dynamics.ensembles.barostat import BarostatConfig
+        from pydyn.dynamics.ensembles.pimd_mtk import PIMDMTKNPT
+        from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+        from tests.test_pimd_ops import HarmonicProvider
+
+        _p, state_bare, _e = _payload()
+        inner = BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        sim_bare = SimpleNamespace(
+            state=state_bare,
+            ensemble=PIMDNVT(inner, tau=0.1, seed=11),
+            context=SimpleNamespace(target_temp=300.0, constraints=[]),
+            dt=5e-4,
+            step_count=1,
+            time=5e-4,
+        )
+        ckpt_dir = tmp_path / "bare_mtk.ckpt"
+        save_checkpoint(capture_simulation(sim_bare), ckpt_dir)
+        payload = load_checkpoint(ckpt_dir)
+
+        _p2, state_mtk, ext_mtk = _payload()
+        orig_bead_p = np.array(ext_mtk.bead_p, copy=True)
+        mtk_ens = PIMDMTKNPT(
+            inner,
+            BarostatConfig(("x", "y", "z"), "xyz", 0.5),
+            tau_t=0.1,
+            seed=11,
+        )
+        sim_mtk = SimpleNamespace(
+            state=state_mtk,
+            ensemble=mtk_ens,
+            context=SimpleNamespace(target_temp=300.0, constraints=[]),
+            dt=5e-4,
+            step_count=9,
+            time=0.0045,
+            _initialized=True,
+        )
+
+        for strict in (True, False):
+            with pytest.raises(ValueError):
+                restore_simulation(payload, sim_mtk, strict=strict)
+            assert sim_mtk.step_count == 9
+            assert sim_mtk.time == pytest.approx(0.0045)
+            assert np.array_equal(ext_mtk.bead_p, orig_bead_p)
+
+    def test_explicit_empty_signature_and_provenance_round_trip(self, tmp_path):
+        from types import SimpleNamespace
+        from pydyn.dynamics import (
+            BeadForceEvaluator,
+            PIMDNVT,
+            capture_simulation,
+            load_checkpoint,
+            save_checkpoint,
+        )
+        from pydyn.dynamics.pimd_checkpoint import restore_simulation
+        from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+        from tests.test_pimd_ops import HarmonicProvider
+
+        _p, state1, _e1 = _payload()
+        inner = BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        sim1 = SimpleNamespace(
+            state=state1,
+            ensemble=PIMDNVT(inner, tau=0.1, seed=11),
+            context=SimpleNamespace(target_temp=300.0, constraints=[]),
+            dt=5e-4,
+            step_count=1,
+            time=5e-4,
+        )
+        payload = capture_simulation(sim1, signature={}, provenance=True)
+        assert payload["signature"]["ensemble"] == "nvt"
+        assert "propagator" in payload["signature"]
+
+        ckpt_dir = tmp_path / "sig_complete.ckpt"
+        save_checkpoint(payload, ckpt_dir)
+        loaded = load_checkpoint(ckpt_dir)
+
+        _p2, state2, _e2 = _payload()
+        sim2 = SimpleNamespace(
+            state=state2,
+            ensemble=PIMDNVT(inner, tau=0.1, seed=11),
+            context=SimpleNamespace(target_temp=300.0, constraints=[]),
+            dt=5e-4,
+            step_count=0,
+            time=0.0,
+            _initialized=True,
+        )
+        restore_simulation(loaded, sim2, strict=True, provenance=True)
+        assert sim2.step_count == 1

@@ -1102,7 +1102,7 @@ def capture_simulation(simulation, *, signature=None, model_fingerprint=None,
             cannot be built.
     """
     from ..state import RingPolymerExtension
-    from .pimd_signature import build_signature
+    from .pimd_signature import build_signature, require_supported_components
 
     # A driver that failed mid-step holds a half step: the thermostat may have drawn
     # noise and moved the momenta while the clock still reports the previous step.
@@ -1127,13 +1127,14 @@ def capture_simulation(simulation, *, signature=None, model_fingerprint=None,
             "checkpoint"
         )
 
+    require_supported_components(simulation)
     ensemble = getattr(simulation, "ensemble", None)
     derived = build_signature(
         simulation, model_fingerprint=model_fingerprint,
         require_weights=require_weights, provenance=provenance,
     )
     if signature is None:
-        signature = derived
+        final_signature = derived
     else:
         for key, value in derived.items():
             if key in ("model_fingerprint", "provenance"):
@@ -1143,13 +1144,25 @@ def capture_simulation(simulation, *, signature=None, model_fingerprint=None,
                     f"explicit signature field {key!r}={signature[key]!r} disagrees "
                     f"with driver value {value!r}"
                 )
+        if (
+            model_fingerprint is not None
+            and "model_fingerprint" in signature
+            and signature["model_fingerprint"] != model_fingerprint
+        ):
+            raise ValueError(
+                f"explicit signature field 'model_fingerprint'={signature['model_fingerprint']!r} "
+                f"disagrees with driver value {model_fingerprint!r}"
+            )
+        final_signature = dict(derived)
+        if model_fingerprint is None and "model_fingerprint" in signature:
+            final_signature["model_fingerprint"] = signature["model_fingerprint"]
 
     payload = capture(
         state, extension,
         step=int(simulation.step_count), time=float(simulation.time),
         thermostat=getattr(ensemble, "thermostat", None),
         barostat=getattr(ensemble, "barostat", None),
-        signature=signature,
+        signature=final_signature,
     )
 
     # Fail here, not at restore.  An unseeded operator records an opaque generator
@@ -1293,22 +1306,28 @@ def restore_simulation(payload, simulation, *, thermostat=None, barostat=None,
                 "with initializer=[] and restore into it."
             )
 
+    from .ensembles.pimd import PIMDNPT, PIMDNVT
+
+    # Always validate the target ensemble against the supported checkpoint allowlist
+    # regardless of ``strict``: ``strict=False`` relaxes parameter matching between
+    # supported ensembles, never opens unsupported drivers like MTK NPT/NPH.
+    ensemble_obj = getattr(simulation, "ensemble", None)
+    if (
+        ensemble_obj is not None
+        and (hasattr(ensemble_obj, "op_list") or hasattr(ensemble_obj, "barostat_op"))
+        and not isinstance(ensemble_obj, (PIMDNVT, PIMDNPT))
+    ):
+        raise ValueError(
+            f"checkpoint restore supports only bare PIMDNVT and BZP PIMDNPT, "
+            f"not {type(ensemble_obj).__name__}"
+        )
     compare_fields = None
     if strict:
-        # The target signature is derived from the driver, never taken from the
-        # caller: a restore into a driver with a different timestep must fail even
-        # when the caller passes the source's dictionary.
-        # 目标签名由 driver 派生，绝不取自调用方：目标 dt 不同的恢复必须失败，即使调用方传了
-        # 源的字典。
-        artifact = None
-        if signature is not None:
-            artifact = signature.get("model_fingerprint")
+        artifact = signature.get("model_fingerprint") if signature is not None else None
         derived = build_signature(
             simulation, model_fingerprint=artifact, provenance=provenance
         )
         signature = require_signature(derived, derived["ensemble"])
-        # Provenance fields are only compared when they were asked for.
-        # provenance 字段只在被要求时比较。
         compare_fields = set(signature)
     else:
         signature = None

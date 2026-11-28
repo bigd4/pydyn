@@ -533,25 +533,38 @@ def _find_bias(evaluator):
     return None
 
 
-def _iter_driver_evaluators(ensemble):
-    """Yield the ensemble evaluator and every operator force evaluator."""
+def _iter_driver_evaluators(simulation):
+    """Yield all force evaluators reachable via driver routes and ensemble ops."""
+    seen = set()
+    route_fn = getattr(simulation, "force_evaluators", None)
+    if callable(route_fn):
+        for ev in route_fn() or ():
+            if ev is not None and id(ev) not in seen:
+                seen.add(id(ev))
+                yield ev
+    ensemble = getattr(simulation, "ensemble", None)
+    if ensemble is None:
+        return
     root = getattr(ensemble, "force_evaluator", None)
-    if root is not None:
+    if root is not None and id(root) not in seen:
+        seen.add(id(root))
         yield root
     for entry in getattr(ensemble, "op_list", ()) or ():
-        op = entry[0] if isinstance(entry, tuple) and entry else entry
+        op = entry[0] if isinstance(entry, (tuple, list)) and entry else entry
         op_eval = getattr(op, "force_evaluator", None)
-        if op_eval is not None:
+        if op_eval is not None and id(op_eval) not in seen:
+            seen.add(id(op_eval))
             yield op_eval
 
 
 def _bias_component(simulation):
     """Name any bias wrapper on the driver's evaluators, or ``(None, False)``."""
-    ensemble = getattr(simulation, "ensemble", None)
-    if ensemble is None:
+    if getattr(simulation, "ensemble", None) is None and not callable(
+        getattr(simulation, "force_evaluators", None)
+    ):
         return None, False
     seen = set()
-    for root in _iter_driver_evaluators(ensemble):
+    for root in _iter_driver_evaluators(simulation):
         evaluator = root
         while evaluator is not None and id(evaluator) not in seen:
             seen.add(id(evaluator))
