@@ -104,9 +104,8 @@ class BarostatConfig:
 
     @property
     def pressure_dof(self):
-        coupled = COUPLING_COMPONENTS[self.couple]
-        if coupled:
-            return len(self.components) - len(coupled) + 1
+        if self.components == ("x", "y", "z") and self.couple == "xyz":
+            return 1
         return len(self.components)
 
     @property

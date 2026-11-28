@@ -1146,7 +1146,8 @@ PLUMED 距离图都须等于完整 MIC 截断图。偏置能量使用同帧 PLUM
   - 盒子变形只耦合到质心，内部 bead 模不随盒子缩放。
   - `_MTKCentroidCellOp` 解析积分 `dr_c/dt = p_c/m + W^{-1} p_g · r_c` 与 `dh/dt = W^{-1} p_g · h`；
     `_MTKBeadKickOp` 对所有 bead 施加物理力踢，同时对 `centroid_p` 施加与经典 `MomentumOp` 一致的
-    `-(rate_tensor + mtk_rate * I)` 阻尼耦合，以保证焓守恒并使 `P=1` 精确退化为经典 `MTTKNPT` / `MTTKNPH`。
+    `-(rate_tensor + mtk_rate * I)` 阻尼耦合，以保证静态目标 NPH 焓守恒并使 `P=1` 接近经典 `MTTKNPT` / `MTTKNPH`
+    （活塞质量 `P*N` 与 `N+1` 存在惯性差异；剪切分量施加对称应变而非单侧 tilt）。
   - 纯对角配置走无 `eigh` / 无 NVRTC 的 `_evolve_diagonal_linear`；含剪切分量时走 `_evolve_symmetric_linear`
     （对激活轴做谱分解积分，跳过未激活直角轴以保持冻结列逐位不变）。
 - **维里驱动与应力口径一致性**：`_MTKBoxMomentumOp` 使用

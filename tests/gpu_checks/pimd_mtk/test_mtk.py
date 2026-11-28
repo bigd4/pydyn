@@ -185,7 +185,11 @@ class TestMeasureAndPartialCoupling:
         ],
     )
     def test_pressure_dof_counts_independent_piston_modes(self, config, expected_dof):
-        assert config.pressure_dof == expected_dof
+        ens = PIMDMTKNPT(
+            type("E", (), {"properties": (FORCES, POTENTIAL_ENERGY, VIRIAL)})(),
+            config,
+        )
+        assert ens.config.pressure_dof == expected_dof
 
     def test_unwired_pressure_argument_is_rejected(self):
         evaluator = BeadForceEvaluator(
@@ -289,3 +293,171 @@ class TestMeasureAndPartialCoupling:
             jac[:, j] = (evolve(base + dp) - evolve(base - dp)) / (2.0 * eps)
         det = float(np.linalg.det(jac))
         assert det == pytest.approx(1.0, abs=1e-7)
+
+
+class TestFinalMTKCloseout:
+    def test_classical_barostat_config_unchanged_while_pimd_uses_independent_dof(self):
+        cfg = BarostatConfig(("x", "y"), "xy", 0.5)
+        assert cfg.pressure_dof == 2
+        ens = PIMDMTKNPT(
+            type("E", (), {"properties": (FORCES, POTENTIAL_ENERGY, VIRIAL)})(),
+            cfg,
+            tau_t=0.1,
+            seed=1,
+        )
+        assert ens.config.pressure_dof == 1
+
+    def test_partial_coupling_first_chain_force_uses_independent_dof(self):
+        from types import SimpleNamespace
+        from pydyn.dynamics.ensembles._chain_kernels import barostat_step
+        from pydyn.constants import Constants
+
+        cfg = BarostatConfig(("x", "y"), "xy", 0.5)
+        ens = PIMDMTKNPT(
+            type("E", (), {"properties": (FORCES, POTENTIAL_ENERGY, VIRIAL)})(),
+            cfg,
+            tau_t=0.1,
+            seed=1,
+        )
+        kt = Constants.kB * 300.0
+        b_pimd = SimpleNamespace(
+            box_p=np.array([1.0, 1.0]),
+            W=np.array([10.0, 10.0]),
+            R=np.array([5.0, 5.0]),
+            xi=np.zeros(2),
+            p_xi=np.zeros(2),
+            pressure_dof=float(ens.config.pressure_dof),
+        )
+        b_clas = SimpleNamespace(
+            box_p=np.array([1.0, 1.0]),
+            W=np.array([10.0, 10.0]),
+            R=np.array([5.0, 5.0]),
+            xi=np.zeros(2),
+            p_xi=np.zeros(2),
+            pressure_dof=float(cfg.pressure_dof),
+        )
+        assert ens.barostat_op.config.pressure_dof == 1
+        assert cfg.pressure_dof == 2
+        try:
+            import cupy as cp
+            cp.cuda.runtime.getDeviceCount()
+            has_cuda = True
+        except Exception:
+            has_cuda = False
+        if has_cuda:
+            b_pimd_gpu = SimpleNamespace(
+                box_p=cp.asarray(b_pimd.box_p),
+                W=cp.asarray(b_pimd.W),
+                R=cp.asarray(b_pimd.R),
+                xi=cp.asarray(b_pimd.xi),
+                p_xi=cp.asarray(b_pimd.p_xi),
+                pressure_dof=float(ens.config.pressure_dof),
+            )
+            b_clas_gpu = SimpleNamespace(
+                box_p=cp.asarray(b_clas.box_p),
+                W=cp.asarray(b_clas.W),
+                R=cp.asarray(b_clas.R),
+                xi=cp.asarray(b_clas.xi),
+                p_xi=cp.asarray(b_clas.p_xi),
+                pressure_dof=float(cfg.pressure_dof),
+            )
+            barostat_step(b_pimd_gpu, float(ens.config.pressure_dof), kt, 0.001)
+            barostat_step(b_clas_gpu, float(cfg.pressure_dof), kt, 0.001)
+            assert abs(float(b_pimd_gpu.p_xi[0]) - float(b_clas_gpu.p_xi[0])) > 1e-8
+
+    @pytest.mark.parametrize(
+        "components,couple",
+        [
+            (("x",), "none"),
+            (("x", "y"), "none"),
+            (("x", "y", "z"), "xyz"),
+        ],
+    )
+    def test_all_mtk_ensembles_reject_momentum_constraints(self, components, couple):
+        from types import SimpleNamespace
+
+        cfg = BarostatConfig(components, couple, 0.5)
+        ev = type("E", (), {"properties": (FORCES, POTENTIAL_ENERGY, VIRIAL)})()
+        ens = PIMDMTKNPT(ev, cfg, tau_t=0.1, seed=1)
+        from pydyn.context import SimulationContext, TargetStress
+        ctx = SimulationContext(
+            target_temp=300.0,
+            target_stress=TargetStress({"x": 0.0, "y": 0.0, "z": 0.0}),
+            constraints=["RemoveCOMMomentum"],
+        )
+        with pytest.raises(ValueError, match="momentum constraints"):
+            ens.validate_context(ctx)
+        with pytest.raises(ValueError, match="momentum constraints"):
+            ens.step(SimpleNamespace(), ctx, 0.001)
+
+    def test_pimd_nph_conserved_energy_none_when_temp_scheduled(self, monkeypatch):
+        try:
+            import cupy as cp
+            cp.cuda.runtime.getDeviceCount()
+            has_cuda = True
+        except Exception:
+            has_cuda = False
+        if not has_cuda:
+            monkeypatch.setattr(
+                "pydyn.dynamics.ensembles.barostat_work.external_work_energy",
+                lambda work, box: 0.0,
+            )
+        from types import SimpleNamespace
+
+        cfg = BarostatConfig(("x", "y", "z"), "xyz", 0.5)
+        from pydyn.dynamics.beadforce import BeadForcePacket
+        ev = type(
+            "E",
+            (),
+            {
+                "properties": (FORCES, POTENTIAL_ENERGY, VIRIAL),
+                "compute": staticmethod(
+                    lambda s, c, properties=(FORCES, POTENTIAL_ENERGY): BeadForcePacket(
+                        forces=np.zeros((2, 1, 3)),
+                        energy=np.zeros(2),
+                        virial=np.zeros((2, 3, 3)),
+                        available=list(properties),
+                        P=2,
+                        N=1,
+                    )
+                ),
+            },
+        )()
+        ens = PIMDMTKNPH(ev, cfg, seed=1)
+        with pydyn_state.use_backend("numpy"):
+            st = pydyn_state.State(
+                r=np.array([[0.0, 0.0, 0.0]]),
+                p=np.array([[0.1, 0.0, 0.0]]),
+                m=np.array([1.0]),
+                box=np.eye(3) * 10.0,
+                pbc=np.array([True, True, True]),
+            )
+            ext = RingPolymerExtension(P=2, T_ref=300.0, nm_factor=np.ones(2))
+            ext.bead_r = np.zeros((2, 1, 3))
+            ext.bead_p = np.zeros((2, 1, 3))
+            ext.bead_pe = np.zeros(2)
+            st.register_extension(ext)
+            st.register_extension(
+                SimpleNamespace(
+                    descriptor="mttk_barostat",
+                    box_p=np.zeros(3),
+                    W=np.ones(3),
+                    p_xi=np.zeros(2),
+                    xi=np.zeros(2),
+                    R=np.ones(2),
+                    pressure_dof=1,
+                    static_external_work=lambda: np.zeros((3, 3)),
+                )
+            )
+            ctx_static = SimpleNamespace(
+                target_temp=300.0,
+                target_temp_is_static=True,
+                target_stress_is_static=True,
+            )
+            ctx_sched = SimpleNamespace(
+                target_temp=300.0,
+                target_temp_is_static=False,
+                target_stress_is_static=True,
+            )
+            assert ens.get_conserved_energy(st, ctx_static) is not None
+            assert ens.get_conserved_energy(st, ctx_sched) is None

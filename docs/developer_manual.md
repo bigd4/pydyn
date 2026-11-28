@@ -1321,8 +1321,10 @@ Portable WSL tools require caller-selected environments; site-packages is derive
   - `_MTKCentroidCellOp` integrates `dr_c/dt = p_c/m + W^{-1} p_g · r_c` and
     `dh/dt = W^{-1} p_g · h` analytically; `_MTKBeadKickOp` applies the physical
     force kick to all beads while evolving `centroid_p` with the classical
-    `MomentumOp` damping `-(rate_tensor + mtk_rate * I)` so enthalpy is conserved
-    and `P=1` reproduces classical `MTTKNPT` / `MTTKNPH`.
+    `MomentumOp` damping `-(rate_tensor + mtk_rate * I)` so static-target NPH
+    enthalpy is conserved and `P=1` approaches classical `MTTKNPT` / `MTTKNPH`
+    (modulo the `P*N` vs `N+1` piston mass choice; shear components apply
+    symmetric strain rather than one-sided tilt).
   - Purely diagonal configurations use `_evolve_diagonal_linear` (no `eigh` or
     NVRTC), while configurations with shear components use `_evolve_symmetric_linear`
     (spectral integration on active axes, bypassing inactive Cartesian axes so

@@ -39,7 +39,34 @@ from ...constants import Constants
 from ...context import pressure_from_eVA3
 from ...forces.properties import FORCES
 from ..beadforce import BeadForceEvaluator
-from .barostat import BarostatConfig, COMPONENT_AXES, COMPONENT_INDICES, NORMAL_COMPONENTS
+from .barostat import (
+    BarostatConfig,
+    COMPONENT_AXES,
+    COMPONENT_INDICES,
+    COUPLING_COMPONENTS,
+    NORMAL_COMPONENTS,
+)
+
+
+class _PIMDBarostatConfig(BarostatConfig):
+    """BarostatConfig subclass with independent-piston pressure_dof for PIMD-MTK."""
+
+    @property
+    def pressure_dof(self) -> int:
+        coupled = COUPLING_COMPONENTS[self.couple]
+        if coupled:
+            return len(self.components) - len(coupled) + 1
+        return len(self.components)
+
+
+def _as_pimd_barostat_config(barostat: BarostatConfig) -> _PIMDBarostatConfig:
+    if isinstance(barostat, _PIMDBarostatConfig):
+        return barostat
+    return _PIMDBarostatConfig(
+        components=barostat.components,
+        couple=barostat.couple,
+        p_tau=dict(zip(barostat.components, barostat.component_taus)),
+    )
 from .base import Operator
 from .pimd import (
     CentroidDriftOp,
@@ -137,6 +164,13 @@ class _MTKCentroidCellOp:
 
     def apply(self, state: Any, context: Any, dt: float) -> None:
         barostat = state.get_extension("mttk_barostat", required=True)
+        prev_couple = getattr(barostat, "_pimd_couple", None)
+        if prev_couple is not None and prev_couple != self.config.couple:
+            raise ValueError(
+                f"Existing barostat extension has couple={prev_couple!r}, "
+                f"cannot reuse with couple={self.config.couple!r}"
+            )
+        barostat._pimd_couple = self.config.couple
         extension = _extension(state)
         xp = _array_module(extension.bead_r, state.box)
 
@@ -346,13 +380,13 @@ class PIMDMTKNPT(PIMDBase):
         kind: str = "exact",
     ) -> None:
         super().__init__(force_evaluator)
-        self.config = barostat
+        self.config = _as_pimd_barostat_config(barostat)
         self.tau_t = float(tau_t)
         self.seed = None if seed is None else int(seed)
 
         from .nhc import MTTKNPTBarostatOp
 
-        self.barostat_op = MTTKNPTBarostatOp(barostat)
+        self.barostat_op = MTTKNPTBarostatOp(self.config)
         # The barostat chain advances the piston *thermostat*; it never touches box_p.
         # Without an explicit drive the box momentum stays exactly zero, the cell never
         # moves, and the run still looks successful.  A device run caught that as
@@ -393,16 +427,20 @@ class PIMDMTKNPT(PIMDBase):
             (self.barostat_op, 0.5),
         ]
 
+    def _validate_constraints(self, context: Any) -> None:
+        constraints = tuple(getattr(context, "constraints", ()) or ())
+        if constraints:
+            raise ValueError(
+                "PIMD-MTK barostats do not support momentum constraints "
+                "(RemoveCOMMomentum); kinetic normalization assumes unconstrained 3N"
+            )
+
     def validate_context(self, context: Any) -> None:
         """Validate schedule-level barostat requirements and constraint compatibility."""
         self.config.validate_specification(context)
-        constraints = tuple(getattr(context, "constraints", ()) or ())
-        normals = self.config.active_normal_components
-        if constraints and 0 < len(normals) < 3:
-            raise ValueError(
-                "projected 1-axis/2-axis PIMD-MTK barostats do not support "
-                "momentum constraints"
-            )
+        self._validate_constraints(context)
+
+
 
     def prepare_barostat(self, state: Any, context: Any) -> None:
         """Set the per-component piston masses from the reference temperature.
@@ -464,6 +502,7 @@ class PIMDMTKNPT(PIMDBase):
                 'projected 1-axis/2-axis PIMD-MTK barostats do not support '
                 'momentum constraints'
             )
+        self._validate_constraints(context)
         self.prepare_barostat(state, context)
         super().step(state, context, dt, hooks=hooks)
 
@@ -533,7 +572,11 @@ class PIMDMTKNPH(PIMDMTKNPT):
             return None
         barostat = state.get_extension("mttk_barostat", required=True)
         work = barostat.static_external_work()
-        if not getattr(context, "target_stress_is_static", False) or work is None:
+        if (
+            not getattr(context, "target_stress_is_static", False)
+            or not getattr(context, "target_temp_is_static", True)
+            or work is None
+        ):
             return None
         kT = Constants.kB * float(context.target_temp)
         xp = _array_module(barostat.box_p, barostat.W)
