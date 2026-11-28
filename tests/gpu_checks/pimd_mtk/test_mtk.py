@@ -359,7 +359,7 @@ class TestFinalMTKCloseout:
                 ctx = SimulationContext(
                     target_temp=300.0,
                     target_stress=TargetStress({"x": 0.0, "y": 0.0}),
-                )
+                ).resolve(st)
                 op = MTTKNPTBarostatOp(baro_cfg)
                 op.extend_state(st, ctx)
                 ext = st.get_extension("mttk_barostat", required=True)
@@ -455,8 +455,8 @@ class TestFinalMTKCloseout:
                     static_external_work=lambda: SimpleNamespace(
                         hydrostatic_pressure=0.0,
                         reference_volume=1000.0,
-                        deviatoric_stress=np.zeros((3, 3)),
-                        reference_box=np.eye(3) * 10.0,
+                        deviatoric_sigma=(cp.zeros((3, 3)) if has_cuda else np.zeros((3, 3))),
+                        reference_box=(cp.eye(3) * 10.0 if has_cuda else np.eye(3) * 10.0),
                     ),
                 )
             )
