@@ -83,8 +83,6 @@ class HarmonicUmbrella:
         if self._center is None:
             return None
         xp = _array_module(self._center)
-        if xp is np:
-            return self._center
         return xp.array(self._center, copy=True)
 
     def parameters(self) -> dict:
@@ -177,7 +175,7 @@ class CentroidBiasBeadEvaluator:
 
     def __init__(self, evaluator: Any, bias: Any, *, pairs_provider: Any = None) -> None:
         self.evaluator = evaluator
-        self.bias = bias
+        self._bias = bias
         # Some biases -- a coordination number, for instance -- need a neighbour pair
         # list, and the ring centroid has its own geometry, so the pairs cannot be
         # borrowed from a bead.  The provider is injected rather than built here: the
@@ -211,6 +209,11 @@ class CentroidBiasBeadEvaluator:
         validate = getattr(self.evaluator, "validate_properties", None)
         if callable(validate):
             validate(properties)
+
+    @property
+    def bias(self) -> CentroidBias:
+        """Bound centroid bias object (read-only)."""
+        return self._bias
 
     def invalidate(self, *args: Any, **kwargs: Any) -> None:
         """Drop cached bias diagnostics and invalidate the inner evaluator."""
@@ -291,6 +294,7 @@ class CentroidBiasBeadEvaluator:
         if (
             self.pairs_provider is None
             and cached is not None
+            and cached.get("bias") is self._bias
             and cached["params"] == params
             and self._same_array(bead_r, cached["bead_r"], xp)
             and self._same_array(cell, cached["box"], xp)
@@ -313,6 +317,7 @@ class CentroidBiasBeadEvaluator:
             cv = float(bias["cv"]) if "cv" in bias else None
             if self.pairs_provider is None:
                 self._bias_cache = {
+                    "bias": self._bias,
                     "bead_r": xp.array(bead_r, copy=True),
                     "box": None if cell is None else xp.array(cell, copy=True),
                     "params": params,

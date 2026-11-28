@@ -719,8 +719,9 @@ class TestInnerValidationAndOwnership:
         assert bias.parameters()["center"] == (1.0, 0.0, 0.0)
         with pytest.raises(AttributeError):
             bias.k = 5.0
-        with pytest.raises(ValueError):
-            bias.center[0, 0] = 5.0
+        c_copy = bias.center
+        c_copy[0, 0] = 999.0
+        assert bias.center[0, 0] == pytest.approx(1.0)
 
         state, _ext = _system([0.0, 2.0, 1.0, 3.0])
         wrapper = CentroidBiasBeadEvaluator(
@@ -749,3 +750,69 @@ class TestInnerValidationAndOwnership:
         wrapper.compute(state, None, (FORCES,))
         wrapper.compute(state, None, (FORCES,))
         assert calls["n"] == 2
+
+
+class TestFinalCacheHardening:
+    def test_numpy_center_getter_returns_independent_copy(self):
+        from pydyn.bias.centroid import CentroidBiasBeadEvaluator, HarmonicUmbrella
+        from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY
+        from tests.test_pimd_ops import HarmonicProvider
+        from pydyn.dynamics import BeadForceEvaluator
+
+        u = HarmonicUmbrella(k=2.0, center=np.array([[1.0, 0.0, 0.0]]))
+        c = u.center
+        c.setflags(write=True)
+        c[0, 0] = 999.0
+        assert u.center[0, 0] == pytest.approx(1.0)
+
+        # Also verify cached/cold evaluation is unaffected
+        wrapper = CentroidBiasBeadEvaluator(
+            BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY)), u
+        )
+        from types import SimpleNamespace
+        state, _ = _system(np.zeros(2))
+        ctx = SimpleNamespace(target_temp=300.0)
+        p1 = wrapper.compute(state, ctx, (FORCES, POTENTIAL_ENERGY))
+        p2 = wrapper.compute(state, ctx, (FORCES, POTENTIAL_ENERGY))
+        wrapper.invalidate()
+        p3 = wrapper.compute(state, ctx, (FORCES, POTENTIAL_ENERGY))
+        assert np.allclose(p1.forces, p2.forces)
+        assert np.allclose(p1.forces, p3.forces)
+
+    def test_bias_wrapper_read_only_and_cache_distinguishes_bias_identity(self):
+        from pydyn.bias.centroid import CentroidBiasBeadEvaluator, HarmonicUmbrella
+        from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY
+        from tests.test_pimd_ops import HarmonicProvider
+        from pydyn.dynamics import BeadForceEvaluator
+
+        class SameParamAltBias:
+            def __init__(self, scale):
+                self._scale = scale
+
+            def parameters(self):
+                return {"k": 1.0}
+
+            def evaluate(self, positions, cell=None, side_array=None):
+                pos = np.asarray(positions, dtype=float)
+                return {
+                    "energy": float(self._scale),
+                    "forces": np.full_like(pos, self._scale),
+                    "virial": np.zeros((3, 3), dtype=float),
+                }
+
+        b1 = SameParamAltBias(1.0)
+        b2 = SameParamAltBias(5.0)
+        wrapper = CentroidBiasBeadEvaluator(
+            BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY)), b1
+        )
+        with pytest.raises(AttributeError):
+            wrapper.bias = b2
+
+        from types import SimpleNamespace
+        state, _ = _system(np.zeros(2))
+        ctx = SimpleNamespace(target_temp=300.0)
+        p1 = wrapper.compute(state, ctx, (FORCES, POTENTIAL_ENERGY))
+        # Even if private attribute is swapped, cache must miss because bias identity differs
+        wrapper._bias = b2
+        p2 = wrapper.compute(state, ctx, (FORCES, POTENTIAL_ENERGY))
+        assert float(p2.energy.mean() - p1.energy.mean()) == pytest.approx(4.0)
