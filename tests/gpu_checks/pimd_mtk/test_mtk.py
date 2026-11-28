@@ -359,7 +359,7 @@ class TestFinalMTKCloseout:
                 ctx = SimulationContext(
                     target_temp=300.0,
                     target_stress=TargetStress({"x": 0.0, "y": 0.0}),
-                ).resolve()
+                ).resolve(step=0, time=0.0)
                 op = MTTKNPTBarostatOp(baro_cfg)
                 op.extend_state(st, ctx)
                 ext = st.get_extension("mttk_barostat", required=True)
