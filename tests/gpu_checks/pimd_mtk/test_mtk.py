@@ -345,25 +345,31 @@ class TestFinalMTKCloseout:
         except Exception:
             has_cuda = False
         if has_cuda:
-            b_pimd_gpu = SimpleNamespace(
-                box_p=cp.asarray(b_pimd.box_p),
-                W=cp.asarray(b_pimd.W),
-                R=cp.asarray(b_pimd.R),
-                xi=cp.asarray(b_pimd.xi),
-                p_xi=cp.asarray(b_pimd.p_xi),
-                pressure_dof=float(ens.config.pressure_dof),
-            )
-            b_clas_gpu = SimpleNamespace(
-                box_p=cp.asarray(b_clas.box_p),
-                W=cp.asarray(b_clas.W),
-                R=cp.asarray(b_clas.R),
-                xi=cp.asarray(b_clas.xi),
-                p_xi=cp.asarray(b_clas.p_xi),
-                pressure_dof=float(cfg.pressure_dof),
-            )
-            barostat_step(b_pimd_gpu, float(ens.config.pressure_dof), kt, 0.001)
-            barostat_step(b_clas_gpu, float(cfg.pressure_dof), kt, 0.001)
-            assert abs(float(b_pimd_gpu.p_xi[0]) - float(b_clas_gpu.p_xi[0])) > 1e-8
+            from pydyn.dynamics.ensembles.nhc import MTTKNPTBarostatOp
+            from pydyn.context import SimulationContext, TargetStress
+
+            def _first_p_xi(baro_cfg):
+                st = pydyn_state.State(
+                    r=cp.zeros((2, 3)),
+                    p=cp.zeros((2, 3)),
+                    m=cp.ones(2),
+                    box=cp.eye(3) * 10.0,
+                    pbc=cp.array([True, True, True]),
+                )
+                ctx = SimulationContext(
+                    target_temp=300.0,
+                    target_stress=TargetStress({"x": 0.0, "y": 0.0}),
+                )
+                op = MTTKNPTBarostatOp(baro_cfg)
+                op.extend_state(st, ctx)
+                ext = st.get_extension("mttk_barostat", required=True)
+                ext.box_p = cp.array([1.0, 1.0])
+                op.apply(st, ctx, 0.001)
+                return float(ext.p_xi[0])
+
+            p_xi_pimd = _first_p_xi(ens.config)
+            p_xi_clas = _first_p_xi(cfg)
+            assert abs(p_xi_pimd - p_xi_clas) > 1e-8
 
     @pytest.mark.parametrize(
         "components,couple",
@@ -446,7 +452,12 @@ class TestFinalMTKCloseout:
                     xi=np.zeros(2),
                     R=np.ones(2),
                     pressure_dof=1,
-                    static_external_work=lambda: np.zeros((3, 3)),
+                    static_external_work=lambda: SimpleNamespace(
+                        hydrostatic_pressure=0.0,
+                        reference_volume=1000.0,
+                        deviatoric_stress=np.zeros((3, 3)),
+                        reference_box=np.eye(3) * 10.0,
+                    ),
                 )
             )
             ctx_static = SimpleNamespace(
