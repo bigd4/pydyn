@@ -6,10 +6,10 @@ from typing import Any, Dict, Optional
 from ...constants import Constants
 from ...constraints import RemoveCOMMomentum
 from ...context import pressure_from_eVA3
-from ...forces.properties import POTENTIAL_ENERGY, VIRIAL
+from ...forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from ..ensembles.base import Ensemble
 from .beadforce import BeadForceEvaluator
-from .estimators import _estimate_observables
+from .estimators import _centroid_virial_tensor, _estimate_observables, kinetic_cv
 from .operators import (
     BZPBarostatKickOp,
     BZPBarostatOUOp,
@@ -76,19 +76,22 @@ class PIMDBase(Ensemble):
         force_evaluator: The bead force evaluator. / bead 力求值器。
     """
 
+    _requires_potential_energy = True
+
     def __init__(self, force_evaluator: Any) -> None:
         """Store the evaluator used for every reported quantity.
         保存用于所有输出量的求值器。
 
         Args:
-            force_evaluator: Evaluator whose superset covers forces, potential
-                energy and virial. / 属性超集覆盖力、势能与维里的求值器。
+            force_evaluator: Evaluator with the ensemble's required properties.
+                / 提供系综所需属性的求值器。
 
         Raises:
-            ValueError: If the potential energy is missing from the superset.
+            ValueError: If the ensemble needs potential energy and the evaluator
+                lacks it.
         """
         available = tuple(getattr(force_evaluator, "properties", ()))
-        if POTENTIAL_ENERGY not in available:
+        if self._requires_potential_energy and POTENTIAL_ENERGY not in available:
             raise ValueError(
                 "PIMD ensembles need the potential energy for the ring-polymer "
                 "Hamiltonian. Construct BeadForceEvaluator with "
@@ -350,6 +353,16 @@ class PIMDBase(Ensemble):
             )
         return packet
 
+    def get_kinetic_energy(self, state: Any, context: Any) -> float:
+        """Return the centroid-virial kinetic energy in eV using bead forces."""
+        extension = _extension(state)
+        xp = _array_module(extension.bead_r)
+        packet = self.force_evaluator.compute(state, context, properties=(FORCES,))
+        tensor = _centroid_virial_tensor(extension, packet.forces, xp)
+        return kinetic_cv(
+            int(extension.P), context.target_temp, int(state.m.shape[0]), float(xp.trace(tensor))
+        )
+
     def get_estimators(self, state: Any, context: Any) -> Dict[str, Any]:
         """Return every documented estimator for the current configuration.
         返回当前构型下的全部已记录估计量。
@@ -374,6 +387,8 @@ class PIMDBase(Ensemble):
         temperature = context.target_temp
         xp = _array_module(extension.bead_r, extension.bead_p)
         packet = self._packet(state, context)
+        if POTENTIAL_ENERGY not in packet.available:
+            raise ValueError("the full PIMD estimators need the potential energy")
 
         return _estimate_observables(state, extension, P, temperature, xp, packet)
 
@@ -450,6 +465,8 @@ class PIMDNVT(PIMDBase):
     Attributes:
         thermostat: The PILE-L operator. / PILE-L 算子。
     """
+
+    _requires_potential_energy = False
 
     def __init__(
         self,

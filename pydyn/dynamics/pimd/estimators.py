@@ -140,17 +140,22 @@ def stress_cv(
     ) / volume
 
 
+def _centroid_virial_tensor(extension: Any, forces: Any, xp: Any) -> Any:
+    """Contract bead displacements from the centroid with bead forces."""
+    centroid = extension.centroid_r()
+    deviation = extension.bead_r - centroid[None, :, :]
+    return xp.einsum("bna,bnc->ac", deviation, forces)
+
+
 def _estimate_observables(
     state: Any, extension: Any, P: int, temperature: float, xp: Any, packet: Any
 ) -> dict[str, Any]:
     """Compute observables from the current bead force packet."""
-    centroid = extension.centroid_r()
-    deviation = extension.bead_r - centroid[None, :, :]
     forces = packet.forces
     virial = packet.virial
 
     # Trace of the centroid-virial and the bead-virial sums, in eV.
-    centroid_virial_tensor = xp.einsum("bna,bnc->ac", deviation, forces)
+    centroid_virial_tensor = _centroid_virial_tensor(extension, forces, xp)
     bead_virial_sum = xp.sum(virial, axis=0)
     kinetic_tensor = extension.centroid_p().T @ (
         extension.centroid_p() / state.m[:, None]

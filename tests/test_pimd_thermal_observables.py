@@ -1,0 +1,211 @@
+"""Physical and centroid diagnostics through the shared Thermal API."""
+
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from pydyn.constants import Constants
+from pydyn.constraints import RemoveCOMMomentum
+from pydyn.context import SimulationContext
+from pydyn.dynamics import BeadForceEvaluator, PIMDNVT, RingPolymerInitializer, Simulation
+from pydyn.dynamics.ensembles.barostat import BarostatConfig
+from pydyn.dynamics.ensembles.npt import MTTKNPT
+from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+from pydyn.observers import TableLogger
+from pydyn.schedules import LinearRamp
+from pydyn.state import RingPolymerExtension, State, use_backend
+from pydyn.thermal import Thermal
+from tests.test_pimd_ops import HarmonicProvider, SPRING_K
+from tests.test_pimd_resume_end_to_end import DT_PS, _atoms, _driver
+
+
+@pytest.fixture(autouse=True)
+def numpy_backend():
+    with use_backend("numpy"):
+        yield
+
+
+def _pimd_driver(properties, target_temp=300.0, observers=None):
+    state = State().from_atoms(_atoms())
+    state.register_extension(RingPolymerExtension(P=4, T_ref=300.0, nm_factor=np.ones(4)))
+    evaluator = BeadForceEvaluator(HarmonicProvider(), properties)
+    return Simulation(
+        state,
+        SimulationContext(target_temp),
+        DT_PS,
+        [RingPolymerInitializer(rng=np.random.default_rng(7))],
+        PIMDNVT(evaluator, tau=0.1, seed=7),
+        observers=observers,
+    )
+
+
+def _momentum_kinetic_energy(state):
+    return np.sum(state.p * state.p / state.m[:, None]) * (0.5 * Constants.mv2_to_e)
+
+
+def _harmonic_kinetic_energy(sim, target_temp):
+    beads = sim.state.ring_polymer.bead_r
+    deviation = beads - beads.mean(axis=0)
+    thermal_term = 1.5 * sim.state.N * Constants.kB * target_temp
+    return thermal_term + 0.5 * SPRING_K * np.sum(deviation**2) / len(beads)
+
+
+def test_four_bead_harmonic_witness():
+    sim, ensemble, _ = _driver(_atoms(), initialize=True)
+    sim.step()
+    thermal = Thermal(sim)
+    estimators = ensemble.get_estimators(sim.state, sim.conditions)
+
+    assert thermal.kinetic_energy == pytest.approx(estimators["K_cv"], rel=1e-14)
+    assert thermal.kinetic_energy == pytest.approx(0.1582850647, abs=1e-10)
+    centroid_energy = _momentum_kinetic_energy(sim.state)
+    assert thermal.centroid_kinetic_energy == pytest.approx(centroid_energy, rel=1e-14)
+    assert thermal.centroid_kinetic_energy == pytest.approx(0.0726636295, abs=1e-10)
+    assert thermal.centroid_temperature == pytest.approx(
+        2 * centroid_energy / (3 * sim.state.N * Constants.kB)
+    )
+    assert thermal.temperature == thermal.centroid_temperature
+    assert thermal.target_temperature == 300.0
+
+
+@pytest.mark.parametrize("properties", [(FORCES,), (FORCES, POTENTIAL_ENERGY)])
+def test_kinetic_energy_without_a_virial_or_periodic_cell(properties):
+    sim = _pimd_driver(properties)
+    sim.state.box[:] = 0.0
+    sim.state.pbc[:] = False
+    sim.step()
+    thermal = Thermal(sim)
+
+    assert thermal.kinetic_energy == pytest.approx(_harmonic_kinetic_energy(sim, 300.0))
+    with pytest.raises(ValueError, match="need the virial"):
+        thermal.get_pressure()
+    with pytest.raises(ValueError, match="need the virial"):
+        thermal.get_stress()
+
+
+def test_classical_momentum_and_constraint_temperature_are_preserved():
+    state = State().from_atoms(_atoms())
+    state.p = np.array([[3.0, 4.0, 5.0], [-3.0, -4.0, -5.0]])
+    context = SimulationContext(constraints=[RemoveCOMMomentum()])
+    thermal = Thermal(SimpleNamespace(state=state, context=context))
+
+    expected_energy = _momentum_kinetic_energy(state)
+    assert thermal.kinetic_energy == thermal.centroid_kinetic_energy
+    assert thermal.kinetic_energy == pytest.approx(expected_energy, rel=1e-14)
+    assert thermal.temperature == thermal.centroid_temperature
+    assert thermal.temperature == pytest.approx(2 * expected_energy / (3 * Constants.kB))
+    assert thermal.target_temperature is None
+    assert thermal.get_pressure() is None
+    assert thermal.get_pressure("bar") is None
+    assert thermal.get_stress() is None
+
+
+class _ClassicalBarPressure(MTTKNPT):
+    def get_pressure(self, state, context):
+        return 10_000 * super().get_pressure(state, context)
+
+
+@pytest.mark.parametrize("kind", ["classical", "classical_bar", "pimd"])
+def test_pressure_and_stress_units(kind):
+    if kind == "pimd":
+        sim, _, _ = _driver(_atoms(), initialize=True)
+        sim.step()
+    else:
+        state = State().from_atoms(_atoms())
+        state.p = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+        virial = np.array([[1.0, -0.25, 0.0], [-0.25, -2.0, 0.0], [0.0, 0.0, 4.0]])
+        evaluator = SimpleNamespace(
+            compute=lambda state, context, properties: {VIRIAL: virial}
+        )
+        ensemble_type = MTTKNPT if kind == "classical" else _ClassicalBarPressure
+        ensemble = ensemble_type(0.1, BarostatConfig.iso(1.0), evaluator)
+        sim = Simulation(state, SimulationContext(300.0), DT_PS, [], ensemble)
+
+    thermal = Thermal(sim)
+    conditions = sim.context.resolve(step=sim.step_count, time=sim.time)
+    pressure = sim.ensemble.get_pressure(sim.state, conditions)
+    stress_gpa = sim.ensemble.get_stress(sim.state, conditions, unit="GPa")
+    assert thermal.get_pressure() == pressure
+    np.testing.assert_allclose(thermal.get_stress(), stress_gpa, rtol=1e-14)
+
+    pressure_gpa = pressure / 10_000 if kind == "classical_bar" else pressure
+    scales = {"GPa": 1.0, "bar": 10_000, "eV/A^3": 10_000 * Constants.pV_to_e}
+    for unit, scale in scales.items():
+        assert thermal.get_pressure(unit) == pytest.approx(pressure_gpa * scale, rel=1e-14)
+        np.testing.assert_allclose(thermal.get_stress(unit), stress_gpa * scale, rtol=1e-14)
+
+
+def test_scheduled_temperature_uses_the_completed_step_clock():
+    ramp = LinearRamp(300.0, 500.0, 0.0, DT_PS)
+    sim = _pimd_driver((FORCES, POTENTIAL_ENERGY), target_temp=ramp)
+    sim.step()
+    start_conditions = sim.conditions
+
+    assert start_conditions.target_temp == 300.0
+    thermal = Thermal(sim)
+    assert thermal.target_temperature == 500.0
+    assert thermal.kinetic_energy == pytest.approx(_harmonic_kinetic_energy(sim, 500.0))
+    assert thermal.centroid_temperature == start_conditions.get_temperature(sim.state)
+    assert sim.conditions is start_conditions
+
+
+def test_table_logger_reads_both_energies_without_changing_seeded_trajectory(tmp_path):
+    filename = tmp_path / "thermal.tsv"
+    logger = TableLogger(
+        filename,
+        {
+            "K_cv (eV)": lambda sim: Thermal(sim).kinetic_energy,
+            "K_centroid (eV)": lambda sim: Thermal(sim).centroid_kinetic_energy,
+        },
+        include_time=False,
+    )
+    properties = (FORCES, POTENTIAL_ENERGY, VIRIAL)
+    reference = _pimd_driver(properties)
+    observed = _pimd_driver(properties, observers=[logger])
+    reference_ensemble = reference.ensemble
+    observed_ensemble = observed.ensemble
+    expected = []
+    try:
+        for step in range(1, 6):
+            reference.step()
+            observed.step()
+            for field in ("r", "p", "box"):
+                np.testing.assert_array_equal(
+                    getattr(observed.state, field), getattr(reference.state, field)
+                )
+            for field in ("bead_r", "bead_p"):
+                np.testing.assert_array_equal(
+                    getattr(observed.state.ring_polymer, field),
+                    getattr(reference.state.ring_polymer, field),
+                )
+            assert observed.step_count == reference.step_count == step
+            assert observed.time == reference.time
+            assert observed_ensemble.thermostat.draws == reference_ensemble.thermostat.draws
+            assert observed_ensemble.thermostat.draws == 2 * step
+            assert (
+                observed_ensemble.force_evaluator.evaluations
+                == reference_ensemble.force_evaluator.evaluations
+            )
+            expected.append((
+                step,
+                _harmonic_kinetic_energy(reference, 300.0),
+                _momentum_kinetic_energy(reference.state),
+            ))
+    finally:
+        observed.finalize()
+
+    assert filename.read_text().splitlines()[0] == "Step\tK_cv (eV)\tK_centroid (eV)"
+    np.testing.assert_allclose(np.loadtxt(filename, skiprows=1), expected, rtol=5e-7)
+
+
+def test_thermal_import_does_not_load_dynamics_or_torch():
+    code = """
+import sys
+from pydyn.thermal import Thermal
+assert 'pydyn.dynamics' not in sys.modules
+assert 'torch' not in sys.modules
+"""
+    subprocess.run([sys.executable, "-B", "-c", code], check=True)
