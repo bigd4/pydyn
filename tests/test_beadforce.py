@@ -557,6 +557,8 @@ class SignedProvider(FakeProvider):
 
 def test_registry_free_adapter_caches_current_provider_and_parameters():
     class Adapter:
+        bead_route_passthrough = True
+
         def providers(self):
             return (self.active,)
 
@@ -571,7 +573,7 @@ def test_registry_free_adapter_caches_current_provider_and_parameters():
 
     first = evaluator.compute(state)
     np.testing.assert_array_equal(first.forces, 1.0)
-    assert evaluator.compute(state) is first
+    assert evaluator.compute(state, SimpleNamespace(target_temp=600.0)) is first
     assert positive.calls == P_BEADS
 
     adapter.active = negative
@@ -587,6 +589,64 @@ def test_registry_free_adapter_caches_current_provider_and_parameters():
     assert negative.calls == 2 * P_BEADS
 
 
+@pytest.mark.parametrize("route", ["providers", "model_for"])
+@pytest.mark.parametrize("dependency", ["temperature", "unknown-context", "unknown-state"])
+def test_adapter_cannot_reuse_child_forces_across_its_own_input_changes(route, dependency):
+    class Adapter:
+        cache_state_fields = None if dependency == "unknown-state" else frozenset({"r"})
+        cache_context_fields = {
+            "temperature": frozenset({"target_temp"}),
+            "unknown-context": None,
+            "unknown-state": frozenset(),
+        }[dependency]
+
+        def __init__(self):
+            self.child = SignedProvider(1.0)
+            if route == "model_for":
+                self.model_for = {FORCES: self.child}.__getitem__
+
+        def cache_parameter_key(self):
+            return ()
+
+        def providers(self):
+            return (self.child,)
+
+        def compute_fresh(self, view, context, properties):
+            result = self.child.compute_fresh(view, context, properties)
+            if dependency == "unknown-state":
+                scale = view.p[0, 0]
+            else:
+                scale = context.target_temp / 300.0
+            return {FORCES: scale * result[FORCES]}
+
+    state, extension = _make_state()
+    cold = SimpleNamespace(target_temp=300.0)
+    if dependency == "unknown-state":
+        state.p[0, 0] = extension.bead_p[:, 0, 0] = 1.0
+
+    # An adapter with dependencies outside the geometry cache may be refused
+    # explicitly or evaluated through a route that accounts for those inputs.
+    try:
+        evaluator = BeadForceEvaluator(Adapter())
+        first = evaluator.compute(state, cold)
+    except ValueError as error:
+        assert any(word in str(error).lower() for word in ("dependenc", "cache", "context"))
+        return
+    np.testing.assert_array_equal(first.forces, 1.0)
+
+    if dependency == "unknown-state":
+        state.p[0, 0] = extension.bead_p[:, 0, 0] = 2.0
+        changed = cold
+    else:
+        changed = SimpleNamespace(target_temp=600.0)
+
+    actual = evaluator.compute(state, changed)
+    independent = BeadForceEvaluator(Adapter()).compute(state, changed)
+    np.testing.assert_array_equal(independent.forces, 2.0)
+    np.testing.assert_array_equal(actual.forces, independent.forces)
+    np.testing.assert_array_equal(first.forces, 1.0)
+
+
 @pytest.mark.parametrize(
     "resolution", ["explicit", "incomplete-route", "incomplete-providers", "opaque"]
 )
@@ -597,6 +657,12 @@ def test_registry_free_adapter_tracks_property_routes_or_evaluates_fresh(resolut
     routes = {FORCES: positive, POTENTIAL_ENERGY: negative}
 
     class Adapter:
+        cache_state_fields = frozenset({"r"})
+        cache_context_fields = frozenset()
+
+        def cache_parameter_key(self):
+            return ()
+
         def providers(self):
             if resolution == "incomplete-providers":
                 return positive, None

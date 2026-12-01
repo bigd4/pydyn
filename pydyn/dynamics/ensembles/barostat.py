@@ -149,17 +149,24 @@ class BarostatConfig:
 
     def validate_specification(self, context):
         """Validate schedule-level requirements unavailable after resolution."""
-        target = context.target_stress
+        target = getattr(context, "target_stress_spec", None) or context.target_stress
         if target is None:
             raise ValueError("Barostat components require target stress schedules")
         coupled = COUPLING_COMPONENTS[self.couple]
-        if coupled and not all(
-            target.same_schedule(coupled[0], name)
-            for name in coupled[1:]
-        ):
-            raise ValueError(
-                "Coupled components require identical target schedules"
-            )
+        if coupled:
+            same_schedule = getattr(target, "same_schedule", None)
+            if callable(same_schedule):
+                valid = all(same_schedule(coupled[0], name) for name in coupled[1:])
+            else:
+                # A manually constructed resolved context can establish a
+                # static coupling from its values. Dynamic coupling needs the
+                # declaration because distinct ramps may cross at this clock.
+                valid = getattr(context, "target_stress_is_static", True) and all(
+                    name in target and target[name] == target.get(coupled[0])
+                    for name in coupled
+                )
+            if not valid:
+                raise ValueError("Coupled components require identical target schedules")
 
     def validate(self, state, context):
         """Validate targets and periodicity against a runtime state."""

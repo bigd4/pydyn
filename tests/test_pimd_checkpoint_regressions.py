@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import errno
+from functools import partial
 import importlib.util
 import os
 from pathlib import Path
@@ -10,13 +11,15 @@ import sys
 from threading import Barrier
 from types import SimpleNamespace
 
+import cupy as cp
 import numpy as np
 import pytest
 
-from pydyn import Constant, LinearRamp
+from pydyn import Constant, LinearRamp, TargetStress
 from pydyn.dynamics import (
     BeadForceEvaluator,
     PILELangevinOp,
+    RingPolymerInitializer,
     build_signature,
     capture_checkpoint,
     capture_simulation,
@@ -24,7 +27,11 @@ from pydyn.dynamics import (
     restore_simulation_checkpoint,
     save_checkpoint,
 )
+from pydyn.forces import ForceEvaluator
+from pydyn.forces.evaluator import ForceRegistry
+from pydyn.forces.properties import FORCES
 from pydyn.state import use_backend
+from tests.test_beadforce_batch import HarmonicModel, PROPERTIES
 from tests.test_pimd_ops import HarmonicProvider
 from tests.test_pimd_resume_end_to_end import _atoms, _driver
 
@@ -62,6 +69,260 @@ def _assert_continuation(reference, resumed, reference_beads, resumed_beads):
             getattr(resumed_beads, field), getattr(reference_beads, field), rtol=1e-12, atol=1e-12
         )
     np.testing.assert_allclose(resumed.state.box, reference.state.box, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("operation", ["capture", "restore"])
+def test_checkpoint_boundary_excludes_force_callbacks(operation):
+    class ObservedHarmonic(HarmonicProvider):
+        on_force = None
+
+        def compute_fresh(self, state, context, properties):
+            if self.on_force is not None:
+                self.on_force()
+            return super().compute_fresh(state, context, properties)
+
+    model = ObservedHarmonic()
+    sim, ensemble, beads = _driver(
+        _atoms(), initialize=True, force_evaluator=BeadForceEvaluator(model, PROPERTIES)
+    )
+    reference, _, reference_beads = _driver(_atoms(), initialize=True)
+    initial = capture_simulation(sim)
+    attempts = []
+
+    def try_midstep():
+        # The first PILE half-step has already drawn noise at the old clock.
+        attempts.append((sim.step_count, ensemble.thermostat.draws))
+        with pytest.raises(ValueError, match="completed.*boundary"):
+            if operation == "capture":
+                capture_simulation(sim)
+            else:
+                restore_simulation_checkpoint(initial, sim)
+
+    model.on_force = try_midstep
+    sim.step()
+    reference.step()
+    assert (0, 1) in attempts
+    _assert_continuation(reference, sim, reference_beads, beads)
+    assert ensemble.thermostat.draws == 2
+
+    saved = capture_simulation(sim)
+    resumed, _, resumed_beads = _driver(_atoms(), initialize=False)
+    restore_simulation_checkpoint(saved, resumed)
+    resumed.step()
+    reference.step()
+    _assert_continuation(reference, resumed, reference_beads, resumed_beads)
+
+
+def _simulation_snapshot(sim):
+    def copy_fields(obj, names):
+        snapshot = {}
+        for name in names:
+            value = getattr(obj, name)
+            snapshot[name] = None if value is None else cp.asnumpy(value).copy()
+        return snapshot
+
+    beads = sim.state.ring_polymer
+    thermostat = sim.ensemble.thermostat
+    piston = getattr(sim.ensemble, "barostat", None)
+    return {
+        "clock": (sim.step_count, sim.time),
+        "initialized": sim._initialized,
+        "state": copy_fields(sim.state, ("r", "p", "box", "m", "atomic_number", "pbc")),
+        "beads": copy_fields(beads, ("bead_r", "bead_p", "nm_factor")),
+        "reference_temperature": beads.T_ref,
+        "thermostat": (thermostat.seed, thermostat.stream_id, thermostat.draws),
+        "piston": None if piston is None else (
+            piston.mass, piston.velocity, piston.seed, piston.stream_id, piston.draws
+        ),
+    }
+
+
+@pytest.mark.parametrize("entry", ["initialize", "step", "capture", "restore"])
+@pytest.mark.parametrize("target_pressure", [0.0, 1.0], ids=["agreeing", "conflicting"])
+def test_bzp_pressure_is_checked_before_driver_state_writes(tmp_path, entry, target_pressure):
+    sim, _, beads = _driver(_atoms(), initialize=entry != "initialize", ensemble_name="npt")
+    if entry == "initialize":
+        sim.initializer = [RingPolymerInitializer(rng=np.random.default_rng(7))]
+        call = sim.initialize
+    else:
+        sim.run(2)
+        if entry == "restore":
+            save_checkpoint(capture_simulation(sim), tmp_path)
+            payload = load_checkpoint(tmp_path)
+            sim, _, beads = _driver(_atoms(), initialize=False, ensemble_name="npt")
+            call = partial(restore_simulation_checkpoint, payload, sim)
+        elif entry == "capture":
+            call = partial(capture_simulation, sim)
+        else:
+            call = sim.step
+
+    sim.context.target_stress = TargetStress.constant(
+        dict.fromkeys(("x", "y", "z"), target_pressure), unit="GPa"
+    )
+    before = _simulation_snapshot(sim)
+    if target_pressure == 1.0:
+        with pytest.raises(ValueError, match=r"(?i)pressure.*(?:agree|conflict|match)"):
+            call()
+        np.testing.assert_equal(_simulation_snapshot(sim), before)
+    else:
+        result = call()
+        expected_steps = {"initialize": 0, "step": 3, "capture": 2, "restore": 2}
+        assert sim.step_count == expected_steps[entry]
+        assert beads.bead_r is not None and beads.bead_p is not None
+        if entry == "capture":
+            assert result["clock"]["step"] == 2
+            np.testing.assert_equal(_simulation_snapshot(sim), before)
+        elif entry == "restore":
+            assert sim.ensemble.barostat.draws == sim.ensemble.thermostat.draws == 4
+
+
+class _TabulatedHarmonic(HarmonicModel):
+    def __init__(self, xp, coefficient):
+        super().__init__(xp)
+        self.table = np.ones(2048)
+        self.table[1024] = coefficient
+        self.gain = self.table[1024:1025]
+
+
+class _WeightedHarmonic(_TabulatedHarmonic):
+    def state_dict(self):
+        return {"weights": self.table}
+
+
+def _model_driver(evaluator, *, initialize):
+    sim, _, _ = _driver(
+        _atoms(), initialize=initialize,
+        force_evaluator=BeadForceEvaluator(evaluator, PROPERTIES),
+    )
+    return sim
+
+
+@pytest.mark.parametrize(
+    ("route", "capture_options", "restore_options"),
+    [
+        pytest.param(
+            "declared-table", {"provenance": True}, {"provenance": True},
+            id="declared-table",
+        ),
+        pytest.param(
+            "declared-table", {"require_weights": True}, {},
+            id="declared-table-require-weights",
+        ),
+        pytest.param(
+            "declared-table", {"require_weights": True, "provenance": True}, {},
+            id="declared-table-require-weights-with-provenance",
+        ),
+        pytest.param(
+            "weighted-default", {"require_weights": True, "provenance": True},
+            {"provenance": True}, id="weighted-default",
+        ),
+        pytest.param(
+            "weighted-default", {"require_weights": True}, {}, id="weights-alone",
+        ),
+        pytest.param(
+            "weighted-explicit", {"require_weights": True, "provenance": True},
+            {"provenance": True}, id="weighted-explicit",
+        ),
+    ],
+)
+def test_signed_checkpoint_checks_middle_coefficient_after_disk_round_trip(
+    tmp_path, route, capture_options, restore_options
+):
+    class DeclaredHarmonic(_TabulatedHarmonic):
+        def parameters(self):
+            return {"table": {"coefficients": self.table}}
+
+    def configured(coefficient, *, initialize):
+        if route == "declared-table":
+            provider = DeclaredHarmonic(np, coefficient)
+        else:
+            provider = _WeightedHarmonic(np, coefficient)
+        if route == "weighted-explicit":
+            # None of the requested properties use the unidentified default.
+            registry = ForceRegistry(default_model=HarmonicModel(np, sign=-1.0))
+            registry.register(PROPERTIES, provider)
+            evaluator = ForceEvaluator(registry)
+        else:
+            evaluator = ForceEvaluator.from_model(provider)
+        return _model_driver(evaluator, initialize=initialize)
+
+    source = configured(1.0, initialize=True)
+    source.run(2)
+    # A repr digest misses the middle entry with ordinary display truncation.
+    with np.printoptions(threshold=1000):
+        save_checkpoint(capture_simulation(source, **capture_options), tmp_path)
+        payload = load_checkpoint(tmp_path)
+
+        resumed = configured(1.0, initialize=False)
+        restore_simulation_checkpoint(payload, resumed, **restore_options)
+
+        changed = configured(2.0, initialize=False)
+        before = _simulation_snapshot(changed)
+        with pytest.raises(ValueError, match=r"(?i)provider|weight|model"):
+            restore_simulation_checkpoint(payload, changed, **restore_options)
+        np.testing.assert_equal(_simulation_snapshot(changed), before)
+    source.run(2)
+    resumed.run(2)
+    np.testing.assert_equal(_simulation_snapshot(resumed), _simulation_snapshot(source))
+
+
+@pytest.mark.parametrize("provenance", [False, True], ids=["weights-alone", "with-provenance"])
+def test_require_weights_rejects_an_unidentified_active_route(provenance):
+    weighted = _WeightedHarmonic(np, 1.0)
+    force_provider = HarmonicModel(np, sign=-1.0)
+    registry = ForceRegistry({FORCES: force_provider}, default_model=weighted)
+    sim = _model_driver(ForceEvaluator(registry), initialize=True)
+    sim.step()
+    assert force_provider.serial_calls
+    assert capture_simulation(sim, provenance=provenance)["clock"]["step"] == 1
+
+    before = _simulation_snapshot(sim)
+    with pytest.raises(ValueError, match=r"(?i)weights|identity"):
+        capture_simulation(sim, require_weights=True, provenance=provenance)
+    np.testing.assert_equal(_simulation_snapshot(sim), before)
+
+
+@pytest.mark.parametrize(
+    ("source_xp", "target_xp"),
+    [(np, np), (cp, cp), (np, cp)],
+    ids=["numpy-resume", "cupy-resume", "numpy-to-cupy"],
+)
+def test_strict_seeded_checkpoint_checks_random_backend(tmp_path, source_xp, target_xp):
+    if cp in (source_xp, target_xp):
+        try:
+            count = cp.cuda.runtime.getDeviceCount()
+        except cp.cuda.runtime.CUDARuntimeError as error:
+            pytest.skip(f"CUDA unavailable: {error}")
+        if count == 0:
+            pytest.skip("No CUDA device")
+
+    options = {"model_fingerprint": "harmonic:2", "provenance": True}
+    with use_backend(source_xp.__name__):
+        source = _model_driver(
+            ForceEvaluator.from_model(_WeightedHarmonic(source_xp, 2.0)), initialize=True,
+        )
+        source.run(2)
+        assert isinstance(source.state.ring_polymer.bead_p, source_xp.ndarray)
+        save_checkpoint(capture_simulation(source, **options), tmp_path)
+        source.run(2)
+        reference = _simulation_snapshot(source)
+
+    payload = load_checkpoint(tmp_path)
+    with use_backend(target_xp.__name__):
+        resumed = _model_driver(
+            ForceEvaluator.from_model(_WeightedHarmonic(target_xp, 2.0)), initialize=False,
+        )
+        assert isinstance(resumed.state.r, target_xp.ndarray)
+        if target_xp is source_xp:
+            restore_simulation_checkpoint(payload, resumed, **options)
+            resumed.run(2)
+            assert isinstance(resumed.state.ring_polymer.bead_p, target_xp.ndarray)
+            np.testing.assert_equal(_simulation_snapshot(resumed), reference)
+        else:
+            before = _simulation_snapshot(resumed)
+            with pytest.raises(ValueError, match=r"(?i)backend|rng|random|algorithm"):
+                restore_simulation_checkpoint(payload, resumed, **options)
+            np.testing.assert_equal(_simulation_snapshot(resumed), before)
 
 
 @pytest.mark.parametrize("ensemble_name", ["nvt", "npt"])

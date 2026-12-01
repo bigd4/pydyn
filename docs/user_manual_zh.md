@@ -802,10 +802,14 @@ simulation.run(steps)
 `target_temperature` 是当前步数和模拟时间对应的热浴目标，两者单位均为 K。
 `get_pressure("GPa")` 和 `get_stress("GPa")` 返回压缩为正的质心维里压力和应力，
 也可指定 `"bar"` 或 `"eV/A^3"`。
+孤立分子使用零体积晶胞时，压力和应力返回 `None`，能量仍可读取。
 
 PILE NVT 和 BZP NPT 与热浴交换热量，`get_conserved_energy()` 返回 `None`。用
 `get_ring_polymer_hamiltonian(state, context)` 可读取瞬时环聚合物哈密顿量。BZP 还提供
 `get_extended_enthalpy(state, context)`，要求三轴均为周期边界。
+如果上下文指定了目标应力，BZP 在初始化、每步和续跑时都要求它与构造器给定的静态各向同性压力一致。
+MTK 的耦合轴须使用相同的目标压力调度，运行中更换调度也要满足这一条件。
+多珠子 NVE 的温度斜坡会改变弹簧哈密顿量，仍可读取其瞬时值，守恒量接口返回 `None`。
 
 提供自己的结构与模型后，可运行 `python examples/dynamics/pimd-ensembles/run.py --ensemble nvt --beads 8
 --structure cell.xyz --model-file model.pt`。该示例也支持 `--ensemble npt-mtk --barostat tri`、
@@ -832,11 +836,12 @@ ensemble = PIMDNVT(
 )
 ```
 
-当前支持：**固定盒 NVT 加一个静态 umbrella**。不支持：NPT（恒压器需要偏置的应变导数）、
-检查点/续跑（`capture_simulation` 在采集时即拒绝）、自适应偏置、逐 bead 偏置（路线 A）。
+静态伞形偏置支持**固定盒 NVT**。变胞系综在积分前拒绝该组合，检查点采集也会拒绝带偏置的轨迹。
+自适应偏置和逐珠子偏置不在此接口的支持范围内。
 
-能量必须分开报告：合成力包的 `PE` 是物理能加 `U_bias`；重加权用 `U_bias`，绝不要把合成值
-当作物理势能。
+带偏置时，`ensemble.get_estimators(state, conditions)["PE"]` 给出各珠子物理势能的平均值，单位为 eV。
+同次结果还包含重加权所需的 `U_bias`（eV），以及偏置提供的集体变量 `CV`。积分器使用各珠子
+物理势能与偏置能之和。
 
 ### 检查点与续跑
 
@@ -859,11 +864,18 @@ resume.run(more_steps)                                     # 是继续，不是�
 - **同代码、同后端、同模型。** 严格恢复核对积分配置与实际使用的随机流。要绑定特定力模型，
   保存时传 `model_fingerprint=`。恢复时从本次加载的模型取得指纹并传入，或使用能提供指纹的
   provider。指纹缺失或不同会在目标轨迹被修改前报错。
+- 保存时传 `provenance=True` 可同时记录实际的力模型路由。传 `require_weights=True` 会单独启用
+  对应的来源校验，要求模型有可验证的权重或显式声明的参数，参数表中的每个系数都参与比对。
+  严格恢复会用新驱动实际提供的身份核对文件中的记录。
+- 普通 `MiaoForceModel` 能识别已载入的 TorchScript 模型。`OptimizedMiaoForceModel` 的来源记录可核对
+  eager 输入权重。要绑定已知的编译运行时产物，应在保存和恢复时分别从实际产物取得 `model_fingerprint=`。
+- 在完整步之间保存或恢复。在初始化器或步内求力回调中调用这两个接口会直接报错。
 - **不支持未知动力学组件**：带 constraints/observers/updaters/hooks 的 driver 拒绝恢复；
 - **续跑 driver 必须用 `initializer=[]`**，否则第一步会重跑初始化器覆盖恢复内容；
 - 载入时钟、全部活跃噪声流计数及 BZP 活塞状态后，恢复的数组各自独立。读取方支持顶层含有旧 v2
   文件对的目录。新 v3 格式将 JSON 和 NPZ 一起发布到 `checkpoint.snapshot/` 子目录。两种格式都向
   `load_checkpoint` 传外层目录。保存中断后可在原路径重试。
+  新检查点会记录带种子随机流的后端。旧 v2 或 v3 文件缺少这项身份，应在原后端续跑。
 
 从旧状态开启**新阶段**（改 `dt` 或 `T`）不会复现原轨迹，需要显式新建阶段。
 

@@ -40,14 +40,12 @@ import numpy as np
 
 from ...forces.cache import copy_key, exact_equal
 from ...forces.evaluator import (
-    ForceEvaluator,
     _batch_force_method,
-    _checked_force_registry,
     _force_routes_match,
 )
-from ...forces.ownership import distinct_evaluators
 from ...forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from .ringpolymer import _array_module
+from .routes import describe_force_routes, same_force_routes
 
 __all__ = ["BeadView", "BeadForcePacket", "BeadForceEvaluator"]
 
@@ -59,15 +57,34 @@ GEOMETRY_STATE_FIELDS: FrozenSet[str] = frozenset(
 )
 
 
-def _iter_providers(evaluator: Any) -> Tuple[Any, ...]:
-    """Yield the providers behind an evaluator, including a plain one.
-    返回求值器背后的 provider，包含直接传入的单一 provider。
-    """
-    providers = getattr(evaluator, "providers", None)
-    if callable(providers):
-        declared = providers()
-        return () if declared is None else tuple(declared)
-    return (evaluator,)
+def _adapter_geometry_only(member):
+    owner = member.owner
+    fields = getattr(owner, "cache_state_fields", None)
+    context = getattr(owner, "cache_context_fields", None)
+    if fields is None or context is None:
+        # A declared unknown (None) takes precedence over a forwarding claim.
+        return (member.role == "forward" and not hasattr(owner, "cache_state_fields")
+                and not hasattr(owner, "cache_context_fields"))
+    return set(fields).issubset(GEOMETRY_STATE_FIELDS) and not set(context)
+
+
+def _copy_bead_key(value):
+    """Keep the lightweight cache-key types whose mutable contents can be owned."""
+    if type(value) in (tuple, list):
+        return type(value)(_copy_bead_key(item) for item in value)
+    if type(value) is dict:
+        if not all(type(key) in (str, int, bool, float, type(None)) for key in value):
+            raise TypeError("unsupported bead cache mapping key")
+        return {key: _copy_bead_key(item) for key, item in value.items()}
+    if isinstance(value, (np.ndarray, cp.ndarray)):
+        if type(value) not in (np.ndarray, cp.ndarray) or value.dtype.hasobject:
+            raise TypeError("bead cache keys require plain, independently copyable arrays")
+    elif not (type(value) in (str, bool, int, float, type(None))
+              or isinstance(value, (np.generic, type))):
+        raise TypeError("unsupported bead cache key")
+    if isinstance(value, np.generic) and value.dtype.hasobject:
+        raise TypeError("bead cache scalar contains Python objects")
+    return copy_key(value)
 
 
 def _check_provider_dependencies(provider: Any) -> None:
@@ -235,8 +252,12 @@ class BeadForcePacket:
     Attributes:
         forces: ``(P, N, 3)`` in eV/Angstrom, or ``None``.
             / ``(P, N, 3)``，单位 eV/Å，或 ``None``。
-        energy: ``(P,)`` potential energies in eV, or ``None``.
-            / ``(P,)`` 势能，单位 eV，或 ``None``。
+        energy: ``(P,)`` total potential energies used by the integrator, in eV.
+        physical_energy: ``(P,)`` unbiased physical potentials from the same
+            evaluation, in eV. A bare packet shares its owned ``energy`` array.
+            Both energy fields are ``None`` when energy was not evaluated.
+        bias_energy: Effective centroid bias ``U_bias`` in eV, when present.
+        cv: Scalar CV reported by the centroid bias, when present.
         virial: ``(P, 3, 3)`` virials in eV, or ``None``.
             / ``(P, 3, 3)`` 维里，单位 eV，或 ``None``。
         available: Property names present in this packet.
@@ -245,7 +266,8 @@ class BeadForcePacket:
         N: Number of atoms. / 原子数。
     """
 
-    __slots__ = ("forces", "energy", "virial", "available", "P", "N")
+    __slots__ = ("forces", "energy", "virial", "available", "P", "N",
+                 "physical_energy", "bias_energy", "cv")
 
     def __init__(
         self,
@@ -255,11 +277,18 @@ class BeadForcePacket:
         available: FrozenSet[str],
         P: int,
         N: int,
+        *,
+        physical_energy: Optional[Any] = None,
+        bias_energy: Optional[float] = None,
+        cv: Optional[float] = None,
     ) -> None:
         self.forces = forces
         self.energy = energy
+        self.physical_energy = energy if physical_energy is None else physical_energy
+        self.bias_energy = bias_energy
+        self.cv = cv
         self.virial = virial
-        self.available = available
+        self.available = frozenset(available)
         self.P = int(P)
         self.N = int(N)
 
@@ -314,9 +343,10 @@ class BeadForceEvaluator:
     the checked single-bead evaluator.
 
     Cache reuse requires exact geometry, the live provider for each property,
-    and explicit parameter keys. Registry-free adapters can identify a single
-    provider with ``providers()`` or declare property routes with
-    ``model_for(property)``. Unresolved routes evaluate every bead afresh.
+    and explicit parameter keys. External adapters declare their own dependencies
+    and key, or opt into pure forwarding with ``bead_route_passthrough = True``.
+    They identify children with ``model_for(property)`` or a single ``providers()``
+    entry. Opaque adapters evaluate every bead afresh.
 
     缓存复用要求几何精确相同、每个属性的 provider 相同，并有显式参数键。无 registry
     的适配器可以用 ``providers()`` 声明单一 provider，或用 ``model_for(property)``
@@ -411,56 +441,60 @@ class BeadForceEvaluator:
             )
         self._evaluator.validate_properties(list(requested))
 
-    def _provider_routes(self, properties: Sequence[str]) -> Optional[Tuple[Any, ...]]:
-        """Resolve and validate the live provider for each requested property."""
-        registry = getattr(self._evaluator, "registry", None)
-        model_for = getattr(registry, "model_for", None)
-        if not callable(model_for):
-            model_for = getattr(self._evaluator, "model_for", None)
-        if callable(model_for):
-            try:
-                routes = tuple(model_for(prop) for prop in properties)
-            except (KeyError, NotImplementedError):
-                routes = ()
-            if routes and all(provider is not None for provider in routes):
-                for provider in distinct_evaluators(routes):
-                    _check_provider_dependencies(provider)
-                return routes
+    def _provider_routes(self, properties):
+        registry, routes = describe_force_routes(self._evaluator, properties)
+        checked = set()
+        for route in routes:
+            for member in route.members:
+                if member.role == "model" and id(member.owner) not in checked:
+                    _check_provider_dependencies(member.owner)
+                    checked.add(id(member.owner))
+        return registry, routes
 
-        providers = _iter_providers(self._evaluator)
-        for provider in distinct_evaluators(providers):
-            _check_provider_dependencies(provider)
-        if not callable(model_for) and len(providers) == 1 and providers[0] is not None:
-            return providers * len(properties)
-        return None
-
-    def _current_key(
-        self, state: Any, bead_r: Any, xp: Any, properties: Sequence[str],
-        routes: Optional[Tuple[Any, ...]],
-    ) -> Optional[Tuple[Any, ...]]:
-        """Own the key values and retain live provider identities."""
-        if routes is None:
-            return None
-        providers = distinct_evaluators(routes)
-        methods = tuple(
-            getattr(provider, "cache_parameter_key", None) for provider in providers
-        )
-        if any(not callable(method) for method in methods):
-            return None
-        parameters = tuple(method() for method in methods)
-        adapter_key = getattr(self._evaluator, "cache_parameter_key", None)
-        if callable(adapter_key) and all(self._evaluator is not provider for provider in providers):
-            parameters += (adapter_key(),)
+    def _current_key(self, state, bead_r, xp, properties, routes):
+        """Own geometry and parameter values. Keep callable and route identity by reference."""
+        identities, configuration, parameters = [], [], []
+        seen = set()
+        for route in routes:
+            for member in route.members:
+                if member.role == "unresolved":
+                    return None
+                owner = member.owner
+                identities.append(owner)
+                configuration.append((member.path, member.role, member.configuration))
+                if id(owner) in seen:
+                    continue
+                seen.add(id(owner))
+                if member.role == "dispatch":
+                    continue
+                if member.role in ("forward", "transform"):
+                    if not _adapter_geometry_only(member):
+                        return None
+                method = getattr(owner, "cache_parameter_key", None)
+                if member.role != "sum":
+                    if callable(method):
+                        value = method()
+                        if value is None:
+                            return None
+                        parameters.append(value)
+                    elif member.role != "forward":
+                        return None
+                for name in ("compute_fresh", "compute"):
+                    callback = getattr(owner, name, None)
+                    if isinstance(callback, MethodType):
+                        identities.extend((callback.__self__, callback.__func__))
+                    else:
+                        identities.append(callback)
         extra = self._extra_key(state) if self._extra_key is not None else None
-        return (self._evaluator, *routes), (
-            properties,
-            self.check_finite,
-            xp.array(bead_r, copy=True),
-            xp.array(state.box, copy=True),
-            xp.array(state.atomic_number, copy=True),
-            xp.array(state.pbc, copy=True),
-            copy_key(parameters),
-            copy_key(extra),
+        try:
+            dynamic_keys = _copy_bead_key((parameters, extra))
+        except (TypeError, RecursionError):
+            return None
+        return tuple(identities), (
+            properties, self.check_finite, tuple(configuration),
+            xp.array(bead_r, copy=True), xp.array(state.box, copy=True),
+            xp.array(state.atomic_number, copy=True), xp.array(state.pbc, copy=True),
+            dynamic_keys,
         )
 
     @staticmethod
@@ -536,20 +570,32 @@ class BeadForceEvaluator:
             P, N = bead_r.shape[:2]
             return BeadForcePacket(None, None, None, frozenset(), P, N)
         xp = _array_module(bead_r, state.r)
-        routes = self._provider_routes(requested)
-        registry = _checked_force_registry(self._evaluator)
-        if registry is None and isinstance(self._evaluator, ForceEvaluator):
-            # A customized evaluator may compute through a route its registry
-            # does not report. Use its checked calls on every evaluation.
-            routes = None
-
+        evaluator = self._evaluator
+        registry, routes = self._provider_routes(requested)
         current = self._current_key(state, bead_r, xp, requested, routes)
         batch_method = None
-        if registry is not None and routes is not None:
-            if _supports_batch_storage(bead_r, state.r, xp):
-                batch_method = _batch_force_method(registry, requested, routes)
-            if not _force_routes_match(self._evaluator, registry, requested, routes):
-                self._provider_routes(requested)
+        if registry is not None:
+            models = tuple(route.model for route in routes)
+            if _supports_batch_storage(bead_r, state.r, xp) and all(
+                member.role != "unresolved" for route in routes for member in route.members
+            ):
+                batch_method = _batch_force_method(registry, requested, models)
+        # Reading a provider parameter key or extra_key can change the active route.
+        # The scalar call below resolves it again. Never publish under the old key or
+        # bypass dispatch with a batch method selected from the previous configuration.
+        if current is not None or batch_method is not None:
+            has_adapter = any(member.role in ("forward", "transform", "sum")
+                              for route in routes for member in route.members)
+            if self._evaluator is not evaluator or has_adapter:
+                live_registry, live_routes = self._provider_routes(requested)
+                matches = live_registry is registry and same_force_routes(routes, live_routes)
+            elif registry is not None:
+                matches = _force_routes_match(evaluator, registry, requested, models)
+                if not matches:
+                    self._provider_routes(requested)
+            else:
+                matches = True
+            if not matches:
                 current = batch_method = None
         if current is not None:
             identities, values = current
@@ -692,3 +738,18 @@ class BeadForceEvaluator:
         self._geometry = None
         if hasattr(self._evaluator, "invalidate"):
             self._evaluator.invalidate(fields, state=state, context=context)
+
+
+
+_BEAD_ROUTING_METHODS = tuple(
+    (name, vars(BeadForceEvaluator)[name]) for name in
+    ("compute", "evaluate", "_evaluate", "validate_properties", "_provider_routes",
+     "_current_key", "_keys_match", "_requested_results", "_check_shape")
+)
+
+
+def _original_bead_routing(evaluator):
+    from ...forces.evaluator import _uses_original_methods
+
+    return (type(evaluator) is BeadForceEvaluator
+            and _uses_original_methods(evaluator, _BEAD_ROUTING_METHODS))

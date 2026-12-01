@@ -15,16 +15,20 @@ and the force is **not** divided by P a second time.  The anchor used throughout
 ``q=(0,2,1,3)``、``V=x²`` → ``U_bias=2.25``、力 ``(−3,−3,−3,−3)``。
 """
 
+import cupy as cp
 import numpy as np
 import pytest
 
 from pydyn.bias.centroid import CentroidBiasBeadEvaluator, HarmonicUmbrella, centroid_of
-from pydyn.dynamics import BeadForceEvaluator
+from pydyn.dynamics import BeadForceEvaluator, PIMDNPT, RingPolymerInitializer
 from pydyn.dynamics.beadforce import BeadForcePacket
+from pydyn.forces import ForceEvaluator
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
-from pydyn.state import RingPolymerExtension
+from pydyn.state import RingPolymerExtension, use_backend
 
-from tests.test_pimd_ops import _NumpyState
+from tests.test_beadforce_batch import HarmonicModel, PROPERTIES, system
+from tests.test_pimd_ops import HarmonicProvider, _NumpyState
+from tests.test_pimd_resume_end_to_end import _driver as _seeded_driver
 
 
 class ZeroProvider:
@@ -329,16 +333,8 @@ class TestRunningWithTheBias:
         # HarmonicProvider 把每个原子约束在原点附近，umbrella 再把质心拉得更近。
         assert np.linalg.norm(biased_centroid) < np.linalg.norm(bare_centroid)
 
-    def test_the_packet_energy_carries_the_bias(self):
-        """At one geometry: merged = physics + V(q_c), and the bead mean is U_bias.
-
-        Comparing two *runs* would mix the bias with trajectory divergence, so this uses
-        one snapshot and one inner evaluator.  ``get_estimators`` is not used: it
-        computes the stress, which pulls in a CuPy LU decomposition unavailable on the
-        CPU backend.
-        两次**运行**的差会把偏置与轨迹分歧混在一起，因此这里用同一构型和同一个内层求值器。
-        ``get_estimators`` 会算应力、触发 CPU 后端没有的 CuPy LU，故直接读力包。
-        """
+    def test_estimator_reports_physical_pe_and_the_packet_carries_the_bias(self):
+        """Compare the estimator and integration packet at the same bead geometry."""
         from pydyn import SimulationContext, state as pydyn_state
         from pydyn.dynamics import PIMDNVT, RingPolymerInitializer, Simulation
         from tests.test_pimd_ops import HarmonicProvider
@@ -370,6 +366,11 @@ class TestRunningWithTheBias:
             assert float(np.mean(np.asarray(merged.energy))) == pytest.approx(
                 float(np.mean(np.asarray(plain.energy))) + expected
             )
+            assert expected > 0.0
+            estimators = ensemble.get_estimators(state, simulation.conditions)
+            assert estimators["PE"] == pytest.approx(plain.energy.mean(), abs=1e-12)
+            assert estimators["U_bias"] == pytest.approx(expected, abs=1e-12)
+            assert wrapped.last_evaluation(state)["energy"] == pytest.approx(expected, abs=1e-12)
 
     def test_the_bias_force_is_visible_in_the_momenta(self):
         _, bare_extension, _, _ = self._driver(None, steps=1)
@@ -379,6 +380,236 @@ class TestRunningWithTheBias:
         # Every bead receives the same momentum change from the centroid force, so the
         # difference between beads is identical in both runs.
         assert np.allclose(biased_p - bare_p, (biased_p - bare_p)[0])
+
+
+def test_static_bias_energy_offset_preserves_the_four_bead_trajectory_and_physical_pe():
+    class OffsetUmbrella(HarmonicUmbrella):
+        def __init__(self, offset):
+            super().__init__(k=5.0)
+            self.offset = offset
+
+        def parameters(self):
+            return {**super().parameters(), "offset": self.offset}
+
+        def evaluate(self, positions, cell=None):
+            values = super().evaluate(positions, cell)
+            values["energy"] += self.offset
+            return values
+
+    def configured(offset):
+        physics = BeadForceEvaluator(HarmonicProvider(), PROPERTIES)
+        evaluator = CentroidBiasBeadEvaluator(physics, OffsetUmbrella(offset))
+        sim, _, _ = _seeded_driver(_atoms(), initialize=True, force_evaluator=evaluator)
+        return sim, evaluator
+
+    def observables(sim, evaluator):
+        state, conditions = sim.state, sim.conditions
+        packet = evaluator.compute(state, conditions)
+        estimators = sim.ensemble.get_estimators(state, conditions)
+        hamiltonian = sim.ensemble.get_ring_polymer_hamiltonian(state, conditions)
+        return packet, estimators, hamiltonian
+
+    offset = 0.75
+    with use_backend("numpy"):
+        reference, reference_evaluator = configured(0.0)
+        shifted, shifted_evaluator = configured(offset)
+        reference_beads = reference.state.ring_polymer
+        shifted_beads = shifted.state.ring_polymer
+        assert reference_beads.P == shifted_beads.P == 4
+        initial = reference_beads.bead_r.copy()
+        for step in range(1, 4):
+            reference.step()
+            shifted.step()
+            assert reference.step_count == shifted.step_count == step
+            assert reference.time == shifted.time
+            for field in ("bead_r", "bead_p"):
+                np.testing.assert_array_equal(
+                    getattr(shifted_beads, field), getattr(reference_beads, field)
+                )
+            for field in ("r", "p", "box"):
+                np.testing.assert_array_equal(
+                    getattr(shifted.state, field), getattr(reference.state, field)
+                )
+        assert not np.array_equal(reference_beads.bead_r, initial)
+        base_packet, base_estimates, base_h = observables(reference, reference_evaluator)
+        shifted_packet, shifted_estimates, shifted_h = observables(shifted, shifted_evaluator)
+
+        np.testing.assert_array_equal(shifted_packet.forces, base_packet.forces)
+        np.testing.assert_array_equal(shifted_packet.virial, base_packet.virial)
+        np.testing.assert_allclose(
+            shifted_packet.energy - base_packet.energy, offset, rtol=0, atol=1e-12
+        )
+        assert shifted_h - base_h == pytest.approx(4 * offset, rel=0, abs=1e-12)
+        assert shifted_estimates["PE"] == pytest.approx(base_estimates["PE"], rel=0, abs=1e-12)
+        assert base_estimates["U_bias"] > 0.0
+        assert shifted_estimates["U_bias"] - base_estimates["U_bias"] == pytest.approx(
+            offset, rel=0, abs=1e-12
+        )
+
+
+def test_bzp_rejects_centroid_bias_before_initialization_or_a_step():
+    with use_backend("numpy"):
+        sim, bare, beads = _seeded_driver(_atoms(), initialize=False, ensemble_name="npt")
+        sim.initializer = [RingPolymerInitializer(rng=np.random.default_rng(7))]
+        evaluator = CentroidBiasBeadEvaluator(bare.force_evaluator, HarmonicUmbrella(k=5.0))
+        before = {name: getattr(sim.state, name).copy() for name in ("r", "p", "box")}
+
+        with pytest.raises(
+            (ValueError, NotImplementedError),
+            match=r"(?i)bias.*(?:bzp|npt|fixed)|(?:bzp|npt|fixed).*bias",
+        ):
+            sim.ensemble = PIMDNPT(evaluator, seed=7)
+            sim.run(2)
+
+        assert (sim.step_count, sim.time) == (0, 0.0)
+        assert beads.bead_r is None and beads.bead_p is None
+        for name, expected in before.items():
+            np.testing.assert_array_equal(getattr(sim.state, name), expected)
+        assert sim.ensemble.thermostat.draws == sim.ensemble.barostat.draws == 0
+        assert sim.ensemble.barostat.mass is None
+        assert sim.ensemble.barostat.velocity == 0.0
+
+
+@pytest.mark.parametrize("active_bias", [True, False])
+def test_bzp_checks_only_the_selected_transparent_property_routes(active_bias):
+    class Forward:
+        bead_route_passthrough = True
+        properties = PROPERTIES
+
+        def __init__(self, bare, biased):
+            self.bare, self.biased = bare, biased
+
+        def providers(self):
+            return self.bare, self.biased
+
+        def model_for(self, prop):
+            return self.biased if active_bias or prop == "unused" else self.bare
+
+        def validate_properties(self, properties):
+            self.model_for(FORCES).validate_properties(properties)
+
+        def compute(self, *args, **kwargs):
+            return self.model_for(FORCES).compute(*args, **kwargs)
+
+    with use_backend("numpy"):
+        bare = BeadForceEvaluator(HarmonicProvider(), PROPERTIES)
+        route = Forward(bare, CentroidBiasBeadEvaluator(bare, HarmonicUmbrella()))
+        if active_bias:
+            with pytest.raises(ValueError, match="centroid bias"):
+                _seeded_driver(_atoms(), initialize=True, ensemble_name="npt", force_evaluator=route)
+        else:
+            sim, _, _ = _seeded_driver(
+                _atoms(), initialize=True, ensemble_name="npt", force_evaluator=route
+            )
+            sim.step()
+            assert sim.step_count == 1
+
+
+@pytest.mark.parametrize("check_finite", [True, False])
+def test_separate_physical_energy_obeys_the_finite_and_publication_policy(check_finite):
+    class External:
+        properties = PROPERTIES
+        faulty = False
+
+        def compute(self, *args):
+            packet = physical.compute(*args)
+            component = packet.energy.copy()
+            if self.faulty:
+                component[0] = np.nan
+            return BeadForcePacket(packet.forces, packet.energy, packet.virial,
+                                   packet.available, packet.P, packet.N, physical_energy=component)
+
+    with use_backend("numpy"):
+        state, beads = _system([0.0, 2.0, 1.0, 3.0])
+        physical = BeadForceEvaluator(ZeroProvider(), PROPERTIES)
+        external = External()
+        external.check_finite = check_finite
+        wrapped = CentroidBiasBeadEvaluator(external, HarmonicUmbrella())
+        wrapped.compute(state)
+        history = wrapped.last_evaluation(state)
+        original = beads.bead_r.copy()
+        beads.bead_r += 1.0
+        external.faulty = True
+        if check_finite:
+            with pytest.raises(ValueError, match="non-finite physical energy"):
+                wrapped.compute(state)
+            with pytest.raises(ValueError, match="stale"):
+                wrapped.last_evaluation(state)
+            beads.bead_r[...] = original
+            assert wrapped.last_evaluation(state) == history
+        else:
+            packet = wrapped.compute(state)
+            assert np.isfinite(packet.energy).all() and np.isnan(packet.physical_energy[0])
+
+
+@pytest.mark.parametrize(("problem", "reason"), [("nan", "finite"), ("broadcast", "shape")])
+def test_invalid_centroid_bias_force_is_rejected_before_publish(problem, reason):
+    class FailingUmbrella(HarmonicUmbrella):
+        invalid = True
+
+        def evaluate(self, positions, cell=None):
+            values = super().evaluate(positions, cell)
+            if self.invalid:
+                if problem == "nan":
+                    values["forces"][0, 0] = np.nan
+                else:
+                    values["forces"] = values["forces"][:1]
+            return values
+
+    with use_backend("numpy"):
+        physics = BeadForceEvaluator(HarmonicProvider(), PROPERTIES, check_finite=True)
+        bias = FailingUmbrella(k=5.0)
+        evaluator = CentroidBiasBeadEvaluator(physics, bias)
+        sim, _, beads = _seeded_driver(_atoms(), initialize=True, force_evaluator=evaluator)
+        state, conditions = sim.state, sim.conditions
+        assert state.N == 2
+        positions = beads.bead_r.copy()
+        momenta = beads.bead_p.copy()
+        bare = physics.compute(state, conditions)
+        before = {prop: bare.require(prop).copy() for prop in PROPERTIES}
+
+        with pytest.raises((ValueError, FloatingPointError), match=r"(?i)force") as error:
+            evaluator.compute(state, conditions)
+        assert reason in str(error.value).lower()
+        with pytest.raises(ValueError):
+            evaluator.last_evaluation(state)
+        np.testing.assert_array_equal(beads.bead_r, positions)
+        np.testing.assert_array_equal(beads.bead_p, momenta)
+        for prop, values in before.items():
+            np.testing.assert_array_equal(bare.require(prop), values)
+
+        # Repair the output at the same geometry and configuration.
+        bias.invalid = False
+        merged = evaluator.compute(state, conditions)
+        np.testing.assert_array_equal(
+            merged.forces, before[FORCES] - bias.k * positions.mean(axis=0)
+        )
+
+
+@pytest.mark.parametrize("system", [cp], indirect=True, ids=["cuda"])
+def test_centroid_bias_rejects_a_force_array_on_the_wrong_backend(system):
+    xp, state = system
+    physics = BeadForceEvaluator(ForceEvaluator.from_model(HarmonicModel(xp)), PROPERTIES)
+
+    class HostForceUmbrella(HarmonicUmbrella):
+        def evaluate(self, positions, cell=None):
+            values = super().evaluate(positions, cell)
+            values["forces"] = cp.asnumpy(values["forces"])
+            return values
+
+    bias = HarmonicUmbrella(k=5.0)
+    bare = physics.compute(state)
+    merged = CentroidBiasBeadEvaluator(physics, bias).compute(state)
+    assert isinstance(merged.forces, cp.ndarray)
+    assert merged.forces.device == state.r.device
+    cp.testing.assert_array_equal(
+        merged.forces, bare.forces - bias.k * state.ring_polymer.bead_r.mean(axis=0)
+    )
+
+    evaluator = CentroidBiasBeadEvaluator(physics, HostForceUmbrella(k=5.0))
+    with pytest.raises((ValueError, TypeError), match=r"(?i)force") as error:
+        evaluator.compute(state)
+    assert any(word in str(error.value).lower() for word in ("backend", "device", "cupy"))
 
 
 def _atoms():

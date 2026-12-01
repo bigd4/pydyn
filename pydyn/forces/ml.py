@@ -70,6 +70,39 @@ def torch_to_cupy(
     return array
 
 
+def checkpoint_neighbor_configuration(neighbor):
+    """Describe the active geometry contract without serializing a neighbor search cache."""
+    import sys
+    from ..neighbors.shared import NeighborView, SharedNeighborList
+    from ..neighbors.small_cell_neighbor import SmallCellNeighborList
+    from ..neighbors.verlet_cuda_neighbor import VerletCudaNeighborList
+
+    kind = type(neighbor)
+    label = kind.__module__ + "." + kind.__qualname__
+    if kind is SmallCellNeighborList:
+        fields = ("cutoff", "list_type")
+    elif kind is VerletCudaNeighborList:
+        fields = ("N", "cutoff", "list_type", "skin", "every", "delay",
+                  "check", "safety_check", "cell_policy")
+    elif kind is NeighborView and type(neighbor.service) is SharedNeighborList:
+        request = neighbor._request
+        return {"class": label, "cutoff": request.cutoff, "list_type": request.list_type,
+                "image_mode": request.image_mode, "max_neighbors": request.max_neighbors,
+                "master_cutoff": neighbor.service.cutoff, "skin": neighbor.service.skin,
+                "cell_policy": neighbor.service.cell_policy}
+    else:
+        # Importing the legacy CUDA neighbor class requires its optional extension.
+        cuda_module = sys.modules.get("pydyn.neighbors.cuda_neighbor")
+        if cuda_module is not None and kind is cuda_module.CudaNeighborList:
+            fields = ("N", "rc")
+        else:
+            describe = vars(kind).get("checkpoint_model_identity")
+            if callable(describe):
+                return {"class": label, "configuration": describe(neighbor)}
+            raise ValueError(f"unknown HotPP neighbor {label} needs its own checkpoint_model_identity")
+    return {"class": label, **{name: getattr(neighbor, name) for name in fields}}
+
+
 class TorchMLForceModel(ForceModel):
     """Base class for Torch CUDA ML force models.
     基于 Torch CUDA 的 ML 力场模型基类。

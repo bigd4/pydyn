@@ -164,6 +164,63 @@ class TestClassicalNPHPressureTargets:
         ensemble.validate_context(SimulationContext(300.0, TargetStress(targets)))
 
 
+@pytest.fixture
+def numpy_mtk(monkeypatch):
+    from pydyn.dynamics.ensembles import _work_kernels, barostat, barostat_work, nhc
+
+    for module in (barostat, barostat_work, nhc):
+        monkeypatch.setattr(module, "cp", np)
+    monkeypatch.setattr(_work_kernels, "_KNOWN_LU", False)
+    with pydyn_state.use_backend("numpy"):
+        yield
+
+
+@pytest.mark.parametrize("ensemble_type", [PIMDMTKNPT, PIMDMTKNPH])
+@pytest.mark.parametrize("edit", ["unequal", "diverging", "bound_work"])
+def test_mtk_rejects_changed_pressure_before_piston_bead_or_noise_writes(numpy_mtk, ensemble_type, edit):
+    state, beads, ensemble, sim = _build(lambda ev: ensemble_type(ev, BarostatConfig.iso(.5), seed=7), 2)
+    piston = state.get_extension("mttk_barostat", required=True)
+    if edit == "diverging":
+        # All *resolved* values still coincide at the current clock.
+        targets = dict(x=0., y=0., z=LinearRamp(0., 2., sim.time + .001, sim.time + .002))
+    elif edit == "bound_work":
+        targets = dict.fromkeys(("x", "y", "z"), 2.)
+    else:
+        targets = dict(x=2., y=3., z=4.)
+    snapshot = [array.copy() for array in
+                (beads.bead_r, beads.bead_p, state.box, piston.W, piston.box_p, piston.p_xi, piston.xi)]
+    draws = ensemble.thermostat.draws if ensemble.thermostat is not None else None
+    clock = (sim.time, sim.step_count)
+    sim.context.target_stress = TargetStress(targets, unit="GPa")
+    reason = "bound reference" if edit == "bound_work" else "identical target schedules"
+    with pytest.raises(ValueError, match=reason):
+        sim.step()
+    assert (sim.time, sim.step_count) == clock
+    if ensemble.thermostat is not None:
+        assert ensemble.thermostat.draws == draws
+    for actual, saved in zip((beads.bead_r, beads.bead_p, state.box, piston.W, piston.box_p,
+                              piston.p_xi, piston.xi), snapshot):
+        np.testing.assert_array_equal(actual, saved)
+
+
+@pytest.mark.parametrize("couple", ["xyz", "none"])
+def test_mtk_permits_coupled_and_independent_pressure_schedules(numpy_mtk, couple):
+    ramp = LinearRamp(0., 2., 0., .001)
+    targets = (dict.fromkeys(("x", "y", "z"), ramp) if couple == "xyz"
+               else dict(x=ramp, y=1.0))
+    state = pydyn_state.State().from_atoms(_atoms())
+    state.register_extension(RingPolymerExtension(P=2, T_ref=300.))
+    config = BarostatConfig(tuple(targets), couple, .5)
+    sim = Simulation(
+        state, SimulationContext(300., TargetStress(targets, unit="GPa")), .0005,
+        [RingPolymerInitializer(rng=np.random.default_rng(7))],
+        PIMDMTKNPT(BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)),
+                   config, seed=7),
+    )
+    sim.run(3)
+    assert sim.step_count == 3 and np.isfinite(state.box).all()
+
+
 class TestPIMDNPHRemovesOnlyTheParticleThermostat:
     """NPH keeps the barostat chain and drops the particle thermostat.
 

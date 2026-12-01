@@ -318,24 +318,36 @@
   operator list and preserve independent streams, repeated slots and draw counters.
   Opaque generators and unsupported components are refused at capture. Restore into
   a fresh driver with `initializer=[]`. Validate settings, topology and any stamped
-  model fingerprint against the live target before writing. Publish v3 JSON and NPZ
-  together; keep complete checkpoints protected and genuine v2 pairs readable.
+  model fingerprint against the live target before writing. Strict restore checks
+  recorded provenance and known random backend/algorithm identities. Strong model
+  identity covers actual contributing weights or full typed parameter contents and
+  the configuration of transformations. Preserve the recorded evidence and
+  same-backend continuation of existing v2/v3 files. Take driver checkpoints at
+  completed state boundaries, with finite beads and matching centroids. Publish v3 JSON and NPZ
+  together and keep complete checkpoints protected.
 
 - Lock a hooked trajectory on observer failure, even after commit, and notify each
   active error hook once. Preserve the committed clock and history. Partial physics
   failures lock the driver. A post-commit observer failure on a plain driver retains
   its existing continuation behavior.
 
-- BZP isotropic pressure requires three periodic axes. Coupled MTK normal axes
-  require equal pressure targets. PILE NVT and BZP NPT expose Hamiltonian and
+- BZP isotropic pressure requires three periodic axes. Check the configured pressure
+  against any declared stress target before initialization, stepping or restoring.
+  Resolve restore conditions at the saved clock before writing. Coupled MTK normal axes
+  require equal pressure schedules at initialization and each step. PILE NVT and
+  BZP NPT expose Hamiltonian and
   enthalpy diagnostics separately from conserved energy. MTK NPH checks static
   temperature and stress schedules when reporting conserved enthalpy.
 - Keep normal-mode matrix and coefficient caches bounded across temperature ramps
   and scoped to the actual propagation device/stream. Bead-force cache keys follow
-  live property routes and provider identity; incomplete routing requires recomputation.
+  live property routes, transforming layers and their dependencies. Use these same
+  property routes for provenance. Incomplete routing requires recomputation.
 - Physical PIMD kinetic energy uses the centroid-virial estimator; expose centroid
   momentum energy and temperature separately. Pressure and stress require the bead
-  virial. Preserve the ensemble's sign convention and explicitly requested units.
+  virial and a finite positive volume. Undefined volume-based observables are
+  independent of energy availability. Preserve the ensemble's sign convention and
+  explicitly requested units. A ramped spring Hamiltonian is an instantaneous
+  diagnostic for multi-bead NVE.
 - Trajectory seeds derive separate initializer, particle and piston streams. Preserve
   explicit component RNG settings and shared active slots. Batch bead forces only
   when an unchanged built-in route resolves to one declared batch provider. Preserve
@@ -347,8 +359,11 @@
   feels the same force ``-grad V(q_c)`` and each bead carries ``V(q_c)``. Do **not**
   divide the kick force by ``P`` again: the chain-rule ``1/P`` from ``dq_c/dq_b`` is
   already cancelled by the ``P`` in the ring term. ``U_bias = H_bias/P = V(q_c)`` is the
-  quantity for reweighting; the composed packet's PE is physical plus ``U_bias`` and must
-  not be reported as the potential energy. ``V(mean_b(s_b))`` is a different quantity.
+  quantity for reweighting. Retain unbiased bead energies and bias observables from
+  the same evaluation. Report their physical mean as ``PE`` and feed the composed
+  energy to integration. Validate shapes and configured finite checks before bias
+  results or cache entries are published. Variable-cell PIMD rejects centroid bias
+  before advancing. ``V(mean_b(s_b))`` is a different quantity.
 
 - Biased PIMD is outside the checkpoint surface. ``capture_simulation`` must refuse it at
   capture time, not at restore, so a file that omits the bias is never written. A bias is

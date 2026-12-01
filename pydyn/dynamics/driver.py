@@ -111,6 +111,9 @@ class Simulation:
         if len({id(hook) for hook in self.hooks}) != len(self.hooks):
             raise ValueError("The same simulation hook cannot be registered twice")
         self._failed = False
+        # Initialization can run inside the first step. Observers see the
+        # completed boundary after both scopes have returned.
+        self._state_update_depth = 0
 
         self._initialized: bool = False
         self._execution_plan = None
@@ -177,11 +180,14 @@ class Simulation:
         """Initialize state, extensions, hooks and observers once."""
         if self._failed:
             raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
+        self._state_update_depth += 1
         try:
             self._initialize()
         except BaseException as error:
             self._hook_error(error)
             raise
+        finally:
+            self._state_update_depth -= 1
 
     def _initialize(self) -> None:
         """Initialize the simulation.
@@ -209,38 +215,16 @@ class Simulation:
 
         conditions = self._resolve_conditions()
 
-        # Two generic hooks let an ensemble whose state replicates data (a ring
-        # polymer keeps the centroid in the beads too) keep the representations
-        # consistent.  They are optional, so nothing changes for ensembles that do
-        # not define them.
-        #
-        # The first runs before the initializers, which is the earliest point the
-        # constraints are known: an unsupported configuration then costs nothing and
-        # leaves the state untouched.  The second runs after the constraints so the
-        # two representations agree before the caches are cleared and the first step
-        # is taken.
-        #
-        # 两个通用钩子让"状态含副本"的系综（环聚合物在 bead 里也保存质心）保持一致。它们是
-        # 可选的，未定义的系综行为不变。第一个在初始化器之前运行——那是已知约束的最早时刻，因此
-        # 不支持的配置不付出任何代价、也不改动状态。第二个在约束之后运行，使两种表示在清缓存、
-        # 迈第一步之前一致。
-        checker = getattr(self.ensemble, "check_constraints", None)
-        if checker is not None:
-            checker(conditions.constraints)
-
-        # An ensemble may also need to validate the target conditions themselves --
-        # an NPT ensemble whose pressure comes from its constructor has to reconcile
-        # that with any stress schedule the context carries, and it has to happen
-        # before the first physical write.
-        # 系综也可能需要校验目标条件本身——由构造器给出压强的 NPT 系综必须与 context 携带的
-        # 应力 schedule 对齐，而这必须发生在第一次物理写入之前。
-        context_checker = getattr(self.ensemble, "check_context", None)
-        if callable(context_checker):
-            context_checker(conditions)
-
-        check_state = getattr(self.ensemble, "check_state", None)
-        if check_state is not None:
-            check_state(self.state)
+        preflight = getattr(self.ensemble, "check_preconditions", None)
+        if callable(preflight):
+            preflight(self.state, conditions)
+        else:
+            # Keep the individual hooks of existing third-party ensembles.
+            for name, argument in (("check_constraints", conditions.constraints),
+                                   ("check_context", conditions), ("check_state", self.state)):
+                checker = getattr(self.ensemble, name, None)
+                if callable(checker):
+                    checker(argument)
 
         initializers = self.initializer
         if initializers and self._trajectory_seed is not None:
@@ -404,6 +388,7 @@ class Simulation:
             raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
         if self._execution_plan is not None and not self._prepared_run_depth:
             self._execution_plan.validate()
+        self._state_update_depth += 1
         try:
             native = getattr(self._execution_plan, "resident_execution", None)
             if native is not None:
@@ -414,6 +399,8 @@ class Simulation:
         except BaseException as error:
             self._hook_error(error)
             raise
+        finally:
+            self._state_update_depth -= 1
 
         hooks = tuple(self.hooks)
         committed_clock = self.step_count, self.time
@@ -441,6 +428,10 @@ class Simulation:
             from ._execution import custom_conditions
             if custom_conditions(self.context):
                 self._execution_plan.validate()
+        if self.hooks or self._trajectory_noise_pending:
+            preflight = getattr(self.ensemble, "check_preconditions", None)
+            if callable(preflight):
+                preflight(self.state, conditions)
         self._call_hooks("before_step", self)
         if self._trajectory_noise_pending:
             # Include operator-list edits before the first integration.

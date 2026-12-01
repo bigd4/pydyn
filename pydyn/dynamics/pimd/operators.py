@@ -31,7 +31,8 @@ from ...forces.properties import FORCES, VIRIAL
 from ...state import RingPolymerExtension
 from ..ensembles.base import Operator
 from .beadforce import BeadForceEvaluator
-from .estimators import stress_cv
+from .estimators import _has_positive_volume, _stress_numerator
+from ._noise_state import checked_draws, piston_state, seeded_state
 from .ringpolymer import (
     _array_module,
     bead_to_mode,
@@ -400,6 +401,12 @@ class PILELangevinOp(Operator):
         # 独立恒温器必须来自独立流；共用一条会使活塞噪声等于粒子噪声首分量。
         self.stream_id = int(stream_id)
 
+    def state_dict(self, state, conditions, *, pending_seed=None):
+        return seeded_state(self, pending_seed)
+
+    def load_state_dict(self, payload, state, conditions):
+        self.draws = checked_draws(self, payload)
+
     def damping_rates(self, P: int, temperature: float, xp: Any) -> Any:
         """Return ``gamma_k`` for every mode, in ``1/ps``.
         返回每个模的 ``gamma_k``，单位 ``1/ps``。
@@ -437,13 +444,7 @@ class PILELangevinOp(Operator):
         c2 = xp.sqrt(1.0 - c1 * c1)
 
         modes_p = bead_to_mode(extension.bead_p, mode_matrix)
-        # With a seed the stream is a pure function of ``(seed, draws)``, which is
-        # what makes the checkpoint portable: serialising a generator's internal
-        # state does not survive the NumPy/CuPy difference, and a resumed run that
-        # silently draws fresh noise produces a healthy trajectory that is not the
-        # continuation.
-        # 给定种子时噪声流是 ``(seed, draws)`` 的纯函数，这才让检查点可移植：序列化生成器内部
-        # 状态无法跨 NumPy/CuPy 差异工作，而续跑悄悄抽新噪声会产出一条看似正常却不是延续的轨迹。
+        # The seed, stream and draw index reconstruct noise on the same RNG backend.
         if self.seed is not None:
             rng = xp.random.default_rng(
                 (int(self.seed), int(self.stream_id), int(self.draws))
@@ -504,9 +505,7 @@ class BZPBarostatOUOp(Operator):
             raise ValueError(f"tau_p must be > 0, got {tau_p}")
         self.tau_p = float(tau_p)
         self.rng = rng
-        # Same counter scheme as the thermostat: reproducible across backends, and
-        # restorable from two integers instead of an opaque generator state.
-        # 与恒温器相同的计数器方案：跨后端可复现，且只需两个整数即可恢复。
+        # The stream and counter reproduce draws with the same backend and algorithm.
         self.seed = None if seed is None else int(seed)
         self.draws = 0
         # Independent thermostats must draw from independent
@@ -516,6 +515,17 @@ class BZPBarostatOUOp(Operator):
         self.stream_id = int(stream_id)
         self.velocity = 0.0
         self.mass: Optional[float] = None
+
+    def state_dict(self, state, conditions, *, pending_seed=None):
+        return {**seeded_state(self, pending_seed),
+                **piston_state({"velocity": self.velocity, "mass": self.mass, "tau_p": self.tau_p})}
+
+    def load_state_dict(self, payload, state, conditions):
+        draws = checked_draws(self, payload)
+        piston = piston_state(payload)
+        if piston["tau_p"] != self.tau_p:
+            raise ValueError("the recorded BZP tau_p differs from the target")
+        self.draws, self.velocity, self.mass = draws, piston["velocity"], piston["mass"]
 
     def apply(self, state: Any, context: Any, dt: float) -> None:
         """Advance the box rate by an OU half step.
@@ -649,11 +659,19 @@ class BZPBarostatKickOp(Operator):
         kinetic = extension.centroid_p().T @ (
             extension.centroid_p() / state.m[:, None]
         ) * Constants.mv2_to_e
-        tensor = stress_cv(
-            state.volume, kinetic, centroid_virial,
-            xp.sum(packet.virial, axis=0), int(extension.P),
-        )
-        return float(xp.trace(tensor) / 3.0)
+        volume = state.volume
+        # Include the CUDA volume in the pressure readback. Validate before
+        # returning a drive to the piston, including for direct operator calls.
+        if xp is not cp and not _has_positive_volume(volume):
+            raise ValueError("BZP pressure requires a finite, positive volume")
+        numerator = _stress_numerator(kinetic, centroid_virial, xp.sum(packet.virial, axis=0),
+                                      int(extension.P))
+        pressure = xp.trace(numerator / volume) / 3.0
+        if xp is cp:
+            volume, pressure = cp.asnumpy(cp.stack((volume, pressure)))
+            if not _has_positive_volume(volume):
+                raise ValueError("BZP pressure requires a finite, positive volume")
+        return float(pressure)
 
 
 class BZPCentroidCellOp(Operator):
@@ -744,11 +762,13 @@ _CHECKPOINT_OPERATORS = tuple(
     for cls, methods in (
         (BeadKickOp, (BeadKickOp.apply,)),
         (BZPBarostatKickOp, (BZPBarostatKickOp.apply, BZPBarostatKickOp._pressure)),
-        (BZPBarostatOUOp, (BZPBarostatOUOp.apply,)),
+        (BZPBarostatOUOp, (BZPBarostatOUOp.apply, BZPBarostatOUOp.state_dict,
+                           BZPBarostatOUOp.load_state_dict)),
         (BZPCentroidCellOp, (BZPCentroidCellOp.apply,)),
         (CentroidDriftOp, (CentroidDriftOp.apply,)),
         (ModePropagationOp, (ModePropagationOp.apply, ModePropagationOp._coefficients)),
-        (PILELangevinOp, (PILELangevinOp.apply, PILELangevinOp.damping_rates)),
+        (PILELangevinOp, (PILELangevinOp.apply, PILELangevinOp.damping_rates,
+                          PILELangevinOp.state_dict, PILELangevinOp.load_state_dict)),
     )
 )
 

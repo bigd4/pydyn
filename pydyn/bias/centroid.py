@@ -26,14 +26,14 @@ merge.  The sampling adapter builds on it.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any, Optional
 
 import numpy as np
 
-from ..constants import Constants
-from ..dynamics.pimd.beadforce import BeadForcePacket
+from ..dynamics.pimd.beadforce import BeadForceEvaluator, BeadForcePacket
 from ..dynamics.pimd.ringpolymer import _array_module
-from ..forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+from ..forces.cache import copy_key, exact_equal
 
 
 class HarmonicUmbrella:
@@ -139,6 +139,37 @@ def centroid_of(bead_r: Any) -> Any:
     return xp.mean(xp.asarray(bead_r), axis=0)
 
 
+def _checked_array(value, shape, name, reference, xp):
+    """Check the producer's device before conversion can move a CUDA array."""
+    if _array_module(value) is not xp or (
+        xp is not np and value.device != reference.device
+    ):
+        raise ValueError(f"{name} must be on the same device as the bead coordinates")
+    array = xp.asarray(value)
+    BeadForceEvaluator._check_shape(array, shape, name, getattr(reference, "device", None))
+    return array
+
+
+def _checked_scalar(value, name, reference, xp, check_finite):
+    backend = _array_module(value)
+    if backend is not np and (backend is not xp or value.device != reference.device):
+        raise ValueError(f"bias {name} must be on the same device as the bead coordinates")
+    array = backend.asarray(value)
+    if array.shape != () or array.dtype.kind not in "iuf":
+        raise ValueError(
+            f"bias {name} must be a real scalar, got shape {array.shape} and dtype {array.dtype}"
+        )
+    number = float(array)
+    if check_finite and not math.isfinite(number):
+        raise ValueError(f"non-finite bias {name}")
+    return number
+
+
+def _check_finite(array, name, xp):
+    if not bool(xp.isfinite(array).all()):
+        raise ValueError(f"non-finite {name}")
+
+
 class CentroidBiasBeadEvaluator:
     """Wrap a bead evaluator with a centroid bias (route B).
     用质心偏置（路线 B）包装 bead 求值器。
@@ -148,19 +179,8 @@ class CentroidBiasBeadEvaluator:
     object: the wrapped evaluator's cached packet is never modified, because that cache
     would otherwise carry the bias into the next ring at the same geometry.
 
-    Note one deliberate difference from ``BeadForceEvaluator``: that evaluator hands back
-    its cached packet by reference, while this wrapper copies on a cache hit.  The engine's
-    convention is "do not write into a packet you received", and the built-in operators
-    obey it; copying here costs one small array per kick and removes the chance that a
-    future caller corrupts the merged cache.  It is a stricter contract, not an accident.
-
-    物理力仍逐 bead、不被改写；偏置**每个几何只求一次**（在质心上），再广播到每个 bead。
-    返回的是新建、独立拥有的力包：被包装求值器的缓存力包永不修改，否则该缓存会把偏置带到
-    同一几何的下一次调用。
-
-    与 ``BeadForceEvaluator`` 有一处刻意不同：它按引用返回缓存力包，本包装层在缓存命中时复制。
-    引擎的约定是"不要写入你收到的力包"，内置算子都遵守；此处的复制每次 kick 只多一个小数组，
-    却消除了未来调用方污染合并缓存的可能。这是更严格的契约，不是疏忽。
+    The physical per-bead potential, effective bias energy and optional scalar CV
+    accompany the total forces, potential and virial from that evaluation.
 
     物理力仍逐 bead、不被改写；偏置**每个几何只求一次**（在质心上），再广播到每个 bead。
     返回的是新建、独立拥有的力包：被包装求值器的缓存力包永不修改，否则该缓存会把偏置带到
@@ -170,7 +190,7 @@ class CentroidBiasBeadEvaluator:
         evaluator: Inner bead evaluator. / 内层 bead 求值器。
         bias: Object with ``evaluate(positions, cell)`` and ``parameters()``.
             / 具有 ``evaluate`` 与 ``parameters`` 的对象。
-        properties: Requested properties. / 请求的属性。
+        pairs_provider: Optional provider of pairs for the current centroid.
     """
 
     def __init__(self, evaluator: Any, bias: Any, *, pairs_provider: Any = None) -> None:
@@ -191,12 +211,9 @@ class CentroidBiasBeadEvaluator:
         # 系综在运行前会检查声明的超集（守恒量需要势能），因此包装层必须转达内层声明，
         # 而不是看起来像一个什么都没声明的新 provider。
         self.properties = tuple(getattr(evaluator, "properties", ()))
-        # Cache only the bias evaluation at (centroid, box, parameters) when no
-        # external pairs_provider is attached.  The physical packet is always
-        # obtained through ``self.evaluator.compute(...)`` so inner routing,
-        # species/PBC, parameter-key, and property checks never get bypassed, and
-        # the merged packet returned to callers is never shared with any cache.
-        self._bias_cache: Optional[dict] = None
+        # Bias reuse requires identical bead geometry and settings. An external
+        # pairs provider runs on each request. The inner evaluator owns physical
+        # routing, cache validation and the choice of requested properties.
         self._last: Optional[dict] = None
 
     # -- identity ---------------------------------------------------------------
@@ -211,35 +228,37 @@ class CentroidBiasBeadEvaluator:
             validate(properties)
 
     @property
-    def bias(self) -> CentroidBias:
+    def bias(self) -> Any:
         """Bound centroid bias object (read-only)."""
         return self._bias
 
+    @property
+    def check_finite(self) -> bool:
+        """Apply the physical evaluator's finite-output policy to the bias and totals."""
+        return getattr(self.evaluator, "check_finite", True)
+
     def invalidate(self, *args: Any, **kwargs: Any) -> None:
         """Drop cached bias diagnostics and invalidate the inner evaluator."""
-        self._bias_cache = None
         self._last = None
         invalidate = getattr(self.evaluator, "invalidate", None)
         if callable(invalidate):
             invalidate(*args, **kwargs)
 
-    @staticmethod
-    def _same_array(left: Any, right: Any, xp: Any) -> bool:
-        if left is None and right is None:
-            return True
-        if left is None or right is None:
-            return False
-        la = xp.asarray(left)
-        ra = xp.asarray(right)
+    def _matches(self, bead_r, box, params):
+        last = self._last
         return (
-            la.shape == ra.shape
-            and la.dtype == ra.dtype
-            and bool(xp.array_equal(la, ra))
+            last is not None
+            and last["bias"] is self.bias
+            and last["pairs_provider"] is self.pairs_provider
+            and last["check_finite"] == self.check_finite
+            and exact_equal(last["params"], params)
+            and exact_equal(last["bead_r"], bead_r)
+            and exact_equal(last["box"], box)
         )
 
-    @staticmethod
-    def _bias_params(bias: Any) -> tuple:
-        return tuple(sorted(bias.parameters().items()))
+    def _configuration(self):
+        describe = getattr(self.bias, "evaluation_configuration", None)
+        return describe() if callable(describe) else (self.bias.parameters(), True)
 
     def last_evaluation(self, state: Any) -> dict:
         """Return the CV and bias energy of the most recent evaluation.
@@ -251,19 +270,11 @@ class CentroidBiasBeadEvaluator:
         extension = state.get_extension("ring_polymer")
         if extension is None or extension.bead_r is None:
             raise ValueError("the bias values are stale: ring_polymer extension missing")
-        xp = _array_module(extension.bead_r, state.r)
-        bead_r = xp.asarray(extension.bead_r)
-        box = getattr(state, "box", None)
-        params = self._bias_params(self.bias)
-        if (
-            not self._same_array(bead_r, self._last["bead_r"], xp)
-            or not self._same_array(box, self._last["box"], xp)
-            or params != self._last["params"]
-        ):
+        params, _ = self._configuration()
+        if not self._matches(extension.bead_r, getattr(state, "box", None), params):
             raise ValueError(
-                "the bias values are stale: the ring-polymer geometry changed since they "
-                "were computed. Report them from the step that committed them, not after "
-                "the state moved."
+                "the bias values are stale: the ring-polymer geometry or bias "
+                "configuration changed since the evaluation"
             )
         return {"cv": self._last["cv"], "energy": self._last["energy"]}
 
@@ -273,81 +284,105 @@ class CentroidBiasBeadEvaluator:
         context: Any = None,
         properties: Optional[Any] = None,
     ) -> BeadForcePacket:
-        """Return an owned merged packet after running the inner physical evaluator."""
+        """Serve the inner evaluator's configured superset."""
+        packet = self.evaluator.compute(state, context, properties)
+        return self._merge(state, packet)
+
+    def evaluate(self, state: Any, context: Any = None, properties: Any = None) -> BeadForcePacket:
+        """Merge precisely the properties requested from the inner bead evaluator."""
+        packet = self.evaluator.evaluate(state, context, properties)
+        return self._merge(state, packet)
+
+    def _merge(self, state, packet):
         extension = state.get_extension("ring_polymer")
         if extension is None or extension.bead_r is None:
             raise ValueError(
                 "the centroid bias needs a populated ring-polymer extension"
             )
 
-        # Always go through the inner evaluator so routing, species/PBC,
-        # parameter-key, and requested-property checks are never bypassed.
-        packet = self.evaluator.compute(state, context, properties)
-
-        xp = _array_module(extension.bead_r, state.r)
-        bead_r = xp.asarray(extension.bead_r)
-        q_c = centroid_of(bead_r)
-        cell = getattr(state, "box", None)
-        params = self._bias_params(self.bias)
-
-        cached = self._bias_cache
-        if (
-            self.pairs_provider is None
-            and cached is not None
-            and cached.get("bias") is self._bias
-            and cached["params"] == params
-            and self._same_array(bead_r, cached["bead_r"], xp)
-            and self._same_array(cell, cached["box"], xp)
-        ):
-            bias_energy = cached["energy"]
-            bias_forces = cached["forces"]
-            bias_virial = cached["virial"]
-            cv = cached["cv"]
-        else:
+        if not packet.available:
+            return packet
+        bead_r, cell = extension.bead_r, getattr(state, "box", None)
+        P, N = bead_r.shape[:2]
+        xp = _array_module(bead_r)
+        finite = self.check_finite
+        # An opaque CV can depend on closure state or a custom derivative.
+        # Its observation remains readable, while each force call runs the CV.
+        bias = None
+        params = None
+        if self.pairs_provider is None and (self._last is None or self._last["reusable"]):
+            params, reusable = self._configuration()
+            if reusable and self._matches(bead_r, cell, params):
+                bias = self._last
+            if not reusable:
+                params = None
+        if bias is None:
+            params = copy_key(params)
+            q_c = centroid_of(bead_r)
             side_array = None
             if self.pairs_provider is not None:
                 side_array = self.pairs_provider(q_c, cell)
             if side_array is None:
-                bias = self.bias.evaluate(q_c, cell)
+                values = self.bias.evaluate(q_c, cell)
             else:
-                bias = self.bias.evaluate(q_c, cell, side_array)
-            bias_energy = float(bias["energy"])
-            bias_forces = xp.array(bias["forces"], copy=True)
-            bias_virial = xp.array(bias["virial"], copy=True)
-            cv = float(bias["cv"]) if "cv" in bias else None
-            if self.pairs_provider is None:
-                self._bias_cache = {
-                    "bias": self._bias,
-                    "bead_r": xp.array(bead_r, copy=True),
-                    "box": None if cell is None else xp.array(cell, copy=True),
-                    "params": params,
-                    "energy": bias_energy,
-                    "forces": bias_forces,
-                    "virial": bias_virial,
-                    "cv": cv,
-                }
+                values = self.bias.evaluate(q_c, cell, side_array)
+            if not isinstance(values, Mapping):
+                raise TypeError("a centroid bias must return a mapping of energy, forces and virial")
+            for name in ("energy", "forces", "virial"):
+                if name not in values:
+                    raise ValueError(f"centroid bias did not return {name}")
+            energy = _checked_scalar(values["energy"], "energy", bead_r, xp, finite)
+            cv = values.get("cv")
+            if cv is not None:
+                cv = _checked_scalar(cv, "cv", bead_r, xp, finite)
+            bias = {"energy": energy, "cv": cv}
+            for name, shape in (("forces", (N, 3)), ("virial", (3, 3))):
+                array = _checked_array(values[name], shape, f"bias {name}", bead_r, xp)
+                if finite:
+                    _check_finite(array, f"bias {name}", xp)
+                bias[name] = array.copy()
+            if params is None:
+                # Capture identifiable settings and hooks at completion even
+                # when a CV updates internal diagnostic counters during forward.
+                current, reusable = self._configuration()
+                params = copy_key(current)
+            bias.update(
+                bias=self.bias, pairs_provider=self.pairs_provider, params=params, reusable=reusable,
+                bead_r=bead_r.copy(), box=copy_key(cell), check_finite=finite,
+            )
 
-        available = list(packet.available)
-        forces = energy = virial = None
-        if packet.forces is not None:
-            forces = xp.array(packet.forces, copy=True) + bias_forces[None, :, :]
-        if packet.energy is not None:
-            energy = xp.array(packet.energy, copy=True) + bias_energy
-        if packet.virial is not None:
-            virial = xp.array(packet.virial, copy=True) + bias_virial[None, :, :]
+        totals = {}
+        for name, shape in (("forces", (P, N, 3)), ("energy", (P,)), ("virial", (P, 3, 3))):
+            source = getattr(packet, name)
+            if source is None:
+                totals[name] = None
+                continue
+            source = _checked_array(source, shape, f"bead {name}", bead_r, xp)
+            try:
+                total = source + bias[name]
+            except FloatingPointError as error:
+                raise FloatingPointError(f"non-finite merged {name}") from error
+            if finite:
+                _check_finite(total, f"merged {name}", xp)
+            totals[name] = total
 
-        self._last = {
-            "bead_r": xp.array(bead_r, copy=True),
-            "box": None if cell is None else xp.array(cell, copy=True),
-            "params": params,
-            "cv": cv,
-            "energy": bias_energy,
-        }
-        return BeadForcePacket(
-            forces=forces,
-            energy=energy,
-            virial=virial,
-            available=available,
-            P=packet.P,
-            N=packet.N,
+        physical = getattr(packet, "physical_energy", packet.energy)
+        if physical is not None:
+            distinct_physical = physical is not packet.energy
+            physical = _checked_array(physical, (P,), "physical energy", bead_r, xp).copy()
+            if finite and distinct_physical:
+                _check_finite(physical, "physical energy", xp)
+        bias_energy = bias["energy"]
+        inner_bias = getattr(packet, "bias_energy", None)
+        if inner_bias is not None:
+            bias_energy += inner_bias
+            if finite and not math.isfinite(bias_energy):
+                raise ValueError("non-finite merged bias energy")
+        merged = BeadForcePacket(
+            **totals, available=packet.available, P=P, N=N, physical_energy=physical,
+            bias_energy=bias_energy, cv=bias["cv"],
         )
+        # Publish a cacheable bias or last-observer snapshot only after all
+        # arithmetic (including a possible overflow in the sum) succeeded.
+        self._last = bias
+        return merged

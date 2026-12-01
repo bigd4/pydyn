@@ -847,11 +847,19 @@ For a trajectory log, `Thermal(simulation).kinetic_energy` gives `K_cv` in eV.
 resolves the bath schedule at the current step and time, both in K. Use
 `get_pressure("GPa")` and `get_stress("GPa")` for centroid-virial pressure and
 stress, positive in compression. The explicit unit can also be `"bar"` or `"eV/A^3"`.
+For an isolated molecule with a zero-volume cell, pressure and stress return
+`None`. Energies remain available.
 
 PILE NVT and BZP NPT return `None` from `get_conserved_energy()` because the
 thermostat exchanges heat. The instantaneous ring-polymer Hamiltonian is available
 through `get_ring_polymer_hamiltonian(state, context)`. BZP also exposes
 `get_extended_enthalpy(state, context)` and requires periodic boundaries on all axes.
+Its optional context stress must match the static isotropic constructor pressure
+at initialization, at each step and when resuming. For MTK, keep the target
+pressure schedules equal on all coupled axes, including after a schedule change.
+For NVE with multiple beads,
+a temperature ramp changes the spring Hamiltonian. The instantaneous Hamiltonian
+remains available and `get_conserved_energy()` returns `None` during the ramp.
 
 Run `python examples/dynamics/pimd-ensembles/run.py --ensemble nvt --beads 8
 --structure cell.xyz --model-file model.pt` with your structure and force model.
@@ -881,12 +889,14 @@ ensemble = PIMDNVT(
 )
 ```
 
-Supported today: **fixed-box NVT with a static umbrella**.  Not supported: NPT (the
-barostat needs the bias strain derivative), checkpoint/restart (`capture_simulation`
-refuses the run at capture time), adaptive biasing, and per-bead bias (route A).
+Use a static umbrella with **fixed-box NVT**. A variable-cell ensemble rejects
+this bias before integration. Checkpoint capture also rejects a biased trajectory.
+Adaptive and per-bead biases are outside this interface.
 
-Report the energies separately.  The composed packet's `PE` is physical plus `U_bias`;
-use `U_bias` for reweighting and never report the composed value as the potential energy.
+On a biased trajectory, `ensemble.get_estimators(state, conditions)["PE"]` gives
+the mean physical bead potential in eV. The same result includes `U_bias` in eV
+for reweighting and `CV` when the bias supplies a collective variable. The
+integrator uses the sum of the physical and bias energies on each bead.
 
 ### Checkpoint and resume
 
@@ -913,6 +923,17 @@ stream. What is guaranteed:
   pass `model_fingerprint=` when capturing. On restore pass the fingerprint of
   the newly loaded model, or use a provider that exposes this identity. A missing
   or different fingerprint raises before the target trajectory is modified.
+- With `provenance=True`, capture also records the routes used by the force
+  model. Use `require_weights=True` to require a verifiable model identity from
+  weights or explicitly declared parameters, including tabulated coefficients.
+  This option enables the corresponding provenance checks by itself.
+  Strict restore verifies recorded identities against the rebuilt driver.
+- The ordinary `MiaoForceModel` can identify a loaded TorchScript model. For
+  `OptimizedMiaoForceModel`, provenance checks the eager input weights. To bind
+  the compiled runtime to a known artifact, pass a `model_fingerprint=` derived
+  from that artifact at capture and independently at restore.
+- Capture or restore between complete steps. A call from an initializer or a
+  force evaluation during a step raises before any checkpoint state is applied.
 - **No unknown dynamical components.** A driver carrying constraints, observers,
   updaters or hooks is refused, because none of them is captured.
 - **The resume driver is built with `initializer=[]`.** One that still carries
@@ -922,6 +943,8 @@ stream. What is guaranteed:
   top-level files. New v3 checkpoints publish the JSON and NPZ together under
   `checkpoint.snapshot/`. In either case pass the enclosing directory to
   `load_checkpoint`. If a save is interrupted, it can be retried at the same path.
+  New checkpoints identify the seeded random backend. Resume older v2 or v3
+  checkpoints on the original backend because those files lack this identity.
 
 Starting a *new* stage from an old state (changing `dt` or `T`) does not reproduce the
 original trajectory; build a fresh stage explicitly.

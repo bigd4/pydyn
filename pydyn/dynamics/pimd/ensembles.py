@@ -7,13 +7,16 @@ from typing import Any, Dict, Optional
 from ...constants import Constants
 from ...constraints import RemoveCOMMomentum
 from ...context import pressure_from_eVA3
+from ...forces.ownership import component_evaluators
 from ...forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+from ...schedules import Constant
 from ..ensembles.base import Ensemble
 from .beadforce import BeadForceEvaluator
 from .estimators import (
     _centroid_virial_tensor,
     _estimate_observables,
     _estimate_pressure_stress,
+    _has_positive_volume,
     kinetic_cv,
 )
 from .operators import (
@@ -28,6 +31,7 @@ from .operators import (
     _extension_geometry,
 )
 from .ringpolymer import _array_module, bead_to_mode, build_mode_matrix, spring_energy
+from .routes import centroid_bias_name as _centroid_bias_name
 
 __all__ = ["PIMDBase", "PIMDNVE", "PIMDNVT", "PIMDNPT"]
 
@@ -95,6 +99,7 @@ class PIMDBase(Ensemble):
     """
 
     _requires_potential_energy = True
+    _variable_cell = False
 
     def __init__(self, force_evaluator: Any) -> None:
         """Store the evaluator used for every reported quantity.
@@ -183,11 +188,6 @@ class PIMDBase(Ensemble):
         Raises:
             ValueError: If the centroid and the bead mean disagree.
         """
-        # Only once: every operator restores the invariant before returning, so a
-        # consistent entry stays consistent and a per-step reduction would be
-        # paid thousands of times for nothing.
-        # 只在首步检查：每个算子返回前都恢复该不变式，因此入口一致就会一直一致；每步都做归约
-        # 会白付几千次代价。
         # Checked on every step, not once per state identity.  An external writer
         # can desynchronise the two representations between steps, and certifying a
         # state object once would let every later modification through.  The check
@@ -206,6 +206,33 @@ class PIMDBase(Ensemble):
                 "constraints, or route them through this ensemble."
                 .format(mismatch_r, mismatch_p)
             )
+
+    def check_preconditions(self, state: Any, context: Any) -> None:
+        """Validate the trajectory configuration before initialization, integration or restore.
+
+        The context is resolved at the relevant clock. The cell and periodicity
+        may come from a staged checkpoint with no populated bead arrays yet.
+        """
+        self.check_constraints(getattr(context, "constraints", ()))
+        if self._variable_cell:
+            owners = (self, *(op for op, _ in self.op_list))
+            name = _centroid_bias_name(
+                evaluator for owner in owners for evaluator in component_evaluators(owner)
+            )
+            if name is not None:
+                raise ValueError(
+                    f"centroid bias {name} requires a fixed cell; "
+                    f"{type(self).__name__} changes the cell"
+                )
+        check_context = getattr(self, "check_context", None)
+        if callable(check_context):
+            check_context(context)
+        check_state = getattr(self, "check_state", None)
+        if callable(check_state):
+            check_state(state)
+
+    def _prepare_step(self, state: Any, context: Any) -> None:
+        """Set ensemble-specific masses after the entry checks have passed."""
 
     def step(self, state: Any, context: Any, dt: float, *, hooks: Any = ()) -> None:
         """Integrate one step with constraints routed through the centroid bridge.
@@ -236,16 +263,10 @@ class PIMDBase(Ensemble):
             hooks: Geometry hooks forwarded to the operator loop.
                 / 转发给算子循环的几何 hook。
         """
+        self.check_preconditions(state, context)
         self._require_consistent_entry(state)
+        self._prepare_step(state, context)
         constraints = tuple(getattr(context, "constraints", ()) or ())
-        # Validate every constraint *before* the operator loop touches the state.
-        # Rejecting inside apply_constraints (which runs after super().step()) left
-        # the step already advanced, so "the constraint did not run" was true while
-        # "nothing was integrated" was false.
-        # 在算子循环改动状态**之前**校验所有约束。原来在 apply_constraints 里拒绝（它在
-        # super().step() 之后），那时整步已经推进了——"约束没执行"成立，但"没有发生积分"不成立。
-        for constraint in constraints:
-            self._check_constraint(constraint)
         if not constraints:
             super().step(state, context, dt, hooks=hooks)
             return
@@ -443,7 +464,9 @@ class PIMDBase(Ensemble):
 
         Returns:
             A dict with keys ``K_prim``, ``K_vir``, ``K_cv``, ``V_spring``,
-            ``PE``, ``stress_cv``, ``p_prim``, ``p_cv``.
+            ``PE``, ``stress_cv``, ``p_prim``, ``p_cv``. A biased packet
+            adds ``U_bias`` and ``CV`` from the same evaluation. Pressure and
+            stress are ``None`` without a finite positive cell volume.
         """
         extension = _extension(state)
         P = int(extension.P)
@@ -499,7 +522,8 @@ class PIMDBase(Ensemble):
         stress = self._pressure_estimators(state, context)["stress_cv"]
         if unit == "GPa":
             return stress
-        return stress / pressure_from_eVA3(1.0, "GPa") * pressure_from_eVA3(1.0, unit)
+        conversion = pressure_from_eVA3(1.0, unit)
+        return None if stress is None else stress / pressure_from_eVA3(1.0, "GPa") * conversion
 
     def get_ring_polymer_hamiltonian(self, state: Any, context: Any) -> float:
         """Instantaneous Hamiltonian ``sum_b K_b + sum_b V_b + V_spring`` in eV.
@@ -510,6 +534,15 @@ class PIMDBase(Ensemble):
         """
         extension = _extension(state)
         xp = _array_module(extension.bead_r, extension.bead_p)
+        P = int(extension.P)
+        temperature = context.target_temp
+        if callable(getattr(temperature, "value_at", None)):
+            if P > 1 and not isinstance(temperature, Constant):
+                raise ValueError("resolve the temperature schedule at the observation clock "
+                                 "before requesting the instantaneous Hamiltonian")
+            # Every spring frequency vanishes at P=1. A constant schedule also
+            # gives the same spring coefficient at every clock.
+            temperature = temperature.value_at(step=0, time=0.0)
         packet = self.force_evaluator.compute(state, context)
         if POTENTIAL_ENERGY not in packet.available:
             raise ValueError(
@@ -521,16 +554,21 @@ class PIMDBase(Ensemble):
             * xp.sum(extension.bead_p**2 / state.m[None, :, None])
             * Constants.mv2_to_e
         )
-        modes_q = bead_to_mode(
-            extension.bead_r, build_mode_matrix(int(extension.P), xp=xp)
-        )
-        springs = spring_energy(
-            modes_q, int(extension.P), context.target_temp, state.m, xp=xp
-        )
+        modes_q = bead_to_mode(extension.bead_r, build_mode_matrix(P, xp=xp))
+        springs = spring_energy(modes_q, P, temperature, state.m, xp=xp)
         return float(kinetic + xp.sum(packet.energy) + springs)
 
     def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:
         """Return the Hamiltonian conserved by free-ring and physical-force flow."""
+        if int(_extension_geometry(state).P) > 1:
+            temperature = context.target_temp
+            static = getattr(context, "target_temp_is_static", None)
+            if static is None:
+                static = isinstance(temperature, Constant) or not callable(
+                    getattr(temperature, "value_at", None)
+                )
+            if not static:
+                return None
         return self.get_ring_polymer_hamiltonian(state, context)
 
 
@@ -617,6 +655,8 @@ class PIMDNPT(PIMDBase):
         pressure: External pressure in GPa. / 外部压强（GPa）。
     """
 
+    _variable_cell = True
+
     def __init__(
         self,
         force_evaluator: Any,
@@ -689,13 +729,15 @@ class PIMDNPT(PIMDBase):
         ]
 
     def check_state(self, state: Any) -> None:
-        """Require three periodic axes for isotropic cell scaling."""
+        """Require a finite positive volume and three periodic axes for isotropic scaling."""
         pbc = state.pbc
         periodic = _array_module(pbc).asarray(pbc, dtype=bool)
         if periodic.shape != (3,) or not bool(periodic.all()):
             raise ValueError(
                 "The isotropic BZP barostat requires periodic boundaries on all three axes"
             )
+        if not _has_positive_volume(state.volume):
+            raise ValueError("the isotropic BZP barostat requires a finite, positive volume")
 
     def check_context(self, context: Any) -> None:
         """Reconcile the constructor pressure with any stress target on the context.
@@ -717,6 +759,11 @@ class PIMDNPT(PIMDBase):
             ValueError: If the target is anisotropic, dynamic, or disagrees with the
                 constructor pressure.
         """
+        if not math.isfinite(self.pressure) or any(
+            op.pressure != self.pressure for op, _ in self.op_list
+            if isinstance(op, BZPBarostatKickOp)
+        ):
+            raise ValueError("the BZP piston pressure must agree with the ensemble pressure")
         target = getattr(context, "target_stress", None)
         if target is None:
             return
@@ -758,6 +805,8 @@ class PIMDNPT(PIMDBase):
                 f"targets {names}; anisotropic control is not supported"
             )
         values = [float(resolved[name]) for name in names]
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("the context pressure must be finite")
         if max(values) - min(values) > 1e-9 * max(abs(expected), 1.0):
             raise ValueError(
                 f"the NPT ensemble drives one isotropic pressure but the context "
@@ -781,7 +830,7 @@ class PIMDNPT(PIMDBase):
             state: Simulation state. / 模拟状态。
             context: Simulation context. / 模拟环境。
         """
-        self.check_state(state)
+        self.check_preconditions(state, context)
         # Only the geometry is needed here; requiring the bead arrays made this
         # impossible on a driver that has not been stepped yet.
         # 这里只需要几何信息；要求 bead 数组存在会让未步进过的 driver 无法调用。
@@ -793,19 +842,9 @@ class PIMDNPT(PIMDBase):
             * Constants.kB * reference * Constants.e_to_mv2
         )
 
-    def step(self, state: Any, context: Any, dt: float, *, hooks: Any = ()) -> None:
-        """Prepare the piston mass, then integrate one step.
-
-        Args:
-            state: Simulation state.
-            context: Simulation context.
-            dt: Timestep in picoseconds.
-            hooks: Geometry hooks.
-        """
-        self.check_state(state)
+    def _prepare_step(self, state: Any, context: Any) -> None:
         if self.barostat.mass is None:
             self.prepare_barostat(state, context)
-        super().step(state, context, dt, hooks=hooks)
 
     def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:
         """Return ``None`` because the Langevin baths exchange untracked heat."""
@@ -818,6 +857,7 @@ class PIMDNPT(PIMDBase):
         The ring-polymer Hamiltonian and piston kinetic energy are divided by
         the bead count. Bath heat is excluded from this diagnostic.
         """
+        self.check_preconditions(state, context)
         if self.barostat.mass is None:
             raise ValueError(
                 "barostat mass is not set; call prepare_barostat(state, context) "

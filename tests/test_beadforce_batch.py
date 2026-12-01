@@ -175,9 +175,12 @@ def test_unknown_evaluator_uses_checked_serial_calls(cpu_state):
     model = BatchHarmonicModel(np)
     inner = ForceEvaluator.from_model(model)
     evaluator = BeadForceEvaluator(Adapter(), PROPERTIES)
-    assert evaluator.evaluate(cpu_state).available == frozenset(PROPERTIES)
+    first = evaluator.evaluate(cpu_state)
+    second = evaluator.evaluate(cpu_state)
+    assert first.available == second.available == frozenset(PROPERTIES)
+    np.testing.assert_array_equal(first.forces, second.forces)
     assert model.batch_calls == []
-    assert model.serial_calls == [PROPERTIES] * P
+    assert model.serial_calls == [PROPERTIES] * (2 * P)
 
 
 @pytest.mark.parametrize("override", ["evaluator_instance", "registry_class"])

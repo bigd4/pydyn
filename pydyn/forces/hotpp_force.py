@@ -71,6 +71,23 @@ class MiaoForceModel(TorchMLForceModel):
     def cache_parameter_key(self):
         return (self.spin, self.cutoff, id(self.model), neighbor_parameter_key(self.neighbor_list))
 
+    def checkpoint_model_identity(self):
+        """Describe the loaded executable and its bead-force inputs at a restart boundary."""
+        if type(self) is not MiaoForceModel or not isinstance(self.model, torch.jit.ScriptModule):
+            return None
+        from .ml import checkpoint_neighbor_configuration
+
+        return {
+            # Frozen TorchScript graphs can store weights as constants outside state_dict.
+            "torchscript": self.model.save_to_buffer(),
+            "cutoff": self.cutoff,
+            "spin": self.spin,
+            "property_map": self.property_map,
+            "model_dtype": str(self.model_dtype),
+            "result_dtype": cp.dtype(self.result_dtype).str,
+            "neighbor": checkpoint_neighbor_configuration(self.neighbor_list),
+        }
+
     def build_input(self, state, context, properties):
         if getattr(self.neighbor_list, "list_type", "full") != "full":
             raise ValueError("HotPP requires a full directed neighbor list")
@@ -223,6 +240,19 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
             f"compile={bool(compile_model)}:flatten={bool(flatten)}:"
             f"radial={bool(fuse_radial)}"
         )
+
+    def checkpoint_model_identity(self):
+        """Report the eager input supplied to HotPP's separately prepared runtime."""
+        if type(self) is not OptimizedMiaoForceModel:
+            return None
+        return {
+            "scope": "input-model",
+            "class": type(self.model).__module__ + "." + type(self.model).__qualname__,
+            "state_dict": self.model.state_dict(),
+            "adapter": self.physical_id,
+            "cutoff": self.cutoff,
+            "runtime_properties": self.runtime_properties,
+        }
 
     def _validate_state(self, state):
         if state.N < 1 or state.r.shape != (state.N, 3) or state.box.shape != (3, 3):

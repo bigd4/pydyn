@@ -1159,3 +1159,131 @@ class TestFinalCloseoutBypasses:
         )
         restore_simulation(loaded, sim2, strict=True, provenance=True)
         assert sim2.step_count == 1
+
+
+def test_explicit_provider_signature_is_verified_and_persisted():
+    from pydyn.dynamics.pimd import build_signature, capture_simulation, restore_simulation
+    from pydyn.state import use_backend
+    from tests.test_pimd_resume_end_to_end import _atoms, _driver
+
+    with use_backend("numpy"):
+        source, _, _ = _driver(_atoms(), initialize=True)
+        source.step()
+        supplied = build_signature(source, require_weights=True)
+        payload = capture_simulation(source, signature=supplied)
+        assert payload["signature"] == supplied
+        other, ensemble, beads = _driver(_atoms(), initialize=False)
+        ensemble.force_evaluator._evaluator.k += 1.0
+        with pytest.raises(ValueError, match="provider"):
+            restore_simulation(payload, other)
+        assert other.step_count == 0 and beads.bead_r is None
+
+
+@pytest.mark.parametrize("damage", ["nonfinite_beads", "centroid", "negative_clock", "unknown_setting"])
+def test_driver_restore_validates_snapshot_before_writing(damage):
+    from pydyn.dynamics.pimd import capture_simulation, restore_simulation
+    from pydyn.state import use_backend
+    from tests.test_pimd_resume_end_to_end import _atoms, _driver
+
+    with use_backend("numpy"):
+        source, _, _ = _driver(_atoms(), initialize=True)
+        source.step()
+        payload = capture_simulation(source)
+        if damage == "nonfinite_beads":
+            payload["extension"]["bead_p"][0, 0, 0] = np.nan
+        elif damage == "centroid":
+            payload["state"]["r"][0, 0] += 1.0
+            source.state.r[0, 0] += 1.0
+            with pytest.raises(ValueError, match="bead means"):
+                capture_simulation(source)
+        elif damage == "negative_clock":
+            payload["clock"]["time"] = -1.0
+        else:
+            payload["signature"]["unknown_physics"] = "unsupported"
+
+        target, ensemble, beads = _driver(_atoms(), initialize=False)
+        original_coordinates = target.state.r.copy()
+        with pytest.raises(ValueError, match="non-finite|bead means|clock|unknown signature"):
+            restore_simulation(payload, target)
+        np.testing.assert_array_equal(target.state.r, original_coordinates)
+        assert target.step_count == ensemble.thermostat.draws == 0
+        assert beads.bead_r is beads.bead_p is None
+
+
+def test_strong_checkpoint_follows_a_declared_adapter_around_the_bead_evaluator():
+    from pydyn.dynamics.pimd import BeadForceEvaluator, capture_simulation, restore_simulation
+    from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+    from pydyn.state import use_backend
+    from tests.test_pimd_ops import HarmonicProvider
+    from tests.test_pimd_resume_end_to_end import _atoms, _driver
+
+    class Adapter:
+        bead_route_passthrough = True
+        properties = (FORCES, POTENTIAL_ENERGY, VIRIAL)
+
+        def __init__(self, gain):
+            self.inner = BeadForceEvaluator(HarmonicProvider(k=gain), self.properties)
+
+        def providers(self):
+            return (self.inner,)
+
+        def validate_properties(self, properties):
+            self.inner.validate_properties(properties)
+
+        def compute(self, *args, **kwargs):
+            return self.inner.compute(*args, **kwargs)
+
+        def invalidate(self, *args, **kwargs):
+            self.inner.invalidate(*args, **kwargs)
+
+    with use_backend("numpy"):
+        source, _, _ = _driver(_atoms(), initialize=True, force_evaluator=Adapter(2.0))
+        source.step()
+        payload = capture_simulation(source, require_weights=True)
+        for gain in (2.0, 3.0):
+            target, _, beads = _driver(_atoms(), initialize=False, force_evaluator=Adapter(gain))
+            if gain == 2.0:
+                assert restore_simulation(payload, target)["step"] == source.step_count
+            else:
+                with pytest.raises(ValueError, match="provider"):
+                    restore_simulation(payload, target)
+                assert target.step_count == 0 and beads.bead_r is None
+
+
+def test_optimized_hotpp_provenance_distinguishes_eager_weights_and_runtime_identity():
+    from types import SimpleNamespace
+    from pydyn.dynamics.pimd.signature import provider_routes
+    from pydyn.forces import ForceEvaluator
+    from pydyn.forces.hotpp_force import OptimizedMiaoForceModel
+    from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY
+
+    class EagerModule:
+        def __init__(self, gain):
+            self.gain = np.array([gain], dtype=np.float32)
+
+        def state_dict(self):
+            return {"gain": self.gain}
+
+    def build(gain):
+        # Only exercise provenance. A compiled CUDA Graph runtime cannot expose
+        # the complete live model through these eager state_dict tensors.
+        provider = object.__new__(OptimizedMiaoForceModel)
+        provider.model = EagerModule(gain)
+        provider.cutoff = 3.0
+        provider.runtime_properties = (FORCES, POTENTIAL_ENERGY)
+        provider.physical_id = "hotpp:optimized-v1:properties=energy,forces"
+        return SimpleNamespace(force_evaluator=ForceEvaluator.from_model(provider), op_list=[])
+
+    original = provider_routes(build(2.0))
+    assert original == provider_routes(build(2.0))
+    assert original != provider_routes(build(3.0))
+    assert any("[input-model:" in entry and "[structural-only]" in entry for entry in original)
+    with pytest.raises(ValueError, match="identify the executing model"):
+        provider_routes(build(2.0), require_weights=True)
+
+    declared = build(2.0)
+    provider = declared.force_evaluator.registry.default_model
+    provider.parameters = lambda: {"executed_model": np.array([2.0])}
+    verified = provider_routes(declared, require_weights=True)
+    assert any("[input-model:" in edge and "[p:" in edge and "[structural-only]" not in edge
+               for edge in verified)

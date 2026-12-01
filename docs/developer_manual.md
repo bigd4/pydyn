@@ -1350,6 +1350,9 @@ to the same objects.
 - Estimators: `K_cv` and `stress_cv` (centroid-virial, quote these for physical
   observables), plus `K_prim` and `K_vir` for diagnostics.
 - Isotropic BZP checks that all axes are periodic before initialization writes.
+  Initialization, stepping and driver-level checkpoint validation use the same
+  compatibility check for an external stress target and the piston pressure.
+  Restore resolves conditions at the saved clock before applying the snapshot.
   Coupled MTK normal axes require identical target pressure schedules. PILE NVT
   and BZP NPT exchange unrecorded heat, so their conserved-energy query returns
   `None`. For diagnostics call `get_ring_polymer_hamiltonian`, or BZP's
@@ -1362,6 +1365,15 @@ to the same objects.
   `pydyn.bias.colvars.CartesianPCVectorLB` for the cell derivative at fixed
   Cartesian positions. Custom periodic CVs can use this helper inside composed
   Torch modules. A fully nonperiodic molecule can use a zero ASE cell.
+
+`BeadForcePacket.energy` holds each bead's integration potential.
+`physical_energy` holds the unbiased bead energies from that evaluation and
+may share the energy array in a bare packet. A centroid bias adds its scalar
+`bias_energy` to each bead and may supply a scalar `cv`. Physical `PE`
+averages `physical_energy`. The ring Hamiltonian sums the integration energy.
+Validate bias contribution shapes and device ownership before combining them.
+With finite checks enabled, validate the contributions and the combined result
+before publishing a cached bias or the last evaluation.
 
 With `Simulation(..., trajectory_seed=n)`, the PIMD ensemble derives independent
 initializer, PILE and BZP seeds for the actual component instances. A repeated
@@ -1378,6 +1390,14 @@ plain FP64 arrays on the input backend/device and current stream, with shapes
 empty packet. The existing `compute` method serves the configured superset.
 Packets own their arrays. A selected batch method's exception propagates to
 the caller; unknown and mixed routes use scalar evaluation.
+
+Bead cache eligibility and checkpoint provenance follow the active route for each
+property, including transforming wrappers and ordered weighted components.
+A custom dispatch-only adapter can declare `bead_route_passthrough = True` and
+expose `model_for(property)` or one child through `providers()`. Declare the
+adapter's own dependencies and parameter keys when they affect the result.
+Unknown dependencies prevent geometry-only reuse. Portable model digests are
+computed at checkpoint boundaries.
 - Units: Angstrom, amu, ps, eV. `omega_max = 2P/(beta*hbar)`, so the stable
   timestep shrinks as `1/P`; holding `omega_max*dt` fixed is the usual rule.
 
@@ -1437,6 +1457,22 @@ the live operator order, coefficients, random stream aliases and integration
 settings before writing state. A saved model fingerprint needs independent
 evidence from the target provider or the caller's live model. A numeric target
 temperature and an equal `Constant` schedule have the same signature.
+
+Capture with `require_weights=True` verifies the actual model contributors
+using weights or declared parameters. The signature retains dispatch edges and
+the configuration of transformations. Typed numeric arrays contribute their
+shape, dtype and complete contents. Seeded streams record their backend and
+random algorithm independently of their mutable draw counters. Strict restore
+checks the provenance stored by the writer before updating the target. Older
+files are checked against the evidence their format contains.
+
+Providers can implement `checkpoint_model_identity()` to describe the model
+that actually computes the result. Ordinary HotPP supplies the live TorchScript
+program, its weights and adapter configuration. Optimized HotPP records the
+eager input model separately as partial evidence about the compiled runtime.
+That record cannot satisfy `require_weights=True` on its own. The driver also
+checks that the clock, finite bead arrays and centroids form a complete step
+boundary before capture or strict restore.
 
 The v3 writer stages `checkpoint.json` and `checkpoint.npz`, binds them with
 `npz_sha256`, and publishes the directory in one rename to `checkpoint.snapshot/`.

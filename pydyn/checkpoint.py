@@ -42,6 +42,16 @@ def copy_payload(value):
     raise TypeError(f'Unsupported component state: {type(value).__name__}')
 
 
+def _component_slots(entries):
+    """Group slot aliases by object identity in first-use order."""
+    groups = {}
+    for slot, component in entries:
+        if id(component) not in groups:
+            groups[id(component)] = ([], component)
+        groups[id(component)][0].append(slot)
+    return list(groups.values())
+
+
 def _components(sim):
     candidates = [('ensemble', '0', sim.ensemble)]
     candidates += [('operator', str(index), op)
@@ -50,20 +60,17 @@ def _components(sim):
     for kind, items in (('hook', getattr(sim, 'hooks', ())),
                         ('updater', getattr(sim, 'updaters', ()))):
         candidates += [(kind, str(index), item) for index, item in enumerate(items)]
-    records, indices = [], {}
-    for kind, slot, component in candidates:
-        if id(component) in indices:
-            records[indices[id(component)]][0]['slots'].append([kind, slot])
-            continue
+    records = []
+    entries = (([kind, slot], component) for kind, slot, component in candidates)
+    for slots, component in _component_slots(entries):
         save = getattr(component, 'state_dict', None)
         load = getattr(component, 'load_state_dict', None)
         if (save is None) != (load is None) or (save is not None and
                 (not callable(save) or not callable(load))):
             raise TypeError('Stateful components must expose both callable state methods')
-        descriptor = {'slots': [[kind, slot]],
+        descriptor = {'slots': slots,
                       'type': type(component).__module__ + '.' + type(component).__qualname__,
                       'stateful': save is not None}
-        indices[id(component)] = len(records)
         records.append((descriptor, component))
     return records
 

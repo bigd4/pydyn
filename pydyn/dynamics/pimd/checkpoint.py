@@ -48,9 +48,12 @@ import math
 import os
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
+from ...checkpoint import _component_slots
+from ._noise_state import checked_draws, piston_state as _prepare_barostat_state
 from .ensembles import PIMDNPT, PIMDNVT
 from .operators import (
     BeadKickOp,
@@ -216,14 +219,8 @@ def _restore_rng_state(rng, payload):
 def _random_operator_state(operator, *, pending_seed=None):
     """Record how to reproduce an operator's noise stream.
 
-    A counter-based record ``(seed, draws)`` is preferred over serialising the
-    generator: it is portable across array modules and it is what actually
-    guarantees that a resumed run continues the same trajectory.  Operators built
-    without a seed fall back to the opaque generator state, which restores on the
-    same backend only.
-
-    优先记录 ``(seed, draws)`` 这样的计数器，而不是序列化生成器：它跨数组模块可移植，且真正
-    保证续跑延续同一条轨迹。未用种子构造的算子退回不透明的生成器状态，仅在同后端可恢复。
+    Seed, stream ID and draw index replay with the same backend and generator.
+    Low-level captures may also carry an explicitly requested opaque RNG state.
 
     Args:
         operator: Object that may hold ``seed``/``draws`` or an ``rng``.
@@ -253,6 +250,8 @@ def _random_operator_state(operator, *, pending_seed=None):
 #: 严格采集必须冻结的签名字段。任何会改变轨迹的东西都属于这里；取值由调用方提供，因为检查点
 #: 看不到 driver 的系综、传播子或目标条件。
 SIGNATURE_FIELDS = (
+    "identity_schema",
+    "noise_algorithm",
     "ensemble",
     "bead_count",
     "temperature",
@@ -409,6 +408,15 @@ def require_signature(signature, ensemble=None):
     return dict(signature)
 
 
+def _clock_snapshot(step, time):
+    if not isinstance(step, (int, np.integer)) or isinstance(step, bool) or step < 0:
+        raise ValueError(f"checkpoint clock step must be a non-negative int: {step!r}")
+    if (not isinstance(time, (float, int, np.floating, np.integer)) or isinstance(time, bool)
+            or not math.isfinite(time) or time < 0):
+        raise ValueError(f"checkpoint clock time must be finite and nonnegative: {time!r}")
+    return {"step": int(step), "time": float(time)}
+
+
 def capture(state, extension, *, step, time, thermostat=None, barostat=None,
             extra=None, signature=None):
     """Low-level snapshot: the caller lists every piece itself.
@@ -441,7 +449,7 @@ def capture(state, extension, *, step, time, thermostat=None, barostat=None,
     """
     payload = {
         "version": FORMAT_VERSION,
-        "clock": {"step": int(step), "time": float(time)},
+        "clock": _clock_snapshot(step, time),
         "state": {
             "r": _to_numpy(state.r),
             "p": _to_numpy(state.p),
@@ -502,6 +510,9 @@ def validate(payload, state, extension, *, signature=None, allow_opaque=False,
     recorded_signature = payload.get("signature") or {}
     if not isinstance(recorded_signature, dict):
         raise ValueError("the checkpoint signature must be a dictionary")
+    unknown = set(recorded_signature) - set(SIGNATURE_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown signature field(s) {sorted(unknown)} in PIMD checkpoint")
     if compare_fields is not None:
         compare_fields = set(compare_fields)
         if signature is not None:
@@ -543,17 +554,17 @@ def validate(payload, state, extension, *, signature=None, allow_opaque=False,
             else:
                 same = saved == current
             if not same:
+                if field in PROVENANCE_FIELDS and isinstance(saved, list) and isinstance(current, list):
+                    differing = next((i for i, (left, right) in enumerate(zip(saved, current))
+                                      if left != right), min(len(saved), len(current)))
+                    raise ValueError(
+                        f"checkpoint {field} differs at entry {differing}: "
+                        f"saved {saved[differing:differing+1]!r}, target {current[differing:differing+1]!r}"
+                    )
                 raise ValueError(
                     f"checkpoint {field} is {saved!r} but the target is {current!r}; "
                     "a different configuration cannot be resumed"
                 )
-    for field in recorded_signature:
-        if field not in SIGNATURE_FIELDS:
-            raise ValueError(
-                f"unknown signature field {field!r}; add it to SIGNATURE_FIELDS if it "
-                "changes the trajectory"
-            )
-
     for section, required in (
         ("state", _REQUIRED_STATE), ("extension", _REQUIRED_EXTENSION)
     ):
@@ -563,6 +574,15 @@ def validate(payload, state, extension, *, signature=None, allow_opaque=False,
         missing = [key for key in required if key not in block]
         if missing:
             raise ValueError(f"{section} is missing {missing}")
+
+    for section, names in (("state", _REQUIRED_STATE),
+                           ("extension", ("bead_r", "bead_p", "nm_factor"))):
+        for name in names:
+            array = np.asarray(payload[section][name])
+            if array.dtype.kind not in "biuf" or not np.isfinite(array).all():
+                raise ValueError(f"non-finite or non-numeric checkpoint {section}.{name}")
+    if np.shape(payload["state"]["box"]) != (3, 3):
+        raise ValueError("checkpoint state.box must have shape (3, 3)")
 
     if int(payload["extension"]["P"]) != int(extension.P):
         raise ValueError(
@@ -628,7 +648,7 @@ def validate(payload, state, extension, *, signature=None, allow_opaque=False,
         saved_dtype = np.asarray(payload[section][name]).dtype
         target = getattr(state, name) if section == "state" else getattr(extension, name)
         current_dtype = np.dtype(getattr(target, "dtype", np.float64))
-        if saved_dtype.kind != current_dtype.kind:
+        if saved_dtype != current_dtype:
             raise ValueError(
                 f"checkpoint {section}.{name} is {saved_dtype}, the target is "
                 f"{current_dtype}; the restored run would change precision"
@@ -699,27 +719,7 @@ def _check_operator_state(operator, block, allow_opaque=False, *, pending_seed=N
         )
 
     if "seed" in block:
-        if target_seed is None:
-            raise ValueError(
-                "the checkpoint records a seeded noise stream but the target "
-                "operator was built without a seed; the stream cannot be reproduced"
-            )
-        target_stream = int(getattr(operator, "stream_id", 0))
-        if "stream_id" in block and int(block["stream_id"]) != target_stream:
-            raise ValueError(
-                f"checkpoint stream {block['stream_id']} differs from the target "
-                f"stream {target_stream}; the same noise stream cannot be reproduced"
-            )
-        if int(target_seed) != int(block["seed"]):
-            raise ValueError(
-                f"checkpoint seed {block['seed']} differs from the target seed "
-                f"{target_seed}; the same noise stream cannot be reproduced"
-            )
-        draws = block.get("draws")
-        if type(draws) is not int or draws < 0:
-            raise ValueError(
-                f"checkpoint draws must be a non-negative int, got {draws!r}"
-            )
+        checked_draws(operator, block, pending_seed)
         return
     rng = getattr(operator, "rng", None)
     if rng is None:
@@ -759,68 +759,6 @@ def _check_operator_state(operator, block, allow_opaque=False, *, pending_seed=N
                     "operator could not be rolled back; this driver must be "
                     "discarded, not resumed"
                 ) from error
-
-
-def _prepare_barostat_state(block):
-    """Convert and validate every piston field before anything is committed.
-
-    ``float(mass)`` used to happen after the arrays and the noise state had been
-    written, so a malformed payload left a half-restored state; a NaN or negative
-    mass was never checked at all.
-
-    所有活塞字段在提交前转换与校验。``float(mass)`` 原本发生在数组与噪声状态已写之后，畸形
-    载荷会留下半恢复状态；NaN 或负极质量则完全没检查。
-
-    Args:
-        block: Recorded barostat block. / 记录的活塞块。
-
-    Returns:
-        A dict with converted ``velocity``, ``mass`` and ``tau_p``.
-
-    Raises:
-        ValueError: If a field is missing, non-numeric or physically invalid.
-    """
-    # ``velocity`` is required.  A default of 0.0 silently rewrote a recorded
-    # -0.2437 into 0 and the restore still reported success, which is a lost piece of
-    # run history rather than an absent optional field.
-    # ``velocity`` 是必需字段。默认 0.0 会把记录到的 -0.2437 静默改成 0 而恢复仍报成功——
-    # 那是丢失运行历史，不是缺个可选字段。
-    if "velocity" not in block:
-        raise ValueError(
-            "the checkpoint has no piston velocity; a complete barostat state is "
-            "required to resume an NPT run"
-        )
-    velocity = block["velocity"]
-    try:
-        velocity = float(velocity)
-    except (TypeError, ValueError) as error:
-        raise ValueError(f"barostat velocity is not a number: {velocity!r}") from error
-    if not math.isfinite(velocity):
-        raise ValueError(f"barostat velocity is not finite: {velocity!r}")
-
-    mass = block.get("mass")
-    if mass is not None:
-        try:
-            mass = float(mass)
-        except (TypeError, ValueError) as error:
-            raise ValueError(f"barostat mass is not a number: {mass!r}") from error
-        if not math.isfinite(mass) or mass <= 0.0:
-            raise ValueError(
-                f"barostat mass must be finite and positive, got {mass!r}"
-            )
-
-    tau_p = block.get("tau_p")
-    if tau_p is not None:
-        try:
-            tau_p = float(tau_p)
-        except (TypeError, ValueError) as error:
-            raise ValueError(f"barostat tau_p is not a number: {tau_p!r}") from error
-        if not math.isfinite(tau_p) or tau_p <= 0.0:
-            raise ValueError(
-                f"barostat tau_p must be finite and positive, got {tau_p!r}"
-            )
-
-    return {"velocity": velocity, "mass": mass, "tau_p": tau_p}
 
 
 def _apply_operator_state(operator, block):
@@ -889,13 +827,23 @@ def _restore_snapshot(payload, state, extension, operator_states, *, signature,
     # a failure left a half-restored state that a caller could resume from.
     # 所有仍可能失败的检查都在第一次写入之前完成。早先的版本先写数组、之后才发现 seed 不匹配，
     # 于是失败会留下半恢复状态，调用方还能从它继续跑。
-    clock = payload.get("clock") or {}
-    step = clock.get("step")
-    time = clock.get("time")
-    if not isinstance(step, int) or step < 0:
-        raise ValueError(f"checkpoint clock step is not a non-negative int: {step!r}")
-    if not isinstance(time, (int, float)) or not math.isfinite(float(time)):
-        raise ValueError(f"checkpoint clock time is not finite: {time!r}")
+    clock = payload.get("clock")
+    if not isinstance(clock, dict):
+        raise ValueError("checkpoint clock must contain a step and time")
+    restored_clock = _clock_snapshot(clock.get("step"), clock.get("time"))
+    step, time = restored_clock["step"], restored_clock["time"]
+
+    conditions = None
+    if simulation is not None and type(getattr(simulation, "ensemble", None)) in _ENSEMBLE_STEPS:
+        conditions = _checkpoint_conditions(simulation, step, time)
+        saved = payload["state"]
+        # An uninitialized target may still have a placeholder box. Check the geometry
+        # the next integration step will actually use, after target topology validation.
+        cell = np.asarray(saved["box"])
+        if cell.shape != (3, 3):
+            raise ValueError(f"checkpoint state.box has shape {cell.shape}, expected (3, 3)")
+        geometry = SimpleNamespace(pbc=saved["pbc"], volume=abs(np.linalg.det(cell)))
+        simulation.ensemble.check_preconditions(geometry, conditions)
 
     pending_seeds, bind_noise = noise_plan if noise_plan is not None else ({}, None)
     prepared_operators = []
@@ -907,12 +855,12 @@ def _restore_snapshot(payload, state, extension, operator_states, *, signature,
             pending_seed=pending_seeds.get(id(operator)),
         )
         piston = _prepare_barostat_state(block) if is_barostat else None
-        if piston is not None and simulation is not None and signature is not None:
-            for field, key in (("mass", "piston_mass"), ("tau_p", "tau_p")):
-                value = piston[field]
-                if (value is not None and key in signature
-                        and not math.isclose(value, signature[key], rel_tol=1e-12)):
-                    raise ValueError(f"the recorded BZP {field} differs from the target")
+        if piston is not None and simulation is not None:
+            if type(operator) is BZPBarostatOUOp and piston["tau_p"] != operator.tau_p:
+                raise ValueError("the recorded BZP tau_p differs from the target")
+            if signature is not None and piston["mass"] is not None and "piston_mass" in signature:
+                if not math.isclose(piston["mass"], signature["piston_mass"], rel_tol=1e-12):
+                    raise ValueError("the recorded BZP mass differs from the target")
         prepared_operators.append((operator, block, piston))
 
     # Only past this point is anything mutated.  The payload is stored as plain
@@ -932,7 +880,14 @@ def _restore_snapshot(payload, state, extension, operator_states, *, signature,
 
     r, p, box = (_owned(payload["state"][name]) for name in ("r", "p", "box"))
     bead_r, bead_p = (_owned(payload["extension"][name]) for name in ("bead_r", "bead_p"))
-    restored_clock = {"step": step, "time": float(time)}
+    if simulation is not None and type(getattr(simulation, "ensemble", None)) in _ENSEMBLE_STEPS:
+        from copy import copy
+        # Validate in the target array backend using the same centroid reductions as
+        # step(). The staging extension references only the newly owned bead buffers.
+        staged = copy(extension)
+        staged.bead_r, staged.bead_p = bead_r, bead_p
+        frame = SimpleNamespace(r=r, p=p, get_extension=lambda *args, **kwargs: staged)
+        simulation.ensemble._require_consistent_entry(frame)
     try:
         if bind_noise is not None:
             bind_noise()
@@ -940,11 +895,14 @@ def _restore_snapshot(payload, state, extension, operator_states, *, signature,
         extension.bead_r, extension.bead_p = bead_r, bead_p
         extension.sync_from_beads(state)
         for operator, block, piston in prepared_operators:
-            _apply_operator_state(operator, block)
-            if piston is not None:
-                operator.velocity = piston["velocity"]
-                if piston["mass"] is not None:
-                    operator.mass = piston["mass"]
+            if simulation is not None and type(operator) in (PILELangevinOp, BZPBarostatOUOp):
+                operator.load_state_dict(block, state, conditions)
+            else:
+                _apply_operator_state(operator, block)
+                if piston is not None:
+                    operator.velocity = piston["velocity"]
+                    if piston["mass"] is not None:
+                        operator.mass = piston["mass"]
         if simulation is not None:
             simulation.step_count, simulation.time = step, float(time)
             invalidate = getattr(simulation, "invalidate_caches", None)
@@ -1142,7 +1100,7 @@ def _registered_noise(ensemble, pending_seeds=()):
     if getattr(ensemble.step, "__func__", None) is not _ENSEMBLE_STEPS[kind]:
         raise ValueError("the ensemble overrides step(); its operator topology is unknown")
 
-    layout, streams = [], {}
+    layout, noise_slots = [], []
     piston = getattr(ensemble, "barostat", None) if kind is PIMDNPT else None
     for index, entry in enumerate(ensemble.op_list):
         if not isinstance(entry, (list, tuple)) or len(entry) != 2:
@@ -1178,28 +1136,22 @@ def _registered_noise(ensemble, pending_seeds=()):
                     f"{operator_type.__name__} at slot {index} uses an opaque random source; "
                     "construct the operator with seed=<int>"
                 )
-            if id(op) not in streams:
-                streams[id(op)] = ([], op)
-            streams[id(op)][0].append(index)
+            noise_slots.append((index, op))
 
-    if not any(type(op) is PILELangevinOp for _, op in streams.values()):
+    streams = _component_slots(noise_slots)
+    if not any(type(op) is PILELangevinOp for _, op in streams):
         raise ValueError("the driver has no registered PILE thermostat")
-    if kind is PIMDNPT and id(piston) not in streams:
+    if kind is PIMDNPT and not any(op is piston for _, op in streams):
         raise ValueError("the BZP piston is absent from the registered operator slots")
-    return layout, list(streams.values())
+    return layout, streams
 
 
-def _capture_noise(layout, streams, pending_seeds):
-    records = []
-    for slots, operator in streams:
-        pending_seed = pending_seeds.get(id(operator))
-        block = _random_operator_state(operator, pending_seed=pending_seed)
-        _check_operator_state(operator, block, pending_seed=pending_seed)
-        if type(operator) is BZPBarostatOUOp:
-            block.update(_prepare_barostat_state({
-                "velocity": operator.velocity, "mass": operator.mass, "tau_p": operator.tau_p,
-            }))
-        records.append({"slots": slots, "state": block})
+def _capture_noise(layout, streams, pending_seeds, state, conditions):
+    records = [
+        {"slots": slots, "state": operator.state_dict(
+            state, conditions, pending_seed=pending_seeds.get(id(operator)))}
+        for slots, operator in streams
+    ]
     return {"layout": layout, "streams": records}
 
 
@@ -1294,6 +1246,19 @@ def _model_argument(model_fingerprint, signature):
     return model_fingerprint
 
 
+def _checkpoint_conditions(simulation, step, time):
+    context = simulation.context
+    resolver = getattr(context, "resolve", None)
+    return resolver(step=step, time=time) if callable(resolver) else context
+
+
+def _require_checkpoint_boundary(simulation):
+    if getattr(simulation, "_failed", False):
+        raise ValueError("the driver has failed and may hold a half step")
+    if getattr(simulation, "_state_update_depth", 0):
+        raise ValueError("PIMD checkpointing requires a completed initialization or step boundary")
+
+
 def capture_simulation(simulation, *, signature=None, model_fingerprint=None,
                        require_weights=False, provenance=False):
     """Capture a checkpoint from a driver, without hand-listing its parts.
@@ -1328,16 +1293,7 @@ def capture_simulation(simulation, *, signature=None, model_fingerprint=None,
     from ...state import RingPolymerExtension
     from .signature import build_signature, require_supported_components
 
-    # A driver that failed mid-step holds a half step: the thermostat may have drawn
-    # noise and moved the momenta while the clock still reports the previous step.
-    # Capturing that would produce a checkpoint that cannot be continued honestly.
-    # 在一步中途失败的 driver 处于"半步"：恒温器可能已抽噪声并改动动量，而时钟仍报上一步。
-    # 采集它会产生一个无法诚实续跑的检查点。
-    if getattr(simulation, "_failed", False):
-        raise ValueError(
-            "the driver has failed, so its state may be a half step (noise drawn, "
-            "clock not advanced); a checkpoint cannot be taken from it"
-        )
+    _require_checkpoint_boundary(simulation)
 
     state = simulation.state
     getter = getattr(state, "get_extension", None)
@@ -1355,24 +1311,33 @@ def capture_simulation(simulation, *, signature=None, model_fingerprint=None,
     planner = getattr(simulation, "_plan_trajectory_noise", None)
     pending_seeds, _ = planner() if planner is not None else ({}, None)
     layout, streams = _registered_noise(getattr(simulation, "ensemble", None), pending_seeds)
-    operator_state = _capture_noise(layout, streams, pending_seeds)
+    conditions = _checkpoint_conditions(simulation, simulation.step_count, simulation.time)
+    simulation.ensemble.check_preconditions(state, conditions)
+    simulation.ensemble._require_consistent_entry(state)
+    operator_state = _capture_noise(layout, streams, pending_seeds, state, conditions)
     model_fingerprint = _model_argument(model_fingerprint, signature)
+    if signature is not None:
+        unknown = set(signature) - set(SIGNATURE_FIELDS)
+        if unknown:
+            raise ValueError(f"unknown explicit signature field(s) {sorted(unknown)}")
+        provenance = provenance or any(field in signature for field in PROVENANCE_FIELDS)
     derived = build_signature(
         simulation, model_fingerprint=model_fingerprint,
         require_weights=require_weights, provenance=provenance,
     )
     if signature is not None:
-        for key, value in derived.items():
+        for key in signature:
             if key == "model_fingerprint":
                 continue
-            if key in signature and signature[key] != value:
+            value = derived.get(key)
+            if key not in derived or signature[key] != value:
                 raise ValueError(
                     f"explicit signature field {key!r}={signature[key]!r} disagrees "
                     f"with driver value {value!r}"
                 )
     payload = capture(
         state, extension,
-        step=int(simulation.step_count), time=float(simulation.time),
+        step=simulation.step_count, time=simulation.time,
         signature=derived,
     )
     payload["operator_state"] = operator_state
@@ -1414,25 +1379,16 @@ def restore_simulation(payload, simulation, *, thermostat=None, barostat=None,
     """
     from ...state import RingPolymerExtension
     from .signature import (
+        _IDENTITY_SCHEMA,
+        _build_signature,
         _checkpoint_temperature,
         _find_bias,
         _live_model_fingerprint,
-        build_signature,
         require_supported_components,
     )
 
+    _require_checkpoint_boundary(simulation)
     require_supported_components(simulation)
-
-    # A driver that failed mid-step holds a half step: the thermostat may have drawn
-    # noise and moved the momenta while the clock still reports the previous step.
-    # Capturing that would produce a checkpoint that cannot be continued honestly.
-    # 在一步中途失败的 driver 处于"半步"：恒温器可能已抽噪声并改动动量，而时钟仍报上一步。
-    # 采集它会产生一个无法诚实续跑的检查点。
-    if getattr(simulation, "_failed", False):
-        raise ValueError(
-            "the driver has failed, so its state may be a half step (noise drawn, "
-            "clock not advanced); a checkpoint cannot be taken from it"
-        )
 
     state = simulation.state
     getter = getattr(state, "get_extension", None)
@@ -1502,9 +1458,17 @@ def restore_simulation(payload, simulation, *, thermostat=None, barostat=None,
                     "the checkpoint recorded a model_fingerprint; provide the live target "
                     "model_fingerprint or use providers that report a matching fingerprint"
                 )
-        signature = require_signature(
-            build_signature(simulation, model_fingerprint=artifact, provenance=provenance)
-        )
+        schema = payload_signature.get("identity_schema")
+        if schema is not None and schema != _IDENTITY_SCHEMA:
+            raise ValueError(f"unknown PIMD checkpoint identity schema {schema!r}")
+        legacy = schema is None
+        if legacy and "noise_algorithm" in payload_signature:
+            raise ValueError("checkpoint noise_algorithm is missing its identity schema")
+        verify_provenance = provenance or any(key in payload_signature for key in PROVENANCE_FIELDS)
+        signature = require_signature(_build_signature(
+            simulation, model_fingerprint=artifact, provenance=verify_provenance,
+            require_weights=False, legacy=legacy,
+        ))
         compare_fields = set(signature)
     else:
         signature = None

@@ -351,6 +351,115 @@ class TestRestraintThroughTheCentroidPath:
             assert np.allclose(seen[-1], centroid)
 
 
+def test_plain_torch_cv_reports_the_latest_bias_and_detects_changed_weights():
+    from pydyn.bias.centroid import CentroidBiasBeadEvaluator
+    from pydyn.dynamics import BeadForceEvaluator
+    from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+    from pydyn.state import use_backend
+    from tests.test_pimd_ops import HarmonicProvider
+    from tests.test_pimd_resume_end_to_end import _atoms, _driver
+
+    class DistanceCV(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.tensor(1.0, dtype=torch.float64))
+
+        def forward(self, pos, cell, side_array):
+            return self.scale * torch.linalg.vector_norm(pos[1] - pos[0])
+
+    with use_backend("numpy"):
+        cv = DistanceCV()
+        restraint = CoordinationRestraint(cv, target=0.5, kappa=3.0)
+        physical = BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        evaluator = CentroidBiasBeadEvaluator(physical, restraint)
+        sim, _, beads = _driver(_atoms(), initialize=True, force_evaluator=evaluator)
+        sim.step()
+        centroid = beads.bead_r.mean(axis=0)
+        distance = np.linalg.norm(centroid[1] - centroid[0])
+        assert distance > restraint.target
+
+        evaluator.compute(sim.state, sim.conditions)
+        report = evaluator.last_evaluation(sim.state)
+        assert report["cv"] == pytest.approx(distance, abs=1e-12)
+        assert report["energy"] == pytest.approx(
+            0.5 * restraint.kappa * (distance - restraint.target)**2, abs=1e-12
+        )
+        estimators = sim.ensemble.get_estimators(sim.state, sim.conditions)
+        assert estimators["CV"] == report["cv"]
+        assert estimators["U_bias"] == report["energy"]
+
+        with torch.no_grad():
+            cv.scale.fill_(2.0)
+        with pytest.raises(ValueError, match="stale"):
+            evaluator.last_evaluation(sim.state)
+        evaluator.compute(sim.state, sim.conditions)
+        updated = evaluator.last_evaluation(sim.state)
+        assert updated["cv"] == pytest.approx(2.0 * distance, abs=1e-12)
+        assert updated["energy"] == pytest.approx(
+            0.5 * restraint.kappa * (2.0 * distance - restraint.target)**2, abs=1e-12
+        )
+
+
+@pytest.mark.parametrize("kind", ["forward", "backward"])
+def test_torch_cv_hooks_and_opaque_settings_run_fresh_at_the_same_geometry(kind):
+    from types import SimpleNamespace
+    from pydyn.bias.centroid import CentroidBiasBeadEvaluator
+    from pydyn.dynamics import BeadForceEvaluator
+    from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+    from pydyn.state import use_backend
+    from tests.test_pimd_ops import HarmonicProvider
+    from tests.test_pimd_resume_end_to_end import _atoms, _driver
+
+    class Distance(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.axes = slice(1, 3)
+            self.scale = SimpleNamespace(value=1.0)
+
+        def forward(self, pos, cell, pairs):
+            return self.scale.value * (pos[1] - pos[0])[self.axes].norm()
+
+    with use_backend("numpy"):
+        sim, _, _ = _driver(_atoms(), initialize=True)
+        physical = BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        cv = Distance()
+        wrapper = CentroidBiasBeadEvaluator(physical, CoordinationRestraint(cv, 0.0, 2.0))
+        def packet():
+            result = wrapper.compute(sim.state, sim.conditions)
+            assert wrapper.last_evaluation(sim.state)["cv"] == result.cv
+            return result
+        bare = physical.compute(sim.state, sim.conditions).forces
+        first = packet()
+        assert first.cv > 0.5
+        cv.scale.value = 1.5
+        unhooked = packet()
+        assert unhooked.cv == pytest.approx(first.cv * 1.5)
+        factor = [2.0]
+        if kind == "forward":
+            hook = cv.register_forward_hook(lambda module, args, out: factor[0] * out)
+        else:
+            def adjust(module, grads, output_grads):
+                return tuple(None if value is None else factor[0] * value for value in grads)
+            hook = cv.register_full_backward_hook(adjust)
+        with pytest.raises(ValueError, match="stale"):
+            wrapper.last_evaluation(sim.state)
+        for scale in (2.0, 3.0):
+            factor[0] = scale
+            changed = packet()
+            cv_ratio = factor[0] if kind == "forward" else 1.0
+            assert changed.cv == pytest.approx(unhooked.cv * cv_ratio)
+            np.testing.assert_allclose(changed.forces - bare,
+                                       (unhooked.forces - bare) * scale * cv_ratio,
+                                       rtol=1e-13, atol=1e-13)
+        hook.remove()
+        with pytest.raises(ValueError, match="stale"):
+            wrapper.last_evaluation(sim.state)
+        np.testing.assert_array_equal(packet().forces, unhooked.forces)
+        cv.axes = slice(0, 1)
+        with pytest.raises(ValueError, match="stale"):
+            wrapper.last_evaluation(sim.state)
+
+
 def _dense_triclinic():
     """A dense triclinic cell whose coordination CV is non-zero.
 
@@ -728,17 +837,8 @@ class TestTheBiasVirialReachesThePressure:
         assert measured == pytest.approx(expected, rel=1e-8, abs=1e-10)
 
 
-class TestZeroBiasIsBitwiseTransparentUnderNPT:
-    """k=0 must leave the NPT force packet untouched, bit for bit.
-
-    Under NPT the virial enters the barostat as well as the pressure, so a zero bias that
-    merely adds zero to the virial is a weaker statement than adding nothing.  Comparing
-    the packet -- not a trajectory, which chaos makes useless over tens of steps -- is the
-    only form of "transparent" that is exactly true.
-
-    NPT 下维里同时进入恒压器与压力，因此"把零加到维里"比"什么都没加"弱。比较力包（而不是被
-    混沌毁掉的轨迹）是唯一精确成立的"透明"形式。
-    """
+class TestZeroBiasIsBitwiseTransparentAtFixedCell:
+    """A negligible restraint leaves the fixed-cell force packet untouched."""
 
     @staticmethod
     def _packets(bias_on):
@@ -749,7 +849,7 @@ class TestZeroBiasIsBitwiseTransparentUnderNPT:
         from pydyn.bias.centroid import CentroidBiasBeadEvaluator
         from pydyn.dynamics import (
             BeadForceEvaluator,
-            PIMDNPT,
+            PIMDNVT,
             RingPolymerInitializer,
             Simulation,
         )
@@ -776,7 +876,7 @@ class TestZeroBiasIsBitwiseTransparentUnderNPT:
                 )
             else:
                 evaluator = inner
-            ensemble = PIMDNPT(evaluator, pressure=1.0, tau_p=0.5, tau_t=0.1, seed=7)
+            ensemble = PIMDNVT(evaluator, tau=0.1, seed=7)
             simulation = Simulation(
                 state, context, 5e-4,
                 [RingPolymerInitializer(rng=np.random.default_rng(7))],

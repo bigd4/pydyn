@@ -12,6 +12,7 @@ CPU 测试无法构造真实 Simulation。现在 ``State`` 可切换数组模块
 路径：平衡、采集、保存、重建、恢复、继续，并与一次没有中断的运行对比。
 """
 
+import cupy as cp
 import numpy as np
 import pytest
 from ase import Atoms
@@ -66,14 +67,18 @@ def numpy_backend():
         yield
 
 
-def _driver(atoms, *, initialize, dt_ps=DT_PS, ensemble_name="nvt"):
+def _driver(
+    atoms, *, initialize, dt_ps=DT_PS, ensemble_name="nvt", force_evaluator=None
+):
     state = pydyn_state.State().from_atoms(atoms)
-    extension = RingPolymerExtension(P=4, T_ref=300.0, nm_factor=np.ones(4))
+    xp = cp.get_array_module(state.r)
+    extension = RingPolymerExtension(P=4, T_ref=300.0, nm_factor=xp.ones(4))
     state.register_extension(extension)
     context = SimulationContext(target_temp=300.0, constraints=[])
-    evaluator = BeadForceEvaluator(
-        HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
-    )
+    if force_evaluator is None:
+        force_evaluator = BeadForceEvaluator(
+            HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+        )
     if ensemble_name == "npt":
         from pydyn import TargetStress
 
@@ -85,12 +90,12 @@ def _driver(atoms, *, initialize, dt_ps=DT_PS, ensemble_name="nvt"):
             ),
         )
         ensemble = PIMDNPT(
-            evaluator, tau_t=0.1, tau_p=0.5, pressure=0.0, seed=7
+            force_evaluator, tau_t=0.1, tau_p=0.5, pressure=0.0, seed=7
         )
     else:
-        ensemble = PIMDNVT(evaluator, tau=0.1, seed=7)
+        ensemble = PIMDNVT(force_evaluator, tau=0.1, seed=7)
     initializer = (
-        [RingPolymerInitializer(rng=np.random.default_rng(7))] if initialize else []
+        [RingPolymerInitializer(rng=xp.random.default_rng(7))] if initialize else []
     )
     simulation = Simulation(state, context, dt_ps, initializer, ensemble)
     if initialize:

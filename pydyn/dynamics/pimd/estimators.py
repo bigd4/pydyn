@@ -1,6 +1,7 @@
 """Kinetic-energy, pressure and stress estimators for ring polymers."""
 
-from typing import Any
+import math
+from typing import Any, Optional
 
 from ...constants import Constants
 from ...context import pressure_from_eVA3
@@ -133,11 +134,23 @@ def stress_cv(
 
     Returns:
         A ``(3, 3)`` tensor in eV/Angstrom^3.
+
+    Raises:
+        ValueError: If the cell has no finite, positive volume.
     """
+    if not _has_positive_volume(volume):
+        raise ValueError("centroid-virial stress requires a finite, positive volume")
+    return _stress_numerator(kinetic_tensor, centroid_virial_tensor, bead_virial_sum, P) / volume
+
+
+def _stress_numerator(kinetic_tensor, centroid_virial_tensor, bead_virial_sum, P):
     P = validate_bead_count(P)
-    return (
-        kinetic_tensor - centroid_virial_tensor / P + bead_virial_sum / P
-    ) / volume
+    return kinetic_tensor - centroid_virial_tensor / P + bead_virial_sum / P
+
+
+def _has_positive_volume(volume: Any) -> bool:
+    value = float(volume)
+    return math.isfinite(value) and value > 0.0
 
 
 def _centroid_virial_tensor(extension: Any, forces: Any, xp: Any) -> Any:
@@ -160,13 +173,18 @@ def _stress_virials(state: Any, extension: Any, xp: Any, packet: Any) -> tuple[A
 def _stress_in_gpa(
     volume: Any, kinetic_tensor: Any, centroid_virial_tensor: Any, bead_virial_sum: Any, P: int
 ) -> tuple[Any, float]:
-    tensor = stress_cv(volume, kinetic_tensor, centroid_virial_tensor, bead_virial_sum, P)
     conversion = pressure_from_eVA3(1.0, "GPa")
+    # A molecule can have well-defined forces and energies in an open,
+    # zero-volume cell. Only the volume-normalised quantities are unavailable.
+    volume = float(volume)
+    if not _has_positive_volume(volume):
+        return None, conversion
+    tensor = stress_cv(volume, kinetic_tensor, centroid_virial_tensor, bead_virial_sum, P)
     return tensor * conversion, conversion
 
 
-def _pressure_from_stress(stress: Any, xp: Any) -> float:
-    return float(xp.trace(stress) / 3)
+def _pressure_from_stress(stress: Any, xp: Any) -> Optional[float]:
+    return None if stress is None else float(xp.trace(stress) / 3)
 
 
 def _estimate_pressure_stress(state: Any, extension: Any, xp: Any, packet: Any) -> dict[str, Any]:
@@ -214,21 +232,27 @@ def _estimate_observables(
     # 原始压强，单位 eV/Å³。弹簧项与势维里都带 1/P（把 bead 求和化为物理量），动能项
     # 保留原始估计量的 N·P 前缀。逐字照抄 LAMMPS 表达式会完全漏掉维里，并让弹簧项停在
     # bead 归一上，对本参数化是错的。
-    p_prim = (
-        int(state.m.shape[0]) * P * Constants.kB * temperature
-        - (2.0 / 3.0) * springs / P
-        + float(xp.trace(bead_virial_sum)) / (3.0 * P)
-    ) / volume
+    p_prim = None
+    if stress_gpa is not None:
+        pressure = (
+            int(state.m.shape[0]) * P * Constants.kB * temperature
+            - (2.0 / 3.0) * springs / P
+            + float(xp.trace(bead_virial_sum)) / (3.0 * P)
+        ) / volume
+        p_prim = float(pressure) * conversion
 
-    return {
+    observations = {
         "K_prim": kinetic_primitive(P, temperature, int(state.m.shape[0]), springs),
         "K_vir": kinetic_virial(P, virial_scalar),
         "K_cv": kinetic_cv(
             P, temperature, int(state.m.shape[0]), centroid_virial
         ),
         "V_spring": float(springs),
-        "PE": float(packet.energy.sum()) / P,
+        "PE": float(getattr(packet, "physical_energy", packet.energy).sum()) / P,
         "stress_cv": stress_gpa,
-        "p_prim": float(p_prim) * conversion,
+        "p_prim": p_prim,
         "p_cv": _pressure_from_stress(stress_gpa, xp),
     }
+    if getattr(packet, "bias_energy", None) is not None:
+        observations.update(U_bias=packet.bias_energy, CV=packet.cv)
+    return observations

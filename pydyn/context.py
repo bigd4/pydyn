@@ -152,6 +152,8 @@ class ResolvedSimulationContext:
     constraints: Sequence[ConstraintLike]
     reference_target_temp: Optional[float] = None
     target_temp_is_static: bool = field(default=True, kw_only=True)
+    target_stress_spec: Optional[TargetStress] = field(default=None, kw_only=True,
+                                                       repr=False, compare=False)
 
     def get_target_stress(self, component: str, unit: str = "bar") -> float:
         """Return one resolved stress component in the requested unit."""
@@ -207,6 +209,7 @@ class SimulationContext:
             target_temp=target_temp,
             target_stress=target_stress,
             target_stress_is_static=target_stress_is_static,
+            target_stress_spec=self.target_stress,
             constraints=tuple(self.constraints),
             reference_target_temp=reference_target_temp,
             target_temp_is_static=target_temp_is_static,

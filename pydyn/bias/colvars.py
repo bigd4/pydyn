@@ -36,15 +36,20 @@ Two silent traps
 from __future__ import annotations
 
 import math
+from hashlib import sha256
 from typing import Any, Optional
 
+import numpy as np
 import torch
 
+from ..dynamics.pimd.ringpolymer import _array_module
 from .base.linalg import inverse_3x3
 from .base.neighbor import PCVectorLB
 
 __all__ = ["GaussianBead", "CartesianPCVectorLB", "MolecularCount", "CoordinationRestraint"]
 
+_MODULE_FIELDS = frozenset(vars(torch.nn.Module()))
+_CALL_HOOKS = ("forward_pre_hooks", "forward_hooks", "backward_pre_hooks", "backward_hooks")
 
 
 def _to_host(array: Any) -> "np.ndarray":
@@ -56,8 +61,6 @@ def _to_host(array: Any) -> "np.ndarray":
     把数组取回主机并转成 float64，不假设后端。对 CuPy 数组调用 ``np.asarray`` 会直接抛错
     （隐式设备到主机拷贝被刻意禁止），因此这里显式做这个转换。
     """
-    import numpy as np
-
     if hasattr(array, "get") and not isinstance(array, np.ndarray):
         array = array.get()
     return np.array(array, dtype=np.float64, copy=True)
@@ -65,8 +68,6 @@ def _to_host(array: Any) -> "np.ndarray":
 
 def _to_host_int(array: Any) -> "np.ndarray":
     """As :func:`_to_host`, keeping integer dtype for pair indices."""
-    import numpy as np
-
     if hasattr(array, "get") and not isinstance(array, np.ndarray):
         array = array.get()
     return np.array(array, dtype=np.int64, copy=True)
@@ -263,6 +264,87 @@ class MolecularCount(torch.nn.Module):
         return value.reshape(1)
 
 
+def _tensor_key(tensor):
+    data = tensor.detach().contiguous().reshape(-1).view(torch.uint8).cpu().numpy()
+    return (str(tensor.dtype), tuple(tensor.shape), str(tensor.device),
+            sha256(data).hexdigest())
+
+
+def _hook_key(owner, prefix):
+    return tuple(
+        (name, tuple((key, id(fn)) for key, fn in getattr(owner, prefix + name, {}).items()))
+        for name in _CALL_HOOKS if getattr(owner, prefix + name, None)
+    )
+
+
+def _cv_value_key(value):
+    from ..forces.cache import copy_key
+
+    if isinstance(value, torch.Tensor):
+        try:
+            return _tensor_key(value), True
+        except (TypeError, ValueError, RuntimeError):
+            # An unmaterialized or unsupported tensor layout cannot certify
+            # reuse. A CV that can evaluate with it may still report a frame.
+            return ("opaque_tensor", id(value)), False
+    if isinstance(value, (torch.dtype, torch.device)):
+        return str(value), True
+    if isinstance(value, slice):
+        value = (slice, value.start, value.stop, value.step)
+    if isinstance(value, np.ndarray) and value.dtype.hasobject:
+        return ("opaque_array", id(value)), False
+    try:
+        return copy_key(value), True
+    except (TypeError, RecursionError):
+        return ("opaque", id(value)), False
+
+
+def _cv_configuration(cv):
+    """Snapshot declared CV settings, ordinary module settings and registered tensors."""
+    key = getattr(cv, "cache_parameter_key", None)
+    settings = key() if callable(key) else None
+    # Older CVs such as MolecularCount declare configuration in a dictionary.
+    # nn.Module.parameters() instead yields a fresh iterator over live weights.
+    parameters = getattr(cv, "parameters", None)
+    if settings is None and callable(parameters) and (
+        getattr(parameters, "__func__", None) is not torch.nn.Module.parameters
+    ):
+        declared = parameters()
+        if isinstance(declared, dict):
+            settings = declared
+    if settings is not None:
+        settings, supported = _cv_value_key(settings)
+        if not supported:
+            settings = None
+
+    # An arbitrary Python module can read a closure or use a custom VJP.
+    # Only an explicit complete key opts it into force reuse. Hooks always
+    # execute afresh, including hooks whose closure changes between calls.
+    global_hooks = _hook_key(torch.nn.modules.module, "_global_")
+    reusable = callable(key) and settings is not None and not global_hooks
+    modules = {}
+    for name, module in cv.named_modules():
+        hooks = _hook_key(module, "_")
+        if hooks:
+            reusable = False
+        attrs = {}
+        # A legacy dictionary describes its own module. Its child CVs can
+        # carry independent settings (e.g. periodic-vector precision).
+        if settings is None or (module is not cv and not callable(key)):
+            for field, value in vars(module).items():
+                if field in _MODULE_FIELDS:
+                    continue
+                attrs[field], supported = _cv_value_key(value)
+                reusable = reusable and supported
+        tensors = {}
+        for field, value in (*module.named_parameters(recurse=False), *module.named_buffers(recurse=False)):
+            tensors[field], supported = _cv_value_key(value)
+            reusable = reusable and supported
+        modules[name] = (type(module).__module__, type(module).__qualname__,
+                         id(module), id(type(module).forward), module.training, attrs, tensors, hooks)
+    return settings, modules, global_hooks, reusable
+
+
 class CoordinationRestraint:
     """``V = 0.5 * kappa * (CV - target)^2`` on the ring-polymer centroid.
 
@@ -358,32 +440,24 @@ class CoordinationRestraint:
         restraint.sigma = float(sigma)
         return restraint
 
-    # -- bias protocol ----------------------------------------------------------
-    #: Declares that this bias carries no runtime state, so a checkpoint may restore it
-    #: by rebuilding it from parameters.  Anything without this flag is treated as
-    #: stateful and refused at capture time, so a new bias must opt in explicitly rather
-    #: than be assumed stateless.
-    #: 声明本偏置没有运行时状态，因此检查点可以按参数重建。未声明者一律按"有状态"在采集时
-    #: 拒绝——新偏置必须显式选择加入，而不是被默认为无状态。
-
     def parameters(self) -> dict:
-        """Cache identity and checkpoint identity. / 缓存身份与检查点身份。
+        """Restraint settings, CV configuration and the contents of its registered tensors."""
+        return self.evaluation_configuration()[0]
 
-        Covers the CV layer as well: resuming with the same ``kappa`` but a different
-        bead window would reproduce the same signature while sampling a different
-        Hamiltonian.
-        覆盖 CV 层：``kappa`` 相同但 bead 窗口不同的恢复会产生相同签名，却在采样不同的
-        哈密顿量。
-        """
-        cv_parameters = None
-        if hasattr(self.cv, "parameters"):
-            cv_parameters = self.cv.parameters()
-        return {
+    def evaluation_configuration(self):
+        """Observable identity and whether a static force/CV may be reused."""
+        settings, modules, global_hooks, reusable = _cv_configuration(self.cv)
+        parameters = {
             "target": self.target,
             "kappa": self.kappa,
             "type": type(self).__name__,
-            "cv": cv_parameters,
+            "cv": modules if settings is None else settings,
         }
+        if settings is not None:
+            parameters["cv_modules"] = modules
+        if global_hooks:
+            parameters["global_hooks"] = global_hooks
+        return parameters, reusable
 
     def evaluate(self, positions: Any, cell: Any = None, side_array: Any = None) -> dict:
         """Return ``V``, Cartesian forces and the negative affine strain derivative.
@@ -399,6 +473,7 @@ class CoordinationRestraint:
 
         Returns:
             ``{"energy": float, "forces": (N,3), "virial": (3,3), "cv": float}``.
+            Force and virial arrays use the positions' backend and device.
         """
         host = _to_host(positions)
         pos = torch.as_tensor(host, dtype=torch.float64).clone().requires_grad_(True)
@@ -412,15 +487,16 @@ class CoordinationRestraint:
             pairs = torch.as_tensor(_to_host_int(side_array), dtype=torch.long)
 
         cv_value = self.cv(pos, cell_t, pairs)
+        if cv_value.shape not in ((), (1,)):
+            raise ValueError(f"centroid CV must give one scalar, got shape {tuple(cv_value.shape)}")
         delta = cv_value - self.target
         bias = 0.5 * self.kappa * (delta * delta).sum()
         # Keep zero gradients available when the CV ignores either tensor.
         bias = bias + 0.0 * (pos.sum() + cell_t.sum())
-        bias.backward()
-
-        forces = (-pos.grad).detach().to(torch.float64)
+        pos_grad, cell_grad = torch.autograd.grad(bias, (pos, cell_t))
+        forces = (-pos_grad).detach().to(torch.float64)
         # The affine deformation right-multiplies both row-vector inputs.
-        virial = pos.detach().T @ forces - cell_t.detach().T @ cell_t.grad
+        virial = pos.detach().T @ forces - cell_t.detach().T @ cell_grad
         energy = float(bias.detach())
 
         if energy > self.energy_limit:
@@ -446,10 +522,17 @@ class CoordinationRestraint:
                     "a raw kappa."
                 )
 
+        force_array = forces.numpy()
+        virial_array = virial.detach().to(torch.float64).numpy()
+        xp = _array_module(positions)
+        if xp is not np:
+            with positions.device:
+                force_array = xp.asarray(force_array)
+                virial_array = xp.asarray(virial_array)
         return {
             "energy": energy,
-            "forces": forces.numpy(),
-            "virial": virial.detach().to(torch.float64).numpy(),
+            "forces": force_array,
+            "virial": virial_array,
             "cv": float(cv_value.detach()),
         }
 

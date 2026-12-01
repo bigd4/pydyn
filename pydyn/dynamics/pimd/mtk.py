@@ -36,7 +36,6 @@ import math
 from typing import Any, Optional
 
 from ...constants import Constants
-from ...context import pressure_from_eVA3
 from ...forces.properties import FORCES
 from ..ensembles.barostat import (
     BarostatConfig,
@@ -370,6 +369,8 @@ class PIMDMTKNPT(PIMDBase):
         seed: Seed for the particle thermostat stream. / 粒子恒温器种子。
     """
 
+    _variable_cell = True
+
     def __init__(
         self,
         force_evaluator: BeadForceEvaluator,
@@ -427,9 +428,13 @@ class PIMDMTKNPT(PIMDBase):
             (self.barostat_op, 0.5),
         ]
 
-    def _validate_constraints(self, context: Any) -> None:
-        constraints = tuple(getattr(context, "constraints", ()) or ())
+    def check_constraints(self, constraints: Any) -> None:
         if constraints:
+            if 0 < len(self.config.active_normal_components) < 3:
+                raise ValueError(
+                    "projected 1-axis/2-axis PIMD-MTK barostats do not support "
+                    "momentum constraints"
+                )
             raise ValueError(
                 "PIMD-MTK barostats do not support momentum constraints "
                 "(RemoveCOMMomentum); kinetic normalization assumes unconstrained 3N"
@@ -438,9 +443,29 @@ class PIMDMTKNPT(PIMDBase):
     def validate_context(self, context: Any) -> None:
         """Validate schedule-level barostat requirements and constraint compatibility."""
         self.config.validate_specification(context)
-        self._validate_constraints(context)
+        self.check_constraints(getattr(context, "constraints", ()))
 
-
+    def check_preconditions(self, state: Any, context: Any) -> None:
+        """Verify the active axes, coupled schedules and bound external work before any writes."""
+        super().check_preconditions(state, context)
+        self.config.validate_specification(context)
+        resolve = getattr(context, "resolve", None)
+        conditions = resolve(step=0, time=0.0) if callable(resolve) else context
+        self.config.validate(state, conditions)
+        targets = conditions.target_stress
+        coupled = COUPLING_COMPONENTS[self.config.couple]
+        if coupled and any(targets[name] != targets[coupled[0]] for name in coupled[1:]):
+            raise ValueError("coupled barostat axes require equal resolved pressures")
+        barostat = state.get_extension("mttk_barostat")
+        if barostat is None:
+            return
+        reference = barostat.reference_target_stress
+        if conditions.target_stress_is_static != (reference is not None):
+            raise ValueError("the MTK target schedule is incompatible with the bound external work")
+        if reference is not None:
+            host = reference.get() if hasattr(reference, "get") else reference
+            if any(host[COMPONENT_INDICES[name]] != targets[name] for name in self.config.components):
+                raise ValueError("the static MTK pressure differs from the bound reference target")
 
     def prepare_barostat(self, state: Any, context: Any) -> None:
         """Set the per-component piston masses from the reference temperature.
@@ -461,6 +486,7 @@ class PIMDMTKNPT(PIMDBase):
         ``P*N``——按 bead 展开的原子数——正是它与经典 ``(N+1)*kT*tau^2`` 的区别。用经典质量
         会让活塞惯性小 P 倍，采到的体积因此是错的。
         """
+        self.check_preconditions(state, context)
         extension = _extension_geometry(state)
         reference = extension.T_ref if extension.T_ref is not None else context.target_temp
         atoms = int(state.m.shape[0])
@@ -475,7 +501,7 @@ class PIMDMTKNPT(PIMDBase):
         xp = _array_module(barostat.W)
         barostat.W = xp.asarray(mass, dtype=xp.asarray(barostat.W).dtype)
 
-    def step(self, state: Any, context: Any, dt: float, *, hooks: Any = ()) -> None:
+    def _prepare_step(self, state: Any, context: Any) -> None:
         """Enforce the PIMD piston masses, then integrate one step.
 
         ``Simulation.initialize`` calls ``extend_state`` before the first step, and that
@@ -495,16 +521,7 @@ class PIMDMTKNPT(PIMDBase):
 
         判据改为检查数值而非存在性：每步重写质量开销很小，且让这一不变式不依赖扩展如何创建。
         """
-        constraints = tuple(getattr(context, 'constraints', ()) or ())
-        normals = self.config.active_normal_components
-        if constraints and 0 < len(normals) < 3:
-            raise ValueError(
-                'projected 1-axis/2-axis PIMD-MTK barostats do not support '
-                'momentum constraints'
-            )
-        self._validate_constraints(context)
         self.prepare_barostat(state, context)
-        super().step(state, context, dt, hooks=hooks)
 
     def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:
         """Return ``None`` because PILE-L exchanges heat without a tracked bath term.
@@ -512,19 +529,6 @@ class PIMDMTKNPT(PIMDBase):
         返回 ``None``：PILE-L 会与热浴交换热量且未记录累计热量，因此 NPT 无守恒量。
         """
         return None
-
-    def get_pressure(self, state: Any, context: Any) -> Optional[float]:
-        """Centroid-virial pressure in GPa. / 质心-维里压力（GPa）。"""
-        return self.get_estimators(state, context)["p_cv"]
-
-    def get_stress(self, state: Any, context: Any, unit: str = "GPa") -> Any:
-        """Centroid-virial stress tensor. / 质心-维里应力张量。"""
-        from ...context import pressure_from_eVA3
-
-        stress = self.get_estimators(state, context)["stress_cv"]
-        if unit == "GPa":
-            return stress
-        return stress / pressure_from_eVA3(1.0, "GPa") * pressure_from_eVA3(1.0, unit)
 
 
 class PIMDMTKNPH(PIMDMTKNPT):

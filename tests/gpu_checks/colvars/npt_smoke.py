@@ -1,15 +1,12 @@
-"""Device smoke for a biased NPT run (route B).
+"""Check centroid-bias NPT rejection and the supported fixed-box run on a GPU.
 
-Checks what only a real backend settles: the geometry and force arrays are float64, the
-bias actually moves the CV, the pressure and volume stay finite and reasonable, and a
-zero-kappa NPT packet is bitwise the unbiased one.
-
-只有真实后端能定的几件事：几何与力数组为 float64；偏置确实拉动 CV；压力与体积有限且合理；
-kappa=0 时 NPT 力包与无偏置逐位相同。
+The fixed-box NVT trajectories exercise the CV, pressure diagnostic and near-zero
+bias force/virial comparison at identical geometry using the supplied force model.
 """
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 
@@ -47,10 +44,12 @@ from pydyn.bias.colvars import CoordinationRestraint, MolecularCount
 from pydyn.dynamics import (
     BeadForceEvaluator,
     PIMDNPT,
+    PIMDNVT,
     RingPolymerInitializer,
     Simulation,
 )
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+from tests.gpu_checks.hotpp_consistency import EagerOrdinary
 
 
 def directed_pairs(positions, cell, cutoff):
@@ -72,6 +71,7 @@ def directed_pairs(positions, cell, cutoff):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-file", required=True)
+    parser.add_argument("--force-backend", choices=("optimized", "eager"), default="optimized")
     parser.add_argument("--structure", required=True)
     parser.add_argument("--beads", type=int, default=4)
     parser.add_argument("--temperature", type=float, default=1400.0)
@@ -92,6 +92,10 @@ def main() -> int:
         parser.error(f"{outdir} already holds a run; use a fresh --outdir")
     outdir.mkdir(parents=True, exist_ok=True)
 
+    if args.force_backend == "eager":
+        # The near-zero-bias check compares independent FP32 model evaluations.
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.use_deterministic_algorithms(True)
     torch.set_num_threads(1)
     torch.set_float32_matmul_precision("highest")
     model = torch.load(args.model_file, map_location="cuda", weights_only=False)
@@ -103,9 +107,12 @@ def main() -> int:
         neighbor = VerletCudaNeighborList(
             n_atoms, args.max_neighbors, float(model.cutoff), skin=args.skin
         )
-        provider = OptimizedMiaoForceModel(
-            neighbor, model, runtime_properties=(POTENTIAL_ENERGY, FORCES, VIRIAL)
-        )
+        if args.force_backend == "eager":
+            provider = EagerOrdinary(neighbor, model)
+        else:
+            provider = OptimizedMiaoForceModel(
+                neighbor, model, runtime_properties=(POTENTIAL_ENERGY, FORCES, VIRIAL)
+            )
         return ForceEvaluator.from_model(provider)
 
     def run(kappa):
@@ -148,15 +155,29 @@ def main() -> int:
                 inner, restraint, pairs_provider=pairs_provider
             )
 
-        ensemble = PIMDNPT(
-            evaluator, pressure=args.pressure_gpa, tau_p=0.5, tau_t=0.1,
-            seed=args.seed,
-        )
-        simulation = Simulation(
-            state, context, args.dt_fs * 0.001,
-            [RingPolymerInitializer(rng=cp.random.default_rng(args.seed))],
-            ensemble,
-        )
+        def make_simulation(ensemble):
+            return Simulation(
+                state, context, args.dt_fs * 0.001,
+                [RingPolymerInitializer(rng=cp.random.default_rng(args.seed))],
+                ensemble,
+            )
+
+        if restraint is not None:
+            try:
+                probe = make_simulation(PIMDNPT(
+                    evaluator, pressure=args.pressure_gpa, tau_p=0.5, tau_t=0.1,
+                    seed=args.seed,
+                ))
+                probe.initialize()
+            except ValueError as error:
+                if "bias" not in str(error).lower():
+                    raise
+                if extension.bead_r is not None or extension.bead_p is not None:
+                    raise AssertionError("rejected BZP initialized the beads") from error
+            else:
+                raise AssertionError("BZP accepted a fixed-box centroid bias")
+        ensemble = PIMDNVT(evaluator, tau=0.1, seed=args.seed)
+        simulation = make_simulation(ensemble)
         initial_cv = None
         if restraint is not None:
             pairs = pairs_provider(cp.asarray(state.r), state.box)
@@ -177,6 +198,11 @@ def main() -> int:
             )
             final_cv = result["cv"]
             bias_energy = result["energy"]
+            observed = ensemble.get_estimators(state, context)
+            np.testing.assert_allclose(observed["PE"], cp.asnumpy(packet_plain.energy).mean(),
+                                       rtol=1e-6, atol=1e-9)
+            np.testing.assert_allclose(observed["U_bias"], bias_energy, rtol=1e-10, atol=1e-12)
+            np.testing.assert_allclose(observed["CV"], final_cv, rtol=1e-10, atol=1e-12)
 
         return {
             "dtypes": {
@@ -286,12 +312,13 @@ def main() -> int:
     # 却给出同一个相对值，这是精度底而非噪声的特征，且落在网络内部 float32 的 eps 上。
     # 数组是 float64，它们承载的力不是。在这里要求 1e-12 等于要求模型比它本身更精确。
     model_precision = 1e-6
-    relative_gap = zero_gap["forces"] / max(force_scale, 1e-300)
-    if relative_gap > model_precision:
-        failures.append(
-            f"a denormal kappa changed the forces by {relative_gap:.3e} relative, "
-            f"above the {model_precision:.0e} model-precision floor"
-        )
+    for name, magnitude in (("forces", force_scale), ("virial", virial_scale)):
+        relative_gap = zero_gap[name] / max(magnitude, 1e-300)
+        if not np.isfinite(relative_gap) or relative_gap > model_precision:
+            failures.append(
+                f"a denormal kappa changed {name} by {relative_gap:.3e} relative, "
+                f"at a model-precision floor of {model_precision:.0e}"
+            )
 
     if biased["bias_energy"] is None or biased["bias_energy"] <= 0.0:
         failures.append("the bias energy is not positive")
@@ -315,6 +342,10 @@ def main() -> int:
     if biased["initial_cv"] is not None and biased["final_cv"] is not None:
         drift = biased["final_cv"] - biased["initial_cv"]
     summary = {
+        "ensemble": "fixed-box NVT",
+        "force_backend": args.force_backend,
+        "deterministic_torch": torch.are_deterministic_algorithms_enabled(),
+        "biased_bzp_rejected": True,
         "cv_drift": drift,
         "beads": args.beads,
         "steps": args.steps,
@@ -338,10 +369,10 @@ def main() -> int:
     (outdir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     if failures:
-        print("BIASED NPT SMOKE FAILED")
+        print("CENTROID BIAS SMOKE FAILED")
         return 1
     (outdir / "finished").write_text("ok\n")
-    print("BIASED NPT SMOKE OK")
+    print("CENTROID BIAS SMOKE OK")
     return 0
 
 

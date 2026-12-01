@@ -92,6 +92,28 @@ def test_kinetic_energy_without_a_virial_or_periodic_cell(properties):
         thermal.get_stress()
 
 
+def test_zero_volume_has_no_pressure_or_stress_even_with_virial():
+    sim = _pimd_driver((FORCES, POTENTIAL_ENERGY, VIRIAL))
+    sim.state.box[:] = 0.0
+    sim.state.pbc[:] = False
+    sim.step()
+    thermal = Thermal(sim)
+
+    assert thermal.kinetic_energy == pytest.approx(_harmonic_kinetic_energy(sim, 300.0))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        for read in (
+            thermal.get_pressure,
+            lambda: thermal.get_pressure("GPa"),
+            lambda: thermal.get_stress("bar"),
+        ):
+            try:
+                value = read()
+            except ValueError as error:
+                assert any(word in str(error).lower() for word in ("volume", "cell", "box"))
+            else:
+                assert value is None
+
+
 def test_classical_momentum_and_constraint_temperature_are_preserved():
     state = State().from_atoms(_atoms())
     state.p = np.array([[3.0, 4.0, 5.0], [-3.0, -4.0, -5.0]])

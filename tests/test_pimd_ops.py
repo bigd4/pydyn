@@ -437,6 +437,39 @@ class TestP1Reduction:
 class TestConservedQuantity:
     """The extended Hamiltonian must not divide the potential by P."""
 
+    @pytest.mark.parametrize("beads", [1, 4])
+    def test_temperature_ramp_has_an_instantaneous_hamiltonian(self, beads):
+        state, extension = _make_system(beads)
+        evaluator = BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY))
+        ensemble = PIMDNVE(evaluator)
+        ramp = SimulationContext(LinearRamp(300.0, 600.0, 0.0, 0.001))
+        cold = ramp.resolve(step=0, time=0.0)
+        hot = ramp.resolve(step=2, time=0.001)
+        fixed = SimulationContext(300.0).resolve(step=0, time=0.0)
+
+        cold_energy = ensemble.get_ring_polymer_hamiltonian(state, cold)
+        hot_energy = ensemble.get_ring_polymer_hamiltonian(state, hot)
+        assert math.isfinite(cold_energy) and math.isfinite(hot_energy)
+        assert ensemble.get_conserved_energy(state, fixed) == cold_energy
+        if beads == 1:
+            assert hot_energy == cold_energy
+            assert ensemble.get_conserved_energy(state, hot) == hot_energy
+        else:
+            assert hot_energy > cold_energy
+            for conditions in (cold, hot):
+                try:
+                    conserved = ensemble.get_conserved_energy(state, conditions)
+                except ValueError as error:
+                    assert "temperature" in str(error).lower()
+                else:
+                    assert conserved is None
+
+        positions = extension.bead_r.copy()
+        for step in range(2):
+            ensemble.step(state, ramp.resolve(step=step, time=step * 0.0005), 0.0005)
+        assert np.isfinite(extension.bead_r).all()
+        assert not np.array_equal(extension.bead_r, positions)
+
     def test_potential_is_the_full_bead_sum(self):
         P = 4
         state, extension = _make_system(P, amplitude=0.1, seed=51)

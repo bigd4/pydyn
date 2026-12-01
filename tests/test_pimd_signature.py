@@ -222,15 +222,14 @@ class TestProviderAndOperatorIdentity:
         attribute still points at the original used to leave the fingerprint
         unchanged.
         """
-        first = build_signature(_driver("nvt"), provenance=True)
         other = _driver("nvt")
-        for index, entry in enumerate(other.ensemble.op_list):
-            operator, coefficient = entry
-            if hasattr(operator, "force_evaluator"):
-                operator.force_evaluator = BeadForceEvaluator(
-                    HarmonicProvider(k=2.0), (FORCES, POTENTIAL_ENERGY, VIRIAL)
-                )
-                break
+        first = self._prov(other)
+        original = other.ensemble.force_evaluator
+        kick = next(op for op, _ in other.ensemble.op_list if hasattr(op, "force_evaluator"))
+        kick.force_evaluator = BeadForceEvaluator(
+            HarmonicProvider(k=3.0), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+        )
+        assert other.ensemble.force_evaluator is original
         second = build_signature(other, provenance=True)
         assert second["provider"] != first["provider"]
 

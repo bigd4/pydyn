@@ -1166,6 +1166,8 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
   任何修改 bead 数组的算子出口处都必须调用 `extension.sync_from_beads(state)`。
 - 估计量：物理观测量使用质心-维里估计量 `K_cv` 和 `stress_cv`；`K_prim` 与 `K_vir` 仅作对比诊断。
 - 各向同性 BZP 在初始化改写状态前检查三轴周期性。MTK 的耦合法向轴须使用一致的目标压力调度。
+  初始化、步进和驱动层检查点校验共用外部目标应力与活塞压力的一致性规则。
+  恢复时按文件中的时钟解析条件，然后才写入快照。
   PILE NVT 和 BZP NPT 会与热浴交换热量，守恒量查询返回 `None`。可调用
   `get_ring_polymer_hamiltonian` 查看环聚合物哈密顿量，或在 BZP 中用 `get_extended_enthalpy` 查看扩展焓。
   MTK NPH 在静态目标下提供守恒焓。
@@ -1173,6 +1175,11 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
 - 质心伞形偏置的笛卡尔 CV 对应变求导时同时考虑坐标和晶胞。内置 `MolecularCount` 通过
   `pydyn.bias.colvars.CartesianPCVectorLB` 取得固定笛卡尔坐标时的晶胞偏导。自定义周期 CV 也可在组合的
   Torch 模块中使用这个组件。全非周期分子可使用 ASE 的零晶胞。
+
+`BeadForcePacket.energy` 保存逐珠子积分势能，`physical_energy` 保存同次求值的裸势能。
+无偏置时两者可共用数组。质心偏置向每个珠子加入标量 `bias_energy`，并可给出标量 `cv`。
+物理 `PE` 取 `physical_energy` 的平均值，环哈密顿量对积分能量求和。合成前校验偏置分项的形状
+和设备归属。启用有限性检查时，在发布缓存或最近求值结果前检查分项和合成值。
 
 `Simulation(..., trajectory_seed=n)` 按实际组件为初始化器、PILE 和 BZP 派生独立种子。重复出现的同一算子
 共用一条随机流，不同的 PILE 实例各自计数。组件显式指定的种子或生成器优先。续跑驱动使用空初始化器列表，
@@ -1183,6 +1190,11 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
 输入后端、设备及当前流上的标准 FP64 数组，能量形状为 `(P,)`，力为 `(P, N, 3)`，维里为 `(P, 3, 3)`。
 `BeadForceEvaluator.evaluate(..., properties=...)` 可请求子集或空包，已有 `compute` 继续返回配置的属性超集。
 返回的力包拥有独立数组。选中的批量方法抛错时直接传出，混合路由或无法判定路由的情况则逐 bead 计算。
+
+珠子力缓存和检查点来源信息都按请求属性追踪实际求力路径，包括变换包装层和有序加权分量。
+纯分派适配器可声明 `bead_route_passthrough = True`，通过 `model_for(property)` 或只有一个子项的
+`providers()` 指明下游。改变结果的包装层应声明自身依赖和参数键。依赖未知时放弃仅按几何复用结果，
+可跨进程比较的模型摘要在检查点边界计算。
 - 单位与步长：Å、amu、ps、eV。最高模频率 `omega_max = 2P/(beta*hbar)`，稳定时间步长随 `1/P` 缩小，
   通常保持 `omega_max*dt` 固定。
 
@@ -1222,6 +1234,15 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
 [检查点模块](../pydyn/dynamics/pimd/checkpoint.py) 支持带种子、无偏置的 PILE NVT 和 BZP NPT。
 恢复端用 `initializer=[]` 新建驱动。写入状态前核对实际算子顺序、系数、随机流共享关系以及积分配置。
 保存过模型指纹时，恢复方须从实际加载的模型提供指纹，或从目标 provider 取得。数值温度与同值 `Constant` 调度等价。
+
+`require_weights=True` 对实际提供物理结果的模型检查权重或声明参数，同时保留分派路径和变换层配置。
+数值数组的形状、dtype 和完整内容都参与参数摘要。带种子的随机流分别记录后端、随机算法和会随步进
+改变的抽样计数。严格恢复在改写目标前核对保存时记录的身份信息，旧文件按当时记录的证据校验。
+
+提供者可用 `checkpoint_model_identity()` 描述实际求值的模型。普通 HotPP 适配器从活跃的 TorchScript
+程序、权重和适配配置获取身份。优化版 HotPP 单独记录 eager 输入模型作为编译运行时的部分证据，
+仅有这项证据时 `require_weights=True` 会拒绝。采集或严格恢复时，驱动还会核对当前处于完整步的边界、
+时钟有效、珠子数组有限且质心一致。
 
 v3 格式先写好 `checkpoint.json` 和 `checkpoint.npz`，通过 `npz_sha256` 关联，再一次重命名发布到
 `checkpoint.snapshot/`。读取方只能看到完整文件对。保存中断可在原路径重试，完整检查点受覆盖保护。
