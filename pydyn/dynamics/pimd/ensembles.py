@@ -1,5 +1,6 @@
 """Ring-polymer ensembles for NVE, PILE-L NVT and isotropic BZP NPT."""
 
+from hashlib import sha256
 import math
 from typing import Any, Dict, Optional
 
@@ -37,6 +38,18 @@ __all__ = ["PIMDBase", "PIMDNVE", "PIMDNVT", "PIMDNPT"]
 # 在导入时捕获，使之后的类级 monkeypatch 可被发现：支持声明针对的是内建操作，而只查
 # ``type(x) is RemoveCOMMomentum`` 在 ``RemoveCOMMomentum.apply`` 被替换时仍然放行。
 _ORIGINAL_REMOVE_COM_APPLY = RemoveCOMMomentum.apply
+
+
+def _trajectory_entropy(seed: int) -> bytes:
+    # Include every bit of the root, while keeping checkpoint integers bounded.
+    return sha256(seed.to_bytes((seed.bit_length() + 7) // 8, "little")).digest()
+
+
+def _component_seed(entropy: bytes, role: str, index: int) -> int:
+    # Fixed, delimited role and index domains stay distinct even when NumPy
+    # concatenates the seed's integer words with the stream ID and draw index.
+    domain = f"pydyn.pimd.trajectory_seed.v1/{role}/{index:x}/".encode("ascii")
+    return int.from_bytes(domain + entropy + b"\x01", "little")
 
 
 class _WithoutConstraints:
@@ -103,6 +116,51 @@ class PIMDBase(Ensemble):
                 f"properties=(FORCES, POTENTIAL_ENERGY[, VIRIAL]), got {available}"
             )
         self.force_evaluator = force_evaluator
+
+    def _trajectory_initializers(self, initializers, root_seed):
+        """Resolve local generators without changing the supplied initializers."""
+        from .initializer import RingPolymerInitializer
+
+        entropy = _trajectory_entropy(root_seed)
+        bound = {}
+        for initializer in initializers:
+            if type(initializer) is RingPolymerInitializer:
+                key = id(initializer)
+                if key not in bound:
+                    local = initializer
+                    if initializer.rng is None:
+                        seed = _component_seed(entropy, "initializer", len(bound))
+                        local = initializer._with_trajectory_seed(seed)
+                    bound[key] = local
+                initializer = bound[key]
+            yield initializer
+
+    def _plan_trajectory_noise(self, root_seed):
+        """Allocate one stream per active stochastic operator, in role order."""
+        entropy = _trajectory_entropy(root_seed)
+        roles = {PILELangevinOp: "pile", BZPBarostatOUOp: "bzp-piston"}
+        seen = {role: set() for role in roles.values()}
+        bindings = []
+        for op, _ in self.op_list:
+            role = roles.get(type(op))
+            key = id(op)
+            if role is None or key in seen[role]:
+                continue
+            index = len(seen[role])
+            seen[role].add(key)
+            if getattr(op, "_trajectory_seed_bound", False):
+                raise ValueError("A trajectory-seeded PIMD operator belongs to one Simulation")
+            if op.seed is None and op.rng is None:
+                bindings.append((op, _component_seed(entropy, role, index)))
+
+        def bind():
+            if any(op.seed is not None or op.rng is not None for op, _ in bindings):
+                raise RuntimeError("A PIMD random source changed during trajectory seed binding")
+            for op, seed in bindings:
+                op.seed = seed
+                op._trajectory_seed_bound = True
+
+        return {id(op): seed for op, seed in bindings}, bind
 
     def _require_consistent_entry(self, state: Any) -> None:
         """Refuse to integrate if state and beads already disagree.

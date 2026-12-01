@@ -1,5 +1,6 @@
 """Initialize ring-polymer positions and momenta from a centroid."""
 
+from copy import copy
 from typing import Any, Optional
 
 from ..._validation import _validate_positive_real
@@ -85,6 +86,12 @@ class RingPolymerInitializer(VelocityInitializer):
         self.target_temp: Optional[float] = target_temp
         self.rng: Optional[Any] = rng
 
+    def _with_trajectory_seed(self, seed: int) -> "RingPolymerInitializer":
+        """Use a trajectory-local copy when the caller supplied no RNG."""
+        initializer = copy(self)
+        initializer._trajectory_seed = seed
+        return initializer
+
     def initialize(self, state: Any, context: Any) -> None:
         """Sample the ring polymer and refresh the centroid fields.
         采样环聚合物并刷新质心字段。
@@ -139,6 +146,9 @@ class RingPolymerInitializer(VelocityInitializer):
             )
 
         xp = _array_module(state.r, state.m)
+        seed = getattr(self, "_trajectory_seed", None)
+        if self.rng is None and seed is not None:
+            self.rng = xp.random.default_rng(seed)
         rng = self.rng if self.rng is not None else xp.random
 
         # Internal modes: free ring polymer at the bead-level target T_eff = P*T.

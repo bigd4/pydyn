@@ -7,6 +7,7 @@ with configurable ensembles, initializers, and observers.
 
 from typing import List, Optional, Any
 import inspect
+from numbers import Integral
 import time
 
 from ..forces.cache import normalize_fields
@@ -60,6 +61,8 @@ class Simulation:
         observers: Optional[List[ObserverCallable]] = None,
         updaters: Optional[List[UpdaterLike]] = None,
         hooks: Optional[List[Any]] = None,
+        *,
+        trajectory_seed: Optional[int] = None,
     ) -> None:
         """Initialize a molecular dynamics simulation.
         初始化分子动力学模拟。
@@ -80,7 +83,19 @@ class Simulation:
                 可选状态 updater 列表。
             hooks: Optional lifecycle/geometry hooks. Commit callbacks run
                 after integration and before observers.
+            trajectory_seed: Nonnegative integer for local RNG streams in PIMD.
+                Explicit component RNGs and seeds take precedence. Active OU
+                operators bind at first integration or successful restore.
+                / PIMD 局部随机流的非负整数种子，组件显式设置优先。
         """
+        if trajectory_seed is not None:
+            if isinstance(trajectory_seed, bool) or not isinstance(trajectory_seed, Integral):
+                raise TypeError("trajectory_seed must be a nonnegative integer")
+            trajectory_seed = int(trajectory_seed)
+            if trajectory_seed < 0:
+                raise ValueError("trajectory_seed must be a nonnegative integer")
+        self._trajectory_seed = trajectory_seed
+        self._trajectory_noise_pending = trajectory_seed is not None
         self.state = state
         self.ensemble = ensemble
         self.context = context
@@ -227,7 +242,12 @@ class Simulation:
         if check_state is not None:
             check_state(self.state)
 
-        for init in self.initializer:
+        initializers = self.initializer
+        if initializers and self._trajectory_seed is not None:
+            seeded_initializers = getattr(self.ensemble, "_trajectory_initializers", None)
+            if seeded_initializers is not None:
+                initializers = seeded_initializers(initializers, self._trajectory_seed)
+        for init in initializers:
             init.initialize(self.state, conditions)
 
         for op, _ in self.ensemble.op_list:
@@ -274,6 +294,20 @@ class Simulation:
         initialize_observers(self.observers)
 
         self._initialized = True
+
+    def _plan_trajectory_noise(self):
+        """Resolve startup streams without modifying operators before restore validation."""
+        if not self._trajectory_noise_pending:
+            return {}, None
+        planner = getattr(self.ensemble, "_plan_trajectory_noise", None)
+        seeds, bind = planner(self._trajectory_seed) if planner is not None else ({}, None)
+
+        def finish():
+            if bind is not None:
+                bind()
+            self._trajectory_noise_pending = False
+
+        return seeds, finish
 
     def _clear_execution_plan(self):
         """Publish resident state and release owned execution resources."""
@@ -402,13 +436,16 @@ class Simulation:
         """Integrate, update the clock and commit the step's components."""
         if not self._initialized:
             self.initialize()
-
         conditions = self._resolve_conditions()
         if self._execution_plan is not None:
             from ._execution import custom_conditions
             if custom_conditions(self.context):
                 self._execution_plan.validate()
         self._call_hooks("before_step", self)
+        if self._trajectory_noise_pending:
+            # Include operator-list edits before the first integration.
+            _, bind = self._plan_trajectory_noise()
+            bind()
         if self._execution_plan is not None:
             self._execution_plan.execute(self.state, conditions, self.dt)
         elif self.hooks:

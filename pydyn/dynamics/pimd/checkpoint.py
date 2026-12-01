@@ -213,7 +213,7 @@ def _restore_rng_state(rng, payload):
     raise ValueError(f"unknown random source kind in checkpoint: {kind!r}")
 
 
-def _random_operator_state(operator):
+def _random_operator_state(operator, *, pending_seed=None):
     """Record how to reproduce an operator's noise stream.
 
     A counter-based record ``(seed, draws)`` is preferred over serialising the
@@ -232,7 +232,7 @@ def _random_operator_state(operator):
     Returns:
         A JSON-able dict.
     """
-    seed = getattr(operator, "seed", None)
+    seed = getattr(operator, "seed", None) if pending_seed is None else pending_seed
     if seed is not None:
         # The stream id is part of the identity: two operators may share a seed and
         # still draw from different streams, and restoring only (seed, draws) would
@@ -654,7 +654,7 @@ def validate(payload, state, extension, *, signature=None, allow_opaque=False,
             )
 
 
-def _check_operator_state(operator, block, allow_opaque=False):
+def _check_operator_state(operator, block, allow_opaque=False, *, pending_seed=None):
     """Verify a recorded noise stream can be applied, without applying it.
 
     Args:
@@ -687,7 +687,8 @@ def _check_operator_state(operator, block, allow_opaque=False):
             "guarantee the same backend and generator type"
         )
 
-    target_seeded = getattr(operator, "seed", None) is not None
+    target_seed = getattr(operator, "seed", None) if pending_seed is None else pending_seed
+    target_seeded = target_seed is not None
     recorded_seeded = "seed" in block
     if target_seeded != recorded_seeded:
         raise ValueError(
@@ -698,7 +699,6 @@ def _check_operator_state(operator, block, allow_opaque=False):
         )
 
     if "seed" in block:
-        target_seed = getattr(operator, "seed", None)
         if target_seed is None:
             raise ValueError(
                 "the checkpoint records a seeded noise stream but the target "
@@ -876,7 +876,8 @@ def restore(payload, state, extension, *, thermostat=None, barostat=None,
 
 
 def _restore_snapshot(payload, state, extension, operator_states, *, signature,
-                      allow_opaque=False, compare_fields=None, simulation=None):
+                      allow_opaque=False, compare_fields=None, simulation=None,
+                      noise_plan=None):
     validate(
         payload, state, extension,
         signature=signature, allow_opaque=allow_opaque,
@@ -896,11 +897,15 @@ def _restore_snapshot(payload, state, extension, operator_states, *, signature,
     if not isinstance(time, (int, float)) or not math.isfinite(float(time)):
         raise ValueError(f"checkpoint clock time is not finite: {time!r}")
 
+    pending_seeds, bind_noise = noise_plan if noise_plan is not None else ({}, None)
     prepared_operators = []
     for operator, block, is_barostat in operator_states:
         if not isinstance(block, dict):
             raise ValueError("the checkpoint noise state must be a dictionary")
-        _check_operator_state(operator, block, allow_opaque=allow_opaque)
+        _check_operator_state(
+            operator, block, allow_opaque=allow_opaque,
+            pending_seed=pending_seeds.get(id(operator)),
+        )
         piston = _prepare_barostat_state(block) if is_barostat else None
         if piston is not None and simulation is not None and signature is not None:
             for field, key in (("mass", "piston_mass"), ("tau_p", "tau_p")):
@@ -929,6 +934,8 @@ def _restore_snapshot(payload, state, extension, operator_states, *, signature,
     bead_r, bead_p = (_owned(payload["extension"][name]) for name in ("bead_r", "bead_p"))
     restored_clock = {"step": step, "time": float(time)}
     try:
+        if bind_noise is not None:
+            bind_noise()
         state.r, state.p, state.box = r, p, box
         extension.bead_r, extension.bead_p = bead_r, bead_p
         extension.sync_from_beads(state)
@@ -1127,7 +1134,7 @@ save_checkpoint = save
 load_checkpoint = load
 
 
-def _registered_noise(ensemble):
+def _registered_noise(ensemble, pending_seeds=()):
     """Describe the actual built-in slots and collect each noise owner once."""
     kind = type(ensemble)
     if kind not in _ENSEMBLE_STEPS:
@@ -1166,7 +1173,7 @@ def _registered_noise(ensemble):
         layout.append([operator_type.__name__, coefficient, configuration])
 
         if operator_type in (PILELangevinOp, BZPBarostatOUOp):
-            if op.seed is None:
+            if op.seed is None and id(op) not in pending_seeds:
                 raise ValueError(
                     f"{operator_type.__name__} at slot {index} uses an opaque random source; "
                     "construct the operator with seed=<int>"
@@ -1182,11 +1189,12 @@ def _registered_noise(ensemble):
     return layout, list(streams.values())
 
 
-def _capture_noise(layout, streams):
+def _capture_noise(layout, streams, pending_seeds):
     records = []
     for slots, operator in streams:
-        block = _random_operator_state(operator)
-        _check_operator_state(operator, block)
+        pending_seed = pending_seeds.get(id(operator))
+        block = _random_operator_state(operator, pending_seed=pending_seed)
+        _check_operator_state(operator, block, pending_seed=pending_seed)
         if type(operator) is BZPBarostatOUOp:
             block.update(_prepare_barostat_state({
                 "velocity": operator.velocity, "mass": operator.mass, "tau_p": operator.tau_p,
@@ -1344,8 +1352,10 @@ def capture_simulation(simulation, *, signature=None, model_fingerprint=None,
         )
 
     require_supported_components(simulation)
-    layout, streams = _registered_noise(getattr(simulation, "ensemble", None))
-    operator_state = _capture_noise(layout, streams)
+    planner = getattr(simulation, "_plan_trajectory_noise", None)
+    pending_seeds, _ = planner() if planner is not None else ({}, None)
+    layout, streams = _registered_noise(getattr(simulation, "ensemble", None), pending_seeds)
+    operator_state = _capture_noise(layout, streams, pending_seeds)
     model_fingerprint = _model_argument(model_fingerprint, signature)
     derived = build_signature(
         simulation, model_fingerprint=model_fingerprint,
@@ -1474,8 +1484,11 @@ def restore_simulation(payload, simulation, *, thermostat=None, barostat=None,
             "state is refused"
         )
     layout, streams = None, ()
+    noise_plan = None
     if any(hasattr(ensemble, name) for name in ("op_list", "step", "barostat_op")):
-        layout, streams = _registered_noise(ensemble)
+        planner = getattr(simulation, "_plan_trajectory_noise", None)
+        noise_plan = planner() if planner is not None else ({}, None)
+        layout, streams = _registered_noise(ensemble, noise_plan[0])
         if not strict:
             _checkpoint_temperature(simulation.context, extension)
     operator_states = _match_noise(payload, ensemble, layout, streams, thermostat, barostat)
@@ -1498,7 +1511,7 @@ def restore_simulation(payload, simulation, *, thermostat=None, barostat=None,
 
     return _restore_snapshot(
         payload, state, extension, operator_states, signature=signature,
-        compare_fields=compare_fields, simulation=simulation,
+        compare_fields=compare_fields, simulation=simulation, noise_plan=noise_plan,
     )
 
 
