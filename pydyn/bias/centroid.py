@@ -31,8 +31,8 @@ from typing import Any, Optional
 import numpy as np
 
 from ..constants import Constants
-from ..dynamics.beadforce import BeadForcePacket
-from ..dynamics.ringpolymer import _array_module
+from ..dynamics.pimd.beadforce import BeadForcePacket
+from ..dynamics.pimd.ringpolymer import _array_module
 from ..forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 
 

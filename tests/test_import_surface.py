@@ -274,6 +274,78 @@ def test_dynamics_core_imports_are_lightweight():
     )
 
 
+def test_pimd_package_imports_without_optional_backends():
+    run_import_check(
+        """
+        import sys
+        import pydyn
+        import pydyn.dynamics
+        import pydyn.dynamics.pimd as pimd
+
+        assert "PIMDNVT" in pimd.__all__
+        assert "load_checkpoint" in pimd.__all__
+        assert pydyn.dynamics.ESTIMATOR_KEYS is pimd.ESTIMATOR_KEYS
+        assert {"cupy", "numpy", "torch", "ase", "pydyn.state"}.isdisjoint(sys.modules)
+        assert not any(name.startswith("pydyn.dynamics.pimd.") for name in sys.modules)
+        """,
+        no_site=True,
+    )
+
+
+def test_pimd_exports_and_legacy_imports_share_canonical_objects():
+    run_import_check(
+        """
+        from importlib import import_module
+
+        import pydyn.dynamics as dynamics
+        from pydyn.dynamics import PIMDNVT, Simulation, pimd
+        from pydyn.dynamics.driver import Simulation as Driver
+        from pydyn.dynamics.ensembles.nph import MTTKNPH
+        from pydyn.state import RingPolymerExtension
+
+        assert Simulation is Driver
+        assert PIMDNVT is pimd.PIMDNVT
+        assert dynamics.MTTKNPH is MTTKNPH
+        assert pimd.RingPolymerExtension is RingPolymerExtension
+
+        compatible_paths = (
+            ("initializer", "initializer", "RingPolymerInitializer"),
+            ("ensembles.pimd", "ensembles", "PIMDBase PIMDNVE PIMDNVT PIMDNPT"),
+            ("ensembles.pimd", "operators",
+             "BeadKickOp CentroidDriftOp ModePropagationOp PILELangevinOp "
+             "BZPBarostatOUOp BZPBarostatKickOp BZPCentroidCellOp"),
+            ("ensembles.pimd_mtk", "mtk", "PIMDMTKNPT PIMDMTKNPH"),
+            ("beadforce", "beadforce", "BeadForceEvaluator BeadForcePacket BeadView"),
+            ("ringpolymer", "ringpolymer",
+             "build_mode_matrix mode_frequencies spring_energy"),
+            ("ringpolymer", "estimators", "kinetic_cv kinetic_primitive kinetic_virial stress_cv"),
+            ("pimd_record", "record", "ScalarRecorder"),
+            ("pimd_verify", "verify", "compare_trajectories relative_gap"),
+            ("pimd_checkpoint", "checkpoint",
+             "capture capture_checkpoint capture_simulation capture_simulation_checkpoint "
+             "load load_checkpoint restore restore_checkpoint restore_simulation "
+             "restore_simulation_checkpoint save save_checkpoint require_signature validate"),
+            ("pimd_signature", "signature",
+             "build_signature matching_signature operator_identity operator_identities "
+             "provider_fingerprint provider_routes require_supported_components"),
+        )
+        for old_path, new_path, names in compatible_paths:
+            canonical = import_module(f"pydyn.dynamics.pimd.{new_path}")
+            legacy = import_module(f"pydyn.dynamics.{old_path}")
+            for name in names.split():
+                value = getattr(canonical, name)
+                assert value.__module__ == canonical.__name__, name
+                assert getattr(pimd, name) is value, name
+                assert getattr(legacy, name) is value, name
+                if name in dynamics.__all__:
+                    assert getattr(dynamics, name) is value, name
+
+        # Legacy fault-injection paths reach the implementation globals.
+        assert import_module("pydyn.dynamics.pimd_checkpoint") is pimd.checkpoint
+        """
+    )
+
+
 def test_old_dynamics_entrypoints_are_removed():
     run_import_check(
         """
