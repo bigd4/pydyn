@@ -305,16 +305,17 @@ class TestNptEndToEnd:
 class TestDriverCaptureCannotOmitTheNoiseStream:
     """A3: the driver-level entry reads the operators instead of trusting the caller."""
 
-    def test_capture_simulation_includes_the_thermostat(self):
-        from pydyn.dynamics import capture_simulation
-
+    def test_capture_records_a_shared_thermostat_once_for_both_slots(self):
         atoms = _atoms()
         driver, ensemble, _extension = _driver(atoms, initialize=True)
         driver.run(STEPS_BEFORE)
         payload = capture_simulation(driver)
-        assert "thermostat" in payload
-        assert payload["thermostat"]["seed"] == ensemble.thermostat.seed
-        assert payload["thermostat"]["draws"] == ensemble.thermostat.draws
+        slots = [i for i, (op, _) in enumerate(ensemble.op_list) if op is ensemble.thermostat]
+        assert len(slots) == 2
+        assert payload["operator_state"]["streams"] == [{
+            "slots": slots,
+            "state": {"seed": ensemble.thermostat.seed, "stream_id": 0, "draws": 2 * STEPS_BEFORE},
+        }]
 
     def test_capture_simulation_derives_the_signature(self):
         from pydyn.dynamics import capture_simulation

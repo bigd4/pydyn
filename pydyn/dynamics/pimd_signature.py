@@ -3,13 +3,11 @@
 
 The checkpoint module cannot see a driver, so an earlier version asked the caller to
 hand-write the signature -- and the review was right that this leaves the strict entry
-depending on the caller remembering every field.  Everything the driver already knows
-is extracted here instead; only the model identity, which a checkpoint cannot bind to
-an actual provider, stays caller-supplied and is documented as such.
+depending on the caller remembering every field. The signature extracts the live
+driver configuration. An optional artifact fingerprint is supplied by the caller.
 
 检查点模块看不到 driver，因此早先的版本要求调用方手写签名——审阅指出这会让严格入口依赖调用方
-是否记得每一项。凡是 driver 已经知道的，都在这里自动提取；只有模型身份无法绑定到真实 provider，
-仍由调用方提供并注明。
+是否记得每一项。签名从 driver 提取当前配置，可选的模型指纹由调用方提供。
 
 Example / 示例::
 
@@ -24,6 +22,9 @@ import hashlib
 import math
 
 import numpy as np
+
+from ..constants import Constants
+from ..schedules import Constant, as_schedule
 
 #: Mapping from the built-in ensemble classes to the signature's ensemble name.
 #: 内置系综类到签名系综名的映射。
@@ -46,13 +47,14 @@ def _require(condition, message):
 
 def _propagator_kind(ensemble):
     """The kind of the propagation operator in the ensemble's operator list."""
+    from .ensembles.pimd import ModePropagationOp
+
     # ``op_list`` holds ``(operator, coefficient)`` pairs, not bare operators.
     # ``op_list`` 里是 ``(算子, 系数)`` 对，不是裸算子。
     for entry in getattr(ensemble, "op_list", ()):
         operator = entry[0] if isinstance(entry, (tuple, list)) else entry
-        kind = getattr(operator, "kind", None)
-        if kind is not None:
-            return str(kind)
+        if type(operator) is ModePropagationOp:
+            return str(operator.kind)
     raise ValueError(
         "the ensemble has no operator exposing a propagator 'kind'; the signature "
         "cannot be built"
@@ -70,6 +72,31 @@ def _extension(state):
         "the state carries no ring-polymer extension; this is not a path-integral run",
     )
     return extension
+
+
+def _checkpoint_temperature(context, extension):
+    """Resolve the supported static temperature through the schedule interface."""
+    target = getattr(context, "target_temp", extension.T_ref)
+    try:
+        schedule = as_schedule(target)
+    except TypeError as error:
+        raise ValueError("a PIMD checkpoint requires a constant temperature") from error
+    _require(type(schedule) is Constant,
+             "PIMD checkpoints require a constant temperature; dynamic schedules are unsupported")
+    return float(schedule.value_at(step=0, time=0.0))
+
+
+def _piston_mass(ensemble, state, extension, temperature):
+    """Read or derive the BZP mass without preparing the live piston."""
+    mass = ensemble.barostat.mass
+    if mass is None:
+        reference = extension.T_ref if extension.T_ref is not None else temperature
+        # Same arithmetic as PIMDNPT.prepare_barostat.
+        mass = (3.0 * int(state.m.shape[0]) * ensemble.tau_p**2 * int(extension.P)
+                * Constants.kB * reference * Constants.e_to_mv2)
+    _require(math.isfinite(float(mass)) and float(mass) > 0,
+             "the piston mass must be finite and positive")
+    return float(mass)
 
 
 def _weights_digest(node):
@@ -302,6 +329,41 @@ def provider_routes(ensemble, *, require_weights=False):
             edges.append(edge)
     _require(edges, "the ensemble exposes no evaluator to identify")
     return sorted(edges)
+
+
+def _live_model_fingerprint(ensemble):
+    """Read the model fingerprint declared by all active bead-force providers.
+
+    A declaration is a string or a zero-argument method identifying the model
+    artifact and its force parameters. ``physical_id`` can describe an adapter's
+    configuration alone.
+    """
+    from ..forces.evaluator import ForceEvaluator, ForceRegistry
+    from .beadforce import BeadForceEvaluator
+
+    identities = set()
+    for operator, _ in getattr(ensemble, "op_list", ()):
+        evaluator = getattr(operator, "force_evaluator", None)
+        if evaluator is None:
+            continue
+        if type(evaluator) is not BeadForceEvaluator:
+            return None
+        inner = evaluator._evaluator
+        if type(inner) is ForceEvaluator and type(inner.registry) is ForceRegistry:
+            try:
+                providers = [inner.registry.model_for(prop) for prop in evaluator.properties]
+            except KeyError:
+                return None
+        else:
+            providers = (inner,)
+        for provider in providers:
+            identity = getattr(provider, "model_fingerprint", None)
+            if callable(identity):
+                identity = identity()
+            if not isinstance(identity, str) or not identity.strip():
+                return None
+            identities.add(identity)
+    return identities.pop() if len(identities) == 1 else None
 
 
 def provider_fingerprint(ensemble, *, require_weights=False):
@@ -583,12 +645,8 @@ def build_signature(simulation, *, model_fingerprint=None, require_weights=False
     Args:
         simulation: A ``Simulation`` with a ring-polymer ensemble.
             / 带环聚合物系综的 ``Simulation``。
-        model_fingerprint: Optional identity of the force model.  It cannot be
-            derived from the driver because a checkpoint has no way to bind a hash to
-            the provider actually in use; when omitted the signature simply does not
-            claim one.
-            / 力模型的可选身份。无法从 driver 推导，因为检查点无法把哈希绑定到实际使用的
-            provider；省略时签名就不声称拥有它。
+        model_fingerprint: Optional caller-supplied identity of the force model.
+            / 调用方可选提供的力模型身份。
 
     Returns:
         A signature dict accepted by :func:`require_signature`.
@@ -623,11 +681,12 @@ def build_signature(simulation, *, model_fingerprint=None, require_weights=False
 
     extension = _extension(simulation.state)
     context = simulation.context
+    temperature = _checkpoint_temperature(context, extension)
 
     signature = {
         "ensemble": name,
         "bead_count": int(extension.P),
-        "temperature": float(getattr(context, "target_temp", extension.T_ref)),
+        "temperature": temperature,
         "dt_ps": float(simulation.dt),
         "propagator": _propagator_kind(ensemble),
         "coupling": _COUPLING,
@@ -649,7 +708,9 @@ def build_signature(simulation, *, model_fingerprint=None, require_weights=False
             )
         signature["bias"] = parameters()
 
-    thermostat = getattr(ensemble, "thermostat", None)
+    from .ensembles.pimd import PILELangevinOp
+
+    thermostat = next((op for op, _ in ensemble.op_list if type(op) is PILELangevinOp), None)
     if thermostat is not None:
         signature["tau"] = float(thermostat.tau)
         signature["pilescale"] = float(thermostat.pilescale)
@@ -659,28 +720,7 @@ def build_signature(simulation, *, model_fingerprint=None, require_weights=False
         _require(barostat is not None, "an NPT ensemble has no barostat to report")
         signature["pressure_gpa"] = float(_pressure_gpa(ensemble))
         signature["tau_p"] = float(barostat.tau_p)
-        # A fresh driver has no piston mass until the first step, because
-        # ``prepare_barostat`` sets it.  Deriving it here -- the same pure
-        # preparation, which does not advance the trajectory -- makes a run source
-        # and a fresh target report the same number instead of one saying "derived".
-        # 新 driver 在第一次步进前没有活塞质量，因为 ``prepare_barostat`` 才设置它。这里调用
-        # 同一个纯准备（不推进轨迹）把它算出来，使已运行的源与全新的目标给出同一个数值，而不是
-        # 一个报 "derived"。
-        mass = getattr(barostat, "mass", None)
-        if mass is None:
-            prepare = getattr(ensemble, "prepare_barostat", None)
-            _require(
-                callable(prepare),
-                "the NPT ensemble cannot prepare its piston mass; the signature "
-                "cannot be built",
-            )
-            prepare(simulation.state, simulation.context)
-            mass = getattr(barostat, "mass", None)
-        _require(
-            mass is not None and math.isfinite(float(mass)),
-            "the piston mass could not be derived",
-        )
-        signature["piston_mass"] = float(mass)
+        signature["piston_mass"] = _piston_mass(ensemble, simulation.state, extension, temperature)
 
     # Provenance: which objects the run used.  Off by default -- the core signature is
     # what a driver can read directly, and the default restore does not recurse into

@@ -835,7 +835,8 @@ class TestStrictEntryDerivesTheTargetSignature:
                 signature=build_signature(source_sim),      # the source's dict
             )
 
-    def test_a_recorded_identity_cannot_be_dropped(self):
+    @pytest.mark.parametrize("compare_fields", [None, set(NVT_SIGNATURE)])
+    def test_a_recorded_identity_cannot_be_dropped(self, compare_fields):
         """Omitting a recorded field is a bypass, not an omission."""
         state, extension = _make_system(2)
         payload = capture(
@@ -848,6 +849,7 @@ class TestStrictEntryDerivesTheTargetSignature:
                 payload, state, extension,
                 thermostat=_SeededThermostat(seed=11),
                 signature=dict(NVT_SIGNATURE),               # fingerprint dropped
+                compare_fields=compare_fields,
             )
 
 
@@ -960,7 +962,8 @@ class TestRequiredPistonFields:
 class TestSnapshotBindingAndBypassGuards:
     """Closeout regressions: JSON/NPZ binding and explicit-signature bypass prevention."""
 
-    def test_swapped_json_and_npz_from_two_checkpoints_is_refused(self, tmp_path):
+    @pytest.mark.parametrize("legacy_directory", [False, True], ids=["snapshot", "legacy"])
+    def test_swapped_json_and_npz_from_two_checkpoints_is_refused(self, tmp_path, legacy_directory):
         p1, _s1, _e1 = _payload()
         p2, _s2, e2 = _payload()
         p2["extension"]["bead_r"] = p2["extension"]["bead_r"] + 1.5
@@ -969,9 +972,10 @@ class TestSnapshotBindingAndBypassGuards:
         mixed = tmp_path / "mixed"
         save(p1, dir_a)
         save(p2, dir_b)
-        mixed.mkdir()
-        (mixed / "checkpoint.json").write_text((dir_a / "checkpoint.json").read_text())
-        (mixed / "checkpoint.npz").write_bytes((dir_b / "checkpoint.npz").read_bytes())
+        layout = mixed if legacy_directory else mixed / "checkpoint.snapshot"
+        layout.mkdir(parents=True)
+        (layout / "checkpoint.json").write_bytes((dir_a / "checkpoint.snapshot/checkpoint.json").read_bytes())
+        (layout / "checkpoint.npz").write_bytes((dir_b / "checkpoint.snapshot/checkpoint.npz").read_bytes())
 
         with pytest.raises(ValueError, match="same snapshot"):
             load(mixed)

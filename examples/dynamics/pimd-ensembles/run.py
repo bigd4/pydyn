@@ -204,7 +204,7 @@ def verify_restart(atoms, evaluator, args) -> int:
 
         resume = build_simulation(atoms, evaluator, args, initialize=False)
         clock = restore_simulation_checkpoint(
-            load_checkpoint(checkpoint), resume[3], signature=artifact
+            load_checkpoint(checkpoint), resume[3], model_fingerprint=args.model_fingerprint
         )
         report["restored_clock"] = clock
         resume[3].run(args.resume_steps)
@@ -220,7 +220,7 @@ def verify_restart(atoms, evaluator, args) -> int:
         wrong[3].dt = args.dt_fs * 0.001 * 2.0
         try:
             restore_simulation_checkpoint(
-                load_checkpoint(checkpoint), wrong[3], signature=artifact
+                load_checkpoint(checkpoint), wrong[3], model_fingerprint=args.model_fingerprint
             )
         except ValueError as error:
             report["different_driver_refused"] = str(error)
@@ -311,7 +311,7 @@ def main() -> int:
     )
     if resuming:
         restore_simulation_checkpoint(
-            load_checkpoint(args.resume_from), simulation
+            load_checkpoint(args.resume_from), simulation, model_fingerprint=args.model_fingerprint
         )
     simulation.run(args.steps)
 
