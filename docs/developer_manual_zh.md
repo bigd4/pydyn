@@ -1102,3 +1102,33 @@ PLUMED 距离图都须等于完整 MIC 截断图。偏置能量使用同帧 PLUM
 短工程测例不代表科学收敛，也不代表大型生产体系的吞吐。
 
 可移植 WSL 工具显式接收调用者环境，按当前 Python 版本推导 site-packages；ABI 审查显式传入 C++ loader。确定性导入排除上游开发验证档案，保留固定提交的指南链接并记录排除项；算法源码不变。
+
+## 固定名义磁矩求场契约
+
+`InterfacialDMIForceModel` 使用显式有向半镜像键及 s=m/固定名义磁矩的球外延拓。
+精确缓存包含几何、自旋方向、名义磁矩/倒数和全部键/法向/D/mask 参数；公开入口
+先验证再查缓存，失败清空结果。法向为极矢量，自旋/D/磁场为轴矢量，覆盖反射。
+
+`EagerSOCMiaoForceModel` 独立复制并冻结模型，每次在 fresh 原始磁矩叶张量上开启
+梯度，包括调用方处于 no_grad/inference 模式时。禁止复用含 mi/si/几何派生量的
+字典或已消费计算图。保留原模型的内部特征定义，读取完整 `magnetic_forces_p`，
+复制为独立 FP64 输出，再乘固定名义磁矩一次形成 SPIN_TORQUES。禁用结果缓存。
+近邻保留自身几何安全检查，未知提供者须声明 full/cutoff 并通过完整数据验证。
+验证后的边用当前 FP64 坐标和笛卡尔镜像偏移按模型截断筛选，保留原顺序与不同周期镜像。
+
+`MiaoForceModel(..., spin=True)` 在每次 TorchScript 模型调用内禁用 JIT 优化。
+方向、几何与完整磁力请求共享自旋特征。预热优化可能省去磁矩长度的径向梯度，
+而后续的 `magnetic_forces` 请求需要该梯度。退出模型调用时恢复调用方的 JIT 设置。
+
+SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别复制方向、大小及
+倒数，保持非单位中间态和名义磁矩精确值。子类构造函数仍通过 `spins=` 接收当前
+磁矩。标记位点保留几何，名义磁矩和方向恒零。
+本次接口不提供原子力/virial 路由。
+
+测试位于 `tests/test_interfacial_dmi.py` 和独立 real-Torch 目录：
+`python -m pytest tests/gpu_checks/spin_fields --confcutdir=tests/gpu_checks/spin_fields -q`。
+常规测试通过子进程调用后者，避免共享 Torch mocks。覆盖完整梯度、原始磁矩有限差分、
+径向场、名义磁矩缩放、时间步收敛、O(3)、置换、输入/计算图/实例独立性、缓存及 marker。
+可选真实 HOTPP 测试使用相同权重和独立 ASE 近邻/FP64 对照。
+`tools.validate_spin_fields` 接受外部已加载模型及 ASE full 标签，明确记录 Tesla
+换算，将拟合误差与适配误差分开，仅做至多 8 步的验证。

@@ -482,7 +482,15 @@ class SpinExtension(Extension):
         Returns:
             New SpinExtension object. / 新 SpinExtension 对象。
         """
-        new = self.__class__(spins=self.spins)
+        if type(self) is SpinExtension:
+            new = SpinExtension()
+        else:
+            # Preserve the constructor input used by existing subclasses.
+            new = type(self)(spins=self.spins)
+        # The stored arrays retain the exact nominal moments and midpoints.
+        for name in ("magnitude", "vector", "inv_magnitude"):
+            value = getattr(self, name)
+            setattr(new, name, None if value is None else value.copy())
         return new
 
     def get_spin_temperature(
