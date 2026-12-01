@@ -32,12 +32,19 @@ Two ownership rules drive the design:
    输出都立即复制进力包。
 """
 
+from types import MethodType
 from typing import Any, Dict, FrozenSet, Optional, Sequence, Tuple
 
 import cupy as cp
 import numpy as np
 
 from ...forces.cache import copy_key, exact_equal
+from ...forces.evaluator import (
+    ForceEvaluator,
+    _batch_force_method,
+    _checked_force_registry,
+    _force_routes_match,
+)
 from ...forces.ownership import distinct_evaluators
 from ...forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from .ringpolymer import _array_module
@@ -288,9 +295,23 @@ _FIELD_NAMES: Dict[str, str] = {
 _SUPPORTED_PROPERTIES: Tuple[str, ...] = (FORCES, POTENTIAL_ENERGY, VIRIAL)
 
 
+def _supports_batch_storage(bead_r, centroid, xp):
+    """Require plain FP64 positions on one backend and the current device."""
+    if (type(bead_r) is not xp.ndarray or type(centroid) is not xp.ndarray
+            or bead_r.ndim != 3 or bead_r.shape[0] == 0 or bead_r.shape[2] != 3
+            or centroid.shape != bead_r.shape[1:]
+            or bead_r.dtype != xp.float64 or centroid.dtype != xp.float64):
+        return False
+    return xp is np or bead_r.device.id == centroid.device.id == cp.cuda.runtime.getDevice()
+
+
 class BeadForceEvaluator:
-    """Evaluate a single-bead force provider once per bead and cache the packet.
-    对单个 bead 的力 provider 逐 bead 求值，并缓存力包。
+    """Evaluate bead forces and cache the owned packet.
+    求值 bead 力并缓存自有力包。
+
+    A homogeneous built-in force route may opt in with a callable
+    ``compute_batch`` for explicitly declared properties. Other routes use
+    the checked single-bead evaluator.
 
     Cache reuse requires exact geometry, the live provider for each property,
     and explicit parameter keys. Registry-free adapters can identify a single
@@ -311,8 +332,8 @@ class BeadForceEvaluator:
     动量与恒温器），所以第二次命中；而同一步内的两次力踢之间隔着自由传播，不会命中。
 
     Attributes:
-        properties: The property superset requested on every evaluation.
-            / 每次求值请求的属性超集。
+        properties: The configured property superset requested by ``compute``.
+            / ``compute`` 请求的属性超集。
     """
 
     def __init__(
@@ -330,14 +351,12 @@ class BeadForceEvaluator:
             evaluator: Object with ``compute_fresh(state, context, properties)``
                 and ``validate_properties(properties)``.
                 / 具有这两个方法的求值器。
-            properties: Property superset to request on every evaluation.  One
-                evaluation fills all of them, so an estimator asking for the
-                energy afterwards never triggers a second pass.
-                / 每次求值请求的属性超集。一次求值填满全部，因此之后要能量的估计量不会再
-                触发一轮评估。
-            check_finite: Verify finiteness once per evaluation (one device
-                reduction).  Shape, dtype and device are always checked.
-                / 每次求值检查一次有限性（一次设备归约）。形状、类型与设备始终检查。
+            properties: Property superset for ``compute``. A single call fills
+                it for subsequent estimator reads at the same geometry.
+                / ``compute`` 一次填满属性超集，供同一几何上的估计量读取。
+            check_finite: Check each requested result for finite values.
+                Shape, dtype and device are always checked.
+                / 对请求的结果检查有限性。形状、类型与设备始终检查。
             extra_key: Optional callable ``f(state) -> object`` whose result joins
                 the cache key.  This is the seam for neighbour-list identity or
                 any other input the cache cannot derive from geometry.
@@ -361,7 +380,7 @@ class BeadForceEvaluator:
         self.check_finite = bool(check_finite)
         self._extra_key = extra_key
 
-        self._provider_routes()
+        self._provider_routes(self.properties)
         self._packet: Optional[BeadForcePacket] = None
         self._geometry: Optional[Tuple[Any, ...]] = None
         self.evaluations = 0
@@ -392,15 +411,15 @@ class BeadForceEvaluator:
             )
         self._evaluator.validate_properties(list(requested))
 
-    def _provider_routes(self) -> Optional[Tuple[Any, ...]]:
-        """Resolve and validate the live provider for each configured property."""
+    def _provider_routes(self, properties: Sequence[str]) -> Optional[Tuple[Any, ...]]:
+        """Resolve and validate the live provider for each requested property."""
         registry = getattr(self._evaluator, "registry", None)
         model_for = getattr(registry, "model_for", None)
         if not callable(model_for):
             model_for = getattr(self._evaluator, "model_for", None)
         if callable(model_for):
             try:
-                routes = tuple(model_for(prop) for prop in self.properties)
+                routes = tuple(model_for(prop) for prop in properties)
             except (KeyError, NotImplementedError):
                 routes = ()
             if routes and all(provider is not None for provider in routes):
@@ -412,12 +431,14 @@ class BeadForceEvaluator:
         for provider in distinct_evaluators(providers):
             _check_provider_dependencies(provider)
         if not callable(model_for) and len(providers) == 1 and providers[0] is not None:
-            return providers * len(self.properties)
+            return providers * len(properties)
         return None
 
-    def _current_key(self, state: Any, bead_r: Any, xp: Any) -> Optional[Tuple[Any, ...]]:
+    def _current_key(
+        self, state: Any, bead_r: Any, xp: Any, properties: Sequence[str],
+        routes: Optional[Tuple[Any, ...]],
+    ) -> Optional[Tuple[Any, ...]]:
         """Own the key values and retain live provider identities."""
-        routes = self._provider_routes()
         if routes is None:
             return None
         providers = distinct_evaluators(routes)
@@ -431,8 +452,9 @@ class BeadForceEvaluator:
         if callable(adapter_key) and all(self._evaluator is not provider for provider in providers):
             parameters += (adapter_key(),)
         extra = self._extra_key(state) if self._extra_key is not None else None
-        return routes, (
-            self.properties,
+        return (self._evaluator, *routes), (
+            properties,
+            self.check_finite,
             xp.array(bead_r, copy=True),
             xp.array(state.box, copy=True),
             xp.array(state.atomic_number, copy=True),
@@ -443,7 +465,7 @@ class BeadForceEvaluator:
 
     @staticmethod
     def _keys_match(cached: Any, current: Any) -> bool:
-        """Compare each property route by identity and the key values exactly."""
+        """Compare routing and callables by identity and key values exactly."""
         old_routes, old_values = cached
         routes, values = current
         return (
@@ -484,13 +506,58 @@ class BeadForceEvaluator:
                     f"properties {sorted(missing)} are outside the configured "
                     f"superset {sorted(self.properties)}"
                 )
+        return self.evaluate(state, context)
 
+    def evaluate(
+        self,
+        state: Any,
+        context: Any = None,
+        properties: Optional[Sequence[str]] = None,
+    ) -> BeadForcePacket:
+        """Evaluate exactly the requested bead properties.
+
+        Omit ``properties`` for the configured superset. An explicit empty
+        request returns an empty packet without a provider call.
+        """
+        requested = self.properties
+        if properties is not None:
+            requested = tuple(dict.fromkeys(properties))
+            missing = set(requested) - set(self.properties)
+            if missing:
+                raise ValueError(
+                    f"properties {sorted(missing)} are outside the configured "
+                    f"superset {sorted(self.properties)}"
+                )
         extension = state.get_extension("ring_polymer")
         if extension is None or extension.bead_r is None:
             raise ValueError("BeadForceEvaluator requires a populated ring_polymer extension")
         bead_r = extension.bead_r
+        if not requested:
+            P, N = bead_r.shape[:2]
+            return BeadForcePacket(None, None, None, frozenset(), P, N)
         xp = _array_module(bead_r, state.r)
-        current = self._current_key(state, bead_r, xp)
+        routes = self._provider_routes(requested)
+        registry = _checked_force_registry(self._evaluator)
+        if registry is None and isinstance(self._evaluator, ForceEvaluator):
+            # A customized evaluator may compute through a route its registry
+            # does not report. Use its checked calls on every evaluation.
+            routes = None
+
+        current = self._current_key(state, bead_r, xp, requested, routes)
+        batch_method = None
+        if registry is not None and routes is not None:
+            if _supports_batch_storage(bead_r, state.r, xp):
+                batch_method = _batch_force_method(registry, requested, routes)
+            if not _force_routes_match(self._evaluator, registry, requested, routes):
+                self._provider_routes(requested)
+                current = batch_method = None
+        if current is not None:
+            identities, values = current
+            method_identity = (
+                (batch_method.__self__, batch_method.__func__)
+                if isinstance(batch_method, MethodType) else (batch_method,)
+            )
+            current = identities + (registry,) + method_identity, values
         if current is None:
             self._packet = None
             self._geometry = None
@@ -503,7 +570,7 @@ class BeadForceEvaluator:
         # the previous packet as if it belonged to the new geometry.
         # 先在局部完成求值，全部成功后再发布。若先发布键，一旦 provider 抛异常就会留下
         # 「新身份 + 旧结果」的组合，下一次调用会把上一个力包当成新几何的结果返回。
-        packet = self._evaluate(state, context, bead_r, xp)
+        packet = self._evaluate(state, context, bead_r, xp, requested, batch_method)
         if current is not None:
             self._packet = packet
             self._geometry = current
@@ -515,62 +582,65 @@ class BeadForceEvaluator:
         context: Any,
         bead_r: Any,
         xp: Any,
+        properties: Sequence[str],
+        batch_method: Optional[Any],
     ) -> BeadForcePacket:
-        """Run one evaluation per bead and assemble an owned packet."""
+        """Assemble an owned packet from the selected execution route."""
         P = int(bead_r.shape[0])
         N = int(bead_r.shape[1])
         device = getattr(bead_r, "device", None)
+        shapes = {FORCES: (N, 3), POTENTIAL_ENERGY: (), VIRIAL: (3, 3)}
 
-        forces = xp.zeros((P, N, 3), dtype=xp.float64) if FORCES in self.properties else None
-        energy = xp.zeros(P, dtype=xp.float64) if POTENTIAL_ENERGY in self.properties else None
-        virial = xp.zeros((P, 3, 3), dtype=xp.float64) if VIRIAL in self.properties else None
-
-        for index in range(P):
-            view = BeadView(state, index)
-            result = self._evaluator.compute_fresh(
-                view, context, list(self.properties)
-            )
-            if not isinstance(result, dict):
-                raise TypeError(
-                    "force evaluator returned "
-                    f"{type(result).__name__}, expected a property dict"
-                )
-            for prop in self.properties:
-                if prop not in result:
-                    raise ValueError(
-                        f"provider did not return requested property {prop!r}"
-                    )
-                value = result[prop]
-                # Own the value immediately: providers may hand back arrays
-                # borrowed from engine storage that die on the next call.
-                # 立即接管该值：provider 可能返回借用引擎存储的数组，下次调用即失效。
-                owned = xp.array(xp.asarray(value), copy=True)
-                if prop == FORCES:
-                    self._check_shape(owned, (N, 3), prop, device)
-                    forces[index] = owned
-                elif prop == POTENTIAL_ENERGY:
-                    self._check_shape(owned, (), prop, device)
-                    energy[index] = owned
-                else:
-                    self._check_shape(owned, (3, 3), prop, device)
-                    virial[index] = owned
-            self.evaluations += 1
+        if batch_method is not None:
+            views = tuple(BeadView(state, index) for index in range(P))
+            result = batch_method(views, context, properties=properties)
+            arrays = {}
+            for prop, value in self._requested_results(result, properties):
+                if type(value) is not xp.ndarray:
+                    raise TypeError(f"property {prop!r} must be a {xp.__name__} array")
+                self._check_shape(value, (P, *shapes[prop]), prop, device)
+                arrays[prop] = value.copy()
+            self.evaluations += P
+        else:
+            arrays = {prop: xp.empty((P, *shapes[prop]), dtype=xp.float64)
+                      for prop in properties}
+            for index in range(P):
+                view = BeadView(state, index)
+                result = self._evaluator.compute_fresh(view, context, list(properties))
+                for prop, value in self._requested_results(result, properties):
+                    # Copy borrowed results before the next provider call.
+                    owned = xp.array(xp.asarray(value), copy=True)
+                    self._check_shape(owned, shapes[prop], prop, device)
+                    arrays[prop][index] = owned
+                self.evaluations += 1
 
         if self.check_finite:
-            for name, array in (("forces", forces), ("energy", energy), ("virial", virial)):
+            for prop, name in _FIELD_NAMES.items():
+                array = arrays.get(prop)
                 if array is not None and not bool(xp.isfinite(array).all()):
                     raise ValueError(
                         f"non-finite {name} returned by the provider"
                     )
 
         return BeadForcePacket(
-            forces=forces,
-            energy=energy,
-            virial=virial,
-            available=frozenset(self.properties),
+            forces=arrays.get(FORCES),
+            energy=arrays.get(POTENTIAL_ENERGY),
+            virial=arrays.get(VIRIAL),
+            available=frozenset(properties),
             P=P,
             N=N,
         )
+
+    @staticmethod
+    def _requested_results(result, properties):
+        if not isinstance(result, dict):
+            raise TypeError(
+                f"force evaluator returned {type(result).__name__}, expected a property dict"
+            )
+        for prop in properties:
+            if prop not in result:
+                raise ValueError(f"provider did not return requested property {prop!r}")
+            yield prop, result[prop]
 
     @staticmethod
     def _check_shape(

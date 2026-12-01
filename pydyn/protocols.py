@@ -86,6 +86,28 @@ class DeclaredForceProviderLike(ForceProviderLike, Protocol):
     implemented_properties: List[str]
 
 
+class BatchForceProviderLike(DeclaredForceProviderLike, Protocol):
+    """Optional batch evaluation of independent bead states on one device."""
+
+    def compute_batch(
+        self,
+        states: Sequence[Any],
+        context: Any,
+        *,
+        properties: Sequence[str],
+    ) -> Dict[str, Any]:
+        """Return fresh results in input bead order for the explicit properties.
+
+        Each state has the ordinary single-bead fields and its own arrays.
+        Return FP64 arrays on the input backend and device, ready on the
+        caller's stream. For P beads of N atoms the shapes are (P,) for
+        potential_energy, (P, N, 3) for forces, and (P, 3, 3) for virial.
+        Returned arrays may be borrowed until the next model call. Keep the
+        scalar results and cache independent of the batch results.
+        """
+        ...
+
+
 class ForceEvaluatorLike(Protocol):
     """Force evaluator interface used by drivers and operators."""
 
