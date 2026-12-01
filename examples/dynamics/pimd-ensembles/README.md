@@ -13,6 +13,11 @@ checkpoint/restart verification through the standard `Simulation` interface:
 
 ## Run an ensemble
 
+The CLI loads an eager MiaoNet through `OptimizedMiaoForceModel` and requires
+HotPP's `hotpp.inference.PreparedInference`. For a TorchScript carbon model,
+the Python interface accepts a `BeadForceEvaluator` wrapping the ordinary
+`MiaoForceModel`. Both use the same PIMD ensembles and restart functions.
+
 ```bash
 # NVT
 python examples/dynamics/pimd-ensembles/run.py \
