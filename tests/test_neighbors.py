@@ -304,6 +304,50 @@ def test_verlet_empty_edges_and_static_changes():
             state.pbc[0] = ~state.pbc[0]
 
 
+@pytest.mark.parametrize("cell", ["ase-empty", "missing", "singular"])
+def test_small_cell_nonperiodic_pairs_are_cartesian(cell):
+    from pydyn.neighbors import SmallCellNeighborList
+
+    atoms = Atoms("H3", positions=[[0, 0, 0], [0.74, 0, 0], [-0.74, 0, 0]])
+    if cell == "singular":
+        atoms.set_cell([0.74, 0.0, 4.0])
+    state = State().from_atoms(atoms)
+    if cell == "missing":
+        state.box = None
+
+    i, j, offsets = SmallCellNeighborList(1.0).find_neighbor(state)
+
+    cp.testing.assert_array_equal(i, [0, 0, 1, 2])
+    cp.testing.assert_array_equal(j, [1, 2, 0, 0])
+    cp.testing.assert_array_equal(offsets, cp.zeros((4, 3)))
+    assert i.dtype == j.dtype == cp.int32
+    assert offsets.dtype == cp.float64
+
+
+def test_small_cell_mixed_boundaries_only_replicate_periodic_axes():
+    from pydyn.neighbors import SmallCellNeighborList
+
+    state = State().from_atoms(
+        Atoms("H2", positions=[[0.1, 0, 0], [2.9, 0, 0]],
+              cell=[3, 0.25, 0.25], pbc=[True, False, False])
+    )
+    i, j, offsets = SmallCellNeighborList(1.0).find_neighbor(state)
+
+    cp.testing.assert_array_equal(i, [0, 1])
+    cp.testing.assert_array_equal(j, [1, 0])
+    cp.testing.assert_array_equal(offsets, [[-3, 0, 0], [3, 0, 0]])
+
+
+def test_small_cell_periodic_box_must_be_nonsingular():
+    from pydyn.neighbors import SmallCellNeighborList
+
+    state = State().from_atoms(
+        Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], pbc=True)
+    )
+    with pytest.raises(ValueError, match="nonsingular"):
+        SmallCellNeighborList(1.0).find_neighbor(state)
+
+
 def test_small_cell_neighbor_wraps_unwrapped_positions():
     """Unwrapped atoms must yield identical neighbor displacements without mutating state.r."""
     _require_cuda_device()

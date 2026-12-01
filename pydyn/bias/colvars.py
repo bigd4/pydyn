@@ -40,7 +40,10 @@ from typing import Any, Optional
 
 import torch
 
-__all__ = ["GaussianBead", "MolecularCount", "CoordinationRestraint"]
+from .base.linalg import inverse_3x3
+from .base.neighbor import PCVectorLB
+
+__all__ = ["GaussianBead", "CartesianPCVectorLB", "MolecularCount", "CoordinationRestraint"]
 
 
 
@@ -151,6 +154,27 @@ def _check_directed(side_array: torch.Tensor, n_atoms: int) -> None:
         )
 
 
+class CartesianPCVectorLB(PCVectorLB):
+    """Periodic pair vectors with the cell partial at fixed Cartesian positions."""
+
+    def forward(
+        self, pos: torch.Tensor, cell: torch.Tensor, side_array: torch.Tensor
+    ) -> torch.Tensor:
+        out_dtype = pos.dtype
+        if self.use_internal_dtype:
+            pos = pos.to(dtype=self.internal_dtype)
+            cell = cell.to(dtype=self.internal_dtype)
+        reference_cell = cell.detach()
+        displacement = pos[side_array[:, 1]] - pos[side_array[:, 0]]
+        fractional = displacement @ inverse_3x3(reference_cell)
+        images = torch.round(fractional).detach()
+        wrapped = (fractional - images) @ reference_cell
+        # At a fixed image the vector is displacement - images @ cell.
+        # The zero-valued cell delta supplies that derivative while preserving
+        # PCVectorLB's rounded vector and position gradient.
+        return (wrapped - images @ (cell - reference_cell)).to(dtype=out_dtype)
+
+
 class MolecularCount(torch.nn.Module):
     """PLUMED-style molecular count: ``sum_i f(n_i)``, or the mean when normalized.
 
@@ -193,11 +217,10 @@ class MolecularCount(torch.nn.Module):
     ) -> None:
         super().__init__()
         from pydyn.bias.base.colvar import CoordNum
-        from pydyn.bias.base.neighbor import PCVectorLB
 
         self.n_atoms = int(n_atoms)
         self.normalize = bool(normalize)
-        self.vectors = PCVectorLB(internal_dtype=internal_dtype)
+        self.vectors = CartesianPCVectorLB(internal_dtype=internal_dtype)
         self.coord = CoordNum(self.n_atoms, bond_switch, internal_dtype=internal_dtype)
         self.bead = GaussianBead(lower, upper, smear)
 
@@ -250,6 +273,11 @@ class CoordinationRestraint:
 
     实现 :class:`~pydyn.bias.centroid.CentroidBiasBeadEvaluator` 的偏置协议：对一个构型返回
     能量、力与维里，调用方在质心上求值一次（路线 B）。
+
+    CVs supply independent derivatives in Cartesian positions and the cell.
+    Use :class:`CartesianPCVectorLB` for periodic vectors in a custom CV.
+    The vendored ``PCVectorLB`` cell derivative already includes the affine
+    coordinate motion through its fixed-fractional convention.
 
     Getting ``kappa`` wrong is not subtle in the code but is destructive in a run: a
     spring stiff enough on a small system drives the bias to tens of keV and the geometry
@@ -358,7 +386,7 @@ class CoordinationRestraint:
         }
 
     def evaluate(self, positions: Any, cell: Any = None, side_array: Any = None) -> dict:
-        """Return ``V``, ``-grad V`` and the outer-product virial.
+        """Return ``V``, Cartesian forces and the negative affine strain derivative.
 
         Args:
             positions: ``(N, 3)`` in Angstrom; any array exposing ``__array__``.
@@ -371,23 +399,14 @@ class CoordinationRestraint:
 
         Returns:
             ``{"energy": float, "forces": (N,3), "virial": (3,3), "cv": float}``.
-
-        Raises:
-            ValueError: If the CV does not need pairs and ``side_array`` is missing
-                together with ``cell`` -- a geometry-less evaluation is a caller bug.
         """
-        import numpy as np
-
         host = _to_host(positions)
         pos = torch.as_tensor(host, dtype=torch.float64).clone().requires_grad_(True)
         if cell is None:
             cell_t = torch.zeros((3, 3), dtype=torch.float64)
         else:
-            cell_t = (
-                torch.as_tensor(_to_host(cell), dtype=torch.float64)
-                .clone()
-                .requires_grad_(True)
-            )
+            cell_t = torch.as_tensor(_to_host(cell), dtype=torch.float64).clone()
+        cell_t.requires_grad_(True)
         pairs = None
         if side_array is not None:
             pairs = torch.as_tensor(_to_host_int(side_array), dtype=torch.long)
@@ -395,14 +414,13 @@ class CoordinationRestraint:
         cv_value = self.cv(pos, cell_t, pairs)
         delta = cv_value - self.target
         bias = 0.5 * self.kappa * (delta * delta).sum()
-        # Keep both tensors in the graph: without this the CV may be the only thing that
-        # depends on positions and the cell gradient silently becomes unavailable.
-        # 两个张量都要留在图里：否则当只有 CV 依赖 positions 时，cell 的梯度会静默不可用。
+        # Keep zero gradients available when the CV ignores either tensor.
         bias = bias + 0.0 * (pos.sum() + cell_t.sum())
         bias.backward()
 
         forces = (-pos.grad).detach().to(torch.float64)
-        virial = (cell_t.T @ (-cell_t.grad)).detach().to(torch.float64)
+        # The affine deformation right-multiplies both row-vector inputs.
+        virial = pos.detach().T @ forces - cell_t.detach().T @ cell_t.grad
         energy = float(bias.detach())
 
         if energy > self.energy_limit:
@@ -431,7 +449,7 @@ class CoordinationRestraint:
         return {
             "energy": energy,
             "forces": forces.numpy(),
-            "virial": virial.numpy(),
+            "virial": virial.detach().to(torch.float64).numpy(),
             "cv": float(cv_value.detach()),
         }
 

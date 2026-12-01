@@ -18,9 +18,19 @@ import cupy as cp
 import math
 
 
+def _pairs_within_cutoff(r, cutoff_squared, shift=None, *, exclude_self=True):
+    displacement = r[None, :, :] - r[:, None, :]
+    if shift is not None:
+        displacement += shift
+    distance_squared = cp.sum(displacement * displacement, axis=2)
+    if exclude_self:
+        cp.fill_diagonal(distance_squared, cp.inf)
+    return cp.where(distance_squared < cutoff_squared)
+
+
 class SmallCellNeighborList:
-    """Neighbor list supporting cells of any size with periodic boundaries.
-    支持任意大小周期胞的近邻列表。
+    """Neighbor list for Cartesian geometry and periodic cells of any size.
+    支持笛卡尔几何和任意大小周期胞的近邻列表。
 
     Usage:
         nb = SmallCellNeighborList(cutoff=3.0)
@@ -36,8 +46,8 @@ class SmallCellNeighborList:
         self.cutoff = cutoff
 
     def find_neighbor(self, state):
-        """Find all neighbor pairs within cutoff under PBC.
-        在周期边界条件下查找截断半径内的所有近邻对。
+        """Find all directed neighbor pairs within cutoff.
+        在截断半径内查找所有有向近邻对。
 
         Args:
             state: Simulation state with r, box, pbc attributes.
@@ -54,49 +64,56 @@ class SmallCellNeighborList:
         import numpy as np
 
         r = cp.asarray(state.r, dtype=cp.float64)
-        box = cp.asarray(state.box, dtype=cp.float64)
         pbc_np = cp.asnumpy(cp.asarray(state.pbc, dtype=cp.bool_))
         if pbc_np.shape != (3,):
             raise ValueError("state.pbc must have shape (3,)")
         N = int(state.N)
         rc = self.cutoff
+        rc_sq = rc * rc
 
         if N == 0:
             empty = cp.array([], dtype=cp.int32)
             return empty, empty, cp.zeros((0, 3), dtype=cp.float64)
 
+        periodic_axes = np.flatnonzero(pbc_np)
+        if periodic_axes.size == 0:
+            ii, jj = _pairs_within_cutoff(r, rc_sq)
+            offsets = cp.zeros((len(ii), 3), dtype=cp.float64)
+            return ii.astype(cp.int32), jj.astype(cp.int32), offsets
+
+        if state.box is None:
+            raise ValueError("periodic neighbor search requires state.box")
+        box = cp.asarray(state.box, dtype=cp.float64)
+        box_np = cp.asnumpy(box)
+        if box_np.shape != (3, 3) or not np.isfinite(box_np).all():
+            raise ValueError("state.box must be a finite (3, 3) matrix for periodic neighbor search")
+        volume = abs(float(np.linalg.det(box_np)))
+        if not math.isfinite(volume) or volume == 0.0:
+            raise ValueError("state.box must be nonsingular for periodic neighbor search")
+
         # Wrap periodic coordinates into [0, 1) without mutating state.r.
         # Image-stencil bounds assume atoms lie within one primary cell; track integer
         # windings so returned offsets remain exact for unwrapped coordinates.
-        if bool(pbc_np.any()):
-            pbc_mask = cp.asarray(pbc_np, dtype=cp.bool_)
-            inv_box = cp.linalg.inv(box)
-            fractional = r @ inv_box
-            atom_images = cp.where(
-                pbc_mask[None, :], cp.floor(fractional), 0
-            ).astype(cp.int64)
-            r_wrapped = r - atom_images.astype(cp.float64) @ box
-        else:
-            atom_images = cp.zeros((N, 3), dtype=cp.int64)
-            r_wrapped = r
+        pbc_mask = cp.asarray(pbc_np, dtype=cp.bool_)
+        fractional = r @ cp.linalg.inv(box)
+        atom_images = cp.where(
+            pbc_mask[None, :], cp.floor(fractional), 0
+        ).astype(cp.int64)
+        r_wrapped = r - atom_images.astype(cp.float64) @ box
 
-        box_np = cp.asnumpy(box)
-        a0, a1, a2 = box_np[0], box_np[1], box_np[2]
-        vol = abs(float(np.linalg.det(box_np)))
+        replicas = [0, 0, 0]
+        for axis in periodic_axes:
+            other = box_np[(axis + 1) % 3], box_np[(axis + 2) % 3]
+            area = float(np.linalg.norm(np.cross(*other)))
+            if area == 0.0 or not math.isfinite(area):
+                raise ValueError("state.box must have finite, positive periodic cell heights")
+            height = volume / area
+            if height == 0.0 or not math.isfinite(height):
+                raise ValueError("state.box must have finite, positive periodic cell heights")
+            replicas[axis] = math.ceil(rc / height)
 
-        h0 = vol / float(np.linalg.norm(np.cross(a1, a2)))
-        h1 = vol / float(np.linalg.norm(np.cross(a2, a0)))
-        h2 = vol / float(np.linalg.norm(np.cross(a0, a1)))
-
-        n0 = math.ceil(rc / h0) if pbc_np[0] else 0
-        n1 = math.ceil(rc / h1) if pbc_np[1] else 0
-        n2 = math.ceil(rc / h2) if pbc_np[2] else 0
-
-        range0 = np.arange(-n0, n0 + 1, dtype=np.int64)
-        range1 = np.arange(-n1, n1 + 1, dtype=np.int64)
-        range2 = np.arange(-n2, n2 + 1, dtype=np.int64)
-
-        g0, g1, g2 = np.meshgrid(range0, range1, range2, indexing="ij")
+        ranges = [np.arange(-n, n + 1, dtype=np.int64) for n in replicas]
+        g0, g1, g2 = np.meshgrid(*ranges, indexing="ij")
         image_indices_np = np.stack([g0.ravel(), g1.ravel(), g2.ravel()], axis=1)
         image_indices = cp.asarray(image_indices_np, dtype=cp.int64)
         n_images = len(image_indices_np)
@@ -105,23 +122,10 @@ class SmallCellNeighborList:
         idx_i_list = []
         idx_j_list = []
         offset_list = []
-        rc_sq = rc * rc
-
         for s in range(n_images):
-            shift = shifts[s]
-            dr = r_wrapped[None, :, :] - r_wrapped[:, None, :] + shift[None, None, :]
-            dist_sq = cp.sum(dr * dr, axis=2)
-
-            is_zero_image = (
-                image_indices_np[s, 0] == 0
-                and image_indices_np[s, 1] == 0
-                and image_indices_np[s, 2] == 0
+            ii, jj = _pairs_within_cutoff(
+                r_wrapped, rc_sq, shifts[s], exclude_self=not image_indices_np[s].any()
             )
-            if is_zero_image:
-                cp.fill_diagonal(dist_sq, rc_sq + 1.0)
-
-            mask = dist_sq < rc_sq
-            ii, jj = cp.where(mask)
 
             if len(ii) > 0:
                 idx_i_list.append(ii.astype(cp.int32))

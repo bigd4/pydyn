@@ -12,8 +12,10 @@ import numpy as np
 import pytest
 import torch
 
+from pydyn.bias.base.neighbor import PCVectorLB
 from pydyn.bias.base.switch import LessThanCubic
 from pydyn.bias.colvars import (
+    CartesianPCVectorLB,
     CoordinationRestraint,
     GaussianBead,
     MolecularCount,
@@ -387,28 +389,169 @@ def _triclinic_pairs(pos, cell, cutoff=1.3):
     return np.argwhere(distance2 < cutoff * cutoff).astype(np.int64)
 
 
+def _rotated_triclinic():
+    """Rotate the dimer forces into shear and move one atom across images."""
+    pos, cell = _dense_triclinic()
+    rotation = np.array([[0.8, 0.6, 0.0], [-0.6, 0.8, 0.0], [0.0, 0.0, 1.0]])
+    pos, cell = pos @ rotation, cell @ rotation
+    pos[1] += 2 * cell[0] - cell[1]
+    return pos, cell
+
+
+class _WrappedCV(torch.nn.Module):
+    def __init__(self, cv):
+        super().__init__()
+        self.cv = cv
+
+    def forward(self, positions, cell, pairs):
+        return self.cv(positions, cell, pairs)
+
+
+@pytest.mark.parametrize("internal_dtype", [None, "float32"], ids=["fp64", "fp32-internal"])
+def test_cartesian_vectors_preserve_values_and_position_gradients(internal_dtype):
+    pos, cell = _rotated_triclinic()
+    displacement_pairs = _triclinic_pairs(pos, cell)
+    positions = torch.tensor(pos, requires_grad=True)
+    cell_tensor = torch.tensor(cell, requires_grad=True)
+    pairs = torch.tensor(displacement_pairs)
+    original = PCVectorLB(internal_dtype=internal_dtype)(positions, cell_tensor, pairs)
+    original_pos_grad, = torch.autograd.grad(original.square().sum(), (positions,))
+
+    vectors = CartesianPCVectorLB(internal_dtype=internal_dtype)(positions, cell_tensor, pairs)
+    pos_grad, cell_grad = torch.autograd.grad(vectors.square().sum(), (positions, cell_tensor))
+    torch.testing.assert_close(vectors, original, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(pos_grad, original_pos_grad, rtol=0.0, atol=0.0)
+
+    i, j = displacement_pairs.T
+    winding = np.rint((pos[j] - pos[i]) @ np.linalg.inv(cell))
+    assert np.any(winding != 0)
+    dtype = torch.float32 if internal_dtype == "float32" else torch.float64
+    image_indices = torch.tensor(winding, dtype=dtype)
+    expected_cell_grad = -(image_indices.T @ (2.0 * original.detach()).to(dtype))
+    torch.testing.assert_close(cell_grad, expected_cell_grad.to(torch.float64), rtol=0.0, atol=0.0)
+
+
 class TestVirialUnderFiniteStrain:
-    """``W_bias`` must be the strain derivative, not just a mirror-shift term.
-
-    This is the check the review asked for and explicitly refused to settle from the code
-    alone: ``cell.T @ (-cell.grad)`` differentiates at fixed Cartesian coordinates, which
-    for a minimum-image pair CV can miss the affine part.  It does not here -- but that is
-    a measurement, not an argument, and it is pinned below with counter-checks so the test
-    cannot pass by accident.
-
-    审阅要求用测量而非推理裁决这件事：``cell.T @ (-cell.grad)`` 在固定笛卡尔坐标下求导，
-    对最小镜像成对 CV 可能漏掉仿射部分。此处实测并未漏——但这是测量而非论证，并配了反证
-    使测试不会偶然通过。
-    """
+    """Compare the virial with simultaneous strain on positions and the cell."""
 
     @staticmethod
-    def _evaluate(pos, cell, restraint, cv):
-        import torch
+    def _finite_strain_virial(evaluate, positions, cell):
+        step = 1e-6
+        numeric = np.zeros((3, 3))
+        for index in np.ndindex(3, 3):
+            strain = np.zeros((3, 3))
+            strain[index] = step
+            plus = np.eye(3) + strain
+            minus = np.eye(3) - strain
+            e_plus = evaluate(positions @ plus, cell @ plus)["energy"]
+            e_minus = evaluate(positions @ minus, cell @ minus)["energy"]
+            numeric[index] = -(e_plus - e_minus) / (2.0 * step)
+        return numeric
 
+    @staticmethod
+    def _periodic_restraint(cv, pos, cell):
         pairs = _triclinic_pairs(pos, cell)
-        return restraint.evaluate(
-            pos, cell, pairs
+        base = float(cv(torch.tensor(pos), torch.tensor(cell), torch.tensor(pairs)))
+        return CoordinationRestraint(cv, target=base - 2.0, kappa=0.02)
+
+    def test_wrapped_molecular_count_virial(self):
+        pos, cell = _dense_triclinic()
+        pairs = _triclinic_pairs(pos, cell)
+        cv = MolecularCount(len(pos), LessThanCubic(0.8, 1.1))
+        bare = self._periodic_restraint(cv, pos, cell)
+        wrapped = CoordinationRestraint(_WrappedCV(cv), target=bare.target, kappa=bare.kappa)
+
+        def evaluate(positions, cell):
+            return wrapped.evaluate(positions, cell, _triclinic_pairs(positions, cell))
+
+        packet = evaluate(pos, cell)
+        reference = bare.evaluate(pos, cell, pairs)
+        assert packet["energy"] == reference["energy"]
+        np.testing.assert_array_equal(packet["forces"], reference["forces"])
+        np.testing.assert_array_equal(packet["virial"], reference["virial"])
+        assert packet["virial"][0, 0] == pytest.approx(0.8705228806731311, abs=1e-8)
+        numeric = self._finite_strain_virial(evaluate, pos, cell)
+        np.testing.assert_allclose(packet["virial"], numeric, rtol=0.0, atol=1e-8)
+
+    def test_wrapped_molecular_count_and_coordinate_term_have_total_virial(self):
+        class MixedCV(torch.nn.Module):
+            def __init__(self, cv):
+                super().__init__()
+                self.wrapped = _WrappedCV(cv)
+
+            def forward(self, positions, cell, pairs):
+                separation = positions[-1, 0] - positions[-2, 0]
+                return self.wrapped(positions, cell, pairs) + 0.5 * separation
+
+        pos, cell = _rotated_triclinic()
+        cv = MixedCV(MolecularCount(len(pos), LessThanCubic(0.8, 1.1)))
+        restraint = self._periodic_restraint(cv, pos, cell)
+
+        def evaluate(positions, cell):
+            return restraint.evaluate(positions, cell, _triclinic_pairs(positions, cell))
+
+        numeric = self._finite_strain_virial(evaluate, pos, cell)
+        assert abs(numeric[0, 1]) > 0.1
+        assert abs(numeric[0, 1] - numeric[1, 0]) > 0.01
+        np.testing.assert_allclose(evaluate(pos, cell)["virial"], numeric, rtol=0.0, atol=1e-8)
+
+    def test_custom_cv_can_use_cartesian_periodic_vectors(self):
+        class MeanPairDistance(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.vectors = CartesianPCVectorLB()
+
+            def forward(self, positions, cell, pairs):
+                displacement = self.vectors(positions, cell, pairs)
+                return torch.linalg.vector_norm(displacement, dim=1).mean().reshape(1)
+
+        pos, cell = _rotated_triclinic()
+        restraint = self._periodic_restraint(MeanPairDistance(), pos, cell)
+
+        def evaluate(positions, cell):
+            return restraint.evaluate(positions, cell, _triclinic_pairs(positions, cell))
+
+        numeric = self._finite_strain_virial(evaluate, pos, cell)
+        assert abs(numeric[0, 1]) > 0.005
+        np.testing.assert_allclose(evaluate(pos, cell)["virial"], numeric, rtol=0.0, atol=1e-8)
+
+    @pytest.mark.parametrize("with_cell", [True, False], ids=["with-cell", "no-cell"])
+    def test_coordinate_only_virial(self, with_cell):
+        class PairDistance(torch.nn.Module):
+            def forward(self, positions, cell, pairs):
+                assert positions.dtype == cell.dtype == torch.float64
+                return torch.linalg.vector_norm(positions[1] - positions[0]).reshape(1)
+
+        restraint = CoordinationRestraint(PairDistance(), target=0.0, kappa=2.0)
+        pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+
+        def evaluate(positions, cell):
+            return restraint.evaluate(positions, cell if with_cell else None)
+
+        cell = np.eye(3) * 10.0
+        packet = evaluate(pos, cell)
+        np.testing.assert_array_equal(
+            packet["forces"], [[2.0, 0.0, 0.0], [-2.0, 0.0, 0.0]]
         )
+        assert packet["virial"][0, 0] == pytest.approx(-2.0, abs=1e-8)
+        numeric = self._finite_strain_virial(evaluate, pos, cell)
+        np.testing.assert_allclose(packet["virial"], numeric, rtol=0.0, atol=1e-8)
+
+    def test_explicit_coordinate_and_cell_terms(self):
+        class PositionAndCell(torch.nn.Module):
+            def forward(self, positions, cell, pairs):
+                separation = positions[1, 0] - positions[0, 0]
+                return (separation + 0.5 * cell[1, 2]).reshape(1)
+
+        pos = np.array([[0.2, 0.0, 0.0], [1.2, 2.0, 0.5]])
+        cell = np.array([[10.0, 0.0, 0.0], [1.0, 9.0, 2.0], [0.0, 0.0, 8.0]])
+        restraint = CoordinationRestraint(PositionAndCell(), target=0.0, kappa=1.0)
+        packet = restraint.evaluate(pos, cell)
+        numeric = self._finite_strain_virial(restraint.evaluate, pos, cell)
+
+        assert numeric[1, 0] == pytest.approx(-4.0, abs=1e-8)
+        assert numeric[1, 2] == pytest.approx(-9.0, abs=1e-8)
+        np.testing.assert_allclose(packet["virial"], numeric, rtol=0.0, atol=1e-8)
 
     def test_the_analytic_virial_matches_a_central_difference(self):
         import numpy as np
@@ -425,23 +568,10 @@ class TestVirialUnderFiniteStrain:
         restraint = CoordinationRestraint(cv, target=base - 2.0, kappa=0.02)
         analytic = restraint.evaluate(pos, cell, pairs)["virial"]
 
-        step = 1e-6
-        numeric = np.zeros((3, 3))
-        for i in range(3):
-            for j in range(3):
-                strain = np.zeros((3, 3))
-                strain[i, j] = step
-                plus = np.eye(3) + strain
-                minus = np.eye(3) - strain
-                p_plus, c_plus = pos @ plus.T, cell @ plus.T
-                p_minus, c_minus = pos @ minus.T, cell @ minus.T
-                e_plus = restraint.evaluate(
-                    p_plus, c_plus, _triclinic_pairs(p_plus, c_plus)
-                )["energy"]
-                e_minus = restraint.evaluate(
-                    p_minus, c_minus, _triclinic_pairs(p_minus, c_minus)
-                )["energy"]
-                numeric[i, j] = -(e_plus - e_minus) / (2.0 * step)
+        def evaluate(positions, cell):
+            return restraint.evaluate(positions, cell, _triclinic_pairs(positions, cell))
+
+        numeric = self._finite_strain_virial(evaluate, pos, cell)
 
         scale = np.abs(analytic).max()
         relative = np.abs(analytic - numeric).max() / scale
