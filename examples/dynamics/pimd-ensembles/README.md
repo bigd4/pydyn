@@ -43,14 +43,20 @@ For `nvt` and `npt`, you can save and resume explicitly:
 ```bash
 python examples/dynamics/pimd-ensembles/run.py \
     --ensemble npt --beads 8 --pressure-gpa 0.5 --steps 100 \
-    --save-checkpoint run.ckpt --structure cell.xyz --model-file model.pt
+    --save-checkpoint run.ckpt --structure cell.xyz --model-file model.pt \
+    --model-fingerprint "$(sha256sum model.pt | cut -d' ' -f1)"
 
 python examples/dynamics/pimd-ensembles/run.py \
     --ensemble npt --beads 8 --pressure-gpa 0.5 --steps 100 \
-    --resume-from run.ckpt --structure cell.xyz --model-file model.pt
+    --resume-from run.ckpt --structure cell.xyz --model-file model.pt \
+    --model-fingerprint "$(sha256sum model.pt | cut -d' ' -f1)"
 ```
 
-Or run the self-contained acceptance check (`--verify-restart`), which compares a
+Each command computes the fingerprint from its own model file. A stamped checkpoint
+requires matching model identity on strict resume. Pass the checkpoint directory to
+both commands. Existing v2 directories and the v3 snapshot layout use the same CLI.
+
+The self-contained acceptance check (`--verify-restart`) compares a
 checkpointed-and-resumed trajectory against an uninterrupted run (bead coordinates,
 momenta, cell, clock, noise counters, and mismatched-`dt` refusal):
 

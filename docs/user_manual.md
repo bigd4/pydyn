@@ -802,13 +802,13 @@ input boundary when convenient.
 
 ## Path-integral MD (PIMD)
 
-RPMD with physical bead masses. Five ensembles are available through the standard
-`Simulation`:
+RPMD uses physical bead masses. The five ensembles live in `pydyn.dynamics.pimd`
+and are also available through `pydyn.dynamics`. All use the standard `Simulation`.
 
 | Ensemble | Class | Notes |
 |---|---|---|
 | NVE | `PIMDNVE` | no thermostat (not in checkpoint schema) |
-| NVT | `PIMDNVT` | PILE-L; construct with `seed=` (checkpoint supported) |
+| NVT | `PIMDNVT` | PILE-L, checkpoint supported with seeded noise |
 | NPT (BZP) | `PIMDNPT` | isotropic BZP; particle & piston noise are seeded (checkpoint supported) |
 | NPT (MTK) | `PIMDMTKNPT` | anisotropic / coupled / shear MTK + PILE-L (not yet in checkpoint schema) |
 | NPH (MTK) | `PIMDMTKNPH` | anisotropic / coupled / shear MTK without particle thermostat (not yet in checkpoint schema) |
@@ -816,14 +816,23 @@ RPMD with physical bead masses. Five ensembles are available through the standar
 ```python
 from pydyn.dynamics import PIMDNVT, RingPolymerInitializer, Simulation
 
-ensemble = PIMDNVT(bead_evaluator, tau=0.1, seed=2026)     # seed=, not rng=
+ensemble = PIMDNVT(bead_evaluator, tau=0.1)
 simulation = Simulation(
     state, context, dt_ps,
-    [RingPolymerInitializer(rng=cp.random.default_rng(2026))],
-    ensemble,
+    [RingPolymerInitializer()], ensemble, trajectory_seed=2026,
 )
 simulation.run(steps)
 ```
+
+The optional nonnegative integer `trajectory_seed` supplies independent streams
+for ring initialization, PILE particle noise and, for BZP, piston noise. An
+explicit component seed (including zero) or generator takes precedence. Omitting
+the trajectory seed preserves existing component and backend RNG behavior.
+
+Bead forces normally use one scalar evaluation per bead. A model registered with
+`ForceEvaluator.from_model(model)` can implement `compute_batch` for a single
+call over the beads when it declares every requested property. Mixed routes and
+ordinary scalar models use their existing per-bead evaluation.
 
 `get_estimators()` returns `K_cv`, `K_prim`, `K_vir`, `V_spring`, `PE`, `stress_cv`,
 `p_prim` and `p_cv`. Quote **`K_cv`**: it is the physical kinetic energy and has the
@@ -832,9 +841,22 @@ Every estimator carries a finite-bead discretisation error whose size grows with
 `beta * hbar * omega`, so the value is only meaningful once a bead-convergence check has
 been done for your system and temperature. The engine does not decide that for you.
 
-Run `python examples/dynamics/pimd-ensembles/run.py --ensemble nvt --beads 8` (or
-`--ensemble npt-mtk --barostat tri`, `--ensemble nph`, or `--verify-restart`) for a
-working start.
+For a trajectory log, `Thermal(simulation).kinetic_energy` gives `K_cv` in eV.
+`centroid_kinetic_energy` gives the kinetic energy of the centroid momenta in eV.
+`centroid_temperature` is their instantaneous temperature, and `target_temperature`
+resolves the bath schedule at the current step and time, both in K. Use
+`get_pressure("GPa")` and `get_stress("GPa")` for centroid-virial pressure and
+stress, positive in compression. The explicit unit can also be `"bar"` or `"eV/A^3"`.
+
+PILE NVT and BZP NPT return `None` from `get_conserved_energy()` because the
+thermostat exchanges heat. The instantaneous ring-polymer Hamiltonian is available
+through `get_ring_polymer_hamiltonian(state, context)`. BZP also exposes
+`get_extended_enthalpy(state, context)` and requires periodic boundaries on all axes.
+
+Run `python examples/dynamics/pimd-ensembles/run.py --ensemble nvt --beads 8
+--structure cell.xyz --model-file model.pt` with your structure and force model.
+The same example accepts `--ensemble npt-mtk --barostat tri`, `--ensemble nph`
+and, for NVT or BZP, `--verify-restart`.
 
 ### Centroid bias (route B)
 
@@ -875,7 +897,8 @@ from pydyn.dynamics import (capture_simulation, save_checkpoint, load_checkpoint
 
 save_checkpoint(capture_simulation(simulation), "run.ckpt")
 
-resume = Simulation(state, context, dt_ps, [], ensemble)   # rebuild, no initializers
+# Rebuild the state, ring extension, evaluator and ensemble with the same settings.
+resume = Simulation(fresh_state, context, dt_ps, [], fresh_ensemble, trajectory_seed=2026)
 restore_simulation_checkpoint(load_checkpoint("run.ckpt"), resume)
 resume.run(more_steps)                                     # continues, does not restart
 ```
@@ -883,20 +906,22 @@ resume.run(more_steps)                                     # continues, does not
 Both entry points work from the driver, so a checkpoint cannot silently miss a noise
 stream. What is guaranteed:
 
-- **Seeded noise sources only.** Build the ensemble with `seed=`; an opaque
-  `rng=<generator>` cannot be restored, and `capture_simulation` refuses it at capture
-  time rather than at resume time.
-- **Same code, backend and model.** The engine records what a driver can read (`dt`,
-  ensemble, bead count, temperature, propagator, coupling, `tau`, and for NPT the
-  pressure, `tau_p` and piston mass) and refuses a restore whose values differ. It does
-  **not** hash model weights; keeping the model the same is your responsibility. An
-  optional `model_fingerprint=` string is recorded and compared verbatim.
+- **Seeded noise sources.** Rebuild with the same trajectory or component seeds.
+  An opaque generator on an active PILE or BZP operator prevents checkpoint capture.
+- **Same code, backend and model.** A strict restore checks integration settings
+  and active random streams. To bind a checkpoint to a particular force model,
+  pass `model_fingerprint=` when capturing. On restore pass the fingerprint of
+  the newly loaded model, or use a provider that exposes this identity. A missing
+  or different fingerprint raises before the target trajectory is modified.
 - **No unknown dynamical components.** A driver carrying constraints, observers,
   updaters or hooks is refused, because none of them is captured.
 - **The resume driver is built with `initializer=[]`.** One that still carries
   initializers would re-run them on the first step and overwrite the restore.
-- The clock, both noise counters and the piston state come back; restored arrays are
-  independent copies, not views of the checkpoint.
+- The clock, all active noise counters and the BZP piston state are restored.
+  Arrays are independently owned. The reader accepts supported v2 checkpoints with
+  top-level files. New v3 checkpoints publish the JSON and NPZ together under
+  `checkpoint.snapshot/`. In either case pass the enclosing directory to
+  `load_checkpoint`. If a save is interrupted, it can be retried at the same path.
 
 Starting a *new* stage from an old state (changing `dt` or `T`) does not reproduce the
 original trajectory; build a fresh stage explicitly.

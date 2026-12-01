@@ -765,12 +765,12 @@ PyDyn 内部保持一套统一的单位约定，并在边界处进行转换。
 
 ## 路径积分分子动力学（PIMD）
 
-RPMD，bead 质量为物理质量。五个系综均走标准 `Simulation`：
+RPMD 的 bead 使用物理质量。五个系综位于 `pydyn.dynamics.pimd`，也可从 `pydyn.dynamics` 导入，均使用标准的 `Simulation`。
 
 | 系综 | 类 | 说明 |
 |---|---|---|
 | NVE | `PIMDNVE` | 无恒温器（不在 checkpoint 范围内） |
-| NVT | `PIMDNVT` | PILE-L；用 `seed=` 构造（支持 checkpoint） |
+| NVT | `PIMDNVT` | PILE-L，使用带种子的噪声时支持检查点 |
 | NPT (BZP) | `PIMDNPT` | 各向同性 BZP；粒子与活塞噪声均带种子（支持 checkpoint） |
 | NPT (MTK) | `PIMDMTKNPT` | 各向异性 / 耦合 / 剪切 MTK + PILE-L（暂未接入 checkpoint） |
 | NPH (MTK) | `PIMDMTKNPH` | 各向异性 / 耦合 / 剪切 MTK，无粒子恒温器（暂未接入 checkpoint） |
@@ -778,21 +778,38 @@ RPMD，bead 质量为物理质量。五个系综均走标准 `Simulation`：
 ```python
 from pydyn.dynamics import PIMDNVT, RingPolymerInitializer, Simulation
 
-ensemble = PIMDNVT(bead_evaluator, tau=0.1, seed=2026)     # 用 seed=，不要用 rng=
+ensemble = PIMDNVT(bead_evaluator, tau=0.1)
 simulation = Simulation(
     state, context, dt_ps,
-    [RingPolymerInitializer(rng=cp.random.default_rng(2026))],
-    ensemble,
+    [RingPolymerInitializer()], ensemble, trajectory_seed=2026,
 )
 simulation.run(steps)
 ```
+
+可选的非负整数 `trajectory_seed` 为环聚合物初始化、PILE 粒子噪声和 BZP 活塞噪声分配各自的随机流。
+组件显式指定的种子（包括零）或生成器优先。省略轨迹种子时沿用组件和数组后端原有的随机数行为。
+
+普通模型按 bead 逐次求力。通过 `ForceEvaluator.from_model(model)` 注册并明确声明所需属性的模型
+可以实现 `compute_batch`，用一次调用处理全部 bead。属性分配给多个模型时仍逐 bead 计算。
 
 `get_estimators()` 返回 `K_cv`、`K_prim`、`K_vir`、`V_spring`、`PE`、`stress_cv`、
 `p_prim`、`p_cv`。**引用 `K_cv`**：它是物理动能且方差最小；`K_prim` 噪声更大，bead 少时
 可能为负。所有估计量都带有限 bead 离散化误差，量级随 `beta * hbar * omega` 增长，因此
 必须针对你的体系与温度做过 bead 收敛检查后才有意义——引擎不替使用者做这个判断。
 
-可直接运行 `python examples/dynamics/pimd-ensembles/run.py --ensemble nvt --beads 8`（也可传 `--ensemble npt-mtk --barostat tri`、`--ensemble nph` 或 `--verify-restart`）。
+在日志中用 `Thermal(simulation).kinetic_energy` 读取物理动能 `K_cv`，用 `centroid_kinetic_energy`
+读取质心动量对应的动能，两者单位均为 eV。`centroid_temperature` 是质心动量对应的瞬时温度，
+`target_temperature` 是当前步数和模拟时间对应的热浴目标，两者单位均为 K。
+`get_pressure("GPa")` 和 `get_stress("GPa")` 返回压缩为正的质心维里压力和应力，
+也可指定 `"bar"` 或 `"eV/A^3"`。
+
+PILE NVT 和 BZP NPT 与热浴交换热量，`get_conserved_energy()` 返回 `None`。用
+`get_ring_polymer_hamiltonian(state, context)` 可读取瞬时环聚合物哈密顿量。BZP 还提供
+`get_extended_enthalpy(state, context)`，要求三轴均为周期边界。
+
+提供自己的结构与模型后，可运行 `python examples/dynamics/pimd-ensembles/run.py --ensemble nvt --beads 8
+--structure cell.xyz --model-file model.pt`。该示例也支持 `--ensemble npt-mtk --barostat tri`、
+`--ensemble nph`，以及 NVT 或 BZP 的 `--verify-restart`。
 
 ### 质心偏置（路线 B）
 
@@ -821,7 +838,7 @@ ensemble = PIMDNVT(
 能量必须分开报告：合成力包的 `PE` 是物理能加 `U_bias`；重加权用 `U_bias`，绝不要把合成值
 当作物理势能。
 
-### Checkpoint and resume
+### 检查点与续跑
 
 ```python
 from pydyn.dynamics import (capture_simulation, save_checkpoint, load_checkpoint,
@@ -829,21 +846,24 @@ from pydyn.dynamics import (capture_simulation, save_checkpoint, load_checkpoint
 
 save_checkpoint(capture_simulation(simulation), "run.ckpt")
 
-resume = Simulation(state, context, dt_ps, [], ensemble)   # 重建，不带初始化器
+# 按相同配置重建 state、环聚合物扩展、求值器与系综。
+resume = Simulation(fresh_state, context, dt_ps, [], fresh_ensemble, trajectory_seed=2026)
 restore_simulation_checkpoint(load_checkpoint("run.ckpt"), resume)
 resume.run(more_steps)                                     # 是继续，不是重新开始
 ```
 
 两个入口都从 driver 取数，因此检查点不会静默漏掉噪声流。保证范围：
 
-- **只支持带种子的噪声源**：用 `seed=` 构造；不透明 `rng=<generator>` 无法恢复，
-  `capture_simulation` 会在**采集时**就拒绝并提示改法；
-- **同代码、同后端、同模型**：引擎记录 driver 能读到的字段（`dt`、系综、bead 数、温度、
-  传播子、耦合、`tau`，NPT 另加压强、`tau_p`、活塞质量），不符即拒绝。引擎**不哈希权重**，
-  模型一致由使用者负责；可选 `model_fingerprint=` 原样记录并比较；
+- **使用可恢复的噪声源。** 重建驱动时沿用相同的轨迹种子或组件种子。如果活跃的 PILE 或 BZP 算子使用
+  不透明生成器，`capture_simulation` 会在采集时报告。
+- **同代码、同后端、同模型。** 严格恢复核对积分配置与实际使用的随机流。要绑定特定力模型，
+  保存时传 `model_fingerprint=`。恢复时从本次加载的模型取得指纹并传入，或使用能提供指纹的
+  provider。指纹缺失或不同会在目标轨迹被修改前报错。
 - **不支持未知动力学组件**：带 constraints/observers/updaters/hooks 的 driver 拒绝恢复；
 - **续跑 driver 必须用 `initializer=[]`**，否则第一步会重跑初始化器覆盖恢复内容；
-- 时钟、两路噪声计数与活塞状态都会恢复；恢复出的数组是**独立副本**，不是检查点的视图。
+- 载入时钟、全部活跃噪声流计数及 BZP 活塞状态后，恢复的数组各自独立。读取方支持顶层含有旧 v2
+  文件对的目录。新 v3 格式将 JSON 和 NPZ 一起发布到 `checkpoint.snapshot/` 子目录。两种格式都向
+  `load_checkpoint` 传外层目录。保存中断后可在原路径重试。
 
 从旧状态开启**新阶段**（改 `dt` 或 `T`）不会复现原轨迹，需要显式新建阶段。
 

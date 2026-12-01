@@ -172,11 +172,10 @@ RPMD with physical bead masses. Five ensembles, all reachable through the standa
 ```python
 from pydyn.dynamics import PIMDNVT, RingPolymerInitializer, Simulation
 
-ensemble = PIMDNVT(bead_evaluator, tau=0.1, seed=2026)   # seed=, not rng=
+ensemble = PIMDNVT(bead_evaluator, tau=0.1)
 simulation = Simulation(
     state, context, dt_ps,
-    [RingPolymerInitializer(rng=cp.random.default_rng(2026))],
-    ensemble,
+    [RingPolymerInitializer()], ensemble, trajectory_seed=2026,
 )
 simulation.run(steps)
 ```
@@ -199,7 +198,7 @@ save_checkpoint(capture_simulation(simulation), "run.ckpt")     # after any numb
 # restore into a trajectory that is still being integrated.
 # 重建 state、extension 与系综：检查点描述它们，但不返回活对象。复用正在运行的 driver 的
 # 对象会恢复进一条仍在积分的轨迹。
-resume = Simulation(state, context, dt_ps, [], ensemble)        # no initializers
+resume = Simulation(fresh_state, context, dt_ps, [], fresh_ensemble, trajectory_seed=2026)
 restore_simulation_checkpoint(load_checkpoint("run.ckpt"), resume)
 resume.run(more_steps)                                          # continues, it does not restart
 ```
@@ -207,23 +206,22 @@ resume.run(more_steps)                                          # continues, it 
 `capture_simulation` and `restore_simulation_checkpoint` both work from the driver, so a
 checkpoint cannot silently miss a noise stream. What is guaranteed:
 
-- **seeded noise sources only.** Construct the ensemble with `seed=`; an opaque
-  `rng=<generator>` cannot be restored and `capture_simulation` refuses it at capture
-  time rather than at resume time.
-- **same code, same backend, same model.** The engine records the fields a driver can
-  read (`dt`, ensemble, bead count, temperature, propagator, coupling, `tau`, and for
-  NPT the pressure, `tau_p` and piston mass) and refuses a restore whose values differ.
-  It does **not** hash model weights or operator implementations: keeping the model the
-  same is the caller's responsibility. An optional `model_fingerprint=` string is
-  recorded and compared verbatim if you want a reminder.
+- **Seeded noise sources.** Use `Simulation(..., trajectory_seed=2026)` to derive
+  trajectory-local streams, or set component seeds yourself. An explicit component
+  seed or generator takes precedence. Checkpoint capture requires restorable noise
+  streams for the active thermostat and piston.
+- **Model and dynamics identity.** A strict restore checks the integration settings
+  and active noise operators. If the checkpoint includes a `model_fingerprint`,
+  supply the identity of the model loaded for the new run, or use a provider that
+  exposes it. A missing or different identity fails before any target state is written.
 - **no unknown dynamical components or bias wrappers.** A driver carrying constraints,
   observers, updaters, hooks, or `CentroidBiasBeadEvaluator` is refused at capture and
-  restore time (`FORMAT_VERSION = 2` binds `checkpoint.json` and `checkpoint.npz` with
-  `npz_sha256`).
+  restore time. The v3 writer publishes metadata and arrays together in a
+  `checkpoint.snapshot/` subdirectory. The reader also accepts existing v2 directories.
 - **the resume driver is built with `initializer=[]`.** A driver that still carries
   initializers would re-run them on the first step and overwrite the restore.
-- Restoration includes the clock, both noise streams and the piston state; restored
-  arrays are independent copies, not views of the checkpoint.
+- Restoration owns its arrays and recovers the clock, each active random stream and
+  the BZP piston state when present.
 
 Starting a *new* stage from an old state (changing `dt` or `T`) is a different operation
 and does not reproduce the original trajectory; construct a fresh stage explicitly.

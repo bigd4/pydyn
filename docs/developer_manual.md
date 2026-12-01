@@ -1332,13 +1332,13 @@ from adapter parity, and bounds dynamics to at most eight validation steps.
 
 ### Ensembles and module layout
 
-- [`pydyn/dynamics/ringpolymer.py`](../pydyn/dynamics/ringpolymer.py): normal-mode
-  transforms, spring energies, and kinetic/pressure estimators (`K_cv`, `K_prim`,
-  `K_vir`, `stress_cv`).
-- [`pydyn/dynamics/ensembles/pimd.py`](../pydyn/dynamics/ensembles/pimd.py):
-  `PIMDNVE`, `PIMDNVT` (PILE-L), and isotropic BZP `PIMDNPT`.
-- [`pydyn/dynamics/ensembles/pimd_mtk.py`](../pydyn/dynamics/ensembles/pimd_mtk.py):
-  anisotropic / full-tensor MTK `PIMDMTKNPT` and `PIMDMTKNPH`.
+The [PIMD package](../pydyn/dynamics/pimd/) owns normal-mode algebra
+(`ringpolymer`), physical estimators (`estimators`), integration operators
+(`operators`), NVE/PILE/BZP ensembles (`ensembles`) and MTK ensembles (`mtk`).
+It also owns bead force evaluation, initialization, recording, restart and
+trajectory comparison. Shared state extensions stay in `pydyn.state`.
+The existing `pydyn.dynamics` exports and the former PIMD module paths resolve
+to the same objects.
 
 ### Core conventions
 
@@ -1349,6 +1349,35 @@ from adapter parity, and bounds dynamics to at most eight validation steps.
   arrays must call `extension.sync_from_beads(state)`.
 - Estimators: `K_cv` and `stress_cv` (centroid-virial, quote these for physical
   observables), plus `K_prim` and `K_vir` for diagnostics.
+- Isotropic BZP checks that all axes are periodic before initialization writes.
+  Coupled MTK normal axes require identical target pressure schedules. PILE NVT
+  and BZP NPT exchange unrecorded heat, so their conserved-energy query returns
+  `None`. For diagnostics call `get_ring_polymer_hamiltonian`, or BZP's
+  `get_extended_enthalpy`. MTK NPH reports conserved enthalpy for static targets.
+- Normal-mode propagation retains coefficients for a bounded number of current
+  timestep/temperature combinations. Exact and Cayley propagation both regenerate
+  discarded coefficients on the current device and stream.
+- Cartesian collective variables used by centroid umbrellas differentiate both
+  positions and the cell under strain. The built-in `MolecularCount` uses
+  `pydyn.bias.colvars.CartesianPCVectorLB` for the cell derivative at fixed
+  Cartesian positions. Custom periodic CVs can use this helper inside composed
+  Torch modules. A fully nonperiodic molecule can use a zero ASE cell.
+
+With `Simulation(..., trajectory_seed=n)`, the PIMD ensemble derives independent
+initializer, PILE and BZP seeds for the actual component instances. A repeated
+operator slot shares one stream. Independent PILE instances advance separate
+counters. A supplied component seed or generator wins. Resume uses the same
+role assignment with an empty initializer list.
+
+`pydyn.protocols.BatchForceProviderLike.compute_batch(states, context, *, properties)`
+receives isolated single-bead inputs in bead order. The supported built-in
+`ForceEvaluator` must route every requested property to the same provider. Return
+plain FP64 arrays on the input backend/device and current stream, with shapes
+`(P,)` for energy, `(P, N, 3)` for forces and `(P, 3, 3)` for virial.
+`BeadForceEvaluator.evaluate(..., properties=...)` can request a subset or an
+empty packet. The existing `compute` method serves the configured superset.
+Packets own their arrays. A selected batch method's exception propagates to
+the caller; unknown and mixed routes use scalar evaluation.
 - Units: Angstrom, amu, ps, eV. `omega_max = 2P/(beta*hbar)`, so the stable
   timestep shrinks as `1/P`; holding `omega_max*dt` fixed is the usual rule.
 
@@ -1402,16 +1431,19 @@ from adapter parity, and bounds dynamics to at most eight validation steps.
 
 ### Recovery and checkpoint boundaries
 
-- `pydyn/dynamics/pimd_checkpoint.py`: seeded noise sources only, same
-  code/backend/model, no unknown dynamical components, resume driver built with
-  `initializer=[]`. Model identity is the caller's responsibility; an optional
-  `model_fingerprint` is recorded verbatim. The engine does not certify `P`/`dt`
-  convergence, equilibration, or property accuracy.
-- **Current scope gap**: `PIMDMTKNPT`, `PIMDMTKNPH`, and biased PIMD drivers
-  (`CentroidBiasBeadEvaluator`) are not integrated into `pimd_checkpoint.py` and are
-  unconditionally refused at capture/restore time. `pimd_checkpoint.py`
-  (`FORMAT_VERSION = 2`) atomically stages `checkpoint.json` and `checkpoint.npz`
-  and binds them via `npz_sha256`.
+The [checkpoint code](../pydyn/dynamics/pimd/checkpoint.py) restores bare seeded
+PILE NVT and BZP NPT into a fresh driver with `initializer=[]`. It validates
+the live operator order, coefficients, random stream aliases and integration
+settings before writing state. A saved model fingerprint needs independent
+evidence from the target provider or the caller's live model. A numeric target
+temperature and an equal `Constant` schedule have the same signature.
+
+The v3 writer stages `checkpoint.json` and `checkpoint.npz`, binds them with
+`npz_sha256`, and publishes the directory in one rename to `checkpoint.snapshot/`.
+Readers cannot observe a partial pair. A failed save can be retried at the
+same path. A completed snapshot is protected against overwrite. The reader
+supports legacy v2 top-level file pairs and checks their recorded provenance.
+MTK and biased PIMD drivers are outside this checkpoint format.
 
 ### Tests
 

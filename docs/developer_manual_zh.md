@@ -1153,9 +1153,10 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
 
 ### 系综与模块划分
 
-- [`pydyn/dynamics/ringpolymer.py`](../pydyn/dynamics/ringpolymer.py)：简正模变换、弹簧能与动能/压力估计量（`K_cv`、`K_prim`、`K_vir`、`stress_cv`）。
-- [`pydyn/dynamics/ensembles/pimd.py`](../pydyn/dynamics/ensembles/pimd.py)：`PIMDNVE`、`PIMDNVT`（PILE-L）与各向同性 BZP `PIMDNPT`。
-- [`pydyn/dynamics/ensembles/pimd_mtk.py`](../pydyn/dynamics/ensembles/pimd_mtk.py)：各向异性 / 全张量 MTK `PIMDMTKNPT` 与 `PIMDMTKNPH`。
+[PIMD 子包](../pydyn/dynamics/pimd/) 集中维护简正模代数（`ringpolymer`）、物理估计量（`estimators`）、
+积分算子（`operators`）、NVE/PILE/BZP 系综（`ensembles`）和 MTK 系综（`mtk`），也负责逐珠子求力、初始化、
+记录、重启与轨迹对比。共享状态扩展由 `pydyn.state` 维护。已有的 `pydyn.dynamics` 导出和旧模块路径
+指向同一批实现对象。
 
 ### 核心约定
 
@@ -1164,6 +1165,24 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
 - `State.p` 存放物理温度下的**质心**动量；bead 动量存放在 `RingPolymerExtension.bead_p`。
   任何修改 bead 数组的算子出口处都必须调用 `extension.sync_from_beads(state)`。
 - 估计量：物理观测量使用质心-维里估计量 `K_cv` 和 `stress_cv`；`K_prim` 与 `K_vir` 仅作对比诊断。
+- 各向同性 BZP 在初始化改写状态前检查三轴周期性。MTK 的耦合法向轴须使用一致的目标压力调度。
+  PILE NVT 和 BZP NPT 会与热浴交换热量，守恒量查询返回 `None`。可调用
+  `get_ring_polymer_hamiltonian` 查看环聚合物哈密顿量，或在 BZP 中用 `get_extended_enthalpy` 查看扩展焓。
+  MTK NPH 在静态目标下提供守恒焓。
+- 正常模传播只保留有上限的步长及温度系数。精确传播和 Cayley 传播均可在当前设备与流上重新生成已释放的系数。
+- 质心伞形偏置的笛卡尔 CV 对应变求导时同时考虑坐标和晶胞。内置 `MolecularCount` 通过
+  `pydyn.bias.colvars.CartesianPCVectorLB` 取得固定笛卡尔坐标时的晶胞偏导。自定义周期 CV 也可在组合的
+  Torch 模块中使用这个组件。全非周期分子可使用 ASE 的零晶胞。
+
+`Simulation(..., trajectory_seed=n)` 按实际组件为初始化器、PILE 和 BZP 派生独立种子。重复出现的同一算子
+共用一条随机流，不同的 PILE 实例各自计数。组件显式指定的种子或生成器优先。续跑驱动使用空初始化器列表，
+仍能得到同样的算子流分配。
+
+`pydyn.protocols.BatchForceProviderLike.compute_batch(states, context, *, properties)` 按 bead 顺序接收
+相互隔离的单 bead 输入。受支持的内置 `ForceEvaluator` 须把请求的所有属性路由给同一个 provider。返回值为
+输入后端、设备及当前流上的标准 FP64 数组，能量形状为 `(P,)`，力为 `(P, N, 3)`，维里为 `(P, 3, 3)`。
+`BeadForceEvaluator.evaluate(..., properties=...)` 可请求子集或空包，已有 `compute` 继续返回配置的属性超集。
+返回的力包拥有独立数组。选中的批量方法抛错时直接传出，混合路由或无法判定路由的情况则逐 bead 计算。
 - 单位与步长：Å、amu、ps、eV。最高模频率 `omega_max = 2P/(beta*hbar)`，稳定时间步长随 `1/P` 缩小，
   通常保持 `omega_max*dt` 固定。
 
@@ -1200,11 +1219,13 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
 
 ### 恢复与 checkpoint 边界
 
-- `pydyn/dynamics/pimd_checkpoint.py`：仅支持带种子的随机源，要求相同代码/后端/模型，不允许未知动力学组件，恢复 driver 需传 `initializer=[]`。
-  `FORMAT_VERSION = 2` 原子暂存 `checkpoint.json` 与 `checkpoint.npz` 并通过 `npz_sha256` 绑定校验。
-  模型身份由调用方负责，可选 `model_fingerprint` 原样记录。引擎不对 `P`/`dt` 收敛性、平衡态或性质精度做认证。
-- **当前支持缺口**：`PIMDMTKNPT`、`PIMDMTKNPH` 以及带偏置的 PIMD（`CentroidBiasBeadEvaluator`）均未接入 `pimd_checkpoint.py`，
-  在 `capture_simulation` 与 `restore_simulation` 阶段一律拒绝。
+[检查点模块](../pydyn/dynamics/pimd/checkpoint.py) 支持带种子、无偏置的 PILE NVT 和 BZP NPT。
+恢复端用 `initializer=[]` 新建驱动。写入状态前核对实际算子顺序、系数、随机流共享关系以及积分配置。
+保存过模型指纹时，恢复方须从实际加载的模型提供指纹，或从目标 provider 取得。数值温度与同值 `Constant` 调度等价。
+
+v3 格式先写好 `checkpoint.json` 和 `checkpoint.npz`，通过 `npz_sha256` 关联，再一次重命名发布到
+`checkpoint.snapshot/`。读取方只能看到完整文件对。保存中断可在原路径重试，完整检查点受覆盖保护。
+读取方也支持 v2 的顶层文件对，并核对其中记录的来源信息。当前格式的适用范围限于上述两种无偏置系综。
 
 ### 测试与验证
 

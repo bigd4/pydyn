@@ -309,18 +309,40 @@
   after a bead-convergence check for the system at hand. The engine does not decide
   whether that has been done.
 
-- Checkpoint/restore supports seeded NVT/NPT only. Construct ensembles with `seed=`;
-  an opaque `rng=` cannot be restored and `capture_simulation` refuses it at capture
-  time. The engine records what a driver can read (`dt`, ensemble, bead count,
-  temperature, propagator, coupling, `tau`, plus NPT pressure/`tau_p`/piston mass) and
-  refuses a mismatch; it does **not** hash model weights, so model identity remains the
-  caller's responsibility. Drivers carrying constraints, observers, updaters or hooks
-  are outside the restore surface. A resume driver is built with `initializer=[]`.
+- PIMD implementation belongs in `pydyn.dynamics.pimd`. Keep shared State extensions
+  in `pydyn.state`, classical ensembles in `pydyn.dynamics.ensembles`, and historical
+  PIMD imports bound to the canonical objects. Preserve signed v2 operator identities
+  only for verified original built-in methods and matching time coefficients.
 
-- `Simulation._failed` means the clock and the state disagree (a half step), not that
-  something raised. The commit boundary is explicit: physics, clock, updaters and
-  `after_step` hooks must all succeed before a later exception counts as observation
-  only. Capture and further steps are refused on a failed driver.
+- Checkpoint/restore supports bare seeded PILE NVT and BZP NPT. Walk the actual
+  operator list and preserve independent streams, repeated slots and draw counters.
+  Opaque generators and unsupported components are refused at capture. Restore into
+  a fresh driver with `initializer=[]`. Validate settings, topology and any stamped
+  model fingerprint against the live target before writing. Publish v3 JSON and NPZ
+  together; keep complete checkpoints protected and genuine v2 pairs readable.
+
+- Lock a hooked trajectory on observer failure, even after commit, and notify each
+  active error hook once. Preserve the committed clock and history. Partial physics
+  failures lock the driver. A post-commit observer failure on a plain driver retains
+  its existing continuation behavior.
+
+- BZP isotropic pressure requires three periodic axes. Coupled MTK normal axes
+  require equal pressure targets. PILE NVT and BZP NPT expose Hamiltonian and
+  enthalpy diagnostics separately from conserved energy. MTK NPH checks static
+  temperature and stress schedules when reporting conserved enthalpy.
+- Keep normal-mode matrix and coefficient caches bounded across temperature ramps
+  and scoped to the actual propagation device/stream. Bead-force cache keys follow
+  live property routes and provider identity; incomplete routing requires recomputation.
+- Physical PIMD kinetic energy uses the centroid-virial estimator; expose centroid
+  momentum energy and temperature separately. Pressure and stress require the bead
+  virial. Preserve the ensemble's sign convention and explicitly requested units.
+- Trajectory seeds derive separate initializer, particle and piston streams. Preserve
+  explicit component RNG settings and shared active slots. Batch bead forces only
+  when an unchanged built-in route resolves to one declared batch provider. Preserve
+  per-bead input isolation, result ownership, requested properties and failure behavior.
+- Cartesian CV virials include both position and cell derivatives. Periodic vector
+  code used inside a composed Cartesian CV must supply the partial cell derivative
+  at fixed positions so a molecular virial is counted once.
 - A centroid bias (route B) adds ``P*V(q_c)`` to the ring Hamiltonian, so every bead
   feels the same force ``-grad V(q_c)`` and each bead carries ``V(q_c)``. Do **not**
   divide the kick force by ``P`` again: the chain-rule ``1/P`` from ``dq_c/dq_b`` is
