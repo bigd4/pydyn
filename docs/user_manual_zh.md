@@ -392,6 +392,44 @@ state = State().from_atoms(atoms)
 使用同一方向矢量估计式，分母接近零时返回零。对于只依赖方向的 Heisenberg 模型，
 仅改变磁矩大小不会缩放这一诊断温度。
 
+### 界面 DMI 与冻结 eager SOC 场
+
+`InterfacialDMIForceModel` 接收有向半键 `bonds` 和可选整数镜像 `images`，
+r_ij = r_j-r_i + image @ box。二选一提供极矢量 `normals`（3 或 M×3），
+或轴矢量 `d_vectors`（M×3，eV）。默认 J=0.001 eV、D0=0.00055 eV，
+D_ij=D0*(单位法向 × rhat_ij)。每条镜像键只出现一次；反向时镜像和 D 都取反。
+不同周期镜像不会合并。连接关系显式给出，不做截断搜索。由法向计算的 D 随当前
+坐标/晶胞更新；结构法向变化时，调用方同步更新 `normals`，原位修改会使缓存失效。
+O(3) 变换中坐标/法向为极矢量，自旋/D/磁场为轴矢量。
+
+`EagerSOCMiaoForceModel(neighbors, loaded_model, cutoff=3.0)` 接收已加载
+state_dict 的 eager HOTPP SOC 模型，独立复制为 CUDA FP32 并冻结参数，保留输入
+磁矩梯度。eager 模块缺少 cutoff 元数据时显式传原始输入 cutoff，近邻须为覆盖它的
+完整有向列表。适配器仅保留严格位于模型截断内的边，并保留范围内的不同周期镜像。
+每次请求使用新的输入字典和计算图，保持原模型的特征定义。
+它请求 `magnetic_forces`，即完整 F_m=-∂E/∂m；不使用 HOTPP 的方向导数输出。
+
+两个接口均给出 MAGNETIC_ENERGY（eV）、MAGNETIC_FORCES（eV/μB）和
+SPIN_TORQUES=固定名义磁矩*F_m（eV）；eager 接口另提供总 POTENTIAL_ENERGY。
+这些接口用于自旋求场，耦合原子 MD 需要另行路由原子力。SIB 内部已有磁矩倒数和
+交叉积。可选布尔 `magnetic_mask` 必须匹配名义磁矩 >0.01 μB 的位点；非磁性 marker
+要求名义磁矩和方向严格为零，保留全部几何信息。
+
+SIB 中间态允许方向数组非单位化，m=固定名义磁矩*vector；两个接口和
+`SpinExtension.copy()` 都不重新单位化。DMI 在球外按双线性公式延拓，eager 路径
+按原 HOTPP 在该原始 m 处的能量求导，两者的球外行为可能不同。
+
+在 TorchScript 的 `MiaoForceModel(..., spin=True)` 接口中，`SPIN_TORQUES` 请求
+方向导数。显式请求 `MAGNETIC_FORCES` 得到原始磁矩的完整负梯度，先请求方向或几何
+导数也适用。启用自旋的 TorchScript 调用关闭 JIT 优化，以保证梯度完整。
+
+[使用示例](../examples/spin/dmi-soc-sib/README.md) 对两条路径采用同一 SIB，
+dt=0.001 ps、alpha=0.1、T=0 K，仅运行 4 步。状态/积分和输出 FP64，模型 FP32，
+关闭 autocast。Tesla 单位 B=F_m/μB_eV_per_T；SPIN_TORQUES 的单位是 eV。
+`python -m tools.validate_spin_fields --help` 给出外部模型工厂和 ASE full 标签入口，
+分别检查解析标签、原始 FP32 模型、独立 ASE/FP64 对照、拟合误差及少量 SIB 步。
+入口不训练、不运行生产轨迹。
+
 ### 上下文
 
 `SimulationContext` 存储热力学目标和约束。压力和应力输入可使用 `bar`、
