@@ -11,13 +11,14 @@ bead 坐标计算，因此能量守恒与 ``P = 1`` 退化都用积分器看不�
 """
 
 import math
+import weakref
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from pydyn.constants import Constants
-from pydyn.context import pressure_from_eVA3
+from pydyn.context import SimulationContext, pressure_from_eVA3
 from pydyn.dynamics.beadforce import BeadForceEvaluator
 from pydyn.dynamics.ensembles.pimd import (
     BeadKickOp,
@@ -33,6 +34,7 @@ from pydyn.dynamics.ringpolymer import (
     mode_to_bead,
 )
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+from pydyn.schedules import LinearRamp
 from pydyn.state import RingPolymerExtension
 
 N_ATOMS = 4
@@ -207,22 +209,107 @@ class TestModePropagation:
         assert np.allclose(state.r, centroid_r, atol=1e-15)
         assert np.allclose(state.p, centroid_p, atol=1e-15)
 
-    def test_single_bead_is_a_noop(self):
+    @pytest.mark.parametrize("kind", ["exact", "cayley"])
+    def test_single_bead_is_a_noop(self, kind):
         state, extension = _make_system(1, amplitude=0.1)
         before_r = extension.bead_r.copy()
         before_p = extension.bead_p.copy()
-        ModePropagationOp().apply(state, _context(), 0.0005)
+        ModePropagationOp(kind).apply(state, _context(), 0.0005)
         assert np.array_equal(extension.bead_r, before_r)
         assert np.array_equal(extension.bead_p, before_p)
 
-    def test_cache_is_keyed_on_dt(self):
-        """Changing the sub-step must not reuse the previous coefficients."""
-        op = ModePropagationOp()
+    @pytest.mark.parametrize("kind", ["exact", "cayley"])
+    def test_cache_tracks_timestep_and_bead_count(self, kind):
+        op = ModePropagationOp(kind)
         first = op._coefficients(4, 300.0, 0.5, np)
         second = op._coefficients(4, 300.0, 0.25, np)
+        assert second[0] is first[0]
         assert not np.allclose(first[1], second[1])
         again = op._coefficients(4, 300.0, 0.5, np)
-        assert again[1] is first[1] and again[2] is first[2]
+        assert all(new is old for new, old in zip(again, first))
+
+        other = op._coefficients(5, 300.0, 0.5, np)
+        np.testing.assert_array_equal(other[0], build_mode_matrix(5, xp=np))
+        again = op._coefficients(5, 300.0, 0.5, np)
+        assert all(new is old for new, old in zip(again, other))
+
+    @pytest.mark.parametrize("kind", ["exact", "cayley"])
+    @pytest.mark.parametrize("P", [2, 5])
+    def test_temperature_ramp_reuses_matrix_and_bounds_coefficients(
+        self, kind, P, monkeypatch
+    ):
+        state, extension = _make_system(P)
+        reference_state, reference_extension = _make_system(P)
+        context = SimulationContext(LinearRamp(200.0, 800.0, 0.0, 0.256))
+        op = ModePropagationOp(kind)
+        reference = ModePropagationOp(kind)
+        original_coefficients = op._coefficients
+        matrix = original_coefficients(P, 200.0, 0.0005, np)[0]
+        coefficients = []
+
+        def track_coefficients(beads, temperature, dt, xp):
+            result = original_coefficients(beads, temperature, dt, xp)
+            assert result[0] is matrix
+            coefficients.append(tuple(weakref.ref(array) for array in result[1:]))
+            return result
+
+        def recompute_coefficients(beads, temperature, dt, xp):
+            transform = build_mode_matrix(beads, xp=xp)
+            theta = mode_frequencies(beads, temperature, xp=xp) * dt
+            if kind == "exact":
+                return transform, xp.cos(theta), xp.sin(theta)
+            half_squared = (theta / 2.0) ** 2
+            denominator = 1.0 + half_squared
+            return transform, (1.0 - half_squared) / denominator, theta / denominator
+
+        monkeypatch.setattr(op, "_coefficients", track_coefficients)
+        monkeypatch.setattr(reference, "_coefficients", recompute_coefficients)
+
+        for first_step, dt in [(0, 0.0005), (128, 0.001)]:
+            for step in range(first_step, first_step + 128):
+                conditions = context.resolve(step=step, time=step / 1000.0)
+                op.apply(state, conditions, dt)
+                reference.apply(reference_state, conditions, dt)
+
+            np.testing.assert_array_equal(extension.bead_r, reference_extension.bead_r)
+            np.testing.assert_array_equal(extension.bead_p, reference_extension.bead_p)
+            live = sum(
+                cosine() is not None or sine() is not None
+                for cosine, sine in coefficients
+            )
+            assert live <= 2
+
+    def test_cuda_cache_is_local_to_the_active_device_and_stream(self):
+        import cupy as cp
+
+        try:
+            device_count = cp.cuda.runtime.getDeviceCount()
+        except cp.cuda.runtime.CUDARuntimeError as error:
+            pytest.skip(f"CUDA is unavailable ({error})")
+        if not device_count:
+            pytest.skip("No visible CUDA device")
+
+        op = ModePropagationOp()
+        args = (4, 300.0, 0.0005)
+        cpu = op._coefficients(*args, np)
+
+        def check_lookup(previous, device):
+            current = op._coefficients(*args, cp)
+            again = op._coefficients(*args, cp)
+            assert all(new is old for new, old in zip(again, current))
+            assert all(array.device.id == device for array in current)
+            assert all(new is not old for new, old in zip(current, previous))
+            np.testing.assert_array_equal(cp.asnumpy(current[0]), cpu[0])
+            return current
+
+        with cp.cuda.Device(0):
+            with cp.cuda.Stream(non_blocking=True):
+                nondefault = check_lookup(cpu, 0)
+            with cp.cuda.Stream.null:
+                default = check_lookup(nondefault, 0)
+        if device_count > 1:
+            with cp.cuda.Device(1), cp.cuda.Stream.null:
+                check_lookup(default, 1)
 
     def test_rejects_unknown_kind(self):
         with pytest.raises(ValueError, match="not supported"):

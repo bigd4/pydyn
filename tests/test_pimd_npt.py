@@ -2,11 +2,11 @@
 BZP 等温等压算子与系综的测试。
 
 The conventions under test are the ones the design already fixes: the piston mass
-``W = 3*N*tau_p^2*P*k_B*T_ref``, the ``/P`` form of the conserved enthalpy with
+``W = 3*N*tau_p^2*P*k_B*T_ref``, the ``/P`` form of the instantaneous enthalpy with
 ``ln V`` carrying no extra ``P``, and a scaling range of **centroid and cell only**
 -- a quantum fluctuation is not tied to the cell.
 
-被测约定正是设计已定的三条：活塞质量 ``W``、保守焓的整体 ``/P`` 形式（``ln V`` 不带额外
+被测约定正是设计已定的三条：活塞质量 ``W``、瞬时焓的整体 ``/P`` 形式（``ln V`` 不带额外
 ``P``）、以及**只缩质心与 cell** 的缩放范围——量子涨落不随盒子缩放。
 """
 
@@ -17,15 +17,17 @@ import numpy as np
 import pytest
 
 from pydyn.constants import Constants
-from pydyn.context import pressure_from_eVA3
+from pydyn.context import SimulationContext, pressure_from_eVA3
 from pydyn.dynamics.beadforce import BeadForceEvaluator
+from pydyn.dynamics.driver import Simulation
 from pydyn.dynamics.ensembles.pimd import (
     BZPCentroidCellOp,
     BZPBarostatOUOp,
     PIMDNPT,
+    PIMDNVT,
 )
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
-from pydyn.state import RingPolymerExtension
+from pydyn.state import RingPolymerExtension, State, use_backend
 
 from tests.test_pimd_ops import (
     HarmonicProvider,
@@ -136,7 +138,7 @@ class TestCentroidCellScaling:
         )
 
 
-class TestConservedEnthalpy:
+class TestExtendedEnthalpy:
     """``H = H_R/P + ½Wv²/P + p_ext V − k_B T ln V``."""
 
     def test_components_are_the_documented_ones(self):
@@ -150,13 +152,13 @@ class TestConservedEnthalpy:
         ensemble.prepare_barostat(state, context)
         ensemble.barostat.velocity = 0.05
 
-        internal = PIMDNPT.__mro__[1].get_conserved_energy(ensemble, state, context)
+        internal = ensemble.get_ring_polymer_hamiltonian(state, context)
         expected = internal / P
         expected += 0.5 * ensemble.barostat.mass * 0.05**2 * Constants.mv2_to_e / P
         expected += 0.0 * state.volume
         expected -= Constants.kB * 300.0 * math.log(float(state.volume))
         assert math.isclose(
-            ensemble.get_conserved_energy(state, context), expected, rel_tol=1e-13
+            ensemble.get_extended_enthalpy(state, context), expected, rel_tol=1e-13
         )
 
     def test_pressure_term_uses_the_external_pressure(self):
@@ -169,11 +171,106 @@ class TestConservedEnthalpy:
         context = _context(300.0)
         low.prepare_barostat(state, context)
         high.prepare_barostat(state, context)
-        gap = high.get_conserved_energy(state, context) - low.get_conserved_energy(
+        gap = high.get_extended_enthalpy(state, context) - low.get_extended_enthalpy(
             state, context
         )
         expected = 1.0 / pressure_from_eVA3(1.0, "GPa") * float(state.volume)
         assert math.isclose(gap, expected, rel_tol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "ensemble_type,diagnostic",
+    [
+        (PIMDNVT, "get_ring_polymer_hamiltonian"),
+        (PIMDNPT, "get_extended_enthalpy"),
+    ],
+)
+def test_stochastic_bath_reports_only_instantaneous_energy(ensemble_type, diagnostic):
+    state, extension = _npt_state()
+    evaluator = BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+    ensemble = ensemble_type(evaluator, seed=7)
+    context = SimulationContext(300.0).resolve(step=0, time=0.0)
+    assert ensemble.get_conserved_energy(state, context) is None
+
+    if isinstance(ensemble, PIMDNPT):
+        ensemble.prepare_barostat(state, context)
+    energy = getattr(ensemble, diagnostic)
+    before = energy(state, context)
+    positions = extension.bead_r.copy()
+
+    ensemble.thermostat.apply(state, context, 0.001)
+
+    np.testing.assert_array_equal(extension.bead_r, positions)
+    assert energy(state, context) != pytest.approx(before, abs=1e-12)
+    assert ensemble.get_conserved_energy(state, context) is None
+
+
+class TestBZPPeriodicity:
+    @staticmethod
+    def _ensemble():
+        return PIMDNPT(
+            BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)),
+            seed=7,
+        )
+
+    @pytest.mark.parametrize("entry", ["initialize", "step"])
+    def test_simulation_rejects_open_axis_before_initializers(self, entry):
+        class Initializer:
+            def initialize(self, state, conditions):
+                pytest.fail("an initializer ran for an unsupported periodicity")
+
+        with use_backend("numpy"):
+            state = State(
+                r=np.zeros((2, 3)), p=np.zeros((2, 3)), m=np.ones(2),
+                box=np.eye(3) * 8.0, pbc=np.array([True, True, False]),
+            )
+            extension = RingPolymerExtension(P=2, T_ref=300.0)
+            state.register_extension(extension)
+            sim = Simulation(
+                state, SimulationContext(300.0), 0.0005, [Initializer()], self._ensemble()
+            )
+
+            with pytest.raises(ValueError, match="periodic boundaries on all three axes"):
+                getattr(sim, entry)()
+
+            assert extension.bead_r is None and extension.bead_p is None
+            assert sim.ensemble.barostat.mass is None
+            assert sim.step_count == 0
+
+    @pytest.mark.parametrize("pbc", [(True, False, True), None])
+    @pytest.mark.parametrize("prepared", [False, True])
+    def test_direct_step_rejects_open_axis_before_writes(self, pbc, prepared):
+        state, extension = _npt_state()
+        ensemble = self._ensemble()
+        context = SimulationContext(300.0).resolve(step=0, time=0.0)
+        if prepared:
+            ensemble.prepare_barostat(state, context)
+        state.pbc = pbc
+        mass = ensemble.barostat.mass
+        arrays = (state.r, state.p, state.box, extension.bead_r, extension.bead_p)
+        before = tuple(array.copy() for array in arrays)
+
+        with pytest.raises(ValueError, match="periodic boundaries on all three axes"):
+            ensemble.step(state, context, 0.0005)
+
+        after = (state.r, state.p, state.box, extension.bead_r, extension.bead_p)
+        for expected, actual in zip(before, after):
+            np.testing.assert_array_equal(actual, expected)
+        assert ensemble.barostat.mass == mass
+        assert ensemble.thermostat.draws == ensemble.barostat.draws == 0
+
+    def test_fully_periodic_skew_cell_is_supported(self):
+        state, _ = _npt_state()
+        state.box[1, 0] = 0.6
+        ensemble = self._ensemble()
+        context = SimulationContext(300.0).resolve(step=0, time=0.0)
+        old_box = state.box.copy()
+
+        ensemble.step(state, context, 0.0005)
+
+        scale = state.box[0, 0] / old_box[0, 0]
+        assert scale != 1.0
+        np.testing.assert_allclose(state.box, old_box * scale, rtol=1e-14)
 
 
 class TestNPHDrift:
@@ -208,13 +305,13 @@ class TestNPHDrift:
             (piston_kick, 0.5), (kick, 0.5),
         ]
 
-        reference = ensemble.get_conserved_energy(state, context)
+        reference = ensemble.get_extended_enthalpy(state, context)
         worst = 0.0
         for _ in range(steps):
             ensemble.step(state, context, dt)
             worst = max(
                 worst,
-                abs(ensemble.get_conserved_energy(state, context) - reference),
+                abs(ensemble.get_extended_enthalpy(state, context) - reference),
             )
         return worst / max(abs(reference), 1e-12)
 

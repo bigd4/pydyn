@@ -1,6 +1,6 @@
 """Simulation context, target-stress schedules, and resolved conditions."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from types import MappingProxyType
 from typing import List, Mapping, Optional, Sequence
@@ -151,6 +151,7 @@ class ResolvedSimulationContext:
     target_stress_is_static: bool
     constraints: Sequence[ConstraintLike]
     reference_target_temp: Optional[float] = None
+    target_temp_is_static: bool = field(default=True, kw_only=True)
 
     def get_target_stress(self, component: str, unit: str = "bar") -> float:
         """Return one resolved stress component in the requested unit."""
@@ -166,7 +167,7 @@ class ResolvedSimulationContext:
 
 
 class SimulationContext:
-    """Time-independent simulation settings and scheduled target stress."""
+    """Simulation settings with optional temperature and stress schedules."""
 
     def __init__(
         self,
@@ -191,14 +192,24 @@ class SimulationContext:
         else:
             target_stress = self.target_stress.resolve(step=step, time=time)
             target_stress_is_static = self.target_stress.is_static
+
+        temperature = self.target_temp
+        value_at = getattr(temperature, "value_at", None)
+        if callable(value_at):
+            target_temp = value_at(step=step, time=time)
+            reference_target_temp = value_at(step=0, time=0.0)
+            target_temp_is_static = isinstance(temperature, Constant)
+        else:
+            target_temp = reference_target_temp = temperature
+            target_temp_is_static = True
+
         return ResolvedSimulationContext(
-            target_temp=(self.target_temp.value_at(step=step, time=time)
-                         if callable(getattr(self.target_temp, "value_at", None)) else self.target_temp),
+            target_temp=target_temp,
             target_stress=target_stress,
             target_stress_is_static=target_stress_is_static,
             constraints=tuple(self.constraints),
-            reference_target_temp=(self.target_temp.value_at(step=0, time=0.)
-                                   if callable(getattr(self.target_temp, "value_at", None)) else self.target_temp),
+            reference_target_temp=reference_target_temp,
+            target_temp_is_static=target_temp_is_static,
         )
 
     def get_temperature(self, state: StateLike) -> float:

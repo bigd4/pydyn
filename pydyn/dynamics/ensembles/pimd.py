@@ -18,7 +18,9 @@ the first step.
 力踢与恒温器都会改变质心动量，否则两种表示在第一步之后就会分叉。
 """
 
+from collections import OrderedDict
 import math
+from threading import current_thread
 from typing import Any, Dict, Optional, Tuple
 
 import cupy as cp
@@ -230,7 +232,12 @@ class ModePropagationOp(Operator):
                 f"{self.SUPPORTED_KINDS}"
             )
         self.kind = kind
-        self._cache: Dict[Tuple[Any, ...], Tuple[Any, Any, Any]] = {}
+        self._matrix_key = None
+        self._matrix_stream = None
+        self._mode_matrix = None
+        self._cache: OrderedDict[
+            Tuple[float, float, str], Tuple[Any, Any, Any]
+        ] = OrderedDict()
 
     def _coefficients(
         self, P: int, temperature: float, dt: float, xp: Any
@@ -239,22 +246,33 @@ class ModePropagationOp(Operator):
 
         返回本步的 ``(模矩阵, 余弦项, 正弦项)``。
 
-        The propagator depends on ``omega_k * dt``, so the sub-step ``dt`` is part
-        of the cache key: changing the timestep in the same process must not
-        reuse the previous coefficients.
-
-        传播子依赖 ``omega_k * dt``，因此子步 ``dt`` 是缓存键的一部分：同一进程里改变
-        时间步长不得复用旧系数。
+        Keep one transform and the two most recently used coefficient pairs
+        for its bead count, backend and CUDA stream.
         """
-        key = (P, float(temperature), float(dt), self.kind, xp.__name__)
+        matrix_key = (P, xp)
+        stream = None
+        if xp is cp:
+            stream = cp.cuda.get_current_stream()
+            # CUDA's per-thread default stream shares one handle across threads.
+            thread = current_thread() if stream.ptr == cp.cuda.Stream.ptds.ptr else None
+            matrix_key += (cp.cuda.runtime.getDevice(), thread)
+        if matrix_key != self._matrix_key or stream is not self._matrix_stream:
+            mode_matrix = build_mode_matrix(P, xp=xp)
+            self._cache.clear()
+            self._mode_matrix = mode_matrix
+            self._matrix_key = matrix_key
+            self._matrix_stream = stream
+
+        kind = self.kind
+        key = (float(temperature), float(dt), kind)
         cached = self._cache.get(key)
         if cached is not None:
+            self._cache.move_to_end(key)
             return cached
 
-        mode_matrix = build_mode_matrix(P, xp=xp)
         omega = mode_frequencies(P, temperature, xp=xp)
         theta = omega * dt
-        if self.kind == "exact":
+        if kind == "exact":
             cos_like = xp.cos(theta)
             sin_like = xp.sin(theta)
         else:
@@ -263,8 +281,11 @@ class ModePropagationOp(Operator):
             cos_like = (1.0 - half_squared) / denominator
             sin_like = theta / denominator
 
-        self._cache[key] = (mode_matrix, cos_like, sin_like)
-        return mode_matrix, cos_like, sin_like
+        result = (self._mode_matrix, cos_like, sin_like)
+        self._cache[key] = result
+        if len(self._cache) > 2:
+            self._cache.popitem(last=False)
+        return result
 
     def apply(self, state: Any, context: Any, dt: float) -> None:
         """Rotate every internal mode and return to bead space.
@@ -489,8 +510,8 @@ class _WithoutConstraints:
 
 
 class PIMDBase(Ensemble):
-    """Shared PIMD outputs: estimators, pressure, stress and conserved energy.
-    共享的 PIMD 输出：估计量、压力、应力与守恒能量。
+    """Shared PIMD estimators, pressure, stress and ring-polymer Hamiltonian.
+    共享的 PIMD 估计量、压力、应力与环聚合物哈密顿量。
 
     Every output here consumes the force packet that the integration step already
     produced, so reporting never triggers an extra force evaluation: the packet
@@ -518,8 +539,8 @@ class PIMDBase(Ensemble):
         available = tuple(getattr(force_evaluator, "properties", ()))
         if POTENTIAL_ENERGY not in available:
             raise ValueError(
-                "PIMD ensembles need the potential energy to define the conserved "
-                "quantity; construct BeadForceEvaluator with "
+                "PIMD ensembles need the potential energy for the ring-polymer "
+                "Hamiltonian. Construct BeadForceEvaluator with "
                 f"properties=(FORCES, POTENTIAL_ENERGY[, VIRIAL]), got {available}"
             )
         self.force_evaluator = force_evaluator
@@ -889,16 +910,12 @@ class PIMDBase(Ensemble):
             return stress
         return stress / pressure_from_eVA3(1.0, "GPa") * pressure_from_eVA3(1.0, unit)
 
-    def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:
-        """Extended Hamiltonian ``sum_b K_b + sum_b V_b + V_spring`` in eV.
-        扩展哈密顿量，单位 eV。
+    def get_ring_polymer_hamiltonian(self, state: Any, context: Any) -> float:
+        """Instantaneous Hamiltonian ``sum_b K_b + sum_b V_b + V_spring`` in eV.
+        瞬时环聚合物哈密顿量，单位 eV。
 
-        The potential is **not** divided by ``P``: the physical potential energy
-        estimator is ``(1/P)*sum_b V_b``, a different quantity.  Dividing here
-        would leave something that nothing conserves.
-
-        势能**不**除以 ``P``：物理势能估计量是 ``(1/P)Σ_b V_b``，那是另一个量。在这里除会
-        留下一个什么都不守恒的量。
+        The bead kinetic and potential energy terms are summed over all beads.
+        动能与势能项均对所有 bead 求和。
         """
         extension = _extension(state)
         xp = _array_module(extension.bead_r, extension.bead_p)
@@ -906,7 +923,7 @@ class PIMDBase(Ensemble):
         if POTENTIAL_ENERGY not in packet.available:
             raise ValueError(
                 "the force packet lacks the potential energy needed by the "
-                "conserved quantity"
+                "ring-polymer Hamiltonian"
             )
         kinetic = (
             0.5
@@ -920,6 +937,10 @@ class PIMDBase(Ensemble):
             modes_q, int(extension.P), context.target_temp, state.m, xp=xp
         )
         return float(kinetic + xp.sum(packet.energy) + springs)
+
+    def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:
+        """Return the Hamiltonian conserved by free-ring and physical-force flow."""
+        return self.get_ring_polymer_hamiltonian(state, context)
 
 
 class PIMDNVT(PIMDBase):
@@ -970,6 +991,10 @@ class PIMDNVT(PIMDBase):
             (kick, 0.5),
             (self.thermostat, 0.5),
         ]
+
+    def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:
+        """Return ``None`` because PILE-L exchanges untracked heat with its bath."""
+        return None
 
 
 class BZPBarostatOUOp(Operator):
@@ -1257,12 +1282,10 @@ class PIMDNPT(PIMDBase):
     算子顺序照参考实现：两端都由活塞踢先于粒子踢，两端都带粒子与活塞恒温，质心/盒子的仿射流
     出现两次并与自由传播交错。
 
-    The piston mass is ``W = 3*N*tau_p^2*P*k_B*T_ref`` in ``amu*Angstrom^2`` and is
-    frozen at the reference temperature, per the design's decision that ``W`` must
-    not follow a temperature ramp or the conserved enthalpy stops being conserved.
+    The piston mass is ``W = 3*N*tau_p^2*P*k_B*T_ref`` in ``amu*Angstrom^2``.
+    It remains fixed at the value derived from the reference temperature.
 
-    活塞质量为 ``W = 3·N·τ_p²·P·k_B·T_ref``，单位 ``amu·Å²``，并按设计决定冻结在参考温度：
-    ``W`` 若随温度斜坡变化，守恒焓就不再守恒。
+    活塞质量为 ``W = 3·N·τ_p²·P·k_B·T_ref``，单位 ``amu·Å²``，按参考温度固定。
 
     Attributes:
         barostat: The piston OU operator, exposed for its velocity and mass.
@@ -1340,6 +1363,15 @@ class PIMDNPT(PIMDBase):
             (self.thermostat, 0.5),
             (self.barostat, 0.5),
         ]
+
+    def check_state(self, state: Any) -> None:
+        """Require three periodic axes for isotropic cell scaling."""
+        pbc = state.pbc
+        periodic = _array_module(pbc).asarray(pbc, dtype=bool)
+        if periodic.shape != (3,) or not bool(periodic.all()):
+            raise ValueError(
+                "The isotropic BZP barostat requires periodic boundaries on all three axes"
+            )
 
     def check_context(self, context: Any) -> None:
         """Reconcile the constructor pressure with any stress target on the context.
@@ -1425,6 +1457,7 @@ class PIMDNPT(PIMDBase):
             state: Simulation state. / 模拟状态。
             context: Simulation context. / 模拟环境。
         """
+        self.check_state(state)
         # Only the geometry is needed here; requiring the bead arrays made this
         # impossible on a driver that has not been stepped yet.
         # 这里只需要几何信息；要求 bead 数组存在会让未步进过的 driver 无法调用。
@@ -1445,28 +1478,21 @@ class PIMDNPT(PIMDBase):
             dt: Timestep in picoseconds.
             hooks: Geometry hooks.
         """
+        self.check_state(state)
         if self.barostat.mass is None:
             self.prepare_barostat(state, context)
         super().step(state, context, dt, hooks=hooks)
 
     def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:
-        """Extended enthalpy ``H_R/P + ½Wv²/P + p_ext V − k_B T ln V`` in eV.
-        扩展焓，单位 eV。
+        """Return ``None`` because the Langevin baths exchange untracked heat."""
+        return None
 
-        The ``/P`` is applied to the whole extended Hamiltonian, not to one term:
-        dividing only the potential leaves something that nothing conserves.  The
-        ``ln V`` term carries no extra ``P`` because the entire expression is
-        already divided.
+    def get_extended_enthalpy(self, state: Any, context: Any) -> float:
+        """Instantaneous enthalpy ``H_R/P + ½Wv²/P + p_ext V − k_B T ln V`` in eV.
+        瞬时扩展焓，单位 eV。
 
-        ``/P`` 作用于整个扩展哈密顿量而不是某一项：只除势能会留下一个什么都不守恒的量。
-        ``ln V`` 项不带额外的 ``P``，因为整个表达式已经除过。
-
-        Args:
-            state: Simulation state. / 模拟状态。
-            context: Simulation context. / 模拟环境。
-
-        Returns:
-            The conserved enthalpy in eV.
+        The ring-polymer Hamiltonian and piston kinetic energy are divided by
+        the bead count. Bath heat is excluded from this diagnostic.
         """
         if self.barostat.mass is None:
             raise ValueError(
@@ -1474,8 +1500,7 @@ class PIMDNPT(PIMDBase):
                 "or take one step first"
             )
         extension = _extension(state)
-        internal = super().get_conserved_energy(state, context)
-        xp = _array_module(extension.bead_r, extension.bead_p)
+        internal = self.get_ring_polymer_hamiltonian(state, context)
         P = int(extension.P)
         conversion = pressure_from_eVA3(1.0, "GPa")
         volume = float(state.volume)

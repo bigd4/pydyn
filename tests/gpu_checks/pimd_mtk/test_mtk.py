@@ -22,10 +22,11 @@ import numpy as np
 import pytest
 import torch
 
-from pydyn import SimulationContext, state as pydyn_state
+from pydyn import ForceEvaluator, SimulationContext, state as pydyn_state
 from pydyn.context import TargetStress
 from pydyn.dynamics import (
     BeadForceEvaluator,
+    MTTKNPH,
     PIMDNPT,
     PIMDMTKNPH,
     PIMDMTKNPT,
@@ -34,6 +35,7 @@ from pydyn.dynamics import (
 )
 from pydyn.dynamics.ensembles.barostat import BarostatConfig
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+from pydyn.schedules import Constant, LinearRamp
 from pydyn.state import RingPolymerExtension
 from tests.test_pimd_ops import HarmonicProvider
 
@@ -105,8 +107,6 @@ class TestAllBarostatModesAreAccepted:
         assert nph.config == config
 
     def test_mismatched_coupled_schedules_are_rejected(self):
-        from pydyn.schedules import LinearRamp
-
         npt = PIMDMTKNPT(self._evaluator(), BarostatConfig(("x", "y"), "xy", 0.5))
         ctx = SimulationContext(
             target_temp=300.0,
@@ -117,6 +117,51 @@ class TestAllBarostatModesAreAccepted:
         )
         with pytest.raises(ValueError, match="identical target schedules"):
             npt.validate_context(ctx)
+
+
+class TestClassicalNPHPressureTargets:
+    @pytest.mark.parametrize(
+        "targets",
+        [
+            {"x": 0.0, "y": 1.0, "z": 2.0},
+            {"x": 0.0, "y": 0.0, "z": LinearRamp(0.0, 2.0, 0.0, 0.1)},
+        ],
+        ids=["unequal-pressures", "schedules-diverge-after-step-zero"],
+    )
+    def test_coupled_targets_are_checked_before_initializers(self, targets):
+        class Initializer:
+            def initialize(self, state, conditions):
+                pytest.fail("initializer received an invalid barostat specification")
+
+        with pydyn_state.use_backend("numpy"):
+            state = pydyn_state.State().from_atoms(_atoms())
+            context = SimulationContext(300.0, TargetStress(targets, unit="GPa"))
+            ensemble = MTTKNPH(
+                BarostatConfig.iso(0.5), ForceEvaluator.from_model(HarmonicProvider())
+            )
+            simulation = Simulation(state, context, 0.0005, [Initializer()], ensemble)
+
+            with pytest.raises(ValueError, match="identical target schedules"):
+                simulation.step()
+
+            assert simulation.step_count == 0
+            assert not state.has_extension("mttk_barostat")
+
+    @pytest.mark.parametrize(
+        "config,targets",
+        [
+            (BarostatConfig.iso(0.5), {"x": 1.0, "y": 1.0, "z": 1.0}),
+            (BarostatConfig.aniso(0.5), {"x": 0.0, "y": 1.0, "z": 2.0}),
+            (
+                BarostatConfig(("x", "y"), "xy", 0.5),
+                {"x": LinearRamp(0.0, 1.0, 0.0, 0.1),
+                 "y": LinearRamp(0.0, 1.0, 0.0, 0.1)},
+            ),
+        ],
+    )
+    def test_supported_pressure_layouts_pass_specification_validation(self, config, targets):
+        ensemble = MTTKNPH(config, ForceEvaluator.from_model(HarmonicProvider()))
+        ensemble.validate_context(SimulationContext(300.0, TargetStress(targets)))
 
 
 class TestPIMDNPHRemovesOnlyTheParticleThermostat:
@@ -396,79 +441,38 @@ class TestFinalMTKCloseout:
         with pytest.raises(ValueError, match="momentum constraints"):
             ens.step(SimpleNamespace(), ctx, 0.001)
 
-    def test_pimd_nph_conserved_energy_none_when_temp_scheduled(self, monkeypatch):
-        try:
-            import cupy as cp
-            cp.cuda.runtime.getDeviceCount()
-            has_cuda = True
-        except Exception:
-            has_cuda = False
-        if not has_cuda:
-            monkeypatch.setattr(
-                "pydyn.dynamics.ensembles.barostat_work.external_work_energy",
-                lambda work, box: 0.0,
-            )
-        from types import SimpleNamespace
+    def test_pimd_nph_conserved_enthalpy_uses_resolved_temperature(self, monkeypatch):
+        from pydyn.dynamics.ensembles import _work_kernels, barostat, barostat_work, nhc
 
+        # Run the shared barostat's reference arithmetic on NumPy arrays.
+        for module in (barostat, barostat_work, nhc):
+            monkeypatch.setattr(module, "cp", np)
+        monkeypatch.setattr(_work_kernels, "_KNOWN_LU", False)
         cfg = BarostatConfig(("x", "y", "z"), "xyz", 0.5)
-        from pydyn.dynamics.beadforce import BeadForcePacket
-        ev = type(
-            "E",
-            (),
-            {
-                "properties": (FORCES, POTENTIAL_ENERGY, VIRIAL),
-                "compute": staticmethod(
-                    lambda s, c, properties=(FORCES, POTENTIAL_ENERGY): BeadForcePacket(
-                        forces=np.zeros((2, 1, 3)),
-                        energy=np.zeros(2),
-                        virial=np.zeros((2, 3, 3)),
-                        available=list(properties),
-                        P=2,
-                        N=1,
-                    )
-                ),
-            },
-        )()
-        ens = PIMDMTKNPH(ev, cfg, seed=1)
+        stress = TargetStress.constant({"x": 0.0, "y": 0.0, "z": 0.0})
+        ramp = LinearRamp(300.0, 600.0, 0.0, 0.001)
+        enthalpies = []
+
         with pydyn_state.use_backend("numpy"):
-            st = pydyn_state.State(
-                r=np.array([[0.0, 0.0, 0.0]]),
-                p=np.array([[0.1, 0.0, 0.0]]),
-                m=np.array([1.0]),
-                box=np.eye(3) * 10.0,
-                pbc=np.array([True, True, True]),
-            )
-            ext = RingPolymerExtension(P=2, T_ref=300.0, nm_factor=np.ones(2))
-            ext.bead_r = np.zeros((2, 1, 3))
-            ext.bead_p = np.zeros((2, 1, 3))
-            ext.bead_pe = np.zeros(2)
-            st.register_extension(ext)
-            st.register_extension(
-                SimpleNamespace(
-                    descriptor="mttk_barostat",
-                    box_p=np.zeros(3),
-                    W=np.ones(3),
-                    p_xi=np.zeros(2),
-                    xi=np.zeros(2),
-                    R=np.ones(2),
-                    pressure_dof=1,
-                    static_external_work=lambda: SimpleNamespace(
-                        hydrostatic_pressure=0.0,
-                        reference_volume=1000.0,
-                        deviatoric_sigma=(cp.zeros((3, 3)) if has_cuda else np.zeros((3, 3))),
-                        reference_box=(cp.eye(3) * 10.0 if has_cuda else np.eye(3) * 10.0),
-                    ),
+            for target in (300.0, Constant(300.0), ramp):
+                state = pydyn_state.State().from_atoms(_atoms())
+                state.register_extension(RingPolymerExtension(P=2, T_ref=300.0))
+                context = SimulationContext(target, stress)
+                evaluator = BeadForceEvaluator(
+                    HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)
                 )
-            )
-            ctx_static = SimpleNamespace(
-                target_temp=300.0,
-                target_temp_is_static=True,
-                target_stress_is_static=True,
-            )
-            ctx_sched = SimpleNamespace(
-                target_temp=300.0,
-                target_temp_is_static=False,
-                target_stress_is_static=True,
-            )
-            assert ens.get_conserved_energy(st, ctx_static) is not None
-            assert ens.get_conserved_energy(st, ctx_sched) is None
+                ensemble = PIMDMTKNPH(evaluator, cfg)
+                simulation = Simulation(
+                    state, context, 0.0001,
+                    [RingPolymerInitializer(rng=np.random.default_rng(7))],
+                    ensemble,
+                )
+                simulation.run(2)
+                conditions = context.resolve(step=simulation.step_count, time=simulation.time)
+                assert conditions.target_temp == (360.0 if target is ramp else 300.0)
+                enthalpies.append(ensemble.get_conserved_energy(state, conditions))
+
+        numeric, constant, scheduled = enthalpies
+        assert numeric is not None and np.isfinite(numeric)
+        assert constant == numeric
+        assert scheduled is None

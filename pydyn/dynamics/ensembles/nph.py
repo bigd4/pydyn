@@ -71,6 +71,10 @@ class MTTKNPH(Ensemble):
             (self.barostat_op, 0.5),
         ]
 
+    def validate_context(self, context: Any) -> None:
+        """Validate schedule-level barostat requirements."""
+        self.barostat.validate_specification(context)
+
     def get_pressure(self, state: Any, context: Any) -> float:
         """Instantaneous pressure in GPa. / 瞬时压力（GPa）。
 

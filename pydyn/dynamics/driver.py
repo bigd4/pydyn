@@ -223,6 +223,10 @@ class Simulation:
         if callable(context_checker):
             context_checker(conditions)
 
+        check_state = getattr(self.ensemble, "check_state", None)
+        if check_state is not None:
+            check_state(self.state)
+
         for init in self.initializer:
             init.initialize(self.state, conditions)
 

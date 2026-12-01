@@ -11,7 +11,7 @@ from pydyn.context import (
     pressure_from_eVA3,
     pressure_to_eVA3,
 )
-from pydyn.schedules import LinearRamp
+from pydyn.schedules import Constant, LinearRamp
 
 
 def test_target_stress_is_stored_in_internal_units():
@@ -72,6 +72,32 @@ def test_context_resolves_numeric_conditions_without_mutating_specification():
     assert last.get_target_stress("x", "bar") == pytest.approx(4.0)
     assert context.target_stress is target
     assert not first.target_stress_is_static
+
+
+@pytest.mark.parametrize(
+    "target,current,reference,is_static",
+    [
+        (None, None, None, True),
+        (300.0, 300.0, 300.0, True),
+        (Constant(300.0), 300.0, 300.0, True),
+        (LinearRamp(300.0, 600.0, 0.0, 2.0), 450.0, 300.0, False),
+    ],
+)
+def test_context_resolves_temperature_and_schedule_type(
+    target, current, reference, is_static
+):
+    resolved = SimulationContext(target).resolve(step=5, time=1.0)
+
+    assert resolved.target_temp == current
+    assert resolved.reference_target_temp == reference
+    assert resolved.target_temp_is_static is is_static
+
+
+def test_resolved_context_preserves_positional_reference_temperature():
+    resolved = ResolvedSimulationContext(300.0, {}, True, (), 275.0)
+
+    assert resolved.reference_target_temp == 275.0
+    assert resolved.target_temp_is_static
 
 
 def test_context_reports_particle_dof_after_constraints(mock_state):

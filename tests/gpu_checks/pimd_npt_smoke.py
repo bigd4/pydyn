@@ -155,11 +155,11 @@ def main() -> int:
         # Fixed total time so the two dt values cover the same physics.
         # 固定总时间，使两个 dt 覆盖相同的物理时长。
         steps = max(1, int(round(total_time / dt)))
-        reference = float(ensemble.get_conserved_energy(state, context))
+        reference = ensemble.get_extended_enthalpy(state, context)
         worst = 0.0
         for _ in range(steps):
             ensemble.step(state, context, dt)
-            current = float(ensemble.get_conserved_energy(state, context))
+            current = ensemble.get_extended_enthalpy(state, context)
             # ``max(0.0, nan)`` returns 0.0 in Python, so a NaN excursion would
             # silently look like a perfect scan.  Gate before folding it in.
             # Python 里 ``max(0.0, nan)`` 返回 0.0，NaN 偏离会被静默当成完美扫描。先判有限再折入。

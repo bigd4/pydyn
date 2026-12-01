@@ -562,22 +562,21 @@ class PIMDMTKNPH(PIMDMTKNPT):
         """Extended enthalpy ``H_RP/P + barostat_chain + piston_KE + external_work`` in eV.
 
         扩展焓 ``H_RP/P + 恒压器链 + 活塞动能 + 外功``（eV）。
+        Scheduled temperature or stress targets yield ``None``.
         """
         from .barostat_work import external_work_energy
 
-        extension = _extension_geometry(state)
-        P = int(extension.P)
-        internal = PIMDBase.get_conserved_energy(self, state, context)
-        if internal is None:
-            return None
-        barostat = state.get_extension("mttk_barostat", required=True)
-        work = barostat.static_external_work()
         if (
             not getattr(context, "target_stress_is_static", False)
             or not getattr(context, "target_temp_is_static", True)
-            or work is None
         ):
             return None
+        barostat = state.get_extension("mttk_barostat", required=True)
+        work = barostat.static_external_work()
+        if work is None:
+            return None
+        P = int(_extension_geometry(state).P)
+        internal = self.get_ring_polymer_hamiltonian(state, context)
         kT = Constants.kB * float(context.target_temp)
         xp = _array_module(barostat.box_p, barostat.W)
         chain = (
