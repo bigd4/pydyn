@@ -10,7 +10,13 @@ import pytest
 from pydyn.constants import Constants
 from pydyn.constraints import RemoveCOMMomentum
 from pydyn.context import SimulationContext
-from pydyn.dynamics import BeadForceEvaluator, PIMDNVT, RingPolymerInitializer, Simulation
+from pydyn.dynamics import (
+    BeadForceEvaluator,
+    PIMDBase,
+    PIMDNVT,
+    RingPolymerInitializer,
+    Simulation,
+)
 from pydyn.dynamics.ensembles.barostat import BarostatConfig
 from pydyn.dynamics.ensembles.npt import MTTKNPT
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
@@ -136,6 +142,68 @@ def test_pressure_and_stress_units(kind):
     for unit, scale in scales.items():
         assert thermal.get_pressure(unit) == pytest.approx(pressure_gpa * scale, rel=1e-14)
         np.testing.assert_allclose(thermal.get_stress(unit), stress_gpa * scale, rtol=1e-14)
+
+
+def test_force_virial_nvt_matches_full_estimates_and_logs(tmp_path):
+    filename = tmp_path / "pressure.tsv"
+    logger = TableLogger(
+        filename,
+        {
+            "K_cv (eV)": lambda sim: Thermal(sim).kinetic_energy,
+            "p_cv (GPa)": lambda sim: Thermal(sim).get_pressure(),
+            "stress_xy (bar)": lambda sim: Thermal(sim).get_stress("bar")[0, 1],
+        },
+        include_time=False,
+    )
+    reference = _pimd_driver((FORCES, POTENTIAL_ENERGY, VIRIAL))
+    measured = _pimd_driver((FORCES, VIRIAL), observers=[logger])
+    reference_thermal = Thermal(reference)
+    thermal = Thermal(measured)
+    expected_rows = []
+    try:
+        for step in range(1, 4):
+            reference.step()
+            evaluations = reference.ensemble.force_evaluator.evaluations
+            measured.step()
+            full = reference.ensemble.get_estimators(reference.state, reference.conditions)
+            assert thermal.kinetic_energy == full["K_cv"]
+            assert thermal.centroid_kinetic_energy == reference_thermal.centroid_kinetic_energy
+            assert thermal.get_pressure() == full["p_cv"]
+            np.testing.assert_array_equal(thermal.get_stress(), full["stress_cv"])
+            for unit in ("GPa", "bar", "eV/A^3", "gpa", "eV/Ang^3"):
+                assert thermal.get_pressure(unit) == reference_thermal.get_pressure(unit)
+                np.testing.assert_array_equal(
+                    thermal.get_stress(unit), reference_thermal.get_stress(unit)
+                )
+            assert measured.ensemble.force_evaluator.evaluations == evaluations
+            assert reference.ensemble.force_evaluator.evaluations == evaluations
+            expected_rows.append((
+                step, full["K_cv"], full["p_cv"], reference_thermal.get_stress("bar")[0, 1]
+            ))
+    finally:
+        measured.finalize()
+
+    assert filename.read_text().splitlines()[0] == "Step\tK_cv (eV)\tp_cv (GPa)\tstress_xy (bar)"
+    np.testing.assert_allclose(np.loadtxt(filename, skiprows=1), expected_rows, rtol=5e-7)
+    with pytest.raises(ValueError, match="the full PIMD estimators need the potential energy"):
+        measured.ensemble.get_estimators(measured.state, measured.conditions)
+    with pytest.raises(ValueError, match="Unsupported pressure unit"):
+        thermal.get_stress("Pa")
+
+
+@pytest.mark.parametrize("at_class", [True, False], ids=["class", "instance"])
+def test_pressure_and_stress_preserve_estimator_override(monkeypatch, at_class):
+    sim = _pimd_driver((FORCES, VIRIAL))
+    stress_gpa = np.diag([1.0, 2.0, 3.0])
+    owner = PIMDBase if at_class else sim.ensemble
+    monkeypatch.setattr(owner, "get_estimators", lambda *args: {
+        "p_cv": 5.0,
+        "stress_cv": stress_gpa,
+    })
+
+    thermal = Thermal(sim)
+    assert thermal.get_pressure() == 5.0
+    np.testing.assert_array_equal(thermal.get_stress(), stress_gpa)
 
 
 def test_scheduled_temperature_uses_the_completed_step_clock():

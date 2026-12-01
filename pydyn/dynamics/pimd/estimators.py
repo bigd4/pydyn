@@ -147,19 +147,47 @@ def _centroid_virial_tensor(extension: Any, forces: Any, xp: Any) -> Any:
     return xp.einsum("bna,bnc->ac", deviation, forces)
 
 
+def _stress_virials(state: Any, extension: Any, xp: Any, packet: Any) -> tuple[Any, Any, Any]:
+    """Compute the three virial tensors in eV for the stress estimator."""
+    centroid_virial_tensor = _centroid_virial_tensor(extension, packet.forces, xp)
+    bead_virial_sum = xp.sum(packet.virial, axis=0)
+    kinetic_tensor = extension.centroid_p().T @ (
+        extension.centroid_p() / state.m[:, None]
+    ) * Constants.mv2_to_e
+    return kinetic_tensor, centroid_virial_tensor, bead_virial_sum
+
+
+def _stress_in_gpa(
+    volume: Any, kinetic_tensor: Any, centroid_virial_tensor: Any, bead_virial_sum: Any, P: int
+) -> tuple[Any, float]:
+    tensor = stress_cv(volume, kinetic_tensor, centroid_virial_tensor, bead_virial_sum, P)
+    conversion = pressure_from_eVA3(1.0, "GPa")
+    return tensor * conversion, conversion
+
+
+def _pressure_from_stress(stress: Any, xp: Any) -> float:
+    return float(xp.trace(stress) / 3)
+
+
+def _estimate_pressure_stress(state: Any, extension: Any, xp: Any, packet: Any) -> dict[str, Any]:
+    """Compute the centroid-virial pressure and stress from bead forces and virials."""
+    kinetic_tensor, centroid_virial_tensor, bead_virial_sum = _stress_virials(
+        state, extension, xp, packet
+    )
+    stress_gpa, _ = _stress_in_gpa(
+        state.volume, kinetic_tensor, centroid_virial_tensor, bead_virial_sum, int(extension.P)
+    )
+    return {"stress_cv": stress_gpa, "p_cv": _pressure_from_stress(stress_gpa, xp)}
+
+
 def _estimate_observables(
     state: Any, extension: Any, P: int, temperature: float, xp: Any, packet: Any
 ) -> dict[str, Any]:
     """Compute observables from the current bead force packet."""
     forces = packet.forces
-    virial = packet.virial
-
-    # Trace of the centroid-virial and the bead-virial sums, in eV.
-    centroid_virial_tensor = _centroid_virial_tensor(extension, forces, xp)
-    bead_virial_sum = xp.sum(virial, axis=0)
-    kinetic_tensor = extension.centroid_p().T @ (
-        extension.centroid_p() / state.m[:, None]
-    ) * Constants.mv2_to_e
+    kinetic_tensor, centroid_virial_tensor, bead_virial_sum = _stress_virials(
+        state, extension, xp, packet
+    )
 
     modes_q = bead_to_mode(
         extension.bead_r, build_mode_matrix(P, xp=xp)
@@ -172,11 +200,9 @@ def _estimate_observables(
     )
     volume = state.volume
 
-    tensor = stress_cv(
+    stress_gpa, conversion = _stress_in_gpa(
         volume, kinetic_tensor, centroid_virial_tensor, bead_virial_sum, P
     )
-    conversion = pressure_from_eVA3(1.0, "GPa")
-    stress_gpa = tensor * conversion
 
     # Primitive pressure, in eV/Angstrom^3.  Both the spring term and the
     # potential virial carry the 1/P that turns the bead sums into physical
@@ -204,5 +230,5 @@ def _estimate_observables(
         "PE": float(packet.energy.sum()) / P,
         "stress_cv": stress_gpa,
         "p_prim": float(p_prim) * conversion,
-        "p_cv": float(xp.trace(stress_gpa) / 3),
+        "p_cv": _pressure_from_stress(stress_gpa, xp),
     }

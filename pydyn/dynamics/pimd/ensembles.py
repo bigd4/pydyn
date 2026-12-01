@@ -9,7 +9,12 @@ from ...context import pressure_from_eVA3
 from ...forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from ..ensembles.base import Ensemble
 from .beadforce import BeadForceEvaluator
-from .estimators import _centroid_virial_tensor, _estimate_observables, kinetic_cv
+from .estimators import (
+    _centroid_virial_tensor,
+    _estimate_observables,
+    _estimate_pressure_stress,
+    kinetic_cv,
+)
 from .operators import (
     BZPBarostatKickOp,
     BZPBarostatOUOp,
@@ -392,6 +397,24 @@ class PIMDBase(Ensemble):
 
         return _estimate_observables(state, extension, P, temperature, xp, packet)
 
+    def _pressure_estimators(self, state: Any, context: Any) -> dict[str, Any]:
+        estimate = self.get_estimators
+        if (
+            self._requires_potential_energy
+            or getattr(estimate, "__func__", None) is not _ORIGINAL_GET_ESTIMATORS
+        ):
+            return estimate(state, context)
+        properties = getattr(self.force_evaluator, "properties", None)
+        if properties is None or VIRIAL not in properties or POTENTIAL_ENERGY in properties:
+            return estimate(state, context)
+
+        extension = _extension(state)
+        xp = _array_module(extension.bead_r, extension.bead_p)
+        packet = self._packet(state, context)
+        if FORCES not in packet.available:
+            raise ValueError("pressure and stress need the bead forces")
+        return _estimate_pressure_stress(state, extension, xp, packet)
+
     def get_pressure(self, state: Any, context: Any) -> Optional[float]:
         """Centroid-virial pressure in GPa.
         质心-维里压力，单位 GPa。
@@ -401,7 +424,7 @@ class PIMDBase(Ensemble):
 
         只有该估计量可作为恒压器目标：朴素压力带有 ``(P-1)*ρ*k_B*T`` 偏置。
         """
-        return self.get_estimators(state, context)["p_cv"]
+        return self._pressure_estimators(state, context)["p_cv"]
 
     def get_stress(self, state: Any, context: Any, unit: str = "GPa") -> Any:
         """Centroid-virial stress tensor, positive in compression.
@@ -415,7 +438,7 @@ class PIMDBase(Ensemble):
         Returns:
             A ``(3, 3)`` tensor in the requested unit.
         """
-        stress = self.get_estimators(state, context)["stress_cv"]
+        stress = self._pressure_estimators(state, context)["stress_cv"]
         if unit == "GPa":
             return stress
         return stress / pressure_from_eVA3(1.0, "GPa") * pressure_from_eVA3(1.0, unit)
@@ -451,6 +474,10 @@ class PIMDBase(Ensemble):
     def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:
         """Return the Hamiltonian conserved by free-ring and physical-force flow."""
         return self.get_ring_polymer_hamiltonian(state, context)
+
+
+# Preserve estimator overrides when selecting the force-and-virial path.
+_ORIGINAL_GET_ESTIMATORS = PIMDBase.get_estimators
 
 
 class PIMDNVT(PIMDBase):
