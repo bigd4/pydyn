@@ -1285,6 +1285,49 @@ for larger production systems.
 
 Portable WSL tools require caller-selected environments; site-packages is derived from the active Python version. ABI audits take an explicit C++ loader. Deterministic vendoring omits the upstream developer validation archive, retains pinned guide links and records this exclusion; algorithm sources remain unchanged.
 
+## Fixed nominal spin field contracts
+
+`InterfacialDMIForceModel` uses explicit oriented half image bonds and the linear
+off-sphere continuation s=m/nominal_mu. Exact cache dependencies include geometry,
+vector, nominal moment/inverse and all owned bond/normal/D/mask parameters. Public
+calls validate before cache lookup; failed calls clear the packet. Polar normals
+and axial spins/D/fields preserve O(3), including reflections.
+
+`EagerSOCMiaoForceModel` owns a deep frozen model copy, but enables autograd on a
+fresh leaf raw-moment tensor for every call, even under caller no_grad/inference
+mode. Never reuse dictionaries containing HOTPP's derived mi/si/geometry features
+or consumed graphs. Preserve the original model's internal feature definitions.
+Use full raw `magnetic_forces_p`, publish owned FP64 output arrays, and multiply
+by the fixed nominal moment exactly once for SPIN_TORQUES. Unknown neighbor
+providers must declare full/cutoff semantics and retain complete packet checks.
+Filter validated edges at the strict model cutoff using current FP64 coordinates
+and Cartesian image offsets. Preserve edge order and distinct periodic images.
+Result caching is disabled. The neighbor provider retains responsibility for
+topology safety.
+
+`MiaoForceModel(..., spin=True)` disables TorchScript JIT optimization for
+each model call. Direction and geometry requests share spin features with
+`magnetic_forces`. An optimized warmup can specialize the spin norm without
+the radial derivative needed by a later `magnetic_forces` request. The scoped
+setting is restored when the call exits.
+
+SIB retains two field calls and an independent predictor. `SpinExtension.copy()`
+copies vector, magnitude and inverse independently, preserving nonunit midpoint
+vectors and exact nominal moments. Subclass constructors receive `spins=` with
+the current magnetic moments before the arrays are copied. Markers retain
+geometry with zero nominal moments/directions. These field providers do not add
+atomic force or virial routes.
+
+Tests: `tests/test_interfacial_dmi.py` and isolated real-Torch
+`python -m pytest tests/gpu_checks/spin_fields --confcutdir=tests/gpu_checks/spin_fields -q`.
+The regular suite invokes the latter in a subprocess. Tests cover full gradients,
+raw-moment finite differences, radial fields, nominal scaling, timestep refinement,
+O(3), permutation, input/graph/instance ownership, cache changes and zero markers.
+The optional real HOTPP tests use identical weights with independent ASE neighbors
+and FP64 evaluation. `tools.validate_spin_fields` accepts external loaded models
+and full ASE labels, records explicit Tesla conversion, separates fitting error
+from adapter parity, and bounds dynamics to at most eight validation steps.
+
 ## Path-Integral MD
 
 ### Ensembles and module layout

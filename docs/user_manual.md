@@ -391,6 +391,58 @@ vectors in `atoms.info["spin"]`.
 denominator is near zero. Changing only the moment magnitudes in a
 direction-only Heisenberg model does not rescale this diagnostic temperature.
 
+### Interfacial DMI and frozen eager SOC fields
+
+`InterfacialDMIForceModel` accepts oriented half `bonds` and optional integer
+`images` (r_ij = r_j - r_i + image @ box). Supply either polar `normals` (3,)
+or (M,3), or axial `d_vectors` (M,3) in eV. The defaults are J = 0.001 eV and
+D0 = 0.00055 eV, with D_ij = D0 * (normalized_normal x rhat_ij). Each image
+bond occurs once; reversing it changes both its image and D sign. Distinct
+periodic images are retained. Connectivity is explicit, with no cutoff.
+Normal-derived D follows current coordinates/cell; update the supplied normals
+when the structure's normal changes. In-place normal/parameter changes invalidate
+reference results. For O(3), geometry/normals are polar and spins/D/fields axial.
+
+`EagerSOCMiaoForceModel(neighbors, loaded_model, cutoff=3.0)` accepts an already
+loaded eager HOTPP SOC model. It owns a frozen CUDA FP32 copy and keeps the
+input moment differentiable. Supply the original cutoff if the eager module
+has no cutoff metadata, and a full directed neighbor provider covering it.
+The adapter keeps edges strictly inside the model cutoff, including distinct
+periodic images within that range.
+Every request builds fresh owned inputs and a fresh graph; HOTPP's original
+feature definitions remain intact. It requests `magnetic_forces`, the full
+raw-moment derivative F_m = -dE/dm. It does not use HOTPP's `spin_torques`
+direction derivative. Parameters remain frozen without disabling input gradients.
+
+Both providers expose `MAGNETIC_ENERGY` (eV), `MAGNETIC_FORCES` (eV/mu_B), and
+`SPIN_TORQUES = nominal_mu * F_m` (eV); the eager provider also exposes total
+`POTENTIAL_ENERGY`. They supply fields for spin dynamics. Coupled atomic MD
+requires an atomic force provider routed separately. The existing SIB supplies
+its own inverse nominal moment and cross products. An optional boolean
+`magnetic_mask` must match nominal moments > 0.01 mu_B. Inactive markers require
+exactly zero nominal moment and direction, retain their geometry and stay zero.
+
+At a SIB midpoint the direction array may be nonunit: m = fixed_nominal_mu *
+vector. Neither adapter nor `SpinExtension.copy()` renormalizes this state.
+The DMI reference extends its stated bilinear Hamiltonian off the sphere;
+the eager path differentiates the original HOTPP energy at that raw m. These
+continuations need not agree even for models fitting the same static labels.
+
+With the TorchScript `MiaoForceModel(..., spin=True)` interface, `SPIN_TORQUES`
+requests the direction derivative. An explicit `MAGNETIC_FORCES` request returns
+the full raw-moment derivative, including after direction and geometry requests.
+Spin-enabled TorchScript calls run with JIT optimization disabled for this
+gradient consistency.
+
+The [bounded example](../examples/spin/dmi-soc-sib/README.md) uses the same
+SIB with dt = 0.001 ps, alpha = 0.1, T = 0 K and four steps for either path.
+State/integration and results are FP64; the eager model is FP32 without
+autocast. B in Tesla is F_m / mu_B_eV_per_T, not the eV-valued SPIN_TORQUES.
+`python -m tools.validate_spin_fields --help` describes the external loaded-model
+factory and ASE full-label inputs. It reports reference/label parity, original
+FP32 model parity, an independent ASE/FP64 comparison, fitting errors and short
+SIB finiteness separately. It does not train or run a production trajectory.
+
 ### Context
 
 `SimulationContext` stores thermodynamic targets and constraints. Pressure and

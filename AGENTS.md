@@ -278,6 +278,20 @@
 
 - The TI example analyser requires at least two retained samples and two nonempty blocks in every window, and finite means and standard errors. Reject invalid statistics before reporting free energy; this minimum does not establish independence or convergence.
 
+- Fixed-nominal SIB fields use m=nominal_mu*vector even at nonunit midpoints.
+  SpinExtension copies must preserve independently owned vector/magnitude/inverse
+  arrays exactly and call subclass constructors with the original spins keyword.
+  Zero-moment markers keep geometry and zero directions. Eager SOC freezes a
+  private model copy while retaining fresh raw-moment gradients; request full
+  magnetic_forces and publish SPIN_TORQUES=nominal_mu*F_m once. Filter validated
+  full neighbor packets at the strict model cutoff using current FP64 geometry.
+  Preserve directed edge order and distinct images. Never reuse HOTPP derived
+  input dictionaries/graphs or substitute internal feature formulas. Legacy
+  TorchScript spin models use scoped unoptimized execution for every request
+  so earlier direction or geometry calls cannot drop later radial derivatives.
+  Real Torch spin-field tests run separately under tests/gpu_checks/spin_fields
+  to avoid Torch mocks.
+
 ## Path-integral MD invariants
 
 - Bead mass is the physical `m`; the spring constant of mode `k` is `m*omega_k^2` with
