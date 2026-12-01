@@ -1,6 +1,7 @@
 """Engine-neutral lifecycle tests; do not require pyGAS."""
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from pydyn.dynamics.ensembles.base import Ensemble, Operator
@@ -36,10 +37,10 @@ class Hook:
 
 def simulation(hooks=(), operator=None):
     conditions = SimpleNamespace(constraints=[])
-    context = SimpleNamespace(resolve=lambda **kwargs: conditions)
+    context = SimpleNamespace(resolve=lambda **kwargs: conditions, constraints=conditions.constraints)
     ensemble = Ensemble()
     ensemble.op_list = [(operator or Move(), 1.0)]
-    return Simulation(SimpleNamespace(r=0.0), context, 0.5, [], ensemble, hooks=list(hooks))
+    return Simulation(SimpleNamespace(N=1, r=0.0), context, 0.5, [], ensemble, hooks=list(hooks))
 
 
 def test_order_and_legacy_no_hook_path():
@@ -83,6 +84,52 @@ def test_initialization_failure_notifies_error_once():
         sim.step()
     assert hook.events == [("error", "ValueError")]
     assert sim._failed
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["generic", "prepared"])
+def test_mutating_observer_failure_keeps_committed_hook_history_and_clock(prepared):
+    hook = Hook()
+    sim = simulation([hook])
+    sim.state.r = np.zeros((1, 3))
+
+    def fail_after_editing(driver):
+        assert hook.events[-1] == ("end", 1)
+        assert (driver.step_count, driver.time) == (1, 0.5)
+        driver.state.r[0, 0] += 100.0
+        driver.step_count, driver.time = 42, 42.0
+        raise RuntimeError("observer edit interrupted")
+
+    sim.attach(fail_after_editing)
+    if prepared:
+        sim.prepare()
+    with pytest.raises(RuntimeError, match="observer edit interrupted"):
+        sim.run(2)
+
+    for advance in (sim.step, lambda: sim.run(1)):
+        with pytest.raises(RuntimeError, match="fresh checkpoint restore"):
+            advance()
+    assert hook.events == [
+        ("init", 0), ("begin", 0), ("geometry", frozenset({"r"})),
+        ("end", 1), ("error", "RuntimeError"),
+    ]
+    assert (sim.step_count, sim.time) == (1, 0.5)
+    np.testing.assert_array_equal(sim.state.r, [[100.5, 0.5, 0.5]])
+
+
+def test_read_only_observer_failure_allows_unhooked_resume():
+    sim = simulation()
+    observations = []
+
+    def observe(driver):
+        observations.append((driver.step_count, driver.time, driver.state.r))
+        if driver.step_count == 1:
+            raise RuntimeError("output unavailable")
+
+    sim.attach(observe)
+    with pytest.raises(RuntimeError, match="output unavailable"):
+        sim.step()
+    sim.run(1)
+    assert observations == [(1, 0.5, 0.5), (2, 1.0, 1.0)]
 
 
 def test_finalization_hook_runs_after_observer_failure():

@@ -538,6 +538,100 @@ class TestRealEvaluatorRouting:
         BeadForceEvaluator(ForceEvaluator.from_model(PlainModel()))
 
 
+class SignedProvider(FakeProvider):
+    """Providers with equal parameter keys can still evaluate different models."""
+
+    def __init__(self, sign):
+        self.gain = np.ones(1)
+        super().__init__(
+            outputs=(FORCES, POTENTIAL_ENERGY), parameters={"gain": self.gain}
+        )
+        self.sign = sign
+
+    def compute_fresh(self, state, context, properties):
+        result = super().compute_fresh(state, context, properties)
+        for array in result.values():
+            array[...] = self.sign * self.gain[0]
+        return result
+
+
+def test_registry_free_adapter_caches_current_provider_and_parameters():
+    class Adapter:
+        def providers(self):
+            return (self.active,)
+
+        def compute_fresh(self, state, context, properties):
+            return self.active.compute_fresh(state, context, properties)
+
+    state, _ = _make_state()
+    positive, negative = SignedProvider(1), SignedProvider(-1)
+    adapter = Adapter()
+    adapter.active = positive
+    evaluator = BeadForceEvaluator(adapter)
+
+    first = evaluator.compute(state)
+    np.testing.assert_array_equal(first.forces, 1.0)
+    assert evaluator.compute(state) is first
+    assert positive.calls == P_BEADS
+
+    adapter.active = negative
+    second = evaluator.compute(state)
+    np.testing.assert_array_equal(second.forces, -1.0)
+    assert evaluator.compute(state) is second
+    assert negative.calls == P_BEADS
+
+    negative.gain[0] = 2.0
+    np.testing.assert_array_equal(evaluator.compute(state).forces, -2.0)
+    np.testing.assert_array_equal(first.forces, 1.0)
+    np.testing.assert_array_equal(second.forces, -1.0)
+    assert negative.calls == 2 * P_BEADS
+
+
+@pytest.mark.parametrize(
+    "resolution", ["explicit", "incomplete-route", "incomplete-providers", "opaque"]
+)
+def test_registry_free_adapter_tracks_property_routes_or_evaluates_fresh(resolution):
+    state, extension = _make_state()
+    coordinates = extension.bead_r.copy()
+    positive, negative = SignedProvider(1), SignedProvider(-1)
+    routes = {FORCES: positive, POTENTIAL_ENERGY: negative}
+
+    class Adapter:
+        def providers(self):
+            if resolution == "incomplete-providers":
+                return positive, None
+            return positive, negative
+
+        def compute_fresh(self, view, context, properties):
+            view.r.flags.writeable = True
+            view.r[0, 0] += 100.0
+            return {
+                prop: routes[prop].compute_fresh(view, context, [prop])[prop]
+                for prop in properties
+            }
+
+    adapter = Adapter()
+    if resolution == "explicit":
+        adapter.model_for = routes.__getitem__
+    elif resolution == "incomplete-route":
+        adapter.model_for = lambda prop: routes[prop] if prop == FORCES else None
+    evaluator = BeadForceEvaluator(adapter, (FORCES, POTENTIAL_ENERGY))
+
+    first = evaluator.compute(state)
+    np.testing.assert_array_equal(first.forces, 1.0)
+    np.testing.assert_array_equal(first.energy, -1.0)
+    same_input = evaluator.compute(state)
+    assert (same_input is first) == (resolution == "explicit")
+
+    routes[FORCES], routes[POTENTIAL_ENERGY] = routes[POTENTIAL_ENERGY], routes[FORCES]
+    swapped = evaluator.compute(state)
+    np.testing.assert_array_equal(swapped.forces, -1.0)
+    np.testing.assert_array_equal(swapped.energy, 1.0)
+    np.testing.assert_array_equal(first.forces, 1.0)
+    np.testing.assert_array_equal(first.energy, -1.0)
+    np.testing.assert_array_equal(extension.bead_r, coordinates)
+
+
 class TestParameterKeyOwnership:
     """R3: a nested parameter array must be snapshotted, not aliased."""
 

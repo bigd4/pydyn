@@ -38,6 +38,7 @@ import cupy as cp
 import numpy as np
 
 from ..forces.cache import copy_key, exact_equal
+from ..forces.ownership import distinct_evaluators
 from ..forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from .ringpolymer import _array_module
 
@@ -57,7 +58,8 @@ def _iter_providers(evaluator: Any) -> Tuple[Any, ...]:
     """
     providers = getattr(evaluator, "providers", None)
     if callable(providers):
-        return tuple(providers())
+        declared = providers()
+        return () if declared is None else tuple(declared)
     return (evaluator,)
 
 
@@ -290,15 +292,14 @@ class BeadForceEvaluator:
     """Evaluate a single-bead force provider once per bead and cache the packet.
     对单个 bead 的力 provider 逐 bead 求值，并缓存力包。
 
-    The cache entry is identified by the **geometry** (exact bead coordinates,
-    cell, species and boundary flags).  Everything a provider could depend on
-    besides geometry must therefore be part of that geometry or frozen in the
-    provider, which is why only ``geometry_only`` providers are supported: no
-    spin, no time-dependent bias, no mutable external parameters.
+    Cache reuse requires exact geometry, the live provider for each property,
+    and explicit parameter keys. Registry-free adapters can identify a single
+    provider with ``providers()`` or declare property routes with
+    ``model_for(property)``. Unresolved routes evaluate every bead afresh.
 
-    缓存条目由**几何**（精确的 bead 坐标、盒子、物种与边界标志）确定。因此 provider 可能
-    依赖的、几何之外的一切，要么属于几何、要么在 provider 中冻结——这就是为什么只支持
-    ``geometry_only`` 的 provider：无自旋、无含时偏置、无可变外部参数。
+    缓存复用要求几何精确相同、每个属性的 provider 相同，并有显式参数键。无 registry
+    的适配器可以用 ``providers()`` 声明单一 provider，或用 ``model_for(property)``
+    声明属性路由。路由无法解析时重新求值每个 bead。
 
     The exact comparison is what makes the reuse contract testable: the last
     kick of a step and the first kick of the next step see identical geometry
@@ -360,17 +361,7 @@ class BeadForceEvaluator:
         self.check_finite = bool(check_finite)
         self._extra_key = extra_key
 
-        # Freeze the provider set and its declared dependencies.  Doing this in
-        # the constructor turns a silent cache bug into an immediate error.
-        # 在构造时冻结 provider 集合与声明的依赖，把静默的缓存错误变成即时错误。
-        self._providers: Tuple[Any, ...] = _iter_providers(evaluator)
-        if not self._providers:
-            raise ValueError("evaluator exposes no providers")
-        for provider in self._providers:
-            _check_provider_dependencies(provider)
-        self._provider_ids: Tuple[int, ...] = tuple(
-            id(provider) for provider in self._providers
-        )
+        self._provider_routes()
         self._packet: Optional[BeadForcePacket] = None
         self._geometry: Optional[Tuple[Any, ...]] = None
         self.evaluations = 0
@@ -401,92 +392,65 @@ class BeadForceEvaluator:
             )
         self._evaluator.validate_properties(list(requested))
 
-    def _current_key(self, state: Any, xp: Any) -> Tuple[Any, ...]:
-        """Snapshot everything that decides whether the cache still applies.
-        快照决定缓存是否仍然有效的全部输入。
-
-        The key is geometry **plus** whatever the providers declare as mutable
-        parameters, plus their identity and any caller-supplied extra input.  A
-        geometry-only key would hand back a stale packet as soon as a provider's
-        parameters changed, because the wrapper returns before the provider can
-        notice.
-
-        键包含几何、provider 声明为可变参数的内容、provider 身份，以及调用方提供的额外输入。
-        只按几何做键的话，一旦 provider 参数变化就会返回过期力包——封装层在 provider 察觉之前
-        就已经返回了。
-        """
-        extension = state.get_extension("ring_polymer")
-        if extension is None or extension.bead_r is None:
-            raise ValueError(
-                "BeadForceEvaluator requires a populated ring_polymer extension"
-            )
-        # Re-derive the routing on every call.  The evaluator resolves providers
-        # through the live registry, so a frozen list would certify a packet that
-        # the current route never produced: swapping the registry entry would hit
-        # the old packet for the same geometry without ever calling the new
-        # provider.  Identity and parameter keys therefore join the key.
-        # 每次调用重新取路由。求值器通过活动 registry 解析 provider，冻结的列表会认证一个
-        # 当前路由从未产生的力包：换掉 registry 条目后，同几何仍会命中旧包而完全不再调用新
-        # provider。因此身份与参数键都进入缓存键。
-        providers = _iter_providers(self._evaluator)
-        if not providers:
-            raise ValueError("evaluator exposes no providers")
-        for provider in providers:
-            _check_provider_dependencies(provider)
-        # The parameter values are snapshotted with ``copy_key``: a provider is
-        # free to mutate a nested array in place, and keeping a reference would
-        # let the stored key change together with the provider, so the comparison
-        # would always succeed.
-        # 参数值用 ``copy_key`` 做快照：provider 可以原地修改嵌套数组，若只保存引用，历史键
-        # 会随 provider 一起改变，比较永远成立。
-        parameters = copy_key(
-            tuple(
-                provider.cache_parameter_key()
-                if hasattr(provider, "cache_parameter_key")
-                else None
-                for provider in providers
-            )
-        )
-        extra = (
-            copy_key(self._extra_key(state))
-            if self._extra_key is not None
-            else None
-        )
-
-        # The provider *set* is not enough: which provider serves which property
-        # can be swapped while the set stays the same, and the packet would then
-        # carry one provider's numbers under another provider's route.
-        # provider **集合**不够：集合不变时属性到 provider 的映射仍可能被换掉，力包就会把
-        # 一个 provider 的数字标成另一个 provider 的结果。
+    def _provider_routes(self) -> Optional[Tuple[Any, ...]]:
+        """Resolve and validate the live provider for each configured property."""
         registry = getattr(self._evaluator, "registry", None)
-        if registry is not None:
-            routing = tuple(
-                (prop, id(registry.model_for(prop))) for prop in self.properties
-            )
-        else:
-            routing = tuple((prop, id(self._evaluator)) for prop in self.properties)
+        model_for = getattr(registry, "model_for", None)
+        if not callable(model_for):
+            model_for = getattr(self._evaluator, "model_for", None)
+        if callable(model_for):
+            try:
+                routes = tuple(model_for(prop) for prop in self.properties)
+            except (KeyError, NotImplementedError):
+                routes = ()
+            if routes and all(provider is not None for provider in routes):
+                for provider in distinct_evaluators(routes):
+                    _check_provider_dependencies(provider)
+                return routes
 
-        return (
-            xp.array(extension.bead_r, copy=True),
+        providers = _iter_providers(self._evaluator)
+        for provider in distinct_evaluators(providers):
+            _check_provider_dependencies(provider)
+        if not callable(model_for) and len(providers) == 1 and providers[0] is not None:
+            return providers * len(self.properties)
+        return None
+
+    def _current_key(self, state: Any, bead_r: Any, xp: Any) -> Optional[Tuple[Any, ...]]:
+        """Own the key values and retain live provider identities."""
+        routes = self._provider_routes()
+        if routes is None:
+            return None
+        providers = distinct_evaluators(routes)
+        methods = tuple(
+            getattr(provider, "cache_parameter_key", None) for provider in providers
+        )
+        if any(not callable(method) for method in methods):
+            return None
+        parameters = tuple(method() for method in methods)
+        adapter_key = getattr(self._evaluator, "cache_parameter_key", None)
+        if callable(adapter_key) and all(self._evaluator is not provider for provider in providers):
+            parameters += (adapter_key(),)
+        extra = self._extra_key(state) if self._extra_key is not None else None
+        return routes, (
+            self.properties,
+            xp.array(bead_r, copy=True),
             xp.array(state.box, copy=True),
             xp.array(state.atomic_number, copy=True),
             xp.array(state.pbc, copy=True),
-            parameters,
-            extra,
-            routing,
+            copy_key(parameters),
+            copy_key(extra),
         )
 
     @staticmethod
-    def _keys_match(cached: Any, current: Any, xp: Any) -> bool:
-        """Exact comparison of two cache keys; any difference invalidates.
-
-        Delegates to the shared ``forces.cache.exact_equal`` contract so that
-        arrays, container types, device identity and signed-zero semantics match
-        what the rest of the engine already uses for cache keys.
-        委托给共享的 ``forces.cache.exact_equal`` 契约，使数组、容器类型、设备身份与有符号零
-        的语义与引擎其他部分一致。
-        """
-        return exact_equal(cached, current)
+    def _keys_match(cached: Any, current: Any) -> bool:
+        """Compare each property route by identity and the key values exactly."""
+        old_routes, old_values = cached
+        routes, values = current
+        return (
+            len(old_routes) == len(routes)
+            and all(old is new for old, new in zip(old_routes, routes))
+            and exact_equal(old_values, values)
+        )
 
     def compute(
         self,
@@ -494,8 +458,8 @@ class BeadForceEvaluator:
         context: Any = None,
         properties: Optional[Sequence[str]] = None,
     ) -> BeadForcePacket:
-        """Return the force packet, evaluating only when the geometry changed.
-        返回力包，仅在几何变化时重新求值。
+        """Return the force packet, reusing it when all cache inputs match.
+        返回力包，所有缓存输入均匹配时复用。
 
         Args:
             state: Simulation state with a populated ring-polymer extension.
@@ -522,11 +486,15 @@ class BeadForceEvaluator:
                 )
 
         extension = state.get_extension("ring_polymer")
-        xp = _array_module(getattr(extension, "bead_r", None), state.r)
-        current = self._current_key(state, xp)
-        if self._packet is not None and self._geometry is not None and (
-            self._keys_match(self._geometry, current, xp)
-        ):
+        if extension is None or extension.bead_r is None:
+            raise ValueError("BeadForceEvaluator requires a populated ring_polymer extension")
+        bead_r = extension.bead_r
+        xp = _array_module(bead_r, state.r)
+        current = self._current_key(state, bead_r, xp)
+        if current is None:
+            self._packet = None
+            self._geometry = None
+        elif self._geometry is not None and self._keys_match(self._geometry, current):
             return self._packet
 
         # Evaluate into locals and publish only once the whole packet is valid.
@@ -535,20 +503,20 @@ class BeadForceEvaluator:
         # the previous packet as if it belonged to the new geometry.
         # 先在局部完成求值，全部成功后再发布。若先发布键，一旦 provider 抛异常就会留下
         # 「新身份 + 旧结果」的组合，下一次调用会把上一个力包当成新几何的结果返回。
-        packet = self._evaluate(state, context, current, xp)
-        self._packet = packet
-        self._geometry = current
+        packet = self._evaluate(state, context, bead_r, xp)
+        if current is not None:
+            self._packet = packet
+            self._geometry = current
         return packet
 
     def _evaluate(
         self,
         state: Any,
         context: Any,
-        geometry: Tuple[Any, ...],
+        bead_r: Any,
         xp: Any,
     ) -> BeadForcePacket:
         """Run one evaluation per bead and assemble an owned packet."""
-        bead_r = geometry[0]
         P = int(bead_r.shape[0])
         N = int(bead_r.shape[1])
         device = getattr(bead_r, "device", None)

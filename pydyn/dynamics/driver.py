@@ -96,7 +96,6 @@ class Simulation:
         if len({id(hook) for hook in self.hooks}) != len(self.hooks):
             raise ValueError("The same simulation hook cannot be registered twice")
         self._failed = False
-        self._step_committed = False
 
         self._initialized: bool = False
         self._execution_plan = None
@@ -137,29 +136,19 @@ class Simulation:
                     if not trusted_hook(hook):
                         self._execution_plan.validate()
 
-    def _hook_error(self, error, committed=False):
-        # "Failed" means the clock and the state disagree -- a half step.  The
-        # thermostat may have drawn noise and moved bead_p while the clock still
-        # reports the previous step, so neither capturing nor continuing from that
-        # state is honest.
-        #
-        # A callback that raises *after* the step committed is different: the physics
-        # finished and the clock advanced, so the trajectory is consistent and only the
-        # observer broke.  Distinguishing them is what keeps an observer bug from
-        # poisoning a run that is otherwise fine.
-        # "失败"指时钟与状态不一致——半步。恒温器可能已抽噪声并改动 bead_p，而时钟仍报上一步，
-        # 此时既不能采集也不能继续。而一步**提交之后**才抛异常的 callback 不同：物理已完成、
-        # 时钟已推进，轨迹是一致的，坏的只是 observer。区分两者，才不至于让 observer 的 bug
-        # 污染本来正常的运行。
-        if not committed and not self._failed:
-            self._failed = True
-            for hook in self.hooks:
+    def _hook_error(self, error, *, hooks=None):
+        """Lock the trajectory and notify each active hook once."""
+        if self._failed:
+            return
+        self._failed = True
+        active_hooks = tuple(self.hooks) if hooks is None else hooks
+        for hook in active_hooks:
+            try:
                 callback = getattr(hook, "on_error", None)
                 if callback is not None:
-                    try:
-                        callback(self, error)
-                    except Exception:
-                        pass  # Keep the original integration/commit error.
+                    callback(self, error)
+            except Exception:
+                pass  # Preserve the original failure.
 
     def _resolve_conditions(self):
         """Resolve numeric thermodynamic targets at the current clock."""
@@ -377,33 +366,36 @@ class Simulation:
             raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
         if self._execution_plan is not None and not self._prepared_run_depth:
             self._execution_plan.validate()
-        self._step_committed = False
         try:
             native = getattr(self._execution_plan, "resident_execution", None)
             if native is not None:
-                # The resident loop owns its own commit boundary and notifies
-                # observers inside it; this driver cannot tell its phases apart, so
-                # its exceptions keep the pre-existing rule rather than being treated
-                # as a half step.
-                # 常驻循环有自己的提交边界，并在内部调用 observers；本 driver 无法区分它的
-                # 阶段，因此它的异常沿用既有规则，而不按"半步"处理。
+                # The resident loop owns its commit and observer boundaries.
                 native.run(1)
-                self._step_committed = True
-            else:
-                self._step()
+                return
+            self._step()
         except BaseException as error:
-            self._hook_error(error, committed=self._step_committed)
+            self._hook_error(error)
+            raise
+
+        hooks = tuple(self.hooks)
+        committed_clock = self.step_count, self.time
+        try:
+            if self._execution_plan is None:
+                notify_observers(self.observers, self)
+            else:
+                for observer in due_observers(self.observers, self.step_count):
+                    observer(self)
+                    self._execution_plan.validate()
+        except BaseException as error:
+            # An observer can leave partial edits after hooks commit their
+            # history. Keep the completed clock and lock the hooked trajectory.
+            if hooks:
+                self.step_count, self.time = committed_clock
+                self._hook_error(error, hooks=hooks)
             raise
 
     def _step(self) -> None:
-        """Advance the simulation by one timestep.
-        将模拟向前推进一个时间步。
-
-        Calls ensemble.step() to propagate dynamics, updates internal time
-        and step counter, and notifies all observers.
-        / 调用 ensemble.step() 传播动力学，更新内部时间和步数计数器，
-        并通知所有观察者。
-        """
+        """Integrate, update the clock and commit the step's components."""
         if not self._initialized:
             self.initialize()
 
@@ -437,19 +429,6 @@ class Simulation:
                 self._execution_plan.validate()
 
         self._call_hooks("after_step", self)
-        # Everything that can change science state has now finished: physics, the
-        # clock, the updaters and the after_step commit hooks.  Past this point only
-        # observation output remains, so a failure here says nothing about the
-        # trajectory's consistency.
-        # 所有能改变科学状态的步骤到此结束：物理、时钟、updaters 与 after_step 提交钩子。
-        # 之后只剩观察输出，此处的失败与轨迹一致性无关。
-        self._step_committed = True
-        if self._execution_plan is None:
-            notify_observers(self.observers, self)
-        else:
-            for observer in due_observers(self.observers, self.step_count):
-                observer(self)
-                self._execution_plan.validate()
 
     def force_evaluators(self):
         """All declared force routes owned by this simulation's components."""
@@ -478,6 +457,8 @@ class Simulation:
         Args:
             nsteps: Number of timesteps to simulate. / 要模拟的时间步数。
         """
+        if self._failed:
+            raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
         if self._execution_plan is not None:
             self._execution_plan.validate()
         begin_run = getattr(self.ensemble, "begin_run", None)
@@ -491,8 +472,6 @@ class Simulation:
             try:
                 native = getattr(self._execution_plan, "resident_execution", None)
                 if native is not None:
-                    if self._failed:
-                        raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
                     try:
                         native.run(nsteps)
                     except BaseException as error:
