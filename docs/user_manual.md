@@ -857,6 +857,7 @@ through `get_ring_polymer_hamiltonian(state, context)`. BZP also exposes
 Its optional context stress must match the static isotropic constructor pressure
 at initialization, at each step and when resuming. For MTK, keep the target
 pressure schedules equal on all coupled axes, including after a schedule change.
+PIMD MTK NPT and NPH require a finite right-handed cell with positive determinant.
 For NVE with multiple beads,
 a temperature ramp changes the spring Hamiltonian. The instantaneous Hamiltonian
 remains available and `get_conserved_energy()` returns `None` during the ramp.
@@ -893,10 +894,25 @@ Use a static umbrella with **fixed-box NVT**. A variable-cell ensemble rejects
 this bias before integration. Checkpoint capture also rejects a biased trajectory.
 Adaptive and per-bead biases are outside this interface.
 
+For a coordination umbrella, `MolecularCount` uses the shortest Cartesian
+distance over the periodic images allowed by `state.pbc`, including in skewed
+cells. A slab with `pbc=(True, True, False)` can have any vacuum spacing in
+the open direction. An isolated molecule with `pbc=False` can use a zero cell.
+Custom pair providers can declare `pairs_provider(centroid, cell, *, pbc)` to
+build their pair list with the same boundary conditions.
+`MolecularCount.parameters()` iterates over registered Torch weights. Use
+`cv_configuration()` on the module to inspect its coordination and window settings.
+
 On a biased trajectory, `ensemble.get_estimators(state, conditions)["PE"]` gives
 the mean physical bead potential in eV. The same result includes `U_bias` in eV
 for reweighting and `CV` when the bias supplies a collective variable. The
 integrator uses the sum of the physical and bias energies on each bead.
+
+`ScalarRecorder(fields=...)` accepts an iterable of distinct quantity names
+and preserves their order. Use `flush(directory, identity)` for intermediate
+samples and `save(directory, identity)` to mark the run complete. If two runs
+publish to the same directory, the first publisher owns it and the other
+receives `FileExistsError`.
 
 ### Checkpoint and resume
 

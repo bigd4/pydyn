@@ -809,6 +809,7 @@ PILE NVT 和 BZP NPT 与热浴交换热量，`get_conserved_energy()` 返回 `No
 `get_extended_enthalpy(state, context)`，要求三轴均为周期边界。
 如果上下文指定了目标应力，BZP 在初始化、每步和续跑时都要求它与构造器给定的静态各向同性压力一致。
 MTK 的耦合轴须使用相同的目标压力调度，运行中更换调度也要满足这一条件。
+PIMD 的 MTK NPT 和 NPH 要求晶胞有限、右手，晶胞矩阵行列式为正。
 多珠子 NVE 的温度斜坡会改变弹簧哈密顿量，仍可读取其瞬时值，守恒量接口返回 `None`。
 
 提供自己的结构与模型后，可运行 `python examples/dynamics/pimd-ensembles/run.py --ensemble nvt --beads 8
@@ -839,9 +840,19 @@ ensemble = PIMDNVT(
 静态伞形偏置支持**固定盒 NVT**。变胞系综在积分前拒绝该组合，检查点采集也会拒绝带偏置的轨迹。
 自适应偏置和逐珠子偏置不在此接口的支持范围内。
 
+配位伞形势中的 `MolecularCount` 按 `state.pbc` 指定的周期方向选择笛卡尔距离最短的像，
+同样适用于斜晶胞。薄膜可设 `pbc=(True, True, False)`，开放方向的真空层厚度不影响配位数。
+孤立分子可使用 `pbc=False` 和零晶胞。
+自定义邻居函数可声明 `pairs_provider(centroid, cell, *, pbc)`，按同一组周期标记构建配位对表。
+`MolecularCount.parameters()` 遍历已注册的 Torch 权重，`cv_configuration()` 返回配位数和窗口设置。
+
 带偏置时，`ensemble.get_estimators(state, conditions)["PE"]` 给出各珠子物理势能的平均值，单位为 eV。
 同次结果还包含重加权所需的 `U_bias`（eV），以及偏置提供的集体变量 `CV`。积分器使用各珠子
 物理势能与偏置能之和。
+
+`ScalarRecorder(fields=...)` 接受字段名可迭代对象，字段名须唯一，保存时保留指定顺序。
+用 `flush(directory, identity)` 保存中间采样，用 `save(directory, identity)` 标记完成。
+两个任务向同一目录发布时，首先发布的任务取得目录归属，另一方收到 `FileExistsError`。
 
 ### 检查点与续跑
 

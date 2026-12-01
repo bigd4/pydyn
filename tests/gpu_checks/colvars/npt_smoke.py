@@ -28,6 +28,7 @@ def host(array):
 import cupy as cp
 import numpy as np
 import torch
+from ase.geometry import get_distances
 from ase.io import read
 
 from pydyn import (
@@ -52,20 +53,13 @@ from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from tests.gpu_checks.hotpp_consistency import EagerOrdinary
 
 
-def directed_pairs(positions, cell, cutoff):
+def directed_pairs(positions, cell, cutoff, pbc):
     """Directed minimum-image pairs from one geometry. / 由单个几何生成有向最小镜像对表。"""
     pos = host(positions).astype(np.float64)
     cell = host(cell).astype(np.float64)
-    inverse = np.linalg.inv(cell)
-    delta = pos[:, None, :] - pos[None, :, :]
-    fractional = delta @ inverse
-    fractional -= np.rint(fractional)
-    delta = fractional @ cell
-    distance2 = np.einsum("ija,ija->ij", delta, delta)
-    np.fill_diagonal(distance2, np.inf)
-    return torch.as_tensor(
-        np.argwhere(distance2 < cutoff * cutoff), dtype=torch.long
-    )
+    _, distances = get_distances(pos, cell=cell, pbc=pbc)
+    np.fill_diagonal(distances, np.inf)
+    return torch.as_tensor(np.argwhere(distances < cutoff), dtype=torch.long)
 
 
 def main() -> int:
@@ -126,8 +120,8 @@ def main() -> int:
         inner = BeadForceEvaluator(fresh_evaluator(),
                                    (FORCES, POTENTIAL_ENERGY, VIRIAL))
 
-        def pairs_provider(positions, cell):
-            return directed_pairs(cp.asnumpy(positions), cp.asnumpy(cell), args.dmax)
+        def pairs_provider(positions, cell, *, pbc):
+            return directed_pairs(positions, cell, args.dmax, pbc)
 
         if kappa is None:
             evaluator = inner
@@ -137,11 +131,11 @@ def main() -> int:
                 n_atoms, LessThanCubic(0.8, args.dmax), normalize=False
             )
             initial = cp.asnumpy(cp.asarray(state.r))
-            base_pairs = directed_pairs(initial, cp.asnumpy(state.box), args.dmax)
+            base_pairs = pairs_provider(initial, state.box, pbc=state.pbc)
             base = float(cv(
                 torch.as_tensor(initial, dtype=torch.float64),
                 torch.as_tensor(cp.asnumpy(state.box), dtype=torch.float64),
-                base_pairs,
+                base_pairs, pbc=state.pbc,
             ))
             target = base + args.target_offset
             if kappa == 0.0:
@@ -180,21 +174,21 @@ def main() -> int:
         simulation = make_simulation(ensemble)
         initial_cv = None
         if restraint is not None:
-            pairs = pairs_provider(cp.asarray(state.r), state.box)
+            pairs = pairs_provider(state.r, state.box, pbc=state.pbc)
             initial_cv = float(restraint.evaluate(
-                cp.asnumpy(cp.asarray(state.r)), cp.asnumpy(state.box), pairs
+                cp.asnumpy(cp.asarray(state.r)), cp.asnumpy(state.box), pairs, pbc=state.pbc
             )["cv"])
         simulation.run(args.steps)
 
         packet = evaluator.compute(state, context)
         packet_plain = inner.compute(state, context)
         centroid = cp.asarray(extension.bead_r).mean(axis=0)
-        pairs = pairs_provider(centroid, state.box)
+        pairs = pairs_provider(centroid, state.box, pbc=state.pbc)
         final_cv = None
         bias_energy = None
         if restraint is not None:
             result = restraint.evaluate(
-                cp.asnumpy(centroid), cp.asnumpy(state.box), pairs
+                cp.asnumpy(centroid), cp.asnumpy(state.box), pairs, pbc=state.pbc
             )
             final_cv = result["cv"]
             bias_energy = result["energy"]
@@ -252,8 +246,8 @@ def main() -> int:
         inner = BeadForceEvaluator(fresh_evaluator(),
                                    (FORCES, POTENTIAL_ENERGY, VIRIAL))
 
-        def pairs_provider(positions, cell):
-            return directed_pairs(cp.asnumpy(positions), cp.asnumpy(cell), args.dmax)
+        def pairs_provider(positions, cell, *, pbc):
+            return directed_pairs(positions, cell, args.dmax, pbc)
 
         cv = MolecularCount(n_atoms, LessThanCubic(0.8, args.dmax), normalize=False)
         # target=0 with a denormal kappa: the point is to run the wrapper so its zero

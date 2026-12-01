@@ -334,9 +334,10 @@
 - BZP isotropic pressure requires three periodic axes. Check the configured pressure
   against any declared stress target before initialization, stepping or restoring.
   Resolve restore conditions at the saved clock before writing. Coupled MTK normal axes
-  require equal pressure schedules at initialization and each step. PILE NVT and
-  BZP NPT expose Hamiltonian and
-  enthalpy diagnostics separately from conserved energy. MTK NPH checks static
+  require equal pressure schedules at initialization and each step. PIMD MTK
+  requires a finite right-handed cell before binding or using its external work.
+  PILE NVT and BZP NPT expose Hamiltonian and enthalpy diagnostics separately
+  from conserved energy. MTK NPH checks static
   temperature and stress schedules when reporting conserved enthalpy.
 - Keep normal-mode matrix and coefficient caches bounded across temperature ramps
   and scoped to the actual propagation device/stream. Bead-force cache keys follow
@@ -354,7 +355,16 @@
   per-bead input isolation, result ownership, requested properties and failure behavior.
 - Cartesian CV virials include both position and cell derivatives. Periodic vector
   code used inside a composed Cartesian CV must supply the partial cell derivative
-  at fixed positions so a molecular virial is counted once.
+  at fixed positions so a molecular virial is counted once. Select the shortest
+  Cartesian image using only periodic lattice directions, including in skew
+  cells. Propagate the three PBC flags through centroid bias and include them
+  in the geometry used to validate cached observations. Torch CVs keep standard
+  parameter iteration. Configuration metadata and permission to reuse a force
+  evaluation are separate contracts.
+- A scalar recording publishes one run and generation at a time. Concurrent
+  writers must respect directory ownership, completed runs and sample prefixes.
+  Materialize field selection once and require unique column names. A
+  background save snapshots the same completed-row prefix for every column.
 - A centroid bias (route B) adds ``P*V(q_c)`` to the ring Hamiltonian, so every bead
   feels the same force ``-grad V(q_c)`` and each bead carries ``V(q_c)``. Do **not**
   divide the kick force by ``P`` again: the chain-rule ``1/P`` from ``dq_c/dq_b`` is

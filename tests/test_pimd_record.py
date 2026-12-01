@@ -11,7 +11,9 @@ count must be possible from the stored samples alone.
 """
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import numpy as np
 import pytest
@@ -68,6 +70,90 @@ class TestRecording:
 
     def test_every_recordable_field_has_a_unit(self):
         assert all(isinstance(unit, str) and unit for unit in RECORDABLE.values())
+
+
+class TestFieldSelection:
+    @pytest.mark.parametrize("make_fields", [list, tuple, iter], ids=["list", "tuple", "generator"])
+    def test_selected_fields_round_trip(self, tmp_path, make_fields):
+        names = ("volume", "K_cv")
+        fields = make_fields(name for name in names)
+        recorder = ScalarRecorder(fields=fields)
+        assert recorder.fields == names
+        recorder.record(1, 0.0005, {"volume": 9.0, "K_cv": 11.0, "K_prim": 7.0})
+        recorder.record(2, 0.0010, {"volume": 10.0, "K_cv": 15.0, "K_prim": 6.0})
+        recorder.save(tmp_path, {"run": "field selection"})
+
+        series, metadata = ScalarRecorder.load(tmp_path)
+        assert metadata["complete"] and metadata["fields"] == list(names)
+        assert set(series) == {"step", "time_ps", *names}
+        np.testing.assert_array_equal(series["step"], [1, 2])
+        np.testing.assert_array_equal(series["time_ps"], [0.0005, 0.0010])
+        np.testing.assert_array_equal(series["volume"], [9.0, 10.0])
+        np.testing.assert_array_equal(series["K_cv"], [11.0, 15.0])
+
+    @pytest.mark.parametrize("make_fields", [list, tuple, iter], ids=["list", "tuple", "generator"])
+    def test_duplicate_fields_are_rejected_at_construction(self, make_fields):
+        fields = make_fields(name for name in ("K_cv", "volume", "K_cv"))
+        with pytest.raises(ValueError, match="duplicate recordable fields.*K_cv"):
+            ScalarRecorder(fields=fields)
+
+
+class TestSampleSnapshot:
+    def test_save_captures_one_prefix_during_an_append(self, tmp_path, monkeypatch):
+        recorder = ScalarRecorder(fields=("K_cv",))
+        recorder.record(1, 0.001, {"K_cv": 11})
+        step_copied, resume = Event(), Event()
+        asarray = np.asarray
+
+        def after_copying_step(values, *args, **kwargs):
+            array = asarray(values, *args, **kwargs)
+            if kwargs.get("dtype") is np.int64 and not step_copied.is_set():
+                step_copied.set()
+                assert resume.wait(5)
+            return array
+
+        monkeypatch.setattr("pydyn.dynamics.pimd.record.np.asarray", after_copying_step)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            save = executor.submit(recorder.save, tmp_path, {"run": "snapshot"})
+            try:
+                assert step_copied.wait(5)
+                recorder.record(2, 0.002, {"K_cv": 22})
+            finally:
+                resume.set()
+            save.result(timeout=5)
+
+        series, metadata = ScalarRecorder.load(tmp_path)
+        assert metadata["complete"] and metadata["samples"] == 1
+        np.testing.assert_array_equal(series["step"], [1])
+        np.testing.assert_array_equal(series["time_ps"], [0.001])
+        np.testing.assert_array_equal(series["K_cv"], [11])
+        np.testing.assert_array_equal(recorder.series()["K_cv"], [11, 22])
+
+    def test_series_uses_only_complete_rows_during_an_append(self):
+        recorder = ScalarRecorder(fields=("K_cv",))
+        recorder.record(1, 0.001, {"K_cv": 11})
+        time_pending, resume = Event(), Event()
+
+        class PausedTimes(list):
+            def append(self, value):
+                time_pending.set()
+                assert resume.wait(5)
+                super().append(value)
+
+        recorder._times = PausedTimes(recorder._times)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            append = executor.submit(recorder.record, 2, 0.002, {"K_cv": 22})
+            try:
+                assert time_pending.wait(5)
+                series = recorder.series()
+            finally:
+                resume.set()
+            append.result(timeout=5)
+
+        np.testing.assert_array_equal(series["step"], [1])
+        np.testing.assert_array_equal(series["time_ps"], [0.001])
+        np.testing.assert_array_equal(series["K_cv"], [11])
+        np.testing.assert_array_equal(recorder.series()["step"], [1, 2])
 
 
 class TestReblocking:

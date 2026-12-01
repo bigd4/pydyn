@@ -16,7 +16,10 @@ import hashlib
 import json
 import math
 import os
+import tempfile
 import uuid
+from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +42,37 @@ RECORDABLE = {
 DEFAULT_FIELDS = ("K_cv", "K_prim", "p_cv", "volume")
 
 
+@contextmanager
+def _publication_lock(directory):
+    """Serialize recorder publication across processes."""
+    # Keeping the file in place lets waiters and new writers lock the same inode.
+    with (directory / ".pimd-record.lock").open("a+b") as lock:
+        if os.name != "nt":
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+            return
+
+        import errno
+        import msvcrt
+        import time
+
+        lock.seek(0)
+        while True:
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as error:
+                if error.errno != errno.EACCES:
+                    raise
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 class ScalarRecorder:
     """Accumulate a scalar series and write it with the run's identity.
     累积标量序列，并与运行身份一起写出。
@@ -52,23 +86,26 @@ class ScalarRecorder:
         """Create a recorder.
 
         Args:
-            fields: Quantity names, each in :data:`RECORDABLE`.
-                / 量名，须在 :data:`RECORDABLE` 中。
+            fields: Iterable of distinct quantity names from :data:`RECORDABLE`.
+                / 量名的可迭代对象，量名须在 :data:`RECORDABLE` 中且不得重复。
             interval: Record one sample every this many steps.
                 / 每多少步记一个样本。
 
         Raises:
-            ValueError: If a field is unknown or the interval is not positive.
+            ValueError: If a field is unknown or repeated, or the interval is not positive.
         """
+        fields = tuple(fields)
         unknown = [name for name in fields if name not in RECORDABLE]
         if unknown:
             raise ValueError(
                 f"unknown recordable fields {unknown}; "
                 f"known: {sorted(RECORDABLE)}"
             )
+        if len(set(fields)) != len(fields):
+            raise ValueError(f"duplicate recordable fields in {fields!r}")
         if int(interval) < 1:
             raise ValueError(f"interval must be >= 1, got {interval}")
-        self.fields = tuple(fields)
+        self.fields = fields
         self.interval = int(interval)
         self._run_id = None
         self._steps = []
@@ -126,19 +163,22 @@ class ScalarRecorder:
 
         for name, value in zip(self.fields, pending):
             self._values[name].append(value)
-        self._steps.append(pending_step)
         self._times.append(pending_time)
+        self._steps.append(pending_step)  # Publish the complete row to snapshot readers.
 
     def series(self):
         """Return the accumulated series as arrays.
         把累积的序列作为数组返回。
         """
+        # The simulation appends from one producer. Capture the committed step
+        # count once, then copy the same prefix from each append-only column.
+        count = len(self._steps)
         data = {
-            "step": np.asarray(self._steps, dtype=np.int64),
-            "time_ps": np.asarray(self._times, dtype=float),
+            "step": np.asarray(self._steps[:count], dtype=np.int64),
+            "time_ps": np.asarray(self._times[:count], dtype=float),
         }
         for name in self.fields:
-            data[name] = np.asarray(self._values[name], dtype=float)
+            data[name] = np.asarray(self._values[name][:count], dtype=float)
         return data
 
     def __len__(self):
@@ -163,9 +203,10 @@ class ScalarRecorder:
           a failure between them left a new series next to an old metadata block;
         - a completed snapshot must not be replaced by a different run.
 
-        Each flush writes ``series.<gen>.npz`` and ``meta.<gen>.json`` and only then
-        switches ``manifest.json`` atomically, so a failure anywhere before the
-        switch leaves the previous generation readable.
+        Each flush stages its samples privately, then acquires the directory's
+        publication lock. Under the lock it checks ownership, publishes a new
+        generation, and switches ``manifest.json`` atomically. Readers can follow
+        any observed manifest to unchanged generation files.
 
         三种失败模式决定了这个形状：配置指纹不是运行归属；顺序写三个文件不是原子操作；完成
         快照不能被另一次运行替换。每次 flush 先写带代数的数据文件，最后原子切换 manifest，
@@ -182,6 +223,27 @@ class ScalarRecorder:
                 stored one.
         """
         directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        series = self.series()
+        identity = deepcopy(identity)
+        meta = {
+            "complete": bool(finished),
+            "fields": list(self.fields),
+            "units": {name: RECORDABLE[name] for name in self.fields},
+            "interval": self.interval,
+            "samples": series["step"].size,
+            "identity": identity,
+            "run_fingerprint": self._fingerprint(identity),
+        }
+        with tempfile.TemporaryDirectory(prefix=".pimd-record-", dir=directory) as temporary:
+            stage = Path(temporary)
+            np.savez_compressed(stage / "series.npz", **series)
+            if finished:
+                (stage / "finished").write_text("ok\n")
+            with _publication_lock(directory):
+                self._publish_generation(directory, stage, series, meta)
+
+    def _publish_generation(self, directory, stage, series, meta):
         manifest_path = directory / "manifest.json"
         legacy_meta = directory / "meta.json"
         finished_path = directory / "finished"
@@ -190,7 +252,7 @@ class ScalarRecorder:
             self._run_id = uuid.uuid4().hex
 
         previous = None
-        if manifest_path.is_file():
+        if os.path.lexists(manifest_path):
             previous = json.loads(manifest_path.read_text())
             if previous.get("run_id") != self._run_id:
                 raise FileExistsError(
@@ -207,15 +269,17 @@ class ScalarRecorder:
                 "refusing to overwrite it"
             )
 
-        if previous is not None and previous.get("complete"):
+        has_marker = os.path.lexists(finished_path)
+        complete = previous is not None and previous.get("complete")
+        repair_marker = (
+            complete and meta["complete"] and not has_marker
+            and all(meta[name] == previous.get(name) for name in ("samples", "fields", "interval"))
+        )
+        if complete and not repair_marker:
+            raise FileExistsError(f"{directory} holds a completed snapshot")
+        if has_marker:
             raise FileExistsError(
-                f"{directory} holds a completed snapshot; a different run cannot "
-                "replace it"
-            )
-        if finished_path.is_file() and not finished:
-            raise FileExistsError(
-                f"{directory} is already marked finished; a plain flush cannot "
-                "revise it"
+                f"{directory} is already marked finished; refusing to revise it"
             )
 
         if previous is not None:
@@ -227,49 +291,50 @@ class ScalarRecorder:
             # ``run_id`` 回答"是不是同一次记录"，不回答"是不是同一套配置"。缺了这条检查，
             # 一次运行可以先按模型 A flush、继续记录、再按模型 B flush，于是所有早期样本都被
             # 重新标成 B——数据仍然合法，而它的科学身份被改写。
-            current = self._fingerprint(identity)
+            current = meta["run_fingerprint"]
             if previous.get("run_fingerprint") not in (None, current):
                 raise FileExistsError(
                     f"{directory} was recorded under a different configuration "
                     f"({str(previous.get('run_fingerprint'))[:12]} vs "
                     f"{current[:12]}); the identity of a run cannot change"
                 )
-            self._require_prefix(directory, previous)
+            self._require_prefix(directory, previous, series)
 
+        # A retry interrupted after the manifest switch can finish the marker.
+        if repair_marker:
+            os.replace(stage / "finished", finished_path)
+            return
+
+        # Keep every existing generation file, including orphans from a failed publication.
         generation = int(previous["generation"]) + 1 if previous else 1
-        series_path = directory / f"series.{generation}.npz"
-        meta_path = directory / f"meta.{generation}.json"
-        directory.mkdir(parents=True, exist_ok=True)
+        while True:
+            series_path = directory / f"series.{generation}.npz"
+            meta_path = directory / f"meta.{generation}.json"
+            if not (os.path.lexists(series_path) or os.path.lexists(meta_path)):
+                break
+            generation += 1
 
-        np.savez_compressed(series_path, **self.series())
-        meta = {
-            "run_id": self._run_id,
-            "generation": generation,
-            "complete": bool(finished),
-            "fields": list(self.fields),
-            "units": {name: RECORDABLE[name] for name in self.fields},
-            "interval": self.interval,
-            "samples": len(self),
-            "identity": identity,
-            "run_fingerprint": self._fingerprint(identity),
-        }
-        meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+        meta.update(run_id=self._run_id, generation=generation)
+        metadata_text = json.dumps(meta, indent=2, sort_keys=True) + "\n"
+        stage_meta = stage / "meta.json"
+        stage_manifest = stage / "manifest.json"
+        stage_meta.write_text(metadata_text)
+        stage_manifest.write_text(metadata_text)
+        os.replace(stage / "series.npz", series_path)
+        os.replace(stage_meta, meta_path)
+        os.replace(stage_manifest, manifest_path)
 
-        # The switch: one atomic replace, after both files exist on disk.
-        # 切换点：两个文件都落盘后，一次原子替换。
-        staging = directory / "manifest.json.tmp"
-        staging.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
-        os.replace(staging, manifest_path)
+        if meta["complete"]:
+            os.replace(stage / "finished", finished_path)
 
-        if finished:
-            finished_path.write_text("ok\n")
-
-    def _require_prefix(self, directory, previous):
+    @staticmethod
+    def _require_prefix(directory, previous, series):
         """Refuse a series that is not an extension of the stored one.
 
         Args:
             directory: Run directory. / 运行目录。
             previous: Current manifest. / 当前 manifest。
+            series: Snapshot staged for publication. / 已暂存的待发布数据。
 
         Raises:
             FileExistsError: If the stored samples are not a prefix of the new ones.
@@ -280,13 +345,12 @@ class ScalarRecorder:
                 f"{directory} references generation {previous['generation']} but its "
                 "data file is missing"
             )
-        reference = self.series()
         with np.load(stored) as loaded:
             for name in loaded.files:
                 old = loaded[name]
-                if name not in reference:
+                if name not in series:
                     raise FileExistsError(f"stored field {name!r} is not recorded now")
-                new = reference[name]
+                new = series[name]
                 if new.shape[0] < old.shape[0]:
                     raise FileExistsError(
                         f"the new series is shorter than the stored one "
@@ -297,6 +361,7 @@ class ScalarRecorder:
                         f"the new series is not an extension of the stored one "
                         f"(field {name!r} differs)"
                     )
+
     def save(self, directory, identity):
         """Finalise the recording: publish a generation and mark it complete.
 

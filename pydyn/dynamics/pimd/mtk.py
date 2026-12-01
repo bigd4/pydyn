@@ -32,7 +32,6 @@ their coordinates while the centroid follows the cell.
 
 from __future__ import annotations
 
-import math
 from typing import Any, Optional
 
 from ...constants import Constants
@@ -47,6 +46,7 @@ from ..ensembles.barostat import (
 from ..ensembles.base import Operator
 from .beadforce import BeadForceEvaluator
 from .ensembles import PIMDBase
+from .estimators import _has_positive_volume
 from .operators import (
     CentroidDriftOp,
     ModePropagationOp,
@@ -60,7 +60,7 @@ __all__ = ["PIMDMTKNPT", "PIMDMTKNPH"]
 
 
 class _PIMDBarostatConfig(BarostatConfig):
-    """BarostatConfig subclass with independent-piston pressure_dof for PIMD-MTK."""
+    """PIMD-MTK cell requirements and independent piston count."""
 
     @property
     def pressure_dof(self) -> int:
@@ -68,6 +68,17 @@ class _PIMDBarostatConfig(BarostatConfig):
         if coupled:
             return len(self.components) - len(coupled) + 1
         return len(self.components)
+
+    def validate(self, state: Any, context: Any) -> None:
+        """Require a positive signed volume before binding or using external work."""
+        super().validate(state, context)
+        box = state.box
+        if box is not None and box.shape == (3, 3):
+            xp = _array_module(box)
+            determinant = xp.linalg.det(box)
+            if bool(xp.isfinite(box).all() & xp.isfinite(determinant) & (determinant > 0.0)):
+                return
+        raise ValueError("PIMD-MTK requires a finite, right-handed cell with a positive determinant")
 
 
 def _as_pimd_barostat_config(barostat: BarostatConfig) -> _PIMDBarostatConfig:
@@ -362,6 +373,9 @@ class PIMDMTKNPT(PIMDBase):
 
     环聚合物的各向异性 NPT，MTK 恒压器。
 
+    The cell must be finite and right-handed with a positive determinant.
+    晶胞必须有限且为右手系，行列式必须为正。
+
     Args:
         force_evaluator: Bead force evaluator. / bead 求力器。
         barostat: A :class:`BarostatConfig`. / 恒压器配置。
@@ -446,7 +460,7 @@ class PIMDMTKNPT(PIMDBase):
         self.check_constraints(getattr(context, "constraints", ()))
 
     def check_preconditions(self, state: Any, context: Any) -> None:
-        """Verify the active axes, coupled schedules and bound external work before any writes."""
+        """Verify the cell, active axes, coupled schedules and bound work before any writes."""
         super().check_preconditions(state, context)
         self.config.validate_specification(context)
         resolve = getattr(context, "resolve", None)
@@ -463,6 +477,8 @@ class PIMDMTKNPT(PIMDBase):
         if conditions.target_stress_is_static != (reference is not None):
             raise ValueError("the MTK target schedule is incompatible with the bound external work")
         if reference is not None:
+            if barostat.reference_volume is None or not _has_positive_volume(barostat.reference_volume):
+                raise ValueError("PIMD-MTK requires a finite, positive determinant for the reference cell")
             host = reference.get() if hasattr(reference, "get") else reference
             if any(host[COMPONENT_INDICES[name]] != targets[name] for name in self.config.components):
                 raise ValueError("the static MTK pressure differs from the bound reference target")
@@ -579,6 +595,7 @@ class PIMDMTKNPH(PIMDMTKNPT):
         work = barostat.static_external_work()
         if work is None:
             return None
+        self.check_preconditions(state, context)
         P = int(_extension_geometry(state).P)
         internal = self.get_ring_polymer_hamiltonian(state, context)
         kT = Constants.kB * float(context.target_temp)

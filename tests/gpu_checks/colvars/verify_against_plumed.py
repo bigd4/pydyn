@@ -23,9 +23,8 @@ import torch
 from ase.io import read
 
 from pydyn.bias.base.colvar import CoordNum
-from pydyn.bias.base.neighbor import PCVectorLB
 from pydyn.bias.base.switch import LessThanCubic
-from pydyn.bias.colvars import MolecularCount
+from pydyn.bias.colvars import CartesianPCVectorLB, MolecularCount
 
 
 def read_colvar_named(path):
@@ -42,29 +41,16 @@ def read_colvar_named(path):
     return {name: array[:, i] for i, name in enumerate(names)}
 
 
-def directed_pairs(pos, cell, cutoff):
-    """Directed minimum-image pairs. / 有向最小镜像对表。"""
-    pos = np.asarray(pos, dtype=float)
-    lengths = np.diag(np.asarray(cell, dtype=float))
-    n = pos.shape[0]
-    delta = pos[:, None, :] - pos[None, :, :]
-    delta -= np.rint(delta / lengths) * lengths
-    distance2 = np.einsum("ija,ija->ij", delta, delta)
-    np.fill_diagonal(distance2, np.inf)
-    mask = distance2 < cutoff * cutoff
-    return np.argwhere(mask).astype(np.int64)
-
-
 class CentredGaussian(torch.nn.Module):
     """The wrong implementation, kept to show it is detectably wrong."""
 
     def __init__(self, n_atoms):
         super().__init__()
-        self.vectors = PCVectorLB(internal_dtype=None)
+        self.vectors = CartesianPCVectorLB(internal_dtype=None)
         self.coord = CoordNum(n_atoms, LessThanCubic(0.8, 1.1), internal_dtype=None)
 
-    def forward(self, pos, cell, pairs):
-        cn = self.coord(self.vectors(pos, cell, pairs), pairs)
+    def forward(self, pos, cell, pairs, pbc):
+        cn = self.coord(self.vectors(pos, cell, pairs, pbc=pbc), pairs)
         return torch.exp(-0.5 * ((cn - 1.0) / 0.2) ** 2).sum().reshape(1)
 
 
@@ -91,11 +77,12 @@ def main() -> int:
     for index, atoms in enumerate(frames):
         pos = torch.tensor(atoms.get_positions(), dtype=torch.float64)
         cell = torch.tensor(np.asarray(atoms.cell), dtype=torch.float64)
-        pairs = torch.tensor(
-            directed_pairs(pos.numpy(), cell.numpy(), args.cutoff), dtype=torch.long
-        )
-        ours = float(cv(pos, cell, pairs))
-        theirs = float(wrong(pos, cell, pairs))
+        distances = atoms.get_all_distances(mic=True)
+        np.fill_diagonal(distances, np.inf)
+        pairs = torch.as_tensor(np.argwhere(distances < args.cutoff), dtype=torch.long)
+        pbc = tuple(atoms.pbc.tolist())
+        ours = float(cv(pos, cell, pairs, pbc=pbc))
+        theirs = float(wrong(pos, cell, pairs, pbc))
         rows.append((index, float(reference[index]), ours, theirs))
 
     ours = np.array([r[2] for r in rows])

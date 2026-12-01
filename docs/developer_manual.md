@@ -1364,7 +1364,21 @@ to the same objects.
   positions and the cell under strain. The built-in `MolecularCount` uses
   `pydyn.bias.colvars.CartesianPCVectorLB` for the cell derivative at fixed
   Cartesian positions. Custom periodic CVs can use this helper inside composed
-  Torch modules. A fully nonperiodic molecule can use a zero ASE cell.
+  Torch modules. Select the shortest Cartesian image in the lattice spanned
+  by the periodic cell vectors. For a fixed image, differentiate its lattice
+  translation with respect to the cell. A fully nonperiodic molecule uses
+  the direct displacement and can use a zero ASE cell. The centroid bias
+  uses all three PBC flags when validating a cached force or observation.
+  Eager composed CVs inherit the axes during restraint evaluation. A scripted
+  CV that depends on periodicity must accept `pbc` in its forward signature
+  and pass the axes to its vector helper.
+  `cv_configuration()` describes a CV independently of its Torch parameters.
+  An explicit complete `cache_parameter_key()` may permit reuse. Validate
+  registered weights, nested settings and hooks when determining reuse.
+- Scalar recorders stage samples privately and check ownership, configuration
+  and the previous sample prefix before publishing a generation. A background
+  save snapshots every column through the same completed trajectory step.
+  The manifest identifies the readable generation and its completion state.
 
 `BeadForcePacket.energy` holds each bead's integration potential.
 `physical_energy` holds the unbiased bead energies from that evaluation and

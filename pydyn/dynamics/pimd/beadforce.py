@@ -146,9 +146,9 @@ class BeadView:
         r: Positions ``(N, 3)`` in Angstrom. / 位置 ``(N, 3)``，单位 Å。
         p: Momenta ``(N, 3)`` in ``amu*Angstrom/ps``. / 动量，单位 ``amu·Å/ps``。
         m: Masses ``(N,)`` in amu. / 质量 ``(N,)``，单位 amu。
-        box: Cell vectors ``(3, 3)`` in Angstrom. / 盒矢量，单位 Å。
+        box: Cell vectors ``(3, 3)`` in Angstrom, or ``None``. / 盒矢量，单位 Å。
         atomic_number: Atomic numbers ``(N,)``. / 原子序数。
-        pbc: Periodic boundary flags ``(3,)``. / 周期性标志。
+        pbc: Periodic boundary flags ``(3,)``, or ``None``. / 周期性标志。
         N: Number of atoms. / 原子数。
         volume: Cell volume as a 0-d array (providers call ``.item()``).
             / 盒子体积，0 维数组（provider 会调 ``.item()``）。
@@ -186,9 +186,9 @@ class BeadView:
         self.r = self._own(xp, extension.bead_r[self.bead_index])
         self.p = self._own(xp, extension.bead_p[self.bead_index])
         self.m = self._own(xp, state.m)
-        self.box = self._own(xp, state.box)
+        self.box = None if state.box is None else self._own(xp, state.box)
         self.atomic_number = self._own(xp, state.atomic_number)
-        self.pbc = self._own(xp, state.pbc)
+        self.pbc = None if state.pbc is None else self._own(xp, state.pbc)
         self.volume = self._own(xp, xp.asarray(state.volume).reshape(()))
 
     @staticmethod
@@ -490,10 +490,11 @@ class BeadForceEvaluator:
             dynamic_keys = _copy_bead_key((parameters, extra))
         except (TypeError, RecursionError):
             return None
+        box, pbc = state.box, state.pbc
         return tuple(identities), (
             properties, self.check_finite, tuple(configuration),
-            xp.array(bead_r, copy=True), xp.array(state.box, copy=True),
-            xp.array(state.atomic_number, copy=True), xp.array(state.pbc, copy=True),
+            xp.array(bead_r, copy=True), None if box is None else xp.array(box, copy=True),
+            xp.array(state.atomic_number, copy=True), None if pbc is None else xp.array(pbc, copy=True),
             dynamic_keys,
         )
 

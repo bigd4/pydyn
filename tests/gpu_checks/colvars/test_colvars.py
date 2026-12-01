@@ -11,8 +11,8 @@ CV 本身是示例级的（生产用自己的那份）。这里测的是**约束
 import numpy as np
 import pytest
 import torch
+from ase.geometry import find_mic
 
-from pydyn.bias.base.neighbor import PCVectorLB
 from pydyn.bias.base.switch import LessThanCubic
 from pydyn.bias.colvars import (
     CartesianPCVectorLB,
@@ -485,17 +485,12 @@ def _dense_triclinic():
 
 
 def _triclinic_pairs(pos, cell, cutoff=1.3):
-    """Minimum-image pairs for a triclinic cell, via fractional coordinates."""
-    import numpy as np
-
-    inverse = np.linalg.inv(np.asarray(cell))
-    delta = np.asarray(pos)[:, None, :] - np.asarray(pos)[None, :, :]
-    fractional = delta @ inverse
-    fractional -= np.rint(fractional)
-    delta = fractional @ np.asarray(cell)
-    distance2 = np.einsum("ija,ija->ij", delta, delta)
-    np.fill_diagonal(distance2, np.inf)
-    return np.argwhere(distance2 < cutoff * cutoff).astype(np.int64)
+    """Independent nearest-image pair list from ASE."""
+    delta = pos[None, :, :] - pos[:, None, :]
+    _, distance = find_mic(delta.reshape(-1, 3), cell)
+    distance = distance.reshape(len(pos), len(pos))
+    np.fill_diagonal(distance, np.inf)
+    return np.argwhere(distance < cutoff).astype(np.int64)
 
 
 def _rotated_triclinic():
@@ -517,27 +512,29 @@ class _WrappedCV(torch.nn.Module):
 
 
 @pytest.mark.parametrize("internal_dtype", [None, "float32"], ids=["fp64", "fp32-internal"])
-def test_cartesian_vectors_preserve_values_and_position_gradients(internal_dtype):
+def test_cartesian_vectors_and_fixed_image_gradients(internal_dtype):
     pos, cell = _rotated_triclinic()
     displacement_pairs = _triclinic_pairs(pos, cell)
     positions = torch.tensor(pos, requires_grad=True)
     cell_tensor = torch.tensor(cell, requires_grad=True)
     pairs = torch.tensor(displacement_pairs)
-    original = PCVectorLB(internal_dtype=internal_dtype)(positions, cell_tensor, pairs)
-    original_pos_grad, = torch.autograd.grad(original.square().sum(), (positions,))
-
     vectors = CartesianPCVectorLB(internal_dtype=internal_dtype)(positions, cell_tensor, pairs)
     pos_grad, cell_grad = torch.autograd.grad(vectors.square().sum(), (positions, cell_tensor))
-    torch.testing.assert_close(vectors, original, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(pos_grad, original_pos_grad, rtol=0.0, atol=0.0)
 
     i, j = displacement_pairs.T
-    winding = np.rint((pos[j] - pos[i]) @ np.linalg.inv(cell))
+    delta = pos[j] - pos[i]
+    expected, _ = find_mic(delta, cell)
+    winding = np.rint((delta - expected) @ np.linalg.inv(cell))
     assert np.any(winding != 0)
-    dtype = torch.float32 if internal_dtype == "float32" else torch.float64
-    image_indices = torch.tensor(winding, dtype=dtype)
-    expected_cell_grad = -(image_indices.T @ (2.0 * original.detach()).to(dtype))
-    torch.testing.assert_close(cell_grad, expected_cell_grad.to(torch.float64), rtol=0.0, atol=0.0)
+    expected_pos_grad = np.zeros_like(pos)
+    np.add.at(expected_pos_grad, i, -2.0 * expected)
+    np.add.at(expected_pos_grad, j, 2.0 * expected)
+    expected_cell_grad = -winding.T @ (2.0 * expected)
+    tolerance = 1e-5 if internal_dtype == "float32" else 1e-12
+    assert vectors.dtype == positions.dtype
+    np.testing.assert_allclose(vectors.detach().numpy(), expected, rtol=0, atol=tolerance)
+    np.testing.assert_allclose(pos_grad.numpy(), expected_pos_grad, rtol=0, atol=tolerance)
+    np.testing.assert_allclose(cell_grad.numpy(), expected_cell_grad, rtol=0, atol=tolerance)
 
 
 class TestVirialUnderFiniteStrain:

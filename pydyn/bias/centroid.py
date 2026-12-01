@@ -34,6 +34,7 @@ import numpy as np
 from ..dynamics.pimd.beadforce import BeadForceEvaluator, BeadForcePacket
 from ..dynamics.pimd.ringpolymer import _array_module
 from ..forces.cache import copy_key, exact_equal
+from ._centroid_geometry import _call_with_pbc, _normalize_pbc
 
 
 class HarmonicUmbrella:
@@ -189,8 +190,12 @@ class CentroidBiasBeadEvaluator:
     Args:
         evaluator: Inner bead evaluator. / 内层 bead 求值器。
         bias: Object with ``evaluate(positions, cell)`` and ``parameters()``.
+            It receives the pair indices if supplied by the provider.
             / 具有 ``evaluate`` 与 ``parameters`` 的对象。
-        pairs_provider: Optional provider of pairs for the current centroid.
+        pairs_provider: Optional callable ``pairs_provider(positions, cell)``
+            for the current centroid. Both callbacks may declare a ``pbc``
+            keyword to receive the three periodic-axis flags from the state,
+            or ``None`` when unspecified.
     """
 
     def __init__(self, evaluator: Any, bias: Any, *, pairs_provider: Any = None) -> None:
@@ -244,13 +249,14 @@ class CentroidBiasBeadEvaluator:
         if callable(invalidate):
             invalidate(*args, **kwargs)
 
-    def _matches(self, bead_r, box, params):
+    def _matches(self, bead_r, box, pbc, params):
         last = self._last
         return (
             last is not None
             and last["bias"] is self.bias
             and last["pairs_provider"] is self.pairs_provider
             and last["check_finite"] == self.check_finite
+            and last["pbc"] == pbc
             and exact_equal(last["params"], params)
             and exact_equal(last["bead_r"], bead_r)
             and exact_equal(last["box"], box)
@@ -263,7 +269,7 @@ class CentroidBiasBeadEvaluator:
     def last_evaluation(self, state: Any) -> dict:
         """Return the CV and bias energy of the most recent evaluation.
 
-        Raises if invalidated or if bead geometry, box, or bias parameters changed.
+        Raises if invalidated or if bead geometry, box, PBC, or bias parameters changed.
         """
         if self._last is None:
             raise ValueError("the bias has not been evaluated yet")
@@ -271,7 +277,8 @@ class CentroidBiasBeadEvaluator:
         if extension is None or extension.bead_r is None:
             raise ValueError("the bias values are stale: ring_polymer extension missing")
         params, _ = self._configuration()
-        if not self._matches(extension.bead_r, getattr(state, "box", None), params):
+        pbc = _normalize_pbc(getattr(state, "pbc", None))
+        if not self._matches(extension.bead_r, getattr(state, "box", None), pbc, params):
             raise ValueError(
                 "the bias values are stale: the ring-polymer geometry or bias "
                 "configuration changed since the evaluation"
@@ -303,6 +310,7 @@ class CentroidBiasBeadEvaluator:
         if not packet.available:
             return packet
         bead_r, cell = extension.bead_r, getattr(state, "box", None)
+        pbc = _normalize_pbc(getattr(state, "pbc", None))
         P, N = bead_r.shape[:2]
         xp = _array_module(bead_r)
         finite = self.check_finite
@@ -312,7 +320,7 @@ class CentroidBiasBeadEvaluator:
         params = None
         if self.pairs_provider is None and (self._last is None or self._last["reusable"]):
             params, reusable = self._configuration()
-            if reusable and self._matches(bead_r, cell, params):
+            if reusable and self._matches(bead_r, cell, pbc, params):
                 bias = self._last
             if not reusable:
                 params = None
@@ -321,11 +329,9 @@ class CentroidBiasBeadEvaluator:
             q_c = centroid_of(bead_r)
             side_array = None
             if self.pairs_provider is not None:
-                side_array = self.pairs_provider(q_c, cell)
-            if side_array is None:
-                values = self.bias.evaluate(q_c, cell)
-            else:
-                values = self.bias.evaluate(q_c, cell, side_array)
+                side_array = _call_with_pbc(self.pairs_provider, (q_c, cell), pbc)
+            args = (q_c, cell) if side_array is None else (q_c, cell, side_array)
+            values = _call_with_pbc(self.bias.evaluate, args, pbc)
             if not isinstance(values, Mapping):
                 raise TypeError("a centroid bias must return a mapping of energy, forces and virial")
             for name in ("energy", "forces", "virial"):
@@ -348,7 +354,7 @@ class CentroidBiasBeadEvaluator:
                 params = copy_key(current)
             bias.update(
                 bias=self.bias, pairs_provider=self.pairs_provider, params=params, reusable=reusable,
-                bead_r=bead_r.copy(), box=copy_key(cell), check_finite=finite,
+                bead_r=bead_r.copy(), box=copy_key(cell), pbc=pbc, check_finite=finite,
             )
 
         totals = {}

@@ -37,13 +37,13 @@ from __future__ import annotations
 
 import math
 from hashlib import sha256
-from typing import Any, Optional
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 import torch
 
 from ..dynamics.pimd.ringpolymer import _array_module
-from .base.linalg import inverse_3x3
+from ._centroid_geometry import _active_pbc, _call_with_pbc, _normalize_pbc
 from .base.neighbor import PCVectorLB
 
 __all__ = ["GaussianBead", "CartesianPCVectorLB", "MolecularCount", "CoordinationRestraint"]
@@ -155,25 +155,149 @@ def _check_directed(side_array: torch.Tensor, n_atoms: int) -> None:
         )
 
 
+def _reduce_lattice_basis(basis: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Use LLL row operations to make closest-image enumeration small."""
+    reduced = basis.clone()
+    size = basis.shape[0]
+    change = torch.eye(size, dtype=basis.dtype, device=basis.device)
+    k = 1
+    while k < size:
+        _, r = torch.linalg.qr(reduced.T)
+        if bool((r.diagonal() == 0).any()):
+            raise ValueError("periodic cell vectors must be linearly independent")
+        for j in range(k - 1, -1, -1):
+            multiple = torch.round(r[j, k] / r[j, j])
+            reduced[k] = reduced[k] - multiple * reduced[j]
+            change[k] = change[k] - multiple * change[j]
+            r[:j + 1, k] = r[:j + 1, k] - multiple * r[:j + 1, j]
+        # The Lovász condition keeps consecutive Gram-Schmidt lengths comparable
+        # in the direction that controls the search bound.
+        ratio = r[k, k] / r[k - 1, k - 1]
+        coupling = r[k - 1, k] / r[k - 1, k - 1]
+        if bool(ratio.square() + coupling.square() < 0.75):
+            previous = reduced[k - 1].clone()
+            reduced[k - 1] = reduced[k]
+            reduced[k] = previous
+            previous = change[k - 1].clone()
+            change[k - 1] = change[k]
+            change[k] = previous
+            k = max(1, k - 1)
+        else:
+            k += 1
+    return reduced, change
+
+
+def _nearest_plane(
+    projected: torch.Tensor, r: torch.Tensor, second: int = 0, third: int = 0
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Round backwards through a triangular basis, with optional offsets."""
+    remaining = projected.clone()
+    winding = torch.empty_like(projected)
+    offsets = (0, second, third)
+    for j in range(r.shape[0] - 1, -1, -1):
+        count = torch.round(remaining[:, j] / r[j, j]) + offsets[j]
+        winding[:, j] = count
+        remaining[:, :j + 1] = remaining[:, :j + 1] - count[:, None] * r[:j + 1, j]
+    return winding, remaining
+
+
+def _closest_lattice_images(displacement: torch.Tensor, basis: torch.Tensor) -> torch.Tensor:
+    q, r = torch.linalg.qr(basis.T)
+    diagonal: List[float] = r.diagonal().abs().tolist()
+    if any(length == 0.0 for length in diagonal):
+        raise ValueError("periodic cell vectors must be linearly independent")
+
+    # With higher indices fixed, a nearest-plane completion through index j has
+    # squared error at most sum(r[i,i]**2 for i <= j) / 4. An integer farther
+    # than this radius along axis j alone cannot minimize that completion.
+    # The additional half accounts for centering on the nearest integer.
+    first, second = diagonal[0], diagonal[1]
+    second_limit = int(0.5 + 0.5 * math.sqrt(1.0 + (first / second)**2))
+    third_limit = 0
+    if len(diagonal) == 3:
+        third = diagonal[2]
+        third_limit = int(0.5 + 0.5 * math.sqrt(1.0 + (first / third)**2 + (second / third)**2))
+
+    anchor, residual = _nearest_plane(displacement @ q, r)
+    best_offset = torch.zeros_like(anchor)
+    best_residual = residual
+    for k in range(-third_limit, third_limit + 1):
+        for j in range(-second_limit, second_limit + 1):
+            if j == 0 and k == 0:
+                continue
+            offset, candidate = _nearest_plane(residual, r, j, k)
+            # Compare squared lengths without adding any shared large components.
+            difference = ((candidate - best_residual) * (candidate + best_residual)).sum(dim=1)
+            better = (difference < 0.0)[:, None]
+            best_offset = torch.where(better, offset, best_offset)
+            best_residual = torch.where(better, candidate, best_residual)
+    return anchor + best_offset
+
+
+def _minimum_image(
+    displacement: torch.Tensor, basis: torch.Tensor, infer_pbc: bool
+) -> torch.Tensor:
+    # A double-precision image search retains integral windings after many wraps,
+    # including for a CV configured to evaluate its inputs in single precision.
+    basis = basis.to(dtype=torch.float64)
+    displacement = displacement.to(dtype=torch.float64)
+    reference = basis.detach()
+    gram = reference @ reference.T
+    lengths2 = gram.diagonal()
+    if not bool((torch.isfinite(lengths2) & (lengths2 > 0.0)).all()):
+        if infer_pbc and not bool(reference.any()):
+            return displacement - basis[:0].sum()
+        raise ValueError("periodic cell vectors must be finite and nonzero")
+    if torch.equal(gram, torch.diag(lengths2)):
+        winding = torch.round((displacement.detach() @ reference.T) / lengths2)
+        return displacement - winding @ basis
+
+    reduced, change = _reduce_lattice_basis(reference)
+    reduced_images = _closest_lattice_images(displacement.detach(), reduced)
+    # Compute the value in the reduced cell to avoid cancelling large windings
+    # in the supplied basis. At fixed Cartesian positions the cell partial uses
+    # those supplied-basis windings, held fixed during differentiation.
+    winding = reduced_images @ change
+    return displacement - reduced_images @ reduced - winding @ (basis - reference)
+
+
 class CartesianPCVectorLB(PCVectorLB):
-    """Periodic pair vectors with the cell partial at fixed Cartesian positions."""
+    """Nearest Cartesian pair images with a cell partial at fixed positions.
+
+    The optional ``pbc`` flags select periodic cell rows. With no flags, a
+    supplied nonzero cell is fully periodic. An absent or zero cell is open.
+    """
 
     def forward(
-        self, pos: torch.Tensor, cell: torch.Tensor, side_array: torch.Tensor
+        self,
+        pos: torch.Tensor,
+        cell: Optional[torch.Tensor],
+        side_array: torch.Tensor,
+        pbc: Optional[Tuple[bool, bool, bool]] = None,
     ) -> torch.Tensor:
+        if not torch.jit.is_scripting():
+            pbc = _active_pbc.get() if pbc is None else _normalize_pbc(pbc)
         out_dtype = pos.dtype
         if self.use_internal_dtype:
             pos = pos.to(dtype=self.internal_dtype)
-            cell = cell.to(dtype=self.internal_dtype)
-        reference_cell = cell.detach()
         displacement = pos[side_array[:, 1]] - pos[side_array[:, 0]]
-        fractional = displacement @ inverse_3x3(reference_cell)
-        images = torch.round(fractional).detach()
-        wrapped = (fractional - images) @ reference_cell
-        # At a fixed image the vector is displacement - images @ cell.
-        # The zero-valued cell delta supplies that derivative while preserving
-        # PCVectorLB's rounded vector and position gradient.
-        return (wrapped - images @ (cell - reference_cell)).to(dtype=out_dtype)
+        if cell is None:
+            if pbc is not None and (pbc[0] or pbc[1] or pbc[2]):
+                raise ValueError("periodic axes require a cell")
+            return displacement.to(dtype=out_dtype)
+        if self.use_internal_dtype:
+            cell = cell.to(dtype=self.internal_dtype)
+        basis = cell
+        if pbc is not None and not (pbc[0] and pbc[1] and pbc[2]):
+            rows = torch.jit.annotate(List[torch.Tensor], [])
+            for i, periodic in enumerate(pbc):
+                if periodic:
+                    rows.append(cell[i])
+            if not rows:
+                return (displacement - cell[:0].sum()).to(dtype=out_dtype)
+            basis = torch.stack(rows)
+        wrapped = _minimum_image(displacement, basis, pbc is None)
+        return wrapped.to(dtype=displacement.dtype).to(dtype=out_dtype)
 
 
 class MolecularCount(torch.nn.Module):
@@ -225,14 +349,8 @@ class MolecularCount(torch.nn.Module):
         self.coord = CoordNum(self.n_atoms, bond_switch, internal_dtype=internal_dtype)
         self.bead = GaussianBead(lower, upper, smear)
 
-    def parameters(self) -> dict:
-        """Everything needed to rebuild this CV from numbers alone.
-
-        A checkpoint records these and compares them key by key on restore; a missing key
-        would let a run resume with a different CV while claiming the same configuration.
-        检查点记录这些字段并在恢复时逐键比较；缺一个键就可能让运行以不同的 CV 恢复却声称配置
-        相同。
-        """
+    def cv_configuration(self) -> dict:
+        """Describe the molecular-count settings. / 描述分子计数 CV 的设置。"""
         return {
             "type": type(self).__name__,
             "n_atoms": self.n_atoms,
@@ -245,7 +363,11 @@ class MolecularCount(torch.nn.Module):
         }
 
     def forward(
-        self, pos: torch.Tensor, cell: torch.Tensor, side_array: torch.Tensor
+        self,
+        pos: torch.Tensor,
+        cell: torch.Tensor,
+        side_array: torch.Tensor,
+        pbc: tuple[bool, bool, bool] | None = None,
     ) -> torch.Tensor:
         """Return a length-1 tensor.
 
@@ -253,12 +375,20 @@ class MolecularCount(torch.nn.Module):
             pos: ``(N, 3)`` positions in Angstrom. / ``(N,3)`` 坐标，单位 Å。
             cell: ``(3, 3)`` cell in Angstrom. / ``(3,3)`` 盒子，单位 Å。
             side_array: ``(M, 2)`` **directed** pair indices. / ``(M,2)`` **有向**对表。
+            pbc: Optional periodic flags for the three cell axes. / 逐轴周期性标志。
 
         Returns:
             ``(1,)`` CV value. / ``(1,)`` CV 值。
         """
         _check_directed(side_array, self.n_atoms)
-        n = self.coord(self.vectors(pos, cell, side_array), side_array)
+        args = (pos, cell, side_array)
+        if pbc is None:
+            vectors = self.vectors(*args)
+        else:
+            vectors = _call_with_pbc(
+                self.vectors, args, _normalize_pbc(pbc), signature_of=self.vectors.forward
+            )
+        n = self.coord(vectors, side_array)
         weight = self.bead(n)
         value = weight.mean() if self.normalize else weight.sum()
         return value.reshape(1)
@@ -299,21 +429,29 @@ def _cv_value_key(value):
         return ("opaque", id(value)), False
 
 
-def _cv_configuration(cv):
-    """Snapshot declared CV settings, ordinary module settings and registered tensors."""
-    key = getattr(cv, "cache_parameter_key", None)
-    settings = key() if callable(key) else None
-    # Older CVs such as MolecularCount declare configuration in a dictionary.
-    # nn.Module.parameters() instead yields a fresh iterator over live weights.
+def _declared_cv_settings(cv):
+    describe = getattr(cv, "cv_configuration", None)
+    if callable(describe):
+        return describe()
+    # Legacy custom CVs can still declare settings through their own dictionary method.
     parameters = getattr(cv, "parameters", None)
-    if settings is None and callable(parameters) and (
+    if callable(parameters) and (
         getattr(parameters, "__func__", None) is not torch.nn.Module.parameters
     ):
         declared = parameters()
         if isinstance(declared, dict):
-            settings = declared
-    if settings is not None:
-        settings, supported = _cv_value_key(settings)
+            return declared
+    return None
+
+
+def _cv_configuration(cv):
+    """Snapshot declared CV settings, ordinary module settings and registered tensors."""
+    key = getattr(cv, "cache_parameter_key", None)
+    declared_key = key() if callable(key) else None
+    settings, supported = _cv_value_key(declared_key)
+    complete_key = declared_key is not None and supported
+    if not complete_key:
+        settings, supported = _cv_value_key(_declared_cv_settings(cv))
         if not supported:
             settings = None
 
@@ -321,16 +459,15 @@ def _cv_configuration(cv):
     # Only an explicit complete key opts it into force reuse. Hooks always
     # execute afresh, including hooks whose closure changes between calls.
     global_hooks = _hook_key(torch.nn.modules.module, "_global_")
-    reusable = callable(key) and settings is not None and not global_hooks
+    reusable = complete_key and not global_hooks
     modules = {}
     for name, module in cv.named_modules():
         hooks = _hook_key(module, "_")
-        if hooks:
+        if hooks or isinstance(module, torch.jit.ScriptModule):
             reusable = False
+        forward = module.forward
         attrs = {}
-        # A legacy dictionary describes its own module. Its child CVs can
-        # carry independent settings (e.g. periodic-vector precision).
-        if settings is None or (module is not cv and not callable(key)):
+        if not complete_key:
             for field, value in vars(module).items():
                 if field in _MODULE_FIELDS:
                     continue
@@ -340,8 +477,10 @@ def _cv_configuration(cv):
         for field, value in (*module.named_parameters(recurse=False), *module.named_buffers(recurse=False)):
             tensors[field], supported = _cv_value_key(value)
             reusable = reusable and supported
-        modules[name] = (type(module).__module__, type(module).__qualname__,
-                         id(module), id(type(module).forward), module.training, attrs, tensors, hooks)
+        modules[name] = (
+            type(module).__module__, type(module).__qualname__, id(module),
+            id(getattr(forward, "__func__", forward)), module.training, attrs, tensors, hooks,
+        )
     return settings, modules, global_hooks, reusable
 
 
@@ -357,7 +496,9 @@ class CoordinationRestraint:
     能量、力与维里，调用方在质心上求值一次（路线 B）。
 
     CVs supply independent derivatives in Cartesian positions and the cell.
-    Use :class:`CartesianPCVectorLB` for periodic vectors in a custom CV.
+    A composed eager CV can inherit the evaluation's periodic axes through
+    :class:`CartesianPCVectorLB`. A scripted CV receives them when its forward
+    method declares a ``pbc`` keyword and can pass them to its geometric modules.
     The vendored ``PCVectorLB`` cell derivative already includes the affine
     coordinate motion through its fixed-fractional convention.
 
@@ -459,7 +600,14 @@ class CoordinationRestraint:
             parameters["global_hooks"] = global_hooks
         return parameters, reusable
 
-    def evaluate(self, positions: Any, cell: Any = None, side_array: Any = None) -> dict:
+    def evaluate(
+        self,
+        positions: Any,
+        cell: Any = None,
+        side_array: Any = None,
+        *,
+        pbc: tuple[bool, bool, bool] | None = None,
+    ) -> dict:
         """Return ``V``, Cartesian forces and the negative affine strain derivative.
 
         Args:
@@ -470,6 +618,9 @@ class CoordinationRestraint:
             side_array: ``(M, 2)`` directed pairs.  Required by CVs that need neighbours;
                 a plain coordinate CV ignores it.
                 / ``(M,2)`` 有向对表。需要邻居的 CV 必须给；纯坐标 CV 会忽略。
+            pbc: Optional periodic flags for the three cell axes. With no flags,
+                geometric CVs treat a nonzero cell as fully periodic and a
+                missing or zero cell as nonperiodic. / 逐轴周期性标志。
 
         Returns:
             ``{"energy": float, "forces": (N,3), "virial": (3,3), "cv": float}``.
@@ -486,14 +637,23 @@ class CoordinationRestraint:
         if side_array is not None:
             pairs = torch.as_tensor(_to_host_int(side_array), dtype=torch.long)
 
-        cv_value = self.cv(pos, cell_t, pairs)
-        if cv_value.shape not in ((), (1,)):
-            raise ValueError(f"centroid CV must give one scalar, got shape {tuple(cv_value.shape)}")
-        delta = cv_value - self.target
-        bias = 0.5 * self.kappa * (delta * delta).sum()
-        # Keep zero gradients available when the CV ignores either tensor.
-        bias = bias + 0.0 * (pos.sum() + cell_t.sum())
-        pos_grad, cell_grad = torch.autograd.grad(bias, (pos, cell_t))
+        pbc = _normalize_pbc(pbc)
+        # Scope the flags to this evaluation so a legacy composed CV can call
+        # CartesianPCVectorLB through its existing three-argument interface.
+        token = _active_pbc.set(pbc)
+        try:
+            cv_value = _call_with_pbc(
+                self.cv, (pos, cell_t, pairs), pbc, signature_of=getattr(self.cv, "forward", None)
+            )
+            if cv_value.shape not in ((), (1,)):
+                raise ValueError(f"centroid CV must give one scalar, got shape {tuple(cv_value.shape)}")
+            delta = cv_value - self.target
+            bias = 0.5 * self.kappa * (delta * delta).sum()
+            # Keep zero gradients available when the CV ignores either tensor.
+            bias = bias + 0.0 * (pos.sum() + cell_t.sum())
+            pos_grad, cell_grad = torch.autograd.grad(bias, (pos, cell_t))
+        finally:
+            _active_pbc.reset(token)
         forces = (-pos_grad).detach().to(torch.float64)
         # The affine deformation right-multiplies both row-vector inputs.
         virial = pos.detach().T @ forces - cell_t.detach().T @ cell_grad

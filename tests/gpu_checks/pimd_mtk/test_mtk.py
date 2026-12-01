@@ -18,6 +18,7 @@ them -- the split is explicit:
 * 一切真正跑步进的内容只在设备上测，放在冒烟脚本里。
 """
 
+import cupy as cp
 import numpy as np
 import pytest
 import torch
@@ -201,6 +202,126 @@ def test_mtk_rejects_changed_pressure_before_piston_bead_or_noise_writes(numpy_m
     for actual, saved in zip((beads.bead_r, beads.bead_p, state.box, piston.W, piston.box_p,
                               piston.p_xi, piston.xi), snapshot):
         np.testing.assert_array_equal(actual, saved)
+
+
+class DeviceHarmonicProvider(HarmonicProvider):
+    def compute_fresh(self, state, context, properties):
+        self.calls += 1
+        r = state.r
+        forces = -self.k * r
+        values = {
+            FORCES: forces,
+            POTENTIAL_ENERGY: 0.5 * self.k * cp.sum(r**2),
+            VIRIAL: r.T @ forces,
+        }
+        return {name: values[name] for name in properties}
+
+
+@pytest.mark.parametrize("ensemble_type", [PIMDMTKNPT, PIMDMTKNPH])
+@pytest.mark.parametrize("pressure", [0., 10.])
+@pytest.mark.parametrize("cell_length", [-8., 0., np.nan], ids=["left", "singular", "nonfinite"])
+@pytest.mark.parametrize("initialized", [False, True], ids=["initial", "running"])
+def test_mtk_rejects_invalid_cell_before_writes(ensemble_type, pressure, cell_length, initialized):
+    if not cp.is_available():
+        pytest.skip("requires a CUDA device")
+
+    with pydyn_state.use_backend("cupy"):
+        state = pydyn_state.State().from_atoms(_atoms())
+        beads = RingPolymerExtension(P=4, T_ref=300.)
+        state.register_extension(beads)
+        target = TargetStress.constant(dict.fromkeys("xyz", pressure), unit="GPa")
+        provider = DeviceHarmonicProvider()
+        evaluator = BeadForceEvaluator(provider, (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        ensemble = ensemble_type(evaluator, BarostatConfig.iso(0.5))
+        rng = cp.random.default_rng(7)
+        sim = Simulation(
+            state, SimulationContext(300., target), 0.0005,
+            [RingPolymerInitializer(rng=rng)], ensemble, trajectory_seed=7,
+        )
+        if initialized:
+            sim.run(1)
+            assert sim.step_count == 1
+            assert float(state.volume) > 0.
+        state.box[0, 0] = cell_length
+
+        piston = state.get_extension("mttk_barostat")
+        fields = [(state, "r"), (state, "p"), (state, "box"),
+                  (beads, "bead_r"), (beads, "bead_p")]
+        if piston is not None:
+            fields.extend((piston, name) for name in ("W", "R", "box_p", "xi", "p_xi"))
+        arrays = [getattr(owner, name) for owner, name in fields]
+        saved = [array.copy() if array is not None else None for array in arrays]
+        rng_state = cp.asarray(rng.bit_generator.state()).copy()
+        thermostat = ensemble.thermostat
+        noise = (thermostat.seed, thermostat.draws) if thermostat is not None else None
+        clock = sim.step_count, sim.time
+        calls = provider.calls
+
+        with pytest.raises(ValueError, match="right-handed cell with a positive determinant"):
+            sim.run(1)
+
+        assert (sim.step_count, sim.time) == clock
+        assert state.get_extension("mttk_barostat") is piston
+        assert provider.calls == calls
+        if thermostat is not None:
+            assert (thermostat.seed, thermostat.draws) == noise
+        cp.testing.assert_array_equal(rng.bit_generator.state(), rng_state)
+        for (owner, name), array, original in zip(fields, arrays, saved):
+            assert getattr(owner, name) is array
+            if array is not None:
+                cp.testing.assert_array_equal(array, original)
+
+
+@pytest.mark.parametrize("ensemble_type", [PIMDMTKNPT, PIMDMTKNPH])
+def test_mtk_rejects_cell_reflected_by_an_initializer_before_binding(ensemble_type):
+    if not cp.is_available():
+        pytest.skip("requires a CUDA device")
+
+    class ReflectCell:
+        def initialize(self, state, conditions):
+            state.box[0] *= -1
+
+    with pydyn_state.use_backend("cupy"):
+        state = pydyn_state.State().from_atoms(_atoms())
+        state.register_extension(RingPolymerExtension(P=4, T_ref=300.))
+        target = TargetStress.constant(dict.fromkeys("xyz", 10.), unit="GPa")
+        provider = DeviceHarmonicProvider()
+        evaluator = BeadForceEvaluator(provider, (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        ensemble = ensemble_type(evaluator, BarostatConfig.iso(0.5), seed=7)
+        sim = Simulation(
+            state, SimulationContext(300., target), 0.0005,
+            [RingPolymerInitializer(rng=cp.random.default_rng(7)), ReflectCell()],
+            ensemble,
+        )
+
+        with pytest.raises(ValueError, match="right-handed cell with a positive determinant"):
+            sim.initialize()
+
+        assert float(cp.linalg.det(state.box)) < 0.
+        assert not state.has_extension("mttk_barostat")
+        with pytest.raises(RuntimeError, match="Failed trajectory"):
+            sim.step()
+        assert (sim.step_count, sim.time) == (0, 0.)
+        assert provider.calls == 0
+        if ensemble.thermostat is not None:
+            assert ensemble.thermostat.draws == 0
+
+
+def test_mtk_rejects_left_handed_reference_in_step_and_enthalpy(numpy_mtk):
+    state, _, ensemble, sim = _build(
+        lambda ev: PIMDMTKNPH(ev, BarostatConfig.iso(0.5)), 1, pressure=10.
+    )
+    piston = state.get_extension("mttk_barostat", required=True)
+    conditions = sim.context.resolve(step=sim.step_count, time=sim.time)
+    assert np.isfinite(ensemble.get_conserved_energy(state, conditions))
+
+    # A reused extension can retain a left-handed reference after the live cell was fixed.
+    piston.reference_box[0] *= -1
+    piston.reference_volume *= -1
+    with pytest.raises(ValueError, match="positive determinant for the reference cell"):
+        ensemble.get_conserved_energy(state, conditions)
+    with pytest.raises(ValueError, match="positive determinant for the reference cell"):
+        sim.step()
 
 
 @pytest.mark.parametrize("couple", ["xyz", "none"])
