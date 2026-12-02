@@ -30,13 +30,73 @@ from typing import Any, Optional
 import cupy as cp
 
 from ...constants import Constants
-from .barostat import BarostatConfig
+from .barostat import (
+    BarostatConfig, COUPLING_COMPONENTS, _independent_pressure_dof, _projected_momentum_rate_tensor,
+)
 from .barostat_work import external_work_energy
-from .npt import BoxMomentumOp, BoxOp, MomentumOp, PositionOp
+from .npt import BoxMomentumOp, BoxOp, MomentumOp, PositionOp, _configured_evolution
 from .nhc import MTTKNPTBarostatOp
 from .base import Ensemble
 
 __all__ = ["MTTKNPH"]
+
+
+def _check_old_coupling(config, pressure_dof):
+    """Only adopt an untagged piston when historical metadata identifies its coupling."""
+    candidates = []
+    damping = dict(zip(config.components, config.component_taus))
+    for name, axes in COUPLING_COMPONENTS.items():
+        if any(axis not in damping for axis in axes) or len({damping[axis] for axis in axes}) > 1:
+            continue
+        # Before NPH tracked independent pistons, only full xyz coupling of
+        # exactly the three normal components received a distinct degree count.
+        old_dof = 1 if name == "xyz" and config.components == ("x", "y", "z") else len(damping)
+        if old_dof == pressure_dof:
+            candidates.append(name)
+    if candidates != [config.couple]:
+        raise ValueError("The legacy barostat extension does not establish the configured coupling")
+
+
+class _NPHBarostatOp(MTTKNPTBarostatOp):
+    """Check the live piston binding before its first momentum or chain update."""
+
+    def _check_piston(self, piston, *, allow_legacy=False):
+        config = self.config
+        if (piston.components != config.components or piston.component_taus != config.component_taus
+                or piston.pressure_dof != _independent_pressure_dof(config)):
+            raise ValueError("Existing barostat extension does not match the NPH configuration")
+        # This key is already preserved by MTTKBarostatExtension.copy and
+        # component checkpoints, including their configuration checks.
+        couple = getattr(piston, "_pimd_couple", None)
+        if couple is None and allow_legacy:
+            _check_old_coupling(config, piston.pressure_dof)
+        elif couple != config.couple:
+            raise ValueError("Existing barostat extension has a different NPH coupling")
+
+    def extend_state(self, state, context):
+        piston = state.get_extension("mttk_barostat")
+        if piston is not None:
+            self._check_piston(piston, allow_legacy=True)
+        self._extend_state(state, context, _independent_pressure_dof(self.config))
+        state.get_extension("mttk_barostat", required=True)._pimd_couple = self.config.couple
+
+    def apply(self, state, context, dt):
+        self._check_piston(state.get_extension("mttk_barostat", required=True))
+        super().apply(state, context, dt)
+
+
+class _NPHMomentumOp(MomentumOp):
+    """Match the momentum correction to the active-axis kinetic piston drive."""
+
+    def _apply_forces(self, state, context, dt, forces):
+        if len(self.config.active_normal_components) in (0, 3):
+            return super()._apply_forces(state, context, dt, forces)
+        piston = state.get_extension("mttk_barostat", required=True)
+        rates = piston.box_p / piston.W
+        tensor = _projected_momentum_rate_tensor(self.config, rates, state.N)
+        state.p = _configured_evolution(
+            self.config, -tensor, state.p, dt, Constants.e_to_mv2 * forces
+        )
 
 
 class MTTKNPH(Ensemble):
@@ -52,7 +112,7 @@ class MTTKNPH(Ensemble):
     def __init__(self, barostat: BarostatConfig, force_evaluator: Any) -> None:
         self.force_evaluator = force_evaluator
         self.barostat = barostat
-        self.barostat_op = MTTKNPTBarostatOp(barostat)
+        self.barostat_op = _NPHBarostatOp(barostat)
         box_momentum = BoxMomentumOp(force_evaluator, barostat)
 
         # Same sequence as MTTKNPT with the particle thermostat step removed.  No
@@ -63,10 +123,10 @@ class MTTKNPH(Ensemble):
         self.op_list = [
             (self.barostat_op, 0.5),
             (box_momentum, 0.5),
-            (MomentumOp(force_evaluator, barostat), 0.5),
+            (_NPHMomentumOp(force_evaluator, barostat), 0.5),
             (PositionOp(barostat), 1.0),
             (BoxOp(barostat), 1.0),
-            (MomentumOp(force_evaluator, barostat), 0.5),
+            (_NPHMomentumOp(force_evaluator, barostat), 0.5),
             (box_momentum, 0.5),
             (self.barostat_op, 0.5),
         ]
@@ -115,25 +175,22 @@ class MTTKNPH(Ensemble):
             context: Simulation context. / 模拟环境。
 
         Returns:
-            The conserved enthalpy, or ``None`` when the target stress is not static.
+            The conserved enthalpy, or ``None`` for scheduled temperature or stress.
         """
         from pydyn.forces.properties import POTENTIAL_ENERGY
 
-        kT = Constants.kB * context.target_temp  # eV
+        if (not getattr(context, "target_stress_is_static", False)
+                or not getattr(context, "target_temp_is_static", True)):
+            return None
+        barostat = state.get_extension("mttk_barostat", required=True)
+        work = barostat.static_external_work()
+        if work is None:
+            return None
+        kT = Constants.kB * context.target_temp
         results = self.force_evaluator.compute(
             state, context, properties=[POTENTIAL_ENERGY]
         )
         potential_energy = results[POTENTIAL_ENERGY]
-        barostat = state.get_extension("mttk_barostat", required=True)
-        work = barostat.static_external_work()
-        # ``target_stress_is_static`` lives on the *resolved* context; a caller holding the
-        # raw SimulationContext does not have it.  A scheduled target has no static work
-        # object anyway, so the missing attribute and the None work mean the same thing.
-        # ``target_stress_is_static`` 属于**已解析**的 context；持有原始 SimulationContext
-        # 的调用方没有这个属性。可调度目标本来就没有静态 work 对象，因此"属性缺失"与
-        # "work 为 None"是同一件事。
-        if not getattr(context, "target_stress_is_static", False) or work is None:
-            return None
         external_energy = external_work_energy(work, state.box)
         barostat_energy = (
             cp.sum(barostat.p_xi**2 / barostat.R) / 2
@@ -147,3 +204,32 @@ class MTTKNPH(Ensemble):
             + cp.sum(barostat.box_p**2 / barostat.W) / 2
             + external_energy
         )
+
+def _legacy_component_state(sim, saved, records):
+    """Migrate the two original stateless NPH operator types and untagged piston."""
+    if type(sim.ensemble) is not MTTKNPH or type(sim.ensemble.barostat) is not BarostatConfig:
+        return saved
+    legacy_types = {_NPHMomentumOp: MomentumOp, _NPHBarostatOp: MTTKNPTBarostatOp}
+    legacy_layout = []
+    piston_index = None
+    for i, (descriptor, component) in enumerate(records):
+        original = legacy_types.get(type(component))
+        if original is not None:
+            descriptor = dict(descriptor, type=f"{original.__module__}.{original.__qualname__}")
+        if descriptor["slots"] == [["extension", "mttk_barostat"]]:
+            piston_index = i
+        legacy_layout.append(descriptor)
+    if (saved["layout"] != legacy_layout or piston_index is None
+            or not isinstance(saved["payloads"], list) or len(saved["payloads"]) != len(records)):
+        return saved
+    piston = saved["payloads"][piston_index]
+    config = sim.ensemble.barostat
+    if (not isinstance(piston, dict) or "_pimd_couple" in piston
+            or piston.get("components") != config.components
+            or piston.get("component_taus") != config.component_taus
+            or piston.get("pressure_dof") != _independent_pressure_dof(config)):
+        return saved
+    _check_old_coupling(config, piston["pressure_dof"])
+    payloads = list(saved["payloads"])
+    payloads[piston_index] = dict(piston, _pimd_couple=config.couple)
+    return dict(saved, layout=[d for d, _ in records], payloads=payloads)

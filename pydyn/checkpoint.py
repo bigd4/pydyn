@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import sys
 import uuid
 
 import numpy as np
@@ -113,8 +114,16 @@ def restore_component_state(sim, saved):
     layout = [descriptor for descriptor, _ in records]
     if (not isinstance(saved, dict) or set(saved) != {'schema', 'clock', 'layout', 'payloads'}
             or saved['schema'] != 'pydyn-components-v1'
-            or saved['clock'] != _clock(sim) or saved['layout'] != layout):
+            or saved['clock'] != _clock(sim)):
         raise ValueError('Component checkpoint clock or layout mismatch')
+    if saved['layout'] != layout:
+        # An already-loaded classical NPH ensemble can recognize its original
+        # stateless operators. Checkpoint-provided names are never imported.
+        nph = sys.modules.get('pydyn.dynamics.ensembles.nph')
+        if nph is not None and type(sim.ensemble) is nph.MTTKNPH:
+            saved = nph._legacy_component_state(sim, saved, records)
+        if saved['layout'] != layout:
+            raise ValueError('Component checkpoint clock or layout mismatch')
     payloads = saved['payloads']
     if not isinstance(payloads, list) or len(payloads) != len(records):
         raise ValueError('Component checkpoint payload count mismatch')

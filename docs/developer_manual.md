@@ -1346,7 +1346,9 @@ to the same objects.
   with `omega_k = P*sqrt(lambda_k)/(beta*hbar)`, `lambda_k = 4*sin^2(pi*k/P)`.
 - `State.p` holds the **centroid** momentum at the physical temperature; bead
   momenta live in `RingPolymerExtension.bead_p`. Operators that touch bead
-  arrays must call `extension.sync_from_beads(state)`.
+  arrays must call `extension.sync_from_beads(state)`. At step entry, check
+  that bead and centroid positions and momenta are finite before comparing
+  their means or consuming randomness.
 - Estimators: `K_cv` and `stress_cv` (centroid-virial, quote these for physical
   observables), plus `K_prim` and `K_vir` for diagnostics.
 - For `K_vir` use `3*N*kB*T/2 - sum((r_b - r_0)*F_b)/(2*P)`, where `r_0`
@@ -1355,6 +1357,8 @@ to the same objects.
   `kinetic_virial(P, virial_sum)` evaluates the raw origin-reference formula
   for explicitly confined systems. [Yamamoto, Eq. 10](https://arxiv.org/pdf/physics/0505109#page=3)
 - Isotropic BZP checks that all axes are periodic before initialization writes.
+  Its centroid drift uses `dt * sinh(v*dt)/(v*dt)`, with coefficient `dt`
+  at zero strain, to retain translation as the piston comes to rest.
   Initialization, stepping and driver-level checkpoint validation use the same
   compatibility check for an external stress target and the piston pressure.
   Restore resolves conditions at the saved clock before applying the snapshot.
@@ -1392,6 +1396,7 @@ to the same objects.
 - Scalar recorders stage samples privately and check ownership, configuration
   and the previous sample prefix before publishing a generation. A background
   save snapshots every column through the same completed trajectory step.
+  A recorder samples absolute steps divisible by its fixed positive integer interval.
   The manifest identifies the readable generation and its completion state.
 
 `BeadForcePacket.energy` holds each bead's integration potential.
@@ -1440,11 +1445,14 @@ computed at checkpoint boundaries.
     scaled by the cell.
   - `_MTKCentroidCellOp` integrates `dr_c/dt = p_c/m + W^{-1} p_g · r_c` and
     `dh/dt = W^{-1} p_g · h` analytically; `_MTKBeadKickOp` applies the physical
-    force kick to all beads while evolving `centroid_p` with the classical
-    `MomentumOp` damping `-(rate_tensor + mtk_rate * I)` so static-target NPH
-    enthalpy is conserved and `P=1` approaches classical `MTTKNPT` / `MTTKNPH`
-    (modulo the `P*N` vs `N+1` piston mass choice; shear components apply
-    symmetric strain rather than one-sided tilt).
+    force kick to all beads. The MTK correction to centroid momentum acts on
+    the active normal axes, matching the kinetic terms in the piston drive.
+    Classical NPH uses the same work balance and counts each set of coupled
+    normal axes as one independent piston mode. A copied or restored NPH piston
+    carries its coupling mode. Untagged classical component checkpoints require
+    a unique historical mode for the saved axes, damping times and degree count.
+    The PIMD and classical piston
+    mass factors are `P*N` and `N+1`, respectively. Shear applies symmetric strain.
   - Purely diagonal configurations use `_evolve_diagonal_linear` (no `eigh` or
     NVRTC), while configurations with shear components use `_evolve_symmetric_linear`
     (spectral integration on active axes, bypassing inactive Cartesian axes so
@@ -1482,7 +1490,9 @@ computed at checkpoint boundaries.
 The [checkpoint code](../pydyn/dynamics/pimd/checkpoint.py) restores bare seeded
 PILE NVT and BZP NPT into a fresh driver with `initializer=[]`. It validates
 the live operator order, coefficients, random stream aliases and integration
-settings before writing state. A saved model fingerprint needs independent
+settings before writing state. An absent cell in isolated NVT is encoded as
+JSON null. Restore preserves that value and checks the boundary flags.
+A saved model fingerprint needs independent
 evidence from the target provider or the caller's live model. A numeric target
 temperature and an equal `Constant` schedule have the same signature.
 

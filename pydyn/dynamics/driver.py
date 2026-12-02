@@ -429,7 +429,9 @@ class Simulation:
             if custom_conditions(self.context):
                 self._execution_plan.validate()
         if self.hooks or self._trajectory_noise_pending:
-            preflight = getattr(self.ensemble, "check_preconditions", None)
+            preflight = getattr(self.ensemble, "check_step_entry", None)
+            if preflight is None:
+                preflight = getattr(self.ensemble, "check_preconditions", None)
             if callable(preflight):
                 preflight(self.state, conditions)
         self._call_hooks("before_step", self)

@@ -33,6 +33,30 @@ COMPONENT_INDICES = {
 }
 
 
+def _independent_pressure_dof(config):
+    """Count one piston for a group of coupled normal components."""
+    coupled = COUPLING_COMPONENTS[config.couple]
+    return len(config.components) - max(0, len(coupled) - 1)
+
+
+def _projected_momentum_rate_tensor(config, rates, n_atoms):
+    """Add the MTK correction on precisely the normals used by the piston drive."""
+    rate_tensor = config.rate_tensor
+    tensor = rate_tensor(rates)
+    active = config.active_normal_components
+    if active:
+        # Only the original builder guarantees a freshly allocated matrix.
+        if getattr(rate_tensor, "__func__", None) is not _COMPILER_METHODS["rate_tensor"]:
+            tensor = tensor.copy()
+        correction = sum(rates[config.components.index(name)] for name in active) / (
+            len(active) * n_atoms
+        )
+        for name in active:
+            axis = COMPONENT_INDICES[name][0]
+            tensor[axis, axis] += correction
+    return tensor
+
+
 class BarostatConfig:
     """Active cell components, diagonal coupling, and damping times."""
 

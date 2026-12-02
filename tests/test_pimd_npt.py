@@ -125,6 +125,19 @@ class TestCentroidCellScaling:
         assert np.allclose(extension.bead_r, before)
         assert np.allclose(state.box, box)
 
+    @pytest.mark.parametrize("rate", [0.0, 1e-12, -2e-12, 1e-320])
+    def test_nearly_static_box_preserves_centroid_drift(self, rate):
+        state, extension = _npt_state(2)
+        extension.bead_r.fill(0.0)
+        extension.bead_p[:] = state.m[None, :, None]
+        extension.sync_from_beads(state)
+        piston = BZPBarostatOUOp(tau_p=0.5)
+        piston.velocity = rate
+        dt = 5e-5
+        BZPCentroidCellOp(piston).apply(state, _context(), dt)
+        # At these strains the exact sinhc correction is below FP64 precision.
+        np.testing.assert_allclose(extension.bead_r, dt, rtol=1e-15, atol=0.)
+
     def test_volume_follows_the_cell(self):
         state, extension = _npt_state(2)
         extension.bead_p[...] = 0.0

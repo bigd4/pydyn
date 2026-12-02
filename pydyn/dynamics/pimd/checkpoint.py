@@ -417,6 +417,15 @@ def _clock_snapshot(step, time):
     return {"step": int(step), "time": float(time)}
 
 
+def _validate_checkpoint_cell(box, pbc):
+    """Check the saved topology, including an isolated system with no cell."""
+    if box is None:
+        if pbc is not None and (np.shape(pbc) != (3,) or np.any(pbc)):
+            raise ValueError("checkpoint without a cell requires nonperiodic boundaries")
+    elif np.shape(box) != (3, 3):
+        raise ValueError("checkpoint state.box must have shape (3, 3)")
+
+
 def capture(state, extension, *, step, time, thermostat=None, barostat=None,
             extra=None, signature=None):
     """Low-level snapshot: the caller lists every piece itself.
@@ -454,9 +463,9 @@ def capture(state, extension, *, step, time, thermostat=None, barostat=None,
             "r": _to_numpy(state.r),
             "p": _to_numpy(state.p),
             "m": _to_numpy(state.m),
-            "box": _to_numpy(state.box),
+            "box": None if state.box is None else _to_numpy(state.box),
             "atomic_number": _to_numpy(state.atomic_number),
-            "pbc": _to_numpy(state.pbc),
+            "pbc": None if state.pbc is None else _to_numpy(state.pbc),
         },
         "extension": {
             "bead_r": _to_numpy(extension.bead_r),
@@ -471,6 +480,7 @@ def capture(state, extension, *, step, time, thermostat=None, barostat=None,
         else dict(signature or {}),
         "extra": dict(extra or {}),
     }
+    _validate_checkpoint_cell(payload["state"]["box"], payload["state"]["pbc"])
     if thermostat is not None:
         payload["thermostat"] = _random_operator_state(thermostat)
     if barostat is not None:
@@ -578,11 +588,13 @@ def validate(payload, state, extension, *, signature=None, allow_opaque=False,
     for section, names in (("state", _REQUIRED_STATE),
                            ("extension", ("bead_r", "bead_p", "nm_factor"))):
         for name in names:
-            array = np.asarray(payload[section][name])
+            value = payload[section][name]
+            if section == "state" and name in ("box", "pbc") and value is None:
+                continue
+            array = np.asarray(value)
             if array.dtype.kind not in "biuf" or not np.isfinite(array).all():
                 raise ValueError(f"non-finite or non-numeric checkpoint {section}.{name}")
-    if np.shape(payload["state"]["box"]) != (3, 3):
-        raise ValueError("checkpoint state.box must have shape (3, 3)")
+    _validate_checkpoint_cell(payload["state"]["box"], payload["state"]["pbc"])
 
     if int(payload["extension"]["P"]) != int(extension.P):
         raise ValueError(
@@ -839,10 +851,9 @@ def _restore_snapshot(payload, state, extension, operator_states, *, signature,
         saved = payload["state"]
         # An uninitialized target may still have a placeholder box. Check the geometry
         # the next integration step will actually use, after target topology validation.
-        cell = np.asarray(saved["box"])
-        if cell.shape != (3, 3):
-            raise ValueError(f"checkpoint state.box has shape {cell.shape}, expected (3, 3)")
-        geometry = SimpleNamespace(pbc=saved["pbc"], volume=abs(np.linalg.det(cell)))
+        cell = saved["box"]
+        volume = 0.0 if cell is None else abs(np.linalg.det(cell))
+        geometry = SimpleNamespace(pbc=saved["pbc"], volume=volume)
         simulation.ensemble.check_preconditions(geometry, conditions)
 
     pending_seeds, bind_noise = noise_plan if noise_plan is not None else ({}, None)
@@ -878,7 +889,9 @@ def _restore_snapshot(payload, state, extension, operator_states, *, signature,
     def _owned(values):
         return xp.array(xp.asarray(values), copy=True)
 
-    r, p, box = (_owned(payload["state"][name]) for name in ("r", "p", "box"))
+    r, p = (_owned(payload["state"][name]) for name in ("r", "p"))
+    cell = payload["state"]["box"]
+    box = None if cell is None else _owned(cell)
     bead_r, bead_p = (_owned(payload["extension"][name]) for name in ("bead_r", "bead_p"))
     if simulation is not None and type(getattr(simulation, "ensemble", None)) in _ENSEMBLE_STEPS:
         from copy import copy

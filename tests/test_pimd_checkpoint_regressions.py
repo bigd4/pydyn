@@ -702,3 +702,76 @@ def test_example_cli_resume_uses_the_supplied_fingerprint(tmp_path, monkeypatch,
         with pytest.raises(ValueError, match="model_fingerprint"):
             example.main()
         _assert_unrestored(target, beads, coordinates)
+
+
+@pytest.mark.parametrize("pbc", [None, np.zeros(3, dtype=bool)])
+def test_no_cell_nvt_disk_restart_preserves_geometry_and_trajectory(tmp_path, pbc):
+    sim, ensemble, beads = _driver(_atoms(), initialize=True)
+    sim.state.box, sim.state.pbc = None, pbc
+    sim.run(3)
+    save_checkpoint(capture_simulation(sim, require_weights=True), tmp_path)
+    payload = load_checkpoint(tmp_path)
+    assert payload["state"]["box"] is None
+    if pbc is None:
+        assert payload["state"]["pbc"] is None
+    else:
+        np.testing.assert_array_equal(payload["state"]["pbc"], pbc)
+
+    resume, resumed_ensemble, resumed_beads = _driver(_atoms(), initialize=False)
+    resume.state.pbc = pbc
+    restore_simulation_checkpoint(payload, resume)
+    assert resume.state.box is None
+    sim.run(2)
+    resume.run(2)
+    assert (sim.step_count, sim.time) == (resume.step_count, resume.time)
+    assert ensemble.thermostat.draws == resumed_ensemble.thermostat.draws
+    np.testing.assert_array_equal(resumed_beads.bead_r, beads.bead_r)
+    np.testing.assert_array_equal(resumed_beads.bead_p, beads.bead_p)
+
+
+@pytest.mark.parametrize("name", ["nvt", "npt"])
+def test_no_cell_checkpoint_rejects_periodic_axes_before_writes(name):
+    sim, _, _ = _driver(_atoms(), initialize=True, ensemble_name=name)
+    payload = capture_simulation(sim)
+    sim.state.box = None
+    with pytest.raises(ValueError, match="without a cell|positive volume"):
+        capture_simulation(sim)
+    payload["state"]["box"] = None
+    resume, _, beads = _driver(_atoms(), initialize=False, ensemble_name=name)
+    before = resume.state.r.copy()
+    with pytest.raises(ValueError, match="without a cell"):
+        restore_simulation_checkpoint(payload, resume)
+    _assert_unrestored(resume, beads, before)
+
+
+@pytest.mark.parametrize("field", ["r", "p", "bead_r", "bead_p"])
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_nonfinite_bead_or_centroid_rejected_before_noise(field, bad):
+    sim, ensemble, beads = _driver(_atoms(), initialize=True)
+    array = getattr(beads, field) if field.startswith("bead_") else getattr(sim.state, field)
+    array.flat[0] = bad
+    with pytest.raises(ValueError, match="non-finite"):
+        ensemble.step(sim.state, sim.context.resolve(step=0, time=0.0), sim.dt)
+    assert ensemble.thermostat.draws == 0
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("bad_at_entry", [False, True])
+def test_nonfinite_before_or_from_hook_rejected_before_integration(prepared, bad_at_entry):
+    sim, ensemble, beads = _driver(_atoms(), initialize=True)
+    calls = []
+
+    def before_step(simulation):
+        calls.append(simulation.step_count)
+        beads.bead_p.flat[0] = np.nan
+
+    sim.hooks = [SimpleNamespace(before_step=before_step)]
+    if prepared:
+        sim.prepare()
+    if bad_at_entry:
+        beads.bead_r.flat[0] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        sim.run(1)
+    assert calls == ([] if bad_at_entry else [0])
+    assert (sim.step_count, sim.time, ensemble.thermostat.draws) == (0, 0.0, 0)
+    assert sim._failed

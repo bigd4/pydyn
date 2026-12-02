@@ -196,6 +196,10 @@ class PIMDBase(Ensemble):
         # 性，而"认证一次"会放过之后的所有修改。该检查是两次归约，相对一次力评估可以忽略。
         extension = _extension(state)
         mismatch_r, mismatch_p = extension.centroid_mismatch(state)
+        # The maximum absolute gap is non-finite if any bead or centroid entry
+        # is non-finite, including matching infinities in both representations.
+        if not math.isfinite(mismatch_r) or not math.isfinite(mismatch_p):
+            raise ValueError("non-finite bead or centroid coordinates or momenta at step entry")
         scale_r = max(1.0, float(abs(state.r).max()))
         scale_p = max(1.0, float(abs(state.p).max()))
         if mismatch_r > 1e-10 * scale_r or mismatch_p > 1e-10 * scale_p:
@@ -231,6 +235,11 @@ class PIMDBase(Ensemble):
         if callable(check_state):
             check_state(state)
 
+    def check_step_entry(self, state: Any, context: Any) -> None:
+        """Validate the live frame before a step callback or a PIMD operator runs."""
+        self.check_preconditions(state, context)
+        self._require_consistent_entry(state)
+
     def _prepare_step(self, state: Any, context: Any) -> None:
         """Set ensemble-specific masses after the entry checks have passed."""
 
@@ -263,8 +272,7 @@ class PIMDBase(Ensemble):
             hooks: Geometry hooks forwarded to the operator loop.
                 / 转发给算子循环的几何 hook。
         """
-        self.check_preconditions(state, context)
-        self._require_consistent_entry(state)
+        self.check_step_entry(state, context)
         self._prepare_step(state, context)
         constraints = tuple(getattr(context, "constraints", ()) or ())
         if not constraints:

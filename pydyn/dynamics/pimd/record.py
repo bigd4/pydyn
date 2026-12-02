@@ -15,6 +15,7 @@ quantity per sample, plus the identity of the run.
 import hashlib
 import json
 import math
+from numbers import Integral
 import os
 import tempfile
 import uuid
@@ -103,17 +104,22 @@ class ScalarRecorder:
             )
         if len(set(fields)) != len(fields):
             raise ValueError(f"duplicate recordable fields in {fields!r}")
-        if int(interval) < 1:
-            raise ValueError(f"interval must be >= 1, got {interval}")
+        if isinstance(interval, bool) or not isinstance(interval, Integral) or interval < 1:
+            raise ValueError(f"interval must be a positive integer, got {interval!r}")
         self.fields = fields
-        self.interval = int(interval)
+        self._interval = int(interval)
         self._run_id = None
         self._steps = []
         self._times = []
         self._values = {name: [] for name in self.fields}
 
+    @property
+    def interval(self):
+        """Absolute step interval shared by the samples and their metadata."""
+        return self._interval
+
     def record(self, step, time, values):
-        """Append one sample.
+        """Append a sample when the absolute step is a multiple of the interval.
 
         Args:
             step: Step index. / 步索引。
@@ -136,10 +142,20 @@ class ScalarRecorder:
         # 非法首行把数值先写进去，造成列长不一致。
         try:
             pending_step = int(step)
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, OverflowError) as error:
             raise ValueError(f"step must be an integer, got {step!r}") from error
-        if isinstance(step, float) and float(step) != float(pending_step):
+        if isinstance(step, (bool, np.bool_)) or (
+            not isinstance(step, (str, bytes, bytearray)) and step != pending_step
+        ):
             raise ValueError(f"step must be integral, got {step!r}")
+        if not np.iinfo(np.int64).min <= pending_step <= np.iinfo(np.int64).max:
+            raise ValueError(f"step must fit in int64, got {step!r}")
+        if self._steps and pending_step <= self._steps[-1]:
+            raise ValueError(
+                f"step must increase: {pending_step} after {self._steps[-1]}"
+            )
+        if pending_step % self.interval:
+            return
 
         pending_time = float(time)
         if not math.isfinite(pending_time):
@@ -154,10 +170,6 @@ class ScalarRecorder:
                 raise ValueError(f"non-finite value for {name!r}: {value}")
             pending.append(value)
 
-        if self._steps and pending_step <= self._steps[-1]:
-            raise ValueError(
-                f"step must increase: {pending_step} after {self._steps[-1]}"
-            )
         if self._times and pending_time < self._times[-1]:
             raise ValueError(f"time must not decrease: {pending_time}")
 

@@ -719,19 +719,14 @@ class BZPCentroidCellOp(Operator):
             dt: Sub-step duration in picoseconds. / 子步长（ps）。
         """
         rate = self.barostat.velocity
-        half = dt
-        expq = math.exp(rate * half)
-        expp = math.exp(-rate * half)
+        strain = rate * dt
+        expq = math.exp(strain)
+        expp = math.exp(-strain)
         extension = _extension(state)
         xp = _array_module(extension.bead_r)
 
-        # (expq - expp) / (2v) -> half as v -> 0; keep the limit explicit so a
-        # static box does not divide by zero.
-        # (expq−expp)/(2v) 在 v→0 时趋于 half；显式取极限，静止盒子不会除零。
-        if abs(rate) < 1e-12:
-            affine = half
-        else:
-            affine = (expq - expp) / (2.0 * rate)
+        # The velocity integral is dt * sinh(strain)/strain, including its zero limit.
+        affine = dt * (math.sinh(strain) / strain) if strain else dt
 
         centroid = extension.centroid_r()
         momentum = extension.centroid_p()

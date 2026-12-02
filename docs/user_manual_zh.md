@@ -480,6 +480,8 @@ HotPP 模型文件必须来自可信来源：优化加载器通过
 - `NVTNoseHoover`：使用 Nose-Hoover 链恒温器的原子 NVT。
 - `MTTKNPT`：对选定晶胞分量进行 LAMMPS 风格的分方向 NPT。
 - `MTTKNPH`：经典 MTK NPH（保留恒压器链，去掉粒子恒温器）。
+  耦合的法向轴共用一个独立活塞模式。续跑活塞时使用相同的耦合方式，
+  旧组件检查点的设置能够唯一确定原耦合方式时可以恢复。活塞链的目标温度和目标应力均为静态时可读取守恒焓。
 - `SpinLLG`：通过 LLG 进行自旋动力学模拟。
 
 `Simulation` 驱动器负责初始化、步进、时间、步数和观察器通知：
@@ -859,7 +861,8 @@ ensemble = PIMDNVT(
 同次结果还包含重加权所需的 `U_bias`（eV），以及偏置提供的集体变量 `CV`。积分器使用各珠子
 物理势能与偏置能之和。
 
-`ScalarRecorder(fields=...)` 接受字段名可迭代对象，字段名须唯一，保存时保留指定顺序。
+`ScalarRecorder(fields=..., interval=10)` 保留字段顺序，只记录绝对步数为 10 的整数倍的帧。
+可以每步调用 `record(step, time, values)`。默认间隔为 1，每次调用都记录。字段名须唯一。
 用 `flush(directory, identity)` 保存中间采样，用 `save(directory, identity)` 标记完成。
 两个任务向同一目录发布时，首先发布的任务取得目录归属，另一方收到 `FileExistsError`。
 
@@ -892,6 +895,7 @@ resume.run(more_steps)                                     # 是继续，不是�
 - 在完整步之间保存或恢复。在初始化器或步内求力回调中调用这两个接口会直接报错。
 - **不支持未知动力学组件**：带 constraints/observers/updaters/hooks 的 driver 拒绝恢复；
 - **续跑 driver 必须用 `initializer=[]`**，否则第一步会重跑初始化器覆盖恢复内容；
+- 全非周期的 PILE NVT 轨迹可以没有晶胞，续跑时使用与保存时相同的边界标记。
 - 载入时钟、全部活跃噪声流计数及 BZP 活塞状态后，恢复的数组各自独立。读取方支持顶层含有旧 v2
   文件对的目录。新 v3 格式将 JSON 和 NPZ 一起发布到 `checkpoint.snapshot/` 子目录。两种格式都向
   `load_checkpoint` 传外层目录。保存中断后可在原路径重试。

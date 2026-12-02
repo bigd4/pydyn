@@ -1164,11 +1164,14 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
   `omega_k = P*sqrt(lambda_k)/(beta*hbar)`，`lambda_k = 4*sin^2(pi*k/P)`。
 - `State.p` 存放物理温度下的**质心**动量；bead 动量存放在 `RingPolymerExtension.bead_p`。
   任何修改 bead 数组的算子出口处都必须调用 `extension.sync_from_beads(state)`。
+  步进入时先检查珠子和质心的坐标、动量均为有限值，再比较均值和消耗随机数。
 - 物理观测量使用质心维里估计量 `K_cv` 和 `stress_cv`。`K_prim` 和 `K_vir` 用于对照。
   `K_vir = 3*N*kB*T/2 - sum((r_b - r_0)*F_b)/(2*P)`，其中 `r_0` 是每个原子在
   展开环上第一个珠子的位置。逐一取各珠子为参考，对结果求平均即得到该帧的 `K_cv`。
   底层 `kinetic_virial(P, virial_sum)` 保留显式受束缚体系的原点参考公式。[Yamamoto 公式 10](https://arxiv.org/pdf/physics/0505109#page=3)
-- 各向同性 BZP 在初始化改写状态前检查三轴周期性。MTK 的耦合法向轴须使用一致的目标压力调度。
+- 各向同性 BZP 在初始化改写状态前检查三轴周期性。质心平移系数使用
+  `dt * sinh(v*dt)/(v*dt)`，在乘积为零时取 `dt`，保留微小活塞速率下的漂移。
+  MTK 的耦合法向轴须使用一致的目标压力调度。
   初始化、步进和驱动层检查点校验共用外部目标应力与活塞压力的一致性规则。
   恢复时按文件中的时钟解析条件，然后才写入快照。
   PILE NVT 和 BZP NPT 会与热浴交换热量，守恒量查询返回 `None`。可调用
@@ -1190,7 +1193,8 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
   需要在 `forward` 签名中声明 `pbc` 并将其传给位移计算。
   `cv_configuration()` 描述 CV 的设置，Torch 的参数接口负责枚举权重。只有显式声明且完整的
   `cache_parameter_key()` 可允许复用。判断复用时须同时检查已注册权重、嵌套设置和钩子。
-- 标量记录器单独暂存每次写入的数据，发布前核对目录归属、运行配置及上一代采样前缀。
+- 标量记录器按固定的正整数间隔采样，记录绝对步数能被间隔整除的帧。
+  单独暂存每次写入的数据，发布前核对目录归属、运行配置及上一代采样前缀。
   后台保存时，所有列均取至同一条完整采样记录。清单指定当前可读的数据代数及其完成状态。
 
 `BeadForcePacket.energy` 保存逐珠子积分势能，`physical_energy` 保存同次求值的裸势能。
@@ -1223,9 +1227,10 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
 - **仅作用于质心的仿射流与动量耦合**：
   - 盒子变形只耦合到质心，内部 bead 模不随盒子缩放。
   - `_MTKCentroidCellOp` 解析积分 `dr_c/dt = p_c/m + W^{-1} p_g · r_c` 与 `dh/dt = W^{-1} p_g · h`；
-    `_MTKBeadKickOp` 对所有 bead 施加物理力踢，同时对 `centroid_p` 施加与经典 `MomentumOp` 一致的
-    `-(rate_tensor + mtk_rate * I)` 阻尼耦合，以保证静态目标 NPH 焓守恒并使 `P=1` 接近经典 `MTTKNPT` / `MTTKNPH`
-    （活塞质量 `P*N` 与 `N+1` 存在惯性差异；剪切分量施加对称应变而非单侧 tilt）。
+    `_MTKBeadKickOp` 对所有 bead 施加物理力踢。质心动量的 MTK 修正作用于活动法向轴，
+    与活塞驱动中的动能项一致。经典 NPH 使用同样的做功关系，每组耦合法向轴计为一个独立活塞模式。
+    复制或恢复的经典 NPH 活塞保留耦合方式。旧组件检查点缺少耦合标记时，保存的活动轴、阻尼时间和自由度须能唯一确定原耦合方式。
+    PIMD 与经典活塞质量因子分别为 `P*N` 和 `N+1`。剪切分量施加对称应变。
   - 纯对角配置走无 `eigh` / 无 NVRTC 的 `_evolve_diagonal_linear`；含剪切分量时走 `_evolve_symmetric_linear`
     （对激活轴做谱分解积分，跳过未激活直角轴以保持冻结列逐位不变）。
 - **维里驱动与应力口径一致性**：`_MTKBoxMomentumOp` 使用
@@ -1249,6 +1254,7 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
 ### 恢复与 checkpoint 边界
 
 [检查点模块](../pydyn/dynamics/pimd/checkpoint.py) 支持带种子、无偏置的 PILE NVT 和 BZP NPT。
+孤立 NVT 允许无晶胞，保存时用 JSON null 表示。恢复时保留此值，并核对边界标记。
 恢复端用 `initializer=[]` 新建驱动。写入状态前核对实际算子顺序、系数、随机流共享关系以及积分配置。
 保存过模型指纹时，恢复方须从实际加载的模型提供指纹，或从目标 provider 取得。数值温度与同值 `Constant` 调度等价。
 

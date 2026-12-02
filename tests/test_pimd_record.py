@@ -31,6 +31,21 @@ def _filled(fields=("K_cv", "K_prim"), samples=100, interval=1):
 
 
 class TestRecording:
+    def test_interval_filters_absolute_steps_and_matches_disk_metadata(self, tmp_path):
+        recorder = ScalarRecorder(("K_cv",), interval=np.int64(10))
+        for step in range(1, 22):
+            recorder.record(step, step * 0.01, {"K_cv": step})
+        recorder.save(tmp_path, {"run": 1})
+        series, meta = ScalarRecorder.load(tmp_path)
+        assert meta["interval"] == 10 and meta["samples"] == 2
+        np.testing.assert_array_equal(series["step"], [10, 20])
+        np.testing.assert_array_equal(series["K_cv"], [10, 20])
+
+    @pytest.mark.parametrize("interval", [True, 0.5, 1.5])
+    def test_interval_requires_a_positive_integer(self, interval):
+        with pytest.raises(ValueError, match="interval"):
+            ScalarRecorder(interval=interval)
+
     def test_series_round_trips(self):
         recorder = _filled()
         series, meta = None, None
@@ -274,7 +289,7 @@ class TestWholeRowAtomicity:
     ``step`` 在数值追加之后才转换，会让一条非法首行把数值写进去而没有 step，列长因此不一致。
     """
 
-    @pytest.mark.parametrize("bad_step", ["bad-step", None, 1.5])
+    @pytest.mark.parametrize("bad_step", ["bad-step", None, 1.5, np.float32(1.5), True, 2**63])
     def test_a_bad_first_step_leaves_no_row(self, bad_step):
         recorder = ScalarRecorder(fields=("K_cv", "K_prim"))
         with pytest.raises(ValueError):

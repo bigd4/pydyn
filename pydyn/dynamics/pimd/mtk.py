@@ -44,6 +44,8 @@ from ..ensembles.barostat import (
     COUPLING_COMPONENTS,
     NORMAL_COMPONENTS,
     _COMPILER_METHODS,
+    _independent_pressure_dof,
+    _projected_momentum_rate_tensor,
 )
 from ..ensembles.base import Operator
 from ..ensembles.nhc import MTTKNPTBarostatOp
@@ -92,10 +94,7 @@ class _PIMDBarostatConfig(BarostatConfig):
 
     @property
     def pressure_dof(self) -> int:
-        coupled = COUPLING_COMPONENTS[self.couple]
-        if coupled:
-            return len(self.components) - len(coupled) + 1
-        return len(self.components)
+        return _independent_pressure_dof(self)
 
     def validate(self, state: Any, context: Any) -> None:
         """Require a positive signed volume before binding or using external work."""
@@ -298,16 +297,7 @@ class _MTKBeadKickOp(Operator):
         xp = _array_module(packet.forces, extension.bead_p)
 
         rates = barostat.box_p / barostat.W
-        rate_tensor = xp.asarray(self.config.rate_tensor(rates))
-        active_normals = self.config.active_normal_components
-        if active_normals:
-            mtk_rate = sum(
-                rates[self.config.components.index(name)]
-                for name in active_normals
-            ) / (len(active_normals) * int(state.N))
-            for name in active_normals:
-                axis = COMPONENT_INDICES[name][0]
-                rate_tensor[axis, axis] = rate_tensor[axis, axis] + mtk_rate
+        rate_tensor = xp.asarray(_projected_momentum_rate_tensor(self.config, rates, int(state.N)))
 
         forces = xp.asarray(packet.forces)
         centroid_p = extension.centroid_p()

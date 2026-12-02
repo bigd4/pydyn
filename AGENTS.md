@@ -344,8 +344,16 @@
   or coupling before the step mutates state. Bind the piston coupling during
   initialization and preserve it in state copies and component validation.
   PILE NVT and BZP NPT expose Hamiltonian and enthalpy diagnostics separately
-  from conserved energy. MTK NPH checks static
+  from conserved energy. BZP centroid drift retains its nonzero translation
+  as the piston rate tends to zero. Classical and PIMD MTK NPH check static
   temperature and stress schedules when reporting conserved enthalpy.
+  Match partial-axis particle momentum corrections to the piston work and
+  count each coupled group of normal axes as one independent piston mode.
+  Bind classical NPH pistons to their coupling on reuse, copy and component
+  restart. Accept untagged layouts only when the historical mode is unambiguous.
+  PIMD step entry checks finite bead and centroid coordinates and momenta
+  before accepting their agreement and consuming stochastic draws. Preserve a
+  missing cell for isolated NVT on disk and verify boundary flags at restore.
 - Keep normal-mode matrix and coefficient caches bounded across temperature ramps
   and scoped to the actual propagation device/stream. Bead-force cache keys follow
   live property routes, transforming layers and their dependencies. Use these same
@@ -373,7 +381,8 @@
   evaluation are separate contracts.
 - A scalar recording publishes one run and generation at a time. Concurrent
   writers must respect directory ownership, completed runs and sample prefixes.
-  Materialize field selection once and require unique column names. A
+  Materialize field selection once and require unique column names. Sample
+  absolute steps divisible by the recorder's fixed integer interval. A
   background save snapshots the same completed-row prefix for every column.
 - A centroid bias (route B) adds ``P*V(q_c)`` to the ring Hamiltonian, so every bead
   feels the same force ``-grad V(q_c)`` and each bead carries ``V(q_c)``. Do **not**

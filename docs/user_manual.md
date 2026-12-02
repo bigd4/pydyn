@@ -499,6 +499,10 @@ An ensemble advances a `State` by one time step. Common choices:
 - `NVTNoseHoover`: atomic NVT with a Nose-Hoover chain thermostat.
 - `MTTKNPT`: LAMMPS-style directional NPT with selected cell components.
 - `MTTKNPH`: classical MTK NPH (retains the barostat chain, omits the particle thermostat).
+  Coupled normal axes share one independent piston mode. Use the same coupling
+  when resuming a piston. Older component checkpoints can resume when their
+  saved settings identify the original coupling uniquely. The conserved enthalpy
+  is available when the piston-chain temperature and stress targets are static.
 - `SpinLLG`: spin dynamics through LLG.
 
 The `Simulation` driver owns initialization, stepping, time, step count, and
@@ -922,8 +926,10 @@ the mean physical bead potential in eV. The same result includes `U_bias` in eV
 for reweighting and `CV` when the bias supplies a collective variable. The
 integrator uses the sum of the physical and bias energies on each bead.
 
-`ScalarRecorder(fields=...)` accepts an iterable of distinct quantity names
-and preserves their order. Use `flush(directory, identity)` for intermediate
+`ScalarRecorder(fields=..., interval=10)` preserves field order and records
+absolute steps divisible by 10. You can call `record(step, time, values)` after
+every step. The default interval of 1 records each call. Field names must be
+distinct. Use `flush(directory, identity)` for intermediate
 samples and `save(directory, identity)` to mark the run complete. If two runs
 publish to the same directory, the first publisher owns it and the other
 receives `FileExistsError`.
@@ -968,6 +974,8 @@ stream. What is guaranteed:
   updaters or hooks is refused, because none of them is captured.
 - **The resume driver is built with `initializer=[]`.** One that still carries
   initializers would re-run them on the first step and overwrite the restore.
+- An isolated PILE NVT trajectory may have no simulation cell. Use the same
+  nonperiodic boundary flags in the resume driver.
 - The clock, all active noise counters and the BZP piston state are restored.
   Arrays are independently owned. The reader accepts supported v2 checkpoints with
   top-level files. New v3 checkpoints publish the JSON and NPZ together under

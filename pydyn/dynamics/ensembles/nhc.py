@@ -75,12 +75,16 @@ class MTTKNPTBarostatOp(Operator):
             - target stress components in eV/Angstrom^3
             - kB
         """
+        self._extend_state(state, context, self.config.pressure_dof)
+
+    def _extend_state(self, state, context, pressure_dof):
+        """Bind a chain with the ensemble's number of independent pistons."""
         if state.has_extension("mttk_barostat"):
             barostat = state.get_extension("mttk_barostat", required=True)
             if (
                 barostat.components != self.config.components
                 or barostat.component_taus != self.config.component_taus
-                or barostat.pressure_dof != self.config.pressure_dof
+                or barostat.pressure_dof != pressure_dof
             ):
                 raise ValueError(
                     "Existing barostat extension does not match "
@@ -137,7 +141,7 @@ class MTTKNPTBarostatOp(Operator):
             p_xi=p_xi,
             components=self.config.components,
             component_taus=self.config.component_taus,
-            pressure_dof=self.config.pressure_dof,
+            pressure_dof=pressure_dof,
             reference_box=work.reference_box if work is not None else None,
             reference_volume=work.reference_volume if work is not None else None,
             reference_target_stress=(
