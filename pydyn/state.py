@@ -895,7 +895,7 @@ class MTTKBarostatExtension(Extension):
     def load_state_dict(self, payload, state, conditions):
         """Validate configured layout before replacing dynamic variables."""
         _load_extension_state(
-            self, payload, ('components', 'component_taus', 'pressure_dof', '_pimd_couple')
+            self, payload, ('components', 'component_taus', 'pressure_dof', '_pimd_couple', '_nph_couple')
         )
 
     def copy(self) -> "MTTKBarostatExtension":
@@ -936,8 +936,9 @@ class MTTKBarostatExtension(Extension):
                 else None
             ),
         )
-        if hasattr(self, "_pimd_couple"):
-            new._pimd_couple = self._pimd_couple
+        for name in ("_pimd_couple", "_nph_couple"):
+            if hasattr(self, name):
+                setattr(new, name, getattr(self, name))
         return new
 
     def static_external_work(self):
@@ -970,6 +971,7 @@ class MTTKBarostatExtension(Extension):
             and self.component_taus == other.component_taus
             and self.pressure_dof == other.pressure_dof
             and getattr(self, "_pimd_couple", None) == getattr(other, "_pimd_couple", None)
+            and getattr(self, "_nph_couple", None) == getattr(other, "_nph_couple", None)
             and self._optional_allclose(self.reference_box, other.reference_box)
             and self._optional_allclose(
                 self.reference_volume,

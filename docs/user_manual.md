@@ -500,7 +500,8 @@ An ensemble advances a `State` by one time step. Common choices:
 - `MTTKNPT`: LAMMPS-style directional NPT with selected cell components.
 - `MTTKNPH`: classical MTK NPH (retains the barostat chain, omits the particle thermostat).
   Coupled normal axes share one independent piston mode. Use the same coupling
-  when resuming a piston. Older component checkpoints can resume when their
+  when resuming a piston. Start with a fresh piston when switching between
+  classical and PIMD dynamics. Older component checkpoints can resume when their
   saved settings identify the original coupling uniquely. The conserved enthalpy
   is available when the piston-chain temperature and stress targets are static.
 - `SpinLLG`: spin dynamics through LLG.

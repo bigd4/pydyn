@@ -1449,7 +1449,8 @@ computed at checkpoint boundaries.
     the active normal axes, matching the kinetic terms in the piston drive.
     Classical NPH uses the same work balance and counts each set of coupled
     normal axes as one independent piston mode. A copied or restored NPH piston
-    carries its coupling mode. Untagged classical component checkpoints require
+    carries its coupling mode and classical identity. PIMD and classical MTK
+    reject each other’s piston before integration. Untagged classical component checkpoints require
     a unique historical mode for the saved axes, damping times and degree count.
     The PIMD and classical piston
     mass factors are `P*N` and `N+1`, respectively. Shear applies symmetric strain.

@@ -151,7 +151,7 @@ def test_changing_coupled_axes_rejects_old_piston_before_writes(backend):
     if backend:
         target.prepare(backend=backend)
     wrong = source.state.get_extension("mttk_barostat").copy()
-    assert wrong._pimd_couple == "xy"
+    assert wrong._nph_couple == "xy"
     target.state.register_extension(wrong)
     before = [array.copy() for array in (wrong.p_xi, wrong.box_p, target.state.r, target.state.p)]
     with pytest.raises((ValueError, RuntimeError), match="coupling|binding|changed|invalidated"):
@@ -175,7 +175,7 @@ def test_component_disk_restart_requires_the_same_coupled_axes(tmp_path):
     manifest = save_component_checkpoint(source, path)
     saved = read_component_checkpoint(manifest)
     copy = source.state.copy()
-    assert copy.mttk_barostat._pimd_couple == "xy"
+    assert copy.mttk_barostat._nph_couple == "xy"
     target = free_gas(BarostatConfig(tuple("xyz"), "xy", 0.5))
     restore_component_state(target, saved)
     source.run(2)
@@ -205,14 +205,52 @@ def test_classical_nph_untagged_checkpoint_requires_unambiguous_old_coupling(con
         elif descriptor["type"].endswith("._NPHMomentumOp"):
             descriptor["type"] = "pydyn.dynamics.ensembles.npt.MomentumOp"
         elif descriptor["slots"] == [["extension", "mttk_barostat"]]:
-            del payload["_pimd_couple"]
+            del payload["_nph_couple"]
             payload["pressure_dof"] = config.pressure_dof
             payload["p_xi"][0] = 0.125
+            piston_payload = payload
+    # Even an otherwise unambiguous legacy layout cannot turn a PIMD
+    # piston (different inertia) into a classical NPH piston.
+    piston_payload["_pimd_couple"] = config.couple
+    with pytest.raises(ValueError, match="layout"):
+        restore_component_state(sim, saved)
+    del piston_payload["_pimd_couple"]
     if allowed:
         restore_component_state(sim, saved)
-        assert sim.state.mttk_barostat._pimd_couple == config.couple
+        assert sim.state.mttk_barostat._nph_couple == config.couple
         assert sim.state.mttk_barostat.p_xi[0] == 0.125
     else:
         with pytest.raises(ValueError, match="legacy|layout"):
             restore_component_state(sim, saved)
         assert sim.state.mttk_barostat.p_xi[0] == 0.0
+
+@pytest.mark.parametrize("classical_first", [False, True])
+def test_classical_and_pimd_pistons_cannot_exchange_inertia(classical_first):
+    from pydyn.dynamics import BeadForceEvaluator, PIMDMTKNPH, RingPolymerInitializer
+    from pydyn.state import RingPolymerExtension
+    from tests.gpu_checks.pimd_mtk.test_mtk import DeviceHarmonicProvider
+
+    config = BarostatConfig.iso(0.5)
+    classical = free_gas(config)
+    atoms = classical.state.to_atoms()
+    state = State().from_atoms(atoms)
+    state.register_extension(RingPolymerExtension(P=4, T_ref=300.0))
+    evaluator = BeadForceEvaluator(DeviceHarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+    pimd = Simulation(state, classical.context, classical.dt,
+                      [RingPolymerInitializer(rng=cp.random.default_rng(2))],
+                      PIMDMTKNPH(evaluator, config))
+    pimd.run(1)
+    assert not bool(cp.array_equal(pimd.state.mttk_barostat.W, classical.state.mttk_barostat.W))
+    source, target = (classical, pimd) if classical_first else (pimd, classical)
+    own = target.state.mttk_barostat
+    foreign = source.state.mttk_barostat.copy()
+    assert not own.configure_same_as(foreign)
+    assert own.configure_same_as(own.copy())
+    with pytest.raises(ValueError, match="fields differ"):
+        own.load_state_dict(foreign.state_dict(source.state, source.conditions),
+                            target.state, target.conditions)
+    target.state.register_extension(foreign)
+    saved_momentum = foreign.box_p.copy()
+    with pytest.raises(ValueError, match="cannot reuse"):
+        target.step()
+    cp.testing.assert_array_equal(foreign.box_p, saved_momentum)

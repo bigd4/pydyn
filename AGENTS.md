@@ -349,7 +349,8 @@
   temperature and stress schedules when reporting conserved enthalpy.
   Match partial-axis particle momentum corrections to the piston work and
   count each coupled group of normal axes as one independent piston mode.
-  Bind classical NPH pistons to their coupling on reuse, copy and component
+  Distinguish classical and PIMD piston masses during binding. Bind classical
+  NPH pistons to their coupling on reuse, copy and component
   restart. Accept untagged layouts only when the historical mode is unambiguous.
   PIMD step entry checks finite bead and centroid coordinates and momenta
   before accepting their agreement and consuming stochastic draws. Preserve a

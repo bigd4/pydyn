@@ -139,6 +139,8 @@ def _as_pimd_barostat_config(barostat: BarostatConfig) -> _PIMDBarostatConfig:
 
 
 def _validate_bound_coupling(barostat: Any, couple: str) -> None:
+    if hasattr(barostat, "_nph_couple"):
+        raise ValueError("PIMD-MTK cannot reuse a classical NPH barostat extension")
     previous = getattr(barostat, "_pimd_couple", None)
     if previous is not None and previous != couple:
         raise ValueError(

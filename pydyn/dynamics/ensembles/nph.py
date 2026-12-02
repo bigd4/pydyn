@@ -65,9 +65,9 @@ class _NPHBarostatOp(MTTKNPTBarostatOp):
         if (piston.components != config.components or piston.component_taus != config.component_taus
                 or piston.pressure_dof != _independent_pressure_dof(config)):
             raise ValueError("Existing barostat extension does not match the NPH configuration")
-        # This key is already preserved by MTTKBarostatExtension.copy and
-        # component checkpoints, including their configuration checks.
-        couple = getattr(piston, "_pimd_couple", None)
+        if hasattr(piston, "_pimd_couple"):
+            raise ValueError("Classical NPH cannot reuse a PIMD barostat extension")
+        couple = getattr(piston, "_nph_couple", None)
         if couple is None and allow_legacy:
             _check_old_coupling(config, piston.pressure_dof)
         elif couple != config.couple:
@@ -78,7 +78,7 @@ class _NPHBarostatOp(MTTKNPTBarostatOp):
         if piston is not None:
             self._check_piston(piston, allow_legacy=True)
         self._extend_state(state, context, _independent_pressure_dof(self.config))
-        state.get_extension("mttk_barostat", required=True)._pimd_couple = self.config.couple
+        state.get_extension("mttk_barostat", required=True)._nph_couple = self.config.couple
 
     def apply(self, state, context, dt):
         self._check_piston(state.get_extension("mttk_barostat", required=True))
@@ -183,6 +183,7 @@ class MTTKNPH(Ensemble):
                 or not getattr(context, "target_temp_is_static", True)):
             return None
         barostat = state.get_extension("mttk_barostat", required=True)
+        self.barostat_op._check_piston(barostat)
         work = barostat.static_external_work()
         if work is None:
             return None
@@ -224,12 +225,12 @@ def _legacy_component_state(sim, saved, records):
         return saved
     piston = saved["payloads"][piston_index]
     config = sim.ensemble.barostat
-    if (not isinstance(piston, dict) or "_pimd_couple" in piston
+    if (not isinstance(piston, dict) or "_pimd_couple" in piston or "_nph_couple" in piston
             or piston.get("components") != config.components
             or piston.get("component_taus") != config.component_taus
             or piston.get("pressure_dof") != _independent_pressure_dof(config)):
         return saved
     _check_old_coupling(config, piston["pressure_dof"])
     payloads = list(saved["payloads"])
-    payloads[piston_index] = dict(piston, _pimd_couple=config.couple)
+    payloads[piston_index] = dict(piston, _nph_couple=config.couple)
     return dict(saved, layout=[d for d, _ in records], payloads=payloads)
