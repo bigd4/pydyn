@@ -841,6 +841,11 @@ Every estimator carries a finite-bead discretisation error whose size grows with
 `beta * hbar * omega`, so the value is only meaningful once a bead-convergence check has
 been done for your system and temperature. The engine does not decide that for you.
 
+`K_vir` uses each atom's first bead as its reference and includes the free
+translational kinetic energy. Moving an atom's entire ring to an equivalent
+periodic image gives the same value. Older development versions of this branch
+recorded an origin-reference virial in this column. Analyze those series separately.
+
 For a trajectory log, `Thermal(simulation).kinetic_energy` gives `K_cv` in eV.
 `centroid_kinetic_energy` gives the kinetic energy of the centroid momenta in eV.
 `centroid_temperature` is their instantaneous temperature, and `target_temperature`
@@ -858,6 +863,10 @@ Its optional context stress must match the static isotropic constructor pressure
 at initialization, at each step and when resuming. For MTK, keep the target
 pressure schedules equal on all coupled axes, including after a schedule change.
 PIMD MTK NPT and NPH require a finite right-handed cell with positive determinant.
+Pass a built-in `BarostatConfig` at construction. The ensemble takes a read-only
+snapshot of its active axes, coupling and damping times. Construct a new ensemble
+when changing these settings. Custom configuration subclasses and method overrides
+raise an error at construction.
 For NVE with multiple beads,
 a temperature ramp changes the spring Hamiltonian. The instantaneous Hamiltonian
 remains available and `get_conserved_energy()` returns `None` during the ramp.
@@ -900,6 +909,11 @@ cells. A slab with `pbc=(True, True, False)` can have any vacuum spacing in
 the open direction. An isolated molecule with `pbc=False` can use a zero cell.
 Custom pair providers can declare `pairs_provider(centroid, cell, *, pbc)` to
 build their pair list with the same boundary conditions.
+For `MolecularCount`, supply integer indices for both directions of each
+distinct-atom pair, once per direction. When using a periodic neighbor list,
+select the physical minimum-image neighbors before dropping image offsets.
+Repeated directed pairs and self-pairs raise an error. `CoordinationRestraint`
+can compute forces inside `torch.no_grad()` and `torch.inference_mode()`.
 `MolecularCount.parameters()` iterates over registered Torch weights. Use
 `cv_configuration()` on the module to inspect its coordination and window settings.
 

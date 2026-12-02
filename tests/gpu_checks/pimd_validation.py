@@ -272,6 +272,7 @@ def main() -> int:
         "dt_scan_order_points": order_points,
         "dt_scan_order_verdict": order_verdict,
         "equipartition_target_eV": target,
+        "K_vir_reference": "bead_0",
         # K_cv has a closed-form target; the other two do not, and are reported
         # as ratios only.
         # K_cv 有闭式目标；另外两个没有，只报比值。
@@ -307,23 +308,8 @@ def main() -> int:
     # larger than K_cv's, and a bare ratio test rejects it on noise alone.
     # 用分块标准误比较而不是硬比值窗口：K_prim 要从 1.5·N·P·k_B·T 里减去 V_spring/P，误差棒
     # 远大于 K_cv，单看比值会把它当噪声拒掉。
-    reference = report["estimators"]["K_cv"]
-    # Two different questions, handled separately.
-    #
-    # ``K_vir`` here is the raw -sum(r.F)/(2P): valid only for a bounded system,
-    # so for a periodic bulk it is *reported* and never gated.  The free-gas limit
-    # shows why -- F = 0 gives K_vir = 0 while K_cv > 0, and longer sampling makes
-    # the disagreement sharper, so a gate would reject correct sampling.
-    #
-    # ``K_prim`` and ``K_cv`` are alternative estimators of the same finite-P
-    # distribution and share a mean, so a persistent paired difference is
-    # unexplained.  They are computed from the same trajectory, so the paired
-    # difference is the right statistic -- not two independent standard errors.
-    #
-    # 两个不同的问题，分开处理。``K_vir`` 是原始 -Σ(r·F)/(2P)，只对束缚体系有效，周期 bulk
-    # 里只报不判（自由气体 F=0 时 K_vir=0 而 K_cv>0，采样越长分歧越大，判据会拒绝正确采样）。
-    # ``K_prim`` 与 ``K_cv`` 是同一有限 P 分布上的替代估计量、均值相同，持续分歧属未解释；
-    # 二者来自同一条轨迹，因此用**配对差值**而不是两个独立标准误。
+    # All three estimators are measured on the same frames. Their paired
+    # differences retain that correlation in the block statistics.
     paired = {}
     for left, right, label in (
         ("K_prim", "K_cv", "K_prim_minus_K_cv"),
@@ -341,7 +327,7 @@ def main() -> int:
         row["note"] = (
             "gated: same finite-P distribution, so a persistent gap is unexplained"
             if row["gated"]
-            else "reported only: raw K_vir is not valid for a periodic bulk"
+            else "reported only: bead-zero virial compared against the centroid estimator"
         )
 
     # Block-to-block spread and first-half/second-half drift.  This is the

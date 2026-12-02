@@ -233,6 +233,7 @@ to quote; `K_prim` is noisier and may be negative for a few beads. All three car
 finite-bead discretisation error: the number of beads needed grows with
 `beta * hbar * omega`, so a value is only meaningful once a bead-convergence check has
 been done for *your* system and temperature. This engine does not decide that for you.
+`K_vir` uses bead zero as its reference and includes the free translational term.
 
 ### What output is not
 

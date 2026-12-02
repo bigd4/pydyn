@@ -32,6 +32,7 @@ their coordinates while the centroid follows the cell.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from ...constants import Constants
@@ -42,8 +43,10 @@ from ..ensembles.barostat import (
     COMPONENT_INDICES,
     COUPLING_COMPONENTS,
     NORMAL_COMPONENTS,
+    _COMPILER_METHODS,
 )
 from ..ensembles.base import Operator
+from ..ensembles.nhc import MTTKNPTBarostatOp
 from .beadforce import BeadForceEvaluator
 from .ensembles import PIMDBase
 from .estimators import _has_positive_volume
@@ -59,8 +62,33 @@ from .ringpolymer import _array_module
 __all__ = ["PIMDMTKNPT", "PIMDMTKNPH"]
 
 
+_BAROSTAT_BEHAVIOR = {
+    **_COMPILER_METHODS,
+    "validate": BarostatConfig.validate,
+    "validate_specification": BarostatConfig.validate_specification,
+    "active_normal_components": BarostatConfig.active_normal_components,
+    "pressure_dof": BarostatConfig.pressure_dof,
+}
+
+
+@dataclass(frozen=True, eq=False, init=False)
 class _PIMDBarostatConfig(BarostatConfig):
-    """PIMD-MTK cell requirements and independent piston count."""
+    """Read-only PIMD-MTK settings, shared by validation and every operator."""
+
+    components: tuple[str, ...]
+    couple: str
+    component_taus: tuple[float, ...]
+
+    validate_specification = _BAROSTAT_BEHAVIOR["validate_specification"]
+    rate_tensor = _BAROSTAT_BEHAVIOR["rate_tensor"]
+    component_values = _BAROSTAT_BEHAVIOR["component_values"]
+    coupled_values = _BAROSTAT_BEHAVIOR["coupled_values"]
+    active_normal_components = _BAROSTAT_BEHAVIOR["active_normal_components"]
+
+    def __init__(self, components, couple="none", p_tau=1.0):
+        validated = BarostatConfig(components, couple, p_tau)
+        for name in ("components", "couple", "component_taus"):
+            object.__setattr__(self, name, getattr(validated, name))
 
     @property
     def pressure_dof(self) -> int:
@@ -71,7 +99,7 @@ class _PIMDBarostatConfig(BarostatConfig):
 
     def validate(self, state: Any, context: Any) -> None:
         """Require a positive signed volume before binding or using external work."""
-        super().validate(state, context)
+        _BAROSTAT_BEHAVIOR["validate"](self, state, context)
         box = state.box
         if box is not None and box.shape == (3, 3):
             xp = _array_module(box)
@@ -80,15 +108,44 @@ class _PIMDBarostatConfig(BarostatConfig):
                 return
         raise ValueError("PIMD-MTK requires a finite, right-handed cell with a positive determinant")
 
+    def validate_extension(self, barostat: Any) -> None:
+        if (
+            barostat.components != self.components
+            or barostat.component_taus != self.component_taus
+            or barostat.pressure_dof != self.pressure_dof
+        ):
+            raise ValueError("Existing barostat extension does not match the PIMD-MTK config")
+        _validate_bound_coupling(barostat, self.couple)
+
 
 def _as_pimd_barostat_config(barostat: BarostatConfig) -> _PIMDBarostatConfig:
-    if isinstance(barostat, _PIMDBarostatConfig):
+    if type(barostat) is _PIMDBarostatConfig:
         return barostat
+    if type(barostat) is not BarostatConfig:
+        raise TypeError("PIMD-MTK requires a built-in BarostatConfig without subclass overrides")
+    if any(
+        name in vars(barostat) or getattr(BarostatConfig, name) is not original
+        for name, original in _BAROSTAT_BEHAVIOR.items()
+    ):
+        raise TypeError("PIMD-MTK does not support custom BarostatConfig methods")
+    components = tuple(barostat.components)
+    component_taus = tuple(barostat.component_taus)
+    if len(components) != len(component_taus):
+        raise ValueError("BarostatConfig requires one damping time per component")
     return _PIMDBarostatConfig(
-        components=barostat.components,
+        components=components,
         couple=barostat.couple,
-        p_tau=dict(zip(barostat.components, barostat.component_taus)),
+        p_tau=dict(zip(components, component_taus)),
     )
+
+
+def _validate_bound_coupling(barostat: Any, couple: str) -> None:
+    previous = getattr(barostat, "_pimd_couple", None)
+    if previous is not None and previous != couple:
+        raise ValueError(
+            f"Existing barostat extension has couple={previous!r}, "
+            f"cannot reuse with couple={couple!r}"
+        )
 
 
 def _exprel(x: Any, xp: Any) -> Any:
@@ -172,15 +229,18 @@ class _MTKCentroidCellOp:
         self._shear = _has_shear(config)
         self._axes = _active_axes(config)
 
-    def apply(self, state: Any, context: Any, dt: float) -> None:
+    def _bind_piston(self, state: Any) -> Any:
         barostat = state.get_extension("mttk_barostat", required=True)
-        prev_couple = getattr(barostat, "_pimd_couple", None)
-        if prev_couple is not None and prev_couple != self.config.couple:
-            raise ValueError(
-                f"Existing barostat extension has couple={prev_couple!r}, "
-                f"cannot reuse with couple={self.config.couple!r}"
-            )
+        _validate_bound_coupling(barostat, self.config.couple)
         barostat._pimd_couple = self.config.couple
+        return barostat
+
+    def extend_state(self, state: Any, context: Any) -> None:
+        """Bind the cell-flow coupling to the piston created by the preceding chain."""
+        self._bind_piston(state)
+
+    def apply(self, state: Any, context: Any, dt: float) -> None:
+        barostat = self._bind_piston(state)
         extension = _extension(state)
         xp = _array_module(extension.bead_r, state.box)
 
@@ -376,6 +436,9 @@ class PIMDMTKNPT(PIMDBase):
     The cell must be finite and right-handed with a positive determinant.
     晶胞必须有限且为右手系，行列式必须为正。
 
+    Construction takes a read-only snapshot of the built-in barostat configuration.
+    构造时将内置恒压器配置保存为只读快照。
+
     Args:
         force_evaluator: Bead force evaluator. / bead 求力器。
         barostat: A :class:`BarostatConfig`. / 恒压器配置。
@@ -384,6 +447,11 @@ class PIMDMTKNPT(PIMDBase):
     """
 
     _variable_cell = True
+
+    @property
+    def config(self) -> BarostatConfig:
+        """Read-only configuration shared by the MTK operators."""
+        return self._config
 
     def __init__(
         self,
@@ -395,13 +463,11 @@ class PIMDMTKNPT(PIMDBase):
         kind: str = "exact",
     ) -> None:
         super().__init__(force_evaluator)
-        self.config = _as_pimd_barostat_config(barostat)
+        self._config = _as_pimd_barostat_config(barostat)
         self.tau_t = float(tau_t)
         self.seed = None if seed is None else int(seed)
 
-        from ..ensembles.nhc import MTTKNPTBarostatOp
-
-        self.barostat_op = MTTKNPTBarostatOp(self.config)
+        self.barostat_op = MTTKNPTBarostatOp(self._config)
         # The barostat chain advances the piston *thermostat*; it never touches box_p.
         # Without an explicit drive the box momentum stays exactly zero, the cell never
         # moves, and the run still looks successful.  A device run caught that as
@@ -417,13 +483,13 @@ class PIMDMTKNPT(PIMDBase):
         # 经典 BoxMomentumOp 无法复用：它对普通结果字典取键（``results[VIRIAL]``），而 bead
         # 求值器返回力包；它的驱动基于单构型维里，而环聚合物需要质心-维里张量——正是压力估计量
         # 已经在用的那个。
-        self.box_momentum = _MTKBoxMomentumOp(self, barostat)
+        self.box_momentum = _MTKBoxMomentumOp(self, self._config)
         self.thermostat = PILELangevinOp(
             tau=self.tau_t, rng=None, seed=self.seed, stream_id=0
         )
-        kick = _MTKBeadKickOp(force_evaluator, barostat)
+        kick = _MTKBeadKickOp(force_evaluator, self._config)
         propagate = ModePropagationOp(kind)
-        affine = _MTKCentroidCellOp(barostat)
+        affine = _MTKCentroidCellOp(self._config)
         # Order follows the classical MTTKNPT chain: the box momentum is driven at both
         # ends, around the particle and cell updates.
         # 顺序照经典 MTTKNPT 链：盒动量在两端被驱动，围绕粒子与盒子更新。
@@ -462,17 +528,22 @@ class PIMDMTKNPT(PIMDBase):
     def check_preconditions(self, state: Any, context: Any) -> None:
         """Verify the cell, active axes, coupled schedules and bound work before any writes."""
         super().check_preconditions(state, context)
-        self.config.validate_specification(context)
+        config = self._config
+        configured = (MTTKNPTBarostatOp, _MTKBoxMomentumOp, _MTKBeadKickOp, _MTKCentroidCellOp)
+        if any(op.config is not config for op, _ in self.op_list if isinstance(op, configured)):
+            raise ValueError("PIMD-MTK operators must share the ensemble's barostat config")
+        config.validate_specification(context)
         resolve = getattr(context, "resolve", None)
         conditions = resolve(step=0, time=0.0) if callable(resolve) else context
-        self.config.validate(state, conditions)
+        config.validate(state, conditions)
         targets = conditions.target_stress
-        coupled = COUPLING_COMPONENTS[self.config.couple]
+        coupled = COUPLING_COMPONENTS[config.couple]
         if coupled and any(targets[name] != targets[coupled[0]] for name in coupled[1:]):
             raise ValueError("coupled barostat axes require equal resolved pressures")
         barostat = state.get_extension("mttk_barostat")
         if barostat is None:
             return
+        config.validate_extension(barostat)
         reference = barostat.reference_target_stress
         if conditions.target_stress_is_static != (reference is not None):
             raise ValueError("the MTK target schedule is incompatible with the bound external work")
@@ -480,7 +551,7 @@ class PIMDMTKNPT(PIMDBase):
             if barostat.reference_volume is None or not _has_positive_volume(barostat.reference_volume):
                 raise ValueError("PIMD-MTK requires a finite, positive determinant for the reference cell")
             host = reference.get() if hasattr(reference, "get") else reference
-            if any(host[COMPONENT_INDICES[name]] != targets[name] for name in self.config.components):
+            if any(host[COMPONENT_INDICES[name]] != targets[name] for name in config.components):
                 raise ValueError("the static MTK pressure differs from the bound reference target")
 
     def prepare_barostat(self, state: Any, context: Any) -> None:

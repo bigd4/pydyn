@@ -679,6 +679,40 @@ class TestEstimators:
         )
         assert math.isclose(estimators["K_cv"], expected, rel_tol=1e-13)
 
+    @pytest.mark.parametrize("beads", [1, 4])
+    def test_periodic_free_gas_includes_translational_kinetic_energy(self, beads):
+        state, _ = _make_system(beads)
+        evaluator = BeadForceEvaluator(HarmonicProvider(k=0.0), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        estimates = PIMDNVE(evaluator).get_estimators(state, _context())
+        canonical = 1.5 * state.N * Constants.kB * 300.0
+        assert estimates["K_vir"] == pytest.approx(canonical)
+        assert estimates["K_cv"] == pytest.approx(canonical)
+
+    def test_bead_reference_uses_unwrapped_displacements_for_each_atom(self):
+        class PeriodicWell(HarmonicProvider):
+            def compute_fresh(self, state, context, properties):
+                lengths = np.diag(state.box)
+                nearest = state.r - np.rint(state.r / lengths) * lengths
+                return super().compute_fresh(SimpleNamespace(r=nearest), context, properties)
+
+        state, extension = _make_system(4)
+        ensemble = PIMDNVE(BeadForceEvaluator(PeriodicWell(), (FORCES, POTENTIAL_ENERGY, VIRIAL)))
+        coordinates = extension.bead_r.copy()
+        forces = -SPRING_K * coordinates
+        ideal = 1.5 * state.N * Constants.kB * 300.0
+        estimates = []
+        for index in range(extension.P):
+            # Cyclically relabel the beads and reimage one whole atomic ring.
+            extension.bead_r = np.roll(coordinates, -index, axis=0)
+            extension.bead_r[:, 1] += state.box[0]
+            extension.sync_from_beads(state)
+            values = ensemble.get_estimators(state, _context())
+            expected = ideal - np.sum((coordinates - coordinates[index]) * forces) / (2 * extension.P)
+            assert values["K_vir"] == pytest.approx(expected, abs=1e-13)
+            estimates.append(values["K_vir"])
+        assert np.ptp(estimates) > 1e-6
+        assert np.mean(estimates) == pytest.approx(values["K_cv"], abs=1e-13)
+
     def test_kinetic_prim_includes_the_bead_count(self):
         """``K_prim = 1.5*N*P*k_B*T - V_spring/P`` (note the ``N*P``)."""
         P = 4
@@ -970,13 +1004,11 @@ class TestEstimatorsAgainstAnalytic:
         A_ki = m_i*omega_k^2*mv2_to_e + k          [eV/Angstrom^2]
         <|q_ki|^2> = k_B*T_eff*e_to_mv2 / A_ki     [Angstrom^2, per component]
 
-    and all three estimators collapse onto the same closed form.  ``K_vir`` and
-    ``K_cv`` are in fact algebraically identical here: the mode-0 contribution to
-    ``K_vir`` equals exactly the ``1.5*N*k_B*T`` that ``K_cv`` carries explicitly.
+    and all three estimators have the same canonical mean. Cyclic symmetry
+    gives the bead-zero and centroid virials equal expectations.
 
-    对谐振势，正交变换把每个模变成独立振子；用一致单位写出二次系数后，三个估计量 collapse
-    到同一个闭式。``K_vir`` 与 ``K_cv`` 在此代数上完全相等：``K_vir`` 中模 0 的贡献正好等于
-    ``K_cv`` 显式携带的 ``1.5*N*k_B*T``。
+    对谐振势，正交变换把各模化为独立振子。珠子的循环对称性使单珠参考与质心参考的
+    维里估计量具有相同的正则均值。
 
     The reference is 1.306 times the classical value for the parameters below, not
     1: with ``beta*hbar*omega = 3.5`` the system is far from the classical limit and

@@ -24,10 +24,10 @@ later reader cannot "simplify" it back into the wrong shape.
 PLUMED 的 ``cn.between-1`` **不是**中心在 1.0 的高斯，而是 ``HistogramBead``；而且是**计数**
 （0..N）而非平均。中心高斯在半解离区偏大 5–30 倍，整条 CV 系统性偏大 ~12%，且不报错。
 
-Two silent traps
-----------------
-- ``side_array`` must be a **directed** pair list.  A half list (``i<j``) halves the
-  coordination number and raises nothing.
+Pair list and precision
+-----------------------
+- ``side_array`` lists each directed minimum-image pair exactly once. Every
+  pair has its reverse, and pairs join distinct atoms.
 - ``internal_dtype`` changes the arithmetic inside the CV.  Left at ``None`` the caller's
   dtype is used; forcing ``float32`` gives a different answer for the same input, again
   without an error.
@@ -63,14 +63,20 @@ def _to_host(array: Any) -> "np.ndarray":
     """
     if hasattr(array, "get") and not isinstance(array, np.ndarray):
         array = array.get()
-    return np.array(array, dtype=np.float64, copy=True)
+    return np.asarray(array).astype(np.float64, copy=True)
 
 
 def _to_host_int(array: Any) -> "np.ndarray":
-    """As :func:`_to_host`, keeping integer dtype for pair indices."""
+    """Copy pair indices without truncating fractions or overflowing int64."""
     if hasattr(array, "get") and not isinstance(array, np.ndarray):
         array = array.get()
-    return np.array(array, dtype=np.int64, copy=True)
+    indices = np.asarray(array)
+    if indices.size:
+        if indices.dtype.kind not in "iu":
+            raise ValueError("side_array indices must be integers")
+        if indices.dtype.kind == "u" and int(indices.max()) > np.iinfo(np.int64).max:
+            raise ValueError("side_array indices must fit in int64")
+    return indices.astype(np.int64, copy=True)
 
 
 class GaussianBead(torch.nn.Module):
@@ -122,37 +128,31 @@ def _switch_parameters(coord: Any) -> dict:
 
 
 def _check_directed(side_array: torch.Tensor, n_atoms: int) -> None:
-    """Refuse a half pair list before it halves the CV without saying so.
-
-    对半表（``i<j``）在它悄然把 CV 减半之前拒绝。
-
-    Args:
-        side_array: ``(M, 2)`` pair indices. / ``(M,2)`` 对索引。
-        n_atoms: Expected coverage. / 期望覆盖的原子数。
-
-    Raises:
-        ValueError: If some atom never appears as the first element.
-    """
+    """Validate a directed minimum-image graph, allowing isolated atoms."""
+    if not isinstance(side_array, torch.Tensor) or side_array.layout != torch.strided:
+        raise ValueError("side_array must be a dense (M, 2) tensor of pair indices")
     if side_array.ndim != 2 or side_array.shape[1] != 2:
         raise ValueError(
             f"side_array must have shape (M, 2), got {tuple(side_array.shape)}"
         )
     if side_array.numel() == 0:
-        return  # nothing interacts; every CV is zero and that is a real situation.
-    # Coverage alone cannot be the test: an isolated atom legitimately never appears as a
-    # first index, and refusing that would reject a valid sparse configuration.  What
-    # distinguishes a half list is that pairs appear in one orientation only, so the check
-    # is on symmetry: for every (i, j) there must be a (j, i).
-    # 仅看覆盖不成立：孤立原子本来就不会出现在第一列，拒绝它等于拒绝合法的稀疏构型。
-    # 半表的特征是"只出现一个方向"，因此检查对称性：每个 (i,j) 都必须有对应的 (j,i)。
-    forward = set(map(tuple, side_array.tolist()))
-    missing = [(j, i) for (i, j) in forward if (j, i) not in forward]
-    if missing:
-        raise ValueError(
-            f"side_array is not directed: {len(missing)} pairs have no reverse entry "
-            f"(e.g. {missing[0]}). A half (i<j) list halves the coordination number and "
-            "raises nothing, so this is refused instead."
-        )
+        return
+    if (side_array.is_floating_point() or side_array.is_complex()
+            or side_array.dtype == torch.bool or side_array.is_quantized):
+        raise ValueError("side_array indices must be integers")
+    directed = set()
+    for i, j in side_array.tolist():
+        pair = (i, j)
+        if not (0 <= i < n_atoms and 0 <= j < n_atoms):
+            raise ValueError(f"side_array pair {pair} has an atom index outside [0, {n_atoms})")
+        if i == j:
+            raise ValueError(f"side_array has self pair {pair}. Each pair must join distinct atoms")
+        if pair in directed:
+            raise ValueError(f"side_array has duplicate directed pair {pair}. Supply unique minimum-image pairs")
+        directed.add(pair)
+    for i, j in directed:
+        if (j, i) not in directed:
+            raise ValueError(f"side_array is not directed: pair {(i, j)} has no reverse entry")
 
 
 def _reduce_lattice_basis(basis: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -374,13 +374,19 @@ class MolecularCount(torch.nn.Module):
         Args:
             pos: ``(N, 3)`` positions in Angstrom. / ``(N,3)`` 坐标，单位 Å。
             cell: ``(3, 3)`` cell in Angstrom. / ``(3,3)`` 盒子，单位 Å。
-            side_array: ``(M, 2)`` **directed** pair indices. / ``(M,2)`` **有向**对表。
+            side_array: ``(M, 2)`` integer indices for unique directed minimum-image
+                pairs between distinct atoms. / ``(M,2)`` 最小像有向对表，无重复或自边。
             pbc: Optional periodic flags for the three cell axes. / 逐轴周期性标志。
 
         Returns:
             ``(1,)`` CV value. / ``(1,)`` CV 值。
         """
-        _check_directed(side_array, self.n_atoms)
+        if pos.shape != (self.n_atoms, 3):
+            raise ValueError(
+                f"MolecularCount expects positions of shape ({self.n_atoms}, 3), got {tuple(pos.shape)}"
+            )
+        _check_directed(side_array, pos.shape[0])
+        side_array = side_array.to(dtype=torch.long)
         args = (pos, cell, side_array)
         if pbc is None:
             vectors = self.vectors(*args)
@@ -627,37 +633,42 @@ class CoordinationRestraint:
             Force and virial arrays use the positions' backend and device.
         """
         host = _to_host(positions)
-        pos = torch.as_tensor(host, dtype=torch.float64).clone().requires_grad_(True)
-        if cell is None:
-            cell_t = torch.zeros((3, 3), dtype=torch.float64)
-        else:
-            cell_t = torch.as_tensor(_to_host(cell), dtype=torch.float64).clone()
-        cell_t.requires_grad_(True)
-        pairs = None
-        if side_array is not None:
-            pairs = torch.as_tensor(_to_host_int(side_array), dtype=torch.long)
-
+        host_cell = None if cell is None else _to_host(cell)
+        host_pairs = None if side_array is None else _to_host_int(side_array)
         pbc = _normalize_pbc(pbc)
-        # Scope the flags to this evaluation so a legacy composed CV can call
-        # CartesianPCVectorLB through its existing three-argument interface.
-        token = _active_pbc.set(pbc)
-        try:
-            cv_value = _call_with_pbc(
-                self.cv, (pos, cell_t, pairs), pbc, signature_of=getattr(self.cv, "forward", None)
-            )
-            if cv_value.shape not in ((), (1,)):
-                raise ValueError(f"centroid CV must give one scalar, got shape {tuple(cv_value.shape)}")
-            delta = cv_value - self.target
-            bias = 0.5 * self.kappa * (delta * delta).sum()
-            # Keep zero gradients available when the CV ignores either tensor.
-            bias = bias + 0.0 * (pos.sum() + cell_t.sum())
-            pos_grad, cell_grad = torch.autograd.grad(bias, (pos, cell_t))
-        finally:
-            _active_pbc.reset(token)
-        forces = (-pos_grad).detach().to(torch.float64)
-        # The affine deformation right-multiplies both row-vector inputs.
-        virial = pos.detach().T @ forces - cell_t.detach().T @ cell_grad
-        energy = float(bias.detach())
+        # Force evaluation owns its gradient scope and creates regular tensors
+        # for autograd even when the surrounding trajectory runs in inference mode.
+        with torch.inference_mode(False), torch.enable_grad():
+            pos = torch.as_tensor(host, dtype=torch.float64).clone().requires_grad_(True)
+            if host_cell is None:
+                cell_t = torch.zeros((3, 3), dtype=torch.float64)
+            else:
+                cell_t = torch.as_tensor(host_cell, dtype=torch.float64).clone()
+            cell_t.requires_grad_(True)
+            pairs = None if host_pairs is None else torch.as_tensor(host_pairs, dtype=torch.long)
+
+            # Scope the flags to this evaluation so a legacy composed CV can call
+            # CartesianPCVectorLB through its existing three-argument interface.
+            token = _active_pbc.set(pbc)
+            try:
+                cv_value = _call_with_pbc(
+                    self.cv, (pos, cell_t, pairs), pbc, signature_of=getattr(self.cv, "forward", None)
+                )
+                if cv_value.shape not in ((), (1,)):
+                    raise ValueError(f"centroid CV must give one scalar, got shape {tuple(cv_value.shape)}")
+                delta = cv_value - self.target
+                bias = 0.5 * self.kappa * (delta * delta).sum()
+                # Keep zero gradients available when the CV ignores either tensor.
+                bias = bias + 0.0 * (pos.sum() + cell_t.sum())
+                pos_grad, cell_grad = torch.autograd.grad(bias, (pos, cell_t))
+            finally:
+                _active_pbc.reset(token)
+            forces = (-pos_grad).detach().to(torch.float64)
+            # The affine deformation right-multiplies both row-vector inputs.
+            virial = pos.detach().T @ forces - cell_t.detach().T @ cell_grad
+            force_array = forces.numpy()
+            virial_array = virial.detach().to(torch.float64).numpy()
+            energy, cv = float(bias.detach()), float(cv_value.detach())
 
         if energy > self.energy_limit:
             # Report what is actually wrong.  If the call came through from_sigma the
@@ -682,8 +693,6 @@ class CoordinationRestraint:
                     "a raw kappa."
                 )
 
-        force_array = forces.numpy()
-        virial_array = virial.detach().to(torch.float64).numpy()
         xp = _array_module(positions)
         if xp is not np:
             with positions.device:
@@ -693,7 +702,7 @@ class CoordinationRestraint:
             "energy": energy,
             "forces": force_array,
             "virial": virial_array,
-            "cv": float(cv_value.detach()),
+            "cv": cv,
         }
 
     def warning(self) -> Optional[str]:

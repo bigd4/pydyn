@@ -303,7 +303,10 @@
 - `omega_max = 2P/(beta*hbar)`, so the stable timestep shrinks as `1/P`; holding
   `omega_max*dt` fixed is the convention when comparing bead counts.
 
-- Quote `K_cv` as the kinetic energy. `K_prim` and `K_vir` are comparison estimators;
+- Quote `K_cv` as the kinetic energy. The comparison estimator `K_vir` uses
+  bead-zero displacements in each atom's unwrapped ring and includes the
+  translational term. Preserve invariance under reimaging a whole atomic ring
+  and the framewise `K_cv` obtained by averaging all bead references.
   `K_prim` may be negative for few beads. Every estimator carries a finite-bead
   discretisation error that grows with `beta*hbar*omega`, so a value is only meaningful
   after a bead-convergence check for the system at hand. The engine does not decide
@@ -336,6 +339,10 @@
   Resolve restore conditions at the saved clock before writing. Coupled MTK normal axes
   require equal pressure schedules at initialization and each step. PIMD MTK
   requires a finite right-handed cell before binding or using its external work.
+  All PIMD MTK operators and preflight share the immutable effective configuration.
+  Reject unsupported overrides at construction and mismatched piston layouts
+  or coupling before the step mutates state. Bind the piston coupling during
+  initialization and preserve it in state copies and component validation.
   PILE NVT and BZP NPT expose Hamiltonian and enthalpy diagnostics separately
   from conserved energy. MTK NPH checks static
   temperature and stress schedules when reporting conserved enthalpy.
@@ -359,7 +366,10 @@
   Cartesian image using only periodic lattice directions, including in skew
   cells. Propagate the three PBC flags through centroid bias and include them
   in the geometry used to validate cached observations. Torch CVs keep standard
-  parameter iteration. Configuration metadata and permission to reuse a force
+  parameter iteration. MolecularCount takes unique directed minimum-image
+  pairs of distinct atoms with both orientations. Restraint evaluation owns
+  its gradient scope, including inside an outer inference context.
+  Configuration metadata and permission to reuse a force
   evaluation are separate contracts.
 - A scalar recording publishes one run and generation at a time. Concurrent
   writers must respect directory ownership, completed runs and sample prefixes.

@@ -133,20 +133,14 @@ def main() -> int:
     def pairs_provider(positions, cell):
         """Pairs for one geometry, directed.
 
-        Built from the centroid geometry the bias is evaluated at -- a bead's pair list
-        must not be reused, because the centroid has its own neighbours.
+        Evaluate neighbours at the centroid coordinates. This example uses an O(N²)
+        minimum-image scan for a few hundred atoms. A cell-list provider can supply
+        the same pairs by selecting the closest image within the physical cutoff
+        before discarding image offsets. Emit each distinct atom pair once per direction.
 
-        This is an O(N^2) minimum-image scan, which is fine for a demonstration on a few
-        hundred atoms and is **not** what a production run should do: the engine's
-        neighbour machinery already builds a cell list, and wiring it in here would avoid
-        the quadratic cost.  The interface takes pairs from outside precisely so that a
-        real run can supply the engine's list without touching the bias.
-
-        由偏置求值所用的质心几何构造；不能复用某个 bead 的对表，因为质心有自己的邻居。
-
-        这是 O(N²) 的最小镜像扫描，几百原子做演示可以，**生产不该这么做**：引擎的邻居机制
-        已经建了 cell list，接进来就没有二次开销。接口允许从外部传入对表，正是为了让真实运行
-        能提供引擎的列表而不必改动偏置。
+        用质心坐标计算邻居。这个示例对几百个原子做 O(N²) 最近像扫描。使用 cell list
+        时，应先在质心几何上选取物理截断内的最近像，再丢弃周期像偏移。每对不同原子
+        在正反方向各输出一次。
         """
         pos = cp.asarray(positions, dtype=cp.float64)
         cell_cp = cp.asarray(cell, dtype=cp.float64)

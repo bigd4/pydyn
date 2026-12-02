@@ -797,6 +797,10 @@ simulation.run(steps)
 可能为负。所有估计量都带有限 bead 离散化误差，量级随 `beta * hbar * omega` 增长，因此
 必须针对你的体系与温度做过 bead 收敛检查后才有意义——引擎不替使用者做这个判断。
 
+`K_vir` 以每个原子的第一个珠子为参考，并计入自由平移的热动能。将该原子的整条环移到
+等价周期像时，数值相同。本分支早期版本的这一列记录以坐标原点为参考的维里量，请将
+这些旧时间序列单独分析。
+
 在日志中用 `Thermal(simulation).kinetic_energy` 读取物理动能 `K_cv`，用 `centroid_kinetic_energy`
 读取质心动量对应的动能，两者单位均为 eV。`centroid_temperature` 是质心动量对应的瞬时温度，
 `target_temperature` 是当前步数和模拟时间对应的热浴目标，两者单位均为 K。
@@ -810,6 +814,8 @@ PILE NVT 和 BZP NPT 与热浴交换热量，`get_conserved_energy()` 返回 `No
 如果上下文指定了目标应力，BZP 在初始化、每步和续跑时都要求它与构造器给定的静态各向同性压力一致。
 MTK 的耦合轴须使用相同的目标压力调度，运行中更换调度也要满足这一条件。
 PIMD 的 MTK NPT 和 NPH 要求晶胞有限、右手，晶胞矩阵行列式为正。
+构造系综时传入内置 `BarostatConfig`。系综对活动轴、耦合方式和阻尼时间取只读快照。
+需要改变这些设置时构造新系综。自定义配置子类或覆写配置方法会在构造时引发错误。
 多珠子 NVE 的温度斜坡会改变弹簧哈密顿量，仍可读取其瞬时值，守恒量接口返回 `None`。
 
 提供自己的结构与模型后，可运行 `python examples/dynamics/pimd-ensembles/run.py --ensemble nvt --beads 8
@@ -844,6 +850,9 @@ ensemble = PIMDNVT(
 同样适用于斜晶胞。薄膜可设 `pbc=(True, True, False)`，开放方向的真空层厚度不影响配位数。
 孤立分子可使用 `pbc=False` 和零晶胞。
 自定义邻居函数可声明 `pairs_provider(centroid, cell, *, pbc)`，按同一组周期标记构建配位对表。
+`MolecularCount` 要求每对不同原子的两个方向各有一条整数索引记录。从周期邻居表取数据时，
+先按实际截断选出最近像邻居，再取原子索引。重复有向边和自边会引发错误。
+`CoordinationRestraint` 可以在 `torch.no_grad()` 或 `torch.inference_mode()` 内求力。
 `MolecularCount.parameters()` 遍历已注册的 Torch 权重，`cv_configuration()` 返回配位数和窗口设置。
 
 带偏置时，`ensemble.get_estimators(state, conditions)["PE"]` 给出各珠子物理势能的平均值，单位为 eV。

@@ -11,7 +11,9 @@ CV 本身是示例级的（生产用自己的那份）。这里测的是**约束
 import numpy as np
 import pytest
 import torch
+from ase import Atoms
 from ase.geometry import find_mic
+from ase.neighborlist import neighbor_list
 
 from pydyn.bias.base.switch import LessThanCubic
 from pydyn.bias.colvars import (
@@ -112,8 +114,63 @@ class TestMolecularCount:
         )
         assert 0.0 <= value <= 1.0
 
+    @pytest.mark.parametrize(("rows", "message"), [
+        ([[0, 0]], "self pair"),
+        ([[-1, 1], [1, -1]], "outside"),
+        ([[0, 2], [2, 0]], "outside"),
+        ([[0.1, 1.0], [1.0, 0.1]], "indices must be integers"),
+    ])
+    def test_pair_validation(self, rows, message):
+        positions = torch.zeros((2, 3), dtype=torch.float64)
+        cv = MolecularCount(2, LessThanCubic(0.91, 1.04))
+        with pytest.raises(ValueError, match=message):
+            cv(positions, None, torch.tensor(rows))
+
+    def test_actual_atom_count_must_match_the_cv_configuration(self):
+        cv = MolecularCount(3, LessThanCubic(0.91, 1.04))
+        with pytest.raises(ValueError, match=r"expects positions of shape \(3, 3\)"):
+            cv(torch.zeros((2, 3)), None, torch.tensor([[0, 1], [1, 0]]))
+
+    def test_sparse_and_empty_tables_keep_isolated_atoms(self):
+        positions = torch.tensor([[0.0, 0.0, 0.0], [0.97, 0.0, 0.0], [0.0, 5.0, 0.0]])
+        sparse = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32)
+        cv = MolecularCount(3, LessThanCubic(0.91, 1.04), lower=0.45, upper=1.35)
+        dimer = MolecularCount(2, LessThanCubic(0.91, 1.04), lower=0.45, upper=1.35)
+        empty = torch.empty((0, 2), dtype=torch.long)
+        torch.testing.assert_close(cv(positions, None, empty), 3 * cv.bead(torch.zeros(1)))
+        torch.testing.assert_close(cv(positions, None, sparse),
+                                   dimer(positions[:2], None, sparse) + cv.bead(torch.zeros(1)))
+
 
 class TestCoordinationRestraint:
+    def test_rejects_duplicate_directed_pairs_from_extra_periodic_images(self):
+        atoms = Atoms("H2", [[0.0, 0.0, 0.0], [0.97, 0.0, 0.0]], cell=[2.15, 8.0, 8.0], pbc=True)
+        cv = MolecularCount(2, LessThanCubic(0.91, 1.04), lower=0.45, upper=1.35)
+        restraint = CoordinationRestraint(cv, target=0.75, kappa=1.0)
+        exact = np.column_stack(neighbor_list("ij", atoms, 1.04))
+        padded = np.column_stack(neighbor_list("ij", atoms, 1.25))
+        assert len(exact) == 2 and len(padded) == 4
+        assert restraint.evaluate(atoms.positions, atoms.cell, exact)["cv"] == pytest.approx(1.449921, abs=1e-6)
+        with pytest.raises(ValueError, match="duplicate directed pair"):
+            restraint.evaluate(atoms.positions, atoms.cell, padded)
+
+    def test_does_not_truncate_fractional_pair_indices(self):
+        pos, cell, pairs = _square(n=2)
+        restraint = CoordinationRestraint(MolecularCount(4, LessThanCubic(0.8, 1.1)), 0.75, 1.0)
+        with pytest.raises(ValueError, match="indices must be integers"):
+            restraint.evaluate(pos.numpy(), cell.numpy(), pairs.numpy() + 0.25)
+
+    def test_custom_cv_receives_pair_rows_in_original_order(self):
+        rows = np.array([[1, 0], [0, 0], [1, 0]], dtype=np.int32)
+
+        class CustomCV(torch.nn.Module):
+            def forward(self, pos, cell, pairs):
+                torch.testing.assert_close(pairs, torch.tensor(rows, dtype=torch.long))
+                return (pos[1] - pos[0]).norm()
+
+        restraint = CoordinationRestraint(CustomCV(), target=0.0, kappa=1.0)
+        assert restraint.evaluate([[0, 0, 0], [1, 0, 0]], side_array=rows)["cv"] == 1.0
+
     def test_from_sigma_sets_kappa_from_the_width(self):
         """kappa = kT/sigma^2, the way a window is actually planned."""
         cv = MolecularCount(16, LessThanCubic(0.8, 1.1))

@@ -451,12 +451,12 @@ class PIMDBase(Ensemble):
         """Return every documented estimator for the current configuration.
         返回当前构型下的全部已记录估计量。
 
-        Energies are in eV and pressures in GPa.  ``K_cv``, ``PE`` and ``p_cv``
-        are the physical quantities; ``K_prim`` and ``K_vir`` are the alternative
-        estimators of the same kinetic energy and are reported for comparison.
+        Energies are in eV and pressures in GPa. Use ``K_cv``, ``PE`` and
+        ``p_cv`` for physical observables. The alternative kinetic estimators
+        are the primitive ``K_prim`` and the bead-zero-reference ``K_vir``.
 
-        能量单位 eV、压力单位 GPa。``K_cv``、``PE``、``p_cv`` 是物理量；``K_prim`` 与
-        ``K_vir`` 是同一动能的其他估计量，仅用于比较。
+        能量单位 eV，压力单位 GPa。物理输出使用 ``K_cv``、``PE`` 和 ``p_cv``。
+        ``K_prim`` 是原始动能估计量，``K_vir`` 是以第一个珠子为参考的维里动能估计量。
 
         Args:
             state: Simulation state. / 模拟状态。

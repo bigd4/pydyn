@@ -53,8 +53,8 @@ needs many windows plus reweighting, which this example deliberately does not do
 
 ## Pair list
 
-`pairs_provider` builds a directed minimum-image list with an O(N²) scan. That is fine for
-a demonstration of a few hundred atoms and is **not** production practice: the engine
-already builds a cell list, and the provider hook exists so a real run can pass the
-engine's pairs without changing the bias. A half (`i<j`) list is refused by the CV,
-because it would halve the coordination number silently.
+`pairs_provider` builds a directed minimum-image list with an O(N²) scan for this
+example. A cell-list provider can use the same interface. Select the minimum-image
+neighbors at the CV cutoff while image offsets are available, then emit each
+distinct-atom pair once in each direction. The CV rejects half lists, repeated
+directed pairs and self-pairs.

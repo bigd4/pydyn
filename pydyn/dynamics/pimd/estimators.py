@@ -45,10 +45,11 @@ def kinetic_primitive(
 
 
 def kinetic_virial(P: int, virial_sum: float) -> float:
-    """Virial kinetic-energy estimator, in eV.
-    维里动能估计量，单位 eV。
+    """Raw origin-reference kinetic virial, in eV, for spatially confined systems.
+    以坐标原点为参考的原始动能维里，单位 eV，适用于空间受限的体系。
 
-    ``K_vir = -(1/(2P)) * sum_b r_b . f_b``.
+    This evaluates ``-sum_b r_b . f_b / (2P)``. The ensemble's ``K_vir``
+    uses a bead reference so it also applies to free translations.
 
     Args:
         P: Number of beads. / bead 数。
@@ -59,6 +60,15 @@ def kinetic_virial(P: int, virial_sum: float) -> float:
     """
     P = validate_bead_count(P)
     return -0.5 * virial_sum / P
+
+
+def _kinetic_from_reference(
+    P: int, temperature: float, n_atoms: int, displacement_virial: float
+) -> float:
+    """Kinetic estimator for a bead or centroid reference (Yamamoto, Eq. 10)."""
+    P = validate_bead_count(P)
+    temperature = _validate_temperature(temperature)
+    return 1.5 * n_atoms * Constants.kB * temperature - 0.5 * displacement_virial / P
 
 
 def kinetic_cv(P: int, temperature: float, n_atoms: int, centroid_virial: float) -> float:
@@ -83,9 +93,7 @@ def kinetic_cv(P: int, temperature: float, n_atoms: int, centroid_virial: float)
     Returns:
         The estimator in eV. / 估计量，单位 eV。
     """
-    P = validate_bead_count(P)
-    temperature = _validate_temperature(temperature)
-    return 1.5 * n_atoms * Constants.kB * temperature - 0.5 * centroid_virial / P
+    return _kinetic_from_reference(P, temperature, n_atoms, centroid_virial)
 
 
 def stress_cv(
@@ -213,9 +221,11 @@ def _estimate_observables(
     springs = spring_energy(modes_q, P, temperature, state.m, xp=xp)
 
     centroid_virial = float(xp.trace(centroid_virial_tensor))
-    virial_scalar = float(
-        xp.sum(xp.einsum("bna,bna->b", extension.bead_r, forces))
-    )
+    # The unwrapped ring is stored in a common image for each atom. Differences
+    # from bead zero survive a lattice translation of that atom's whole ring.
+    bead_displacement = extension.bead_r - extension.bead_r[0]
+    bead_virial = float(xp.einsum("bna,bna->", bead_displacement, forces))
+    n_atoms = int(state.m.shape[0])
     volume = state.volume
 
     stress_gpa, conversion = _stress_in_gpa(
@@ -242,11 +252,9 @@ def _estimate_observables(
         p_prim = float(pressure) * conversion
 
     observations = {
-        "K_prim": kinetic_primitive(P, temperature, int(state.m.shape[0]), springs),
-        "K_vir": kinetic_virial(P, virial_scalar),
-        "K_cv": kinetic_cv(
-            P, temperature, int(state.m.shape[0]), centroid_virial
-        ),
+        "K_prim": kinetic_primitive(P, temperature, n_atoms, springs),
+        "K_vir": _kinetic_from_reference(P, temperature, n_atoms, bead_virial),
+        "K_cv": kinetic_cv(P, temperature, n_atoms, centroid_virial),
         "V_spring": float(springs),
         "PE": float(getattr(packet, "physical_energy", packet.energy).sum()) / P,
         "stress_cv": stress_gpa,

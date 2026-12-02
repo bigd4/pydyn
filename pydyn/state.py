@@ -894,7 +894,9 @@ class MTTKBarostatExtension(Extension):
 
     def load_state_dict(self, payload, state, conditions):
         """Validate configured layout before replacing dynamic variables."""
-        _load_extension_state(self, payload, ('components', 'component_taus', 'pressure_dof'))
+        _load_extension_state(
+            self, payload, ('components', 'component_taus', 'pressure_dof', '_pimd_couple')
+        )
 
     def copy(self) -> "MTTKBarostatExtension":
         """Create a copy of this extension.
@@ -934,6 +936,8 @@ class MTTKBarostatExtension(Extension):
                 else None
             ),
         )
+        if hasattr(self, "_pimd_couple"):
+            new._pimd_couple = self._pimd_couple
         return new
 
     def static_external_work(self):
@@ -954,19 +958,18 @@ class MTTKBarostatExtension(Extension):
         """Check if barostat configuration matches another extension.
         检查恒压器配置是否与另一个扩展匹配。
 
-        For barostats, exact matching is not required as they equilibrate.
-        / 对于恒压器，不需要精确匹配，因为它们会平衡。
-
         Args:
             other: Extension to compare with. / 要比较的扩展。
 
         Returns:
-            Always True for barostat compatibility. / 对于恒压器兼容性始终为真。
+            True for matching piston layouts, coupling and reference work.
+            / 活塞布局、耦合与参考外功一致时返回真。
         """
         return (
             self.components == other.components
             and self.component_taus == other.component_taus
             and self.pressure_dof == other.pressure_dof
+            and getattr(self, "_pimd_couple", None) == getattr(other, "_pimd_couple", None)
             and self._optional_allclose(self.reference_box, other.reference_box)
             and self._optional_allclose(
                 self.reference_volume,

@@ -1164,19 +1164,28 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
   `omega_k = P*sqrt(lambda_k)/(beta*hbar)`，`lambda_k = 4*sin^2(pi*k/P)`。
 - `State.p` 存放物理温度下的**质心**动量；bead 动量存放在 `RingPolymerExtension.bead_p`。
   任何修改 bead 数组的算子出口处都必须调用 `extension.sync_from_beads(state)`。
-- 估计量：物理观测量使用质心-维里估计量 `K_cv` 和 `stress_cv`；`K_prim` 与 `K_vir` 仅作对比诊断。
+- 物理观测量使用质心维里估计量 `K_cv` 和 `stress_cv`。`K_prim` 和 `K_vir` 用于对照。
+  `K_vir = 3*N*kB*T/2 - sum((r_b - r_0)*F_b)/(2*P)`，其中 `r_0` 是每个原子在
+  展开环上第一个珠子的位置。逐一取各珠子为参考，对结果求平均即得到该帧的 `K_cv`。
+  底层 `kinetic_virial(P, virial_sum)` 保留显式受束缚体系的原点参考公式。[Yamamoto 公式 10](https://arxiv.org/pdf/physics/0505109#page=3)
 - 各向同性 BZP 在初始化改写状态前检查三轴周期性。MTK 的耦合法向轴须使用一致的目标压力调度。
   初始化、步进和驱动层检查点校验共用外部目标应力与活塞压力的一致性规则。
   恢复时按文件中的时钟解析条件，然后才写入快照。
   PILE NVT 和 BZP NPT 会与热浴交换热量，守恒量查询返回 `None`。可调用
   `get_ring_polymer_hamiltonian` 查看环聚合物哈密顿量，或在 BZP 中用 `get_extended_enthalpy` 查看扩展焓。
   MTK NPH 在静态目标下提供守恒焓。
+  PIMD MTK 系综保存一份内置配置的只读快照，供预检、活塞链、盒动量、珠子动量与晶胞
+  传播共用。初始化时将耦合方式绑定到活塞，复制状态时保留该设置，载入组件时核对该设置。
+  预检在算子写入之前核对已绑定的活塞布局和耦合方式。
 - 正常模传播只保留有上限的步长及温度系数。精确传播和 Cayley 传播均可在当前设备与流上重新生成已释放的系数。
 - 质心伞形偏置的笛卡尔 CV 对应变求导时同时考虑坐标和晶胞。内置 `MolecularCount` 通过
   `pydyn.bias.colvars.CartesianPCVectorLB` 取得固定笛卡尔坐标时的晶胞偏导。自定义周期 CV 也可在组合的
   Torch 模块中使用这个组件。选像时只考虑周期基矢张成的晶格，取笛卡尔距离最短的像。
   固定所选像后，对其晶格平移求晶胞导数。全非周期分子直接使用坐标差，可使用 ASE 的零晶胞。
   质心偏置校验缓存的力和观测量时也检查三个方向的周期标记。
+  `MolecularCount` 的最近像邻居表要求每条有向边连接不同原子、只出现一次并具有反向边，
+  允许孤立原子。`CoordinationRestraint` 在局部退出推理模式并启用梯度，创建可微坐标和
+  晶胞后求值，退出时恢复调用方的模式。
   在 eager 模式下，组合 CV 在偏置求值期间继承这组标记。依赖周期边界的 TorchScript CV
   需要在 `forward` 签名中声明 `pbc` 并将其传给位移计算。
   `cv_configuration()` 描述 CV 的设置，Torch 的参数接口负责枚举权重。只有显式声明且完整的
@@ -1232,8 +1241,8 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
     （因 `PILELangevinOp` 与热浴交换热量，不存在守恒哈密顿量）。
   - 对 1 轴 / 2 轴 MTK（`len(active_normal_components) < 3`），`_MTKBeadKickOp` 仅在 `active_normals` 轴上施加
     `mtk_rate = sum(rates) / (len(active_normals) * state.N)` 以保持 `(q_c, p_c, V)` 相空间体积不变，
-    `BarostatConfig.pressure_dof` 在耦合模式下为 `len(components) - len(coupled) + 1`，且部分法向轴控压时
-    `PIMDMTKNPT` 拒绝 `constraints`。
+    在耦合模式下，`ensemble.config.pressure_dof` 为 `len(components) - len(coupled) + 1`。
+    PIMD MTK 的所有活动轴组合均拒绝动量约束。
 - **NPH 定义（`PIMDMTKNPH`）**：继承 `PIMDMTKNPT`，从 `op_list` 中仅剔除 `PILELangevinOp`（不重新归一化其余步长权重），
   设 `self.thermostat = None` 并保留 `MTTKNPTBarostatOp`（对齐 LAMMPS `fix pimd/langevin ensemble nph`，即 `tstat_flag=0, pstat_flag=1`）。
 

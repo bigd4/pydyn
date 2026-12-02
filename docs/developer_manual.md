@@ -1349,6 +1349,11 @@ to the same objects.
   arrays must call `extension.sync_from_beads(state)`.
 - Estimators: `K_cv` and `stress_cv` (centroid-virial, quote these for physical
   observables), plus `K_prim` and `K_vir` for diagnostics.
+- For `K_vir` use `3*N*kB*T/2 - sum((r_b - r_0)*F_b)/(2*P)`, where `r_0`
+  is each atom's position on bead zero of its unwrapped ring. Averaging over
+  all choices of reference bead gives `K_cv` on that frame. The low-level
+  `kinetic_virial(P, virial_sum)` evaluates the raw origin-reference formula
+  for explicitly confined systems. [Yamamoto, Eq. 10](https://arxiv.org/pdf/physics/0505109#page=3)
 - Isotropic BZP checks that all axes are periodic before initialization writes.
   Initialization, stepping and driver-level checkpoint validation use the same
   compatibility check for an external stress target and the piston pressure.
@@ -1357,6 +1362,11 @@ to the same objects.
   and BZP NPT exchange unrecorded heat, so their conserved-energy query returns
   `None`. For diagnostics call `get_ring_polymer_hamiltonian`, or BZP's
   `get_extended_enthalpy`. MTK NPH reports conserved enthalpy for static targets.
+  The PIMD MTK ensemble takes one immutable snapshot of the built-in barostat
+  settings. Preflight, the piston chain, box momentum and both affine updates
+  share this instance. Initialization binds the coupling to the piston. State
+  copies retain it and component loading checks it. Preflight validates the
+  bound piston layout and coupling before any operator writes.
 - Normal-mode propagation retains coefficients for a bounded number of current
   timestep/temperature combinations. Exact and Cayley propagation both regenerate
   discarded coefficients on the current device and stream.
@@ -1369,6 +1379,10 @@ to the same objects.
   translation with respect to the cell. A fully nonperiodic molecule uses
   the direct displacement and can use a zero ASE cell. The centroid bias
   uses all three PBC flags when validating a cached force or observation.
+  Each directed edge of the minimum-image `MolecularCount` graph occurs exactly
+  once, connects different atoms and has a reverse edge. Isolated atoms are valid.
+  `CoordinationRestraint` creates its differentiable coordinates and cell and
+  evaluates the CV with inference mode locally disabled and gradients enabled.
   Eager composed CVs inherit the axes during restraint evaluation. A scripted
   CV that depends on periodicity must accept `pbc` in its forward signature
   and pass the axes to its vector helper.
@@ -1454,10 +1468,10 @@ computed at checkpoint boundaries.
     exchanges heat with the particle bath.
   - For 1-axis / 2-axis MTK (`len(active_normal_components) < 3`), `_MTKBeadKickOp`
     applies `mtk_rate = sum(rates) / (len(active_normals) * state.N)` only on
-    `active_normals` so `(q_c, p_c, V)` phase-space volume is preserved,
-    `BarostatConfig.pressure_dof` equals `len(components) - len(coupled) + 1`
-    when coupled, and `PIMDMTKNPT` rejects `constraints` under partial normal-axis
-    coupling.
+    `active_normals` so `(q_c, p_c, V)` phase-space volume is preserved.
+    For coupled axes, `ensemble.config.pressure_dof` equals
+    `len(components) - len(coupled) + 1`. PIMD MTK rejects momentum
+    constraints for all combinations of active axes.
 - **NPH definition (`PIMDMTKNPH`)**: subclasses `PIMDMTKNPT`, removes only
   `PILELangevinOp` from `op_list` without renormalizing weights, sets
   `self.thermostat = None`, and retains `MTTKNPTBarostatOp` (matching LAMMPS

@@ -120,6 +120,79 @@ class TestAllBarostatModesAreAccepted:
             npt.validate_context(ctx)
 
 
+@pytest.mark.parametrize("ensemble_type", [PIMDMTKNPT, PIMDMTKNPH])
+def test_mtk_freezes_the_configuration_shared_by_its_operators(ensemble_type):
+    source = BarostatConfig.iso(0.5)
+    evaluator = BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+    ensemble = ensemble_type(evaluator, source)
+    config = ensemble.config
+    operators = [op for op, _ in ensemble.op_list if hasattr(op, "config")]
+    assert config is not source
+    assert ensemble.barostat_op in operators and ensemble.box_momentum in operators
+    assert all(op.config is config for op in operators)
+
+    for name, value in (
+        ("couple", "none"), ("components", ("x",)), ("component_taus", (0.3,)),
+        ("rate_tensor", lambda rates: rates),
+    ):
+        with pytest.raises(AttributeError, match=name):
+            setattr(config, name, value)
+    with pytest.raises(AttributeError, match="config"):
+        ensemble.config = BarostatConfig.aniso(0.5)
+
+    source.couple = "none"
+    assert config.couple == "xyz"
+    context = SimulationContext(300., TargetStress.constant({"x": 2., "y": -1., "z": 4.}))
+    with pytest.raises(ValueError, match="identical target schedules"):
+        ensemble.validate_context(context)
+
+
+@pytest.mark.parametrize("ensemble_type", [PIMDMTKNPT, PIMDMTKNPH])
+@pytest.mark.parametrize("override", ["subclass", "instance_validator", "instance_tensor", "class_tensor"])
+def test_mtk_rejects_custom_config_semantics_at_construction(ensemble_type, override, monkeypatch):
+    class GuardedConfig(BarostatConfig):
+        def validate(self, state, context):
+            raise ValueError("configured maximum pressure is 1 GPa")
+
+    evaluator = BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+    config = BarostatConfig.iso(0.5)
+    if override == "subclass":
+        config = GuardedConfig.iso(0.5)
+    elif override == "instance_validator":
+        config.validate_specification = lambda context: None
+    elif override == "instance_tensor":
+        config.rate_tensor = lambda rates: np.diag(rates)
+    else:
+        monkeypatch.setattr(BarostatConfig, "rate_tensor", lambda self, rates: np.diag(rates))
+
+    with pytest.raises(TypeError, match="BarostatConfig"):
+        ensemble_type(evaluator, config)
+
+
+@pytest.mark.parametrize("ensemble_type", [PIMDMTKNPT, PIMDMTKNPH])
+@pytest.mark.parametrize("edit", ["insert-foreign", "replace-chain-config"])
+def test_mtk_refuses_a_foreign_operator_config_before_initializing(ensemble_type, edit):
+    class Initializer:
+        def initialize(self, state, conditions):
+            pytest.fail("MTK performed initialization with a foreign operator config")
+
+    with pydyn_state.use_backend("numpy"):
+        state = pydyn_state.State().from_atoms(_atoms())
+        state.register_extension(RingPolymerExtension(P=4, T_ref=300.))
+        evaluator = BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        ensemble = ensemble_type(evaluator, BarostatConfig.iso(0.5))
+        if edit == "insert-foreign":
+            foreign = ensemble_type(evaluator, BarostatConfig.iso(0.5))
+            ensemble.op_list[1] = (foreign.box_momentum, 0.5)
+        else:
+            ensemble.barostat_op.config = BarostatConfig.iso(0.5)
+        target = TargetStress.constant(dict.fromkeys("xyz", 0.), unit="GPa")
+        sim = Simulation(state, SimulationContext(300., target), 0.0005, [Initializer()], ensemble)
+        with pytest.raises(ValueError, match="share the ensemble's barostat config"):
+            sim.step()
+        assert sim.step_count == 0 and not state.has_extension("mttk_barostat")
+
+
 class TestClassicalNPHPressureTargets:
     @pytest.mark.parametrize(
         "targets",
@@ -215,6 +288,52 @@ class DeviceHarmonicProvider(HarmonicProvider):
             VIRIAL: r.T @ forces,
         }
         return {name: values[name] for name in properties}
+
+
+@pytest.mark.parametrize("ensemble_type", [PIMDMTKNPT, PIMDMTKNPH])
+@pytest.mark.parametrize("shear", [False, True], ids=["uncoupled", "coupled-shear"])
+def test_equivalent_mtk_configurations_give_exact_device_trajectories(ensemble_type, shear):
+    if not cp.is_available():
+        pytest.skip("requires a CUDA device")
+
+    if shear:
+        first = BarostatConfig(("x", "y", "xy"), "xy", 0.5)
+        second = BarostatConfig(("xy", "y", "x"), "xy", {"x": 0.5, "y": 0.5, "xy": 0.5})
+        targets = {"x": 2., "y": 2., "xy": 1.}
+    else:
+        first = BarostatConfig.aniso(0.5)
+        second = BarostatConfig.iso(0.5)
+        second.couple = "none"
+        targets = {"x": 2., "y": -1., "z": 4.}
+
+    def run(source):
+        state = pydyn_state.State().from_atoms(_atoms())
+        beads = RingPolymerExtension(P=4, T_ref=300.)
+        state.register_extension(beads)
+        target = TargetStress.constant(targets, unit="GPa")
+        evaluator = BeadForceEvaluator(DeviceHarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+        ensemble = ensemble_type(evaluator, source, seed=7)
+        # Editing the original object after construction does not retarget any operator.
+        source.components = ("z",)
+        source.couple = "none"
+        source.component_taus = (0.8,)
+        sim = Simulation(
+            state, SimulationContext(300., target), 0.0005,
+            [RingPolymerInitializer(rng=cp.random.default_rng(7))], ensemble,
+        )
+        sim.run(2)
+        piston = state.mttk_barostat
+        assert piston.pressure_dof == (2 if shear else 3)
+        if shear:
+            assert float(state.box[0, 1]) != 0.
+            cp.testing.assert_array_equal(state.box[:, 2], cp.array([0., 0., 8.]))
+        else:
+            assert float(cp.ptp(state.box.diagonal())) > 1e-4
+        return state.box, beads.bead_r, beads.bead_p, piston.box_p, piston.p_xi
+
+    with pydyn_state.use_backend("cupy"):
+        for expected, actual in zip(run(first), run(second)):
+            cp.testing.assert_array_equal(actual, expected)
 
 
 @pytest.mark.parametrize("ensemble_type", [PIMDMTKNPT, PIMDMTKNPH])
@@ -322,6 +441,52 @@ def test_mtk_rejects_left_handed_reference_in_step_and_enthalpy(numpy_mtk):
         ensemble.get_conserved_energy(state, conditions)
     with pytest.raises(ValueError, match="positive determinant for the reference cell"):
         sim.step()
+
+
+@pytest.mark.parametrize("ensemble_type", [PIMDMTKNPT, PIMDMTKNPH])
+@pytest.mark.parametrize("steps,copy_state", [(0, False), (1, False), (1, True)])
+def test_mtk_rejects_an_existing_piston_with_different_coupling_before_writes(
+    numpy_mtk, ensemble_type, steps, copy_state,
+):
+    state, beads, original, sim = _build(
+        lambda ev: ensemble_type(ev, BarostatConfig(tuple("xyz"), "xy", 0.5), seed=7), steps,
+    )
+    if copy_state:
+        state = state.copy()
+        beads = state.ring_polymer
+    replacement = ensemble_type(original.force_evaluator, BarostatConfig(tuple("xyz"), "xz", 0.5))
+    piston = state.mttk_barostat
+    assert piston.pressure_dof == replacement.config.pressure_dof
+    arrays = (beads.bead_r, beads.bead_p, state.box, piston.box_p, piston.xi, piston.p_xi, piston.W)
+    saved = tuple(array.copy() for array in arrays)
+
+    with pytest.raises(ValueError, match="cannot reuse with couple"):
+        replacement.step(state, sim.conditions, sim.dt)
+    for actual, expected in zip(
+        (beads.bead_r, beads.bead_p, state.box, piston.box_p, piston.xi, piston.p_xi, piston.W),
+        saved,
+    ):
+        np.testing.assert_array_equal(actual, expected)
+    if replacement.thermostat is not None:
+        assert replacement.thermostat.draws == 0
+
+
+def test_mtk_piston_copy_and_component_load_preserve_bound_axes(numpy_mtk):
+    def piston_for(couple):
+        state, _, _, sim = _build(
+            lambda ev: PIMDMTKNPT(ev, BarostatConfig(tuple("xyz"), couple, 0.5)), 0,
+        )
+        return state, sim.conditions, state.mttk_barostat
+
+    state, conditions, piston = piston_for("xy")
+    other_state, other_conditions, other = piston_for("xz")
+    copied = piston.copy()
+    assert copied.configure_same_as(piston)
+    assert not copied.configure_same_as(other)
+    copied.load_state_dict(piston.state_dict(state, conditions), state, conditions)
+    with pytest.raises(ValueError, match="couple"):
+        copied.load_state_dict(other.state_dict(other_state, other_conditions), state, conditions)
+    assert copied.configure_same_as(piston)
 
 
 @pytest.mark.parametrize("couple", ["xyz", "none"])
