@@ -24,6 +24,7 @@ import pytest
 import torch
 
 from pydyn import ForceEvaluator, SimulationContext, state as pydyn_state
+from pydyn.constants import Constants
 from pydyn.context import TargetStress
 from pydyn.dynamics import (
     BeadForceEvaluator,
@@ -247,6 +248,29 @@ def numpy_mtk(monkeypatch):
     monkeypatch.setattr(_work_kernels, "_KNOWN_LU", False)
     with pydyn_state.use_backend("numpy"):
         yield
+
+
+@pytest.mark.parametrize("ensemble_type", [PIMDMTKNPT, PIMDMTKNPH])
+@pytest.mark.parametrize("bead_reference", [None, 375.0])
+def test_prepopulated_rings_keep_reference_piston_mass_during_ramp(
+        numpy_mtk, ensemble_type, bead_reference):
+    state = pydyn_state.State().from_atoms(_atoms())
+    beads = RingPolymerExtension(
+        bead_r=np.stack([state.r] * 4), bead_p=np.stack([state.p] * 4), T_ref=bead_reference
+    )
+    state.register_extension(beads)
+    evaluator = BeadForceEvaluator(HarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+    tau, dt = 0.5, 0.0005
+    target = TargetStress.constant(dict.fromkeys("xyz", 0.0))
+    context = SimulationContext(LinearRamp(300.0, 600.0, 0.0, dt), target)
+    ensemble = ensemble_type(evaluator, BarostatConfig.iso(tau), seed=7)
+    sim = Simulation(state, context, dt, [], ensemble)
+    reference = 300.0 if bead_reference is None else bead_reference
+    expected_mass = tau**2 * (beads.P * state.N) * (Constants.kB * reference)
+    for temperature in (300.0, 600.0):
+        sim.step()
+        assert sim.conditions.target_temp == temperature
+        np.testing.assert_array_equal(state.mttk_barostat.W, np.full(3, expected_mass))
 
 
 @pytest.mark.parametrize("ensemble_type", [PIMDMTKNPT, PIMDMTKNPH])

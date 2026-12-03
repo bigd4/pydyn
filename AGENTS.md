@@ -299,6 +299,9 @@
   and `State.p` hold the **centroid**; the bead arrays live in
   `RingPolymerExtension.bead_r`/`bead_p`. Anything that writes one representation must
   reconcile the other or the first kick restores momentum a constraint removed.
+  Validate the full `(P, N, 3)` layout of both bead arrays before centroid
+  writes and integration. Reject unsupported RPMD mode masses before a step
+  can use forces or draw noise, including after an in-place edit.
 
 - `omega_max = 2P/(beta*hbar)`, so the stable timestep shrinks as `1/P`; holding
   `omega_max*dt` fixed is the convention when comparing bead counts.
@@ -349,7 +352,9 @@
   temperature and stress schedules when reporting conserved enthalpy.
   Match partial-axis particle momentum corrections to the piston work and
   count each coupled group of normal axes as one independent piston mode.
-  Distinguish classical and PIMD piston masses during binding. Bind classical
+  Distinguish classical and PIMD piston masses during binding. Use the ring's
+  explicit reference temperature or the context reference temperature for
+  the PIMD MTK piston mass during a ramp. Bind classical
   NPH pistons to their coupling on reuse, copy and component
   restart. Accept untagged layouts only when the historical mode is unambiguous.
   PIMD step entry checks finite bead and centroid coordinates and momenta
@@ -366,7 +371,10 @@
   explicitly requested units. A ramped spring Hamiltonian is an instantaneous
   diagnostic for multi-bead NVE.
 - Trajectory seeds derive separate initializer, particle and piston streams. Preserve
-  explicit component RNG settings and shared active slots. Batch bead forces only
+  explicit component RNG settings and shared active slots. Examples using a
+  single CLI seed must keep ring initialization independent of PILE noise.
+  ASE-based scalar forces consume the current bead's own geometry.
+  Batch bead forces only
   when an unchanged built-in route resolves to one declared batch provider. Preserve
   per-bead input isolation, result ownership, requested properties and failure behavior.
 - Multi-bead force queries sharing a built-in Verlet list must validate every

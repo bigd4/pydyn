@@ -18,6 +18,7 @@ from ...state import (
     NHThermostatExtension,
     TSPINNHThermostatExtension,
 )
+from .barostat import BarostatConfig
 from .barostat_work import build_static_external_work, build_target_stress_tensor
 from . import _chain_kernels
 
@@ -81,6 +82,9 @@ class MTTKNPTBarostatOp(Operator):
         """Bind a chain with the ensemble's number of independent pistons."""
         if state.has_extension("mttk_barostat"):
             barostat = state.get_extension("mttk_barostat", required=True)
+            # Older custom configs use the ordinary classical piston contract.
+            validate_extension = getattr(self.config, "validate_extension", BarostatConfig.validate_extension)
+            validate_extension(barostat)
             if (
                 barostat.components != self.config.components
                 or barostat.component_taus != self.config.component_taus

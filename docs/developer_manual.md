@@ -1349,6 +1349,9 @@ to the same objects.
   arrays must call `extension.sync_from_beads(state)`. At step entry, check
   that bead and centroid positions and momenta are finite before comparing
   their means or consuming randomness.
+- Check both bead arrays against `(P, N, 3)` before centroid writes and
+  before step arithmetic can broadcast them. Revalidate RPMD's unit mode
+  mass factors at step entry, including after in-place edits.
 - Estimators: `K_cv` and `stress_cv` (centroid-virial, quote these for physical
   observables), plus `K_prim` and `K_vir` for diagnostics.
 - For `K_vir` use `3*N*kB*T/2 - sum((r_b - r_0)*F_b)/(2*P)`, where `r_0`
@@ -1546,6 +1549,13 @@ Readers cannot observe a partial pair. A failed save can be retried at the
 same path. A completed snapshot is protected against overwrite. The reader
 supports legacy v2 top-level file pairs and checks their recorded provenance.
 MTK and biased PIMD drivers are outside this checkpoint format.
+
+**Restart TODO.** When PyDyn provides complete MD restart across its supported
+drivers, revisit low-level PIMD disk checkpoints for `numpy.random.RandomState`.
+Today an in-memory checkpoint can restore that generator, but the disk round
+trip with `allow_opaque=True` can silently resume a different random stream.
+Verify that the next draws match uninterrupted execution after a disk round
+trip, or reject an unsupported or missing generator state before applying it.
 
 ### Tests
 

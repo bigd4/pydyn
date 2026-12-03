@@ -833,11 +833,15 @@ The optional nonnegative integer `trajectory_seed` supplies independent streams
 for ring initialization, PILE particle noise and, for BZP, piston noise. An
 explicit component seed (including zero) or generator takes precedence. Omitting
 the trajectory seed preserves existing component and backend RNG behavior.
+The PIMD ensemble and coordination umbrella examples derive a separate ring
+initialization stream from `--seed`. Fresh trajectories use new initial draws;
+existing seeded ensemble checkpoints keep their thermostat and piston streams.
 
 Bead forces normally use one scalar evaluation per bead. A model registered with
 `ForceEvaluator.from_model(model)` can implement `compute_batch` for a single
 call over the beads when it declares every requested property. Mixed routes and
 ordinary scalar models use their existing per-bead evaluation.
+The built-in ASE EMT model evaluates each bead at its own atomic positions and cell.
 
 When multiple beads query the same built-in Verlet list, PyDyn checks each bead's
 coordinates and cell against the geometry at the last build. Nearby beads can
@@ -899,6 +903,9 @@ Its optional context stress must match the static isotropic constructor pressure
 at initialization, at each step and when resuming. For MTK, keep the target
 pressure schedules equal on all coupled axes, including after a schedule change.
 PIMD MTK NPT and NPH require a finite right-handed cell with positive determinant.
+The MTK piston mass uses the ring's `T_ref`, or the context's reference
+temperature when starting with populated beads and no explicit `T_ref`. This
+mass stays fixed during a temperature ramp.
 Pass a built-in `BarostatConfig` at construction. The ensemble takes a read-only
 snapshot of its active axes, coupling and damping times. Construct a new ensemble
 when changing these settings. Custom configuration subclasses and method overrides
@@ -986,6 +993,8 @@ stream. What is guaranteed:
 
 - **Seeded noise sources.** Rebuild with the same trajectory or component seeds.
   An opaque generator on an active PILE or BZP operator prevents checkpoint capture.
+  For disk continuation, use the seeded entry points above. The low-level
+  `allow_opaque=True` path can lose the state of a NumPy `RandomState` on disk.
 - **Same code, backend and model.** A strict restore checks integration settings
   and active random streams. To bind a checkpoint to a particular force model,
   pass `model_fingerprint=` when capturing. On restore pass the fingerprint of

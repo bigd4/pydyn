@@ -171,6 +171,12 @@ class BarostatConfig:
                 values[name] = average
         return values
 
+    @staticmethod
+    def validate_extension(barostat):
+        """Require a classical piston when adopting an existing barostat."""
+        if hasattr(barostat, "_pimd_couple"):
+            raise ValueError("Classical MTK cannot reuse a PIMD barostat extension")
+
     def validate_specification(self, context):
         """Validate schedule-level requirements unavailable after resolution."""
         target = getattr(context, "target_stress_spec", None) or context.target_stress

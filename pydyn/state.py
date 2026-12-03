@@ -1276,12 +1276,6 @@ class RingPolymerExtension(Extension):
             a is not None and type(a).__module__.split(".")[0] == "numpy"
             for a in (bead_r, bead_p, nm_factor)
         ) else cp
-        if coupling not in self.SUPPORTED_COUPLINGS:
-            raise ValueError(
-                f"coupling={coupling!r} is not implemented; supported: "
-                f"{self.SUPPORTED_COUPLINGS}. TRPMD/CMD belong to later milestones."
-            )
-
         if bead_r is not None:
             if bead_r.ndim != 3:
                 raise ValueError(
@@ -1376,15 +1370,20 @@ class RingPolymerExtension(Extension):
             ValueError: If ``nm_factor`` is non-finite, non-positive or not all
                 ones under the rpmd coupling.
         """
+        if self.coupling not in self.SUPPORTED_COUPLINGS:
+            raise ValueError(f"coupling={self.coupling!r} is not implemented; supported: "
+                             f"{self.SUPPORTED_COUPLINGS}")
+        if self.P is None and self.nm_factor is None:
+            return  # Unconfigured extension, before ring initialization.
         if self.nm_factor is None:
-            return
+            raise ValueError("nm_factor must contain one factor per bead")
         xp = xp if xp is not None else self._xp()
         nm_factor = xp.asarray(self.nm_factor)
-        if not bool(xp.all(xp.isfinite(nm_factor))) or not bool(
-            xp.all(nm_factor > 0)
-        ):
-            raise ValueError("nm_factor must be finite and strictly positive")
-        if self.coupling == "rpmd" and not bool(xp.all(nm_factor == 1)):
+        if nm_factor.shape != (self.P,) or nm_factor.size == 0:
+            raise ValueError(f"nm_factor must have shape (P,) for P={self.P}")
+        if not bool(xp.all(nm_factor == 1)):
+            if not bool(xp.all(xp.isfinite(nm_factor) & (nm_factor > 0))):
+                raise ValueError("nm_factor must be finite and strictly positive")
             raise ValueError(
                 "coupling='rpmd' requires nm_factor all ones; virtual-mass "
                 "couplings (TRPMD/CMD) are not implemented"
@@ -1427,8 +1426,7 @@ class RingPolymerExtension(Extension):
                 / 要刷新的状态。
         """
         self._check_state_layout(state)
-        state.r = self.centroid_r()
-        state.p = self.centroid_p()
+        state.r, state.p = self.centroid_r(), self.centroid_p()
 
     def _check_state_layout(self, state: "State") -> None:
         """Refuse to write bead arrays that do not fit the attached state.
@@ -1451,20 +1449,26 @@ class RingPolymerExtension(Extension):
         """
         if self.bead_r is None or self.bead_p is None:
             raise ValueError("bead arrays are not populated")
-        n_beads = int(self.bead_r.shape[1])
-        state_n = int(getattr(state, "N", state.r.shape[0]))
-        if n_beads != state_n:
-            raise ValueError(
-                f"bead atom count is {n_beads}, state has {state_n}"
-            )
-        if tuple(self.bead_r.shape[-1:]) != (3,) or tuple(
-            self.bead_p.shape[-1:]
-        ) != (3,):
-            raise ValueError("bead arrays must have three Cartesian components")
-        if int(state.m.shape[0]) != state_n:
-            raise ValueError(
-                f"state.m has {int(state.m.shape[0])} entries, expected N={state_n}"
-            )
+        if (not isinstance(self.P, (int, np.integer)) or isinstance(self.P, bool)
+                or self.P < 1):
+            raise ValueError("P must be a positive integer")
+        state_n = getattr(state, "N", None)
+        if state_n is None:
+            state_n = len(state.r)
+        expected = (self.P, state_n, 3)
+        for name in ("bead_r", "bead_p"):
+            shape = getattr(getattr(self, name), "shape", None)
+            if shape != expected:
+                raise ValueError(f"{name} has shape {shape}, expected {expected} "
+                                 f"for P={self.P} and bead atom count {state_n}")
+        for name in ("r", "p"):
+            value = getattr(state, name)
+            if value is not None and value.shape != expected[1:]:
+                raise ValueError(f"state.{name} has shape {value.shape}, expected {expected[1:]}")
+        # A staged centroid comparison can carry just positions and momenta.
+        if hasattr(state, "m") and getattr(state.m, "shape", None) != (state_n,):
+            raise ValueError(f"state.m has shape {getattr(state.m, 'shape', None)}, "
+                             f"expected ({state_n},)")
 
     def broadcast_centroid(
         self,
@@ -1496,13 +1500,23 @@ class RingPolymerExtension(Extension):
         """
         self._check_state_layout(state)
         xp = self._xp()
+        expected = self.bead_r.shape[1:]
         if r is not None:
-            shift = xp.asarray(r) - self.centroid_r()
-            self.bead_r = self.bead_r + shift[None, :, :]
+            r = xp.asarray(r)
+            if r.shape != expected:
+                raise ValueError(f"centroid r has shape {r.shape}, expected {expected}")
+            new_bead_r = self.bead_r + (r - self.centroid_r())[None, :, :]
+        if p is not None:
+            p = xp.asarray(p)
+            if p.shape != expected:
+                raise ValueError(f"centroid p has shape {p.shape}, expected {expected}")
+            new_bead_p = self.bead_p + (p - self.centroid_p())[None, :, :]
+
+        if r is not None:
+            self.bead_r = new_bead_r
             state.r = self.centroid_r()
         if p is not None:
-            shift = xp.asarray(p) - self.centroid_p()
-            self.bead_p = self.bead_p + shift[None, :, :]
+            self.bead_p = new_bead_p
             state.p = self.centroid_p()
 
     def centroid_mismatch(self, state: "State") -> tuple:
@@ -1521,6 +1535,7 @@ class RingPolymerExtension(Extension):
         Returns:
             ``(max|state.r - mean(bead_r)|, max|state.p - mean(bead_p)|)``.
         """
+        self._check_state_layout(state)
         xp = self._xp()
         return (
             float(xp.abs(state.r - self.centroid_r()).max()),

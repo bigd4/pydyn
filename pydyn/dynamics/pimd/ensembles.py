@@ -195,6 +195,7 @@ class PIMDBase(Ensemble):
         # 每步都检查，而不是按 state 身份只查一次。外部写入可能在任何两步之间破坏两种表示的一致
         # 性，而"认证一次"会放过之后的所有修改。该检查是两次归约，相对一次力评估可以忽略。
         extension = _extension(state)
+        extension.validate_physical_parameters()
         mismatch_r, mismatch_p = extension.centroid_mismatch(state)
         # The maximum absolute gap is non-finite if any bead or centroid entry
         # is non-finite, including matching infinities in both representations.

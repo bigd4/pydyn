@@ -7,7 +7,7 @@ from ase import Atoms
 
 from pydyn import ForceEvaluator, SimulationContext, State, TargetStress
 from pydyn.constraints import RemoveCOMMomentum
-from pydyn.dynamics import BarostatConfig, MTTKNPH, Simulation
+from pydyn.dynamics import BarostatConfig, MTTKNPH, MTTKNPT, Simulation
 from pydyn.dynamics.ensembles.nhc import MTTKNPTBarostatOp
 from pydyn.forces.base import ForceModel
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
@@ -254,3 +254,42 @@ def test_classical_and_pimd_pistons_cannot_exchange_inertia(classical_first):
     with pytest.raises(ValueError, match="cannot reuse"):
         target.step()
     cp.testing.assert_array_equal(foreign.box_p, saved_momentum)
+
+
+def test_classical_npt_binds_a_classical_piston_and_rejects_a_copied_pimd_piston():
+    from pydyn.dynamics import BeadForceEvaluator, PIMDMTKNPH, RingPolymerInitializer
+    from pydyn.state import RingPolymerExtension
+    from tests.gpu_checks.pimd_mtk.test_mtk import DeviceHarmonicProvider
+
+    config = BarostatConfig.iso(0.5)
+    classical = free_gas(config)
+    state = State().from_atoms(classical.state.to_atoms())
+    state.register_extension(RingPolymerExtension(P=4, T_ref=300.0))
+    evaluator = BeadForceEvaluator(DeviceHarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+    pimd = Simulation(state, classical.context, classical.dt,
+                      [RingPolymerInitializer(rng=cp.random.default_rng(2))],
+                      PIMDMTKNPH(evaluator, config))
+    pimd.run(1)
+    target = state.copy()
+    target.remove_extension("ring_polymer")
+
+    def as_classical_npt(frame):
+        ensemble = MTTKNPT(0.1, config, ForceEvaluator.from_model(FreeParticles()))
+        return Simulation(frame, classical.context, classical.dt, [], ensemble)
+
+    incompatible = as_classical_npt(target)
+    saved = target.mttk_barostat.box_p.copy()
+    with pytest.raises(ValueError, match="cannot reuse a PIMD"):
+        incompatible.initialize()
+    cp.testing.assert_array_equal(target.mttk_barostat.box_p, saved)
+    assert not target.has_extension("nh_thermostat")
+
+    # Older classical NPT pistons have no coupling tag. Both those and
+    # a compatible classical NPH piston use the ordinary classical inertia.
+    for old_format in (False, True):
+        frame = classical.state.copy()
+        if old_format:
+            del frame.mttk_barostat._nph_couple
+        compatible = as_classical_npt(frame)
+        compatible.run(1)
+        cp.testing.assert_array_equal(frame.mttk_barostat.W, classical.state.mttk_barostat.W)

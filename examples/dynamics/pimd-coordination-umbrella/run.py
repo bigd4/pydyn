@@ -204,8 +204,7 @@ def main() -> int:
     )
     simulation = Simulation(
         state, context, args.dt_fs * 0.001,
-        [RingPolymerInitializer(rng=cp.random.default_rng(args.seed))],
-        ensemble,
+        [RingPolymerInitializer()], ensemble, trajectory_seed=args.seed,
     )
     simulation.run(args.steps)
 

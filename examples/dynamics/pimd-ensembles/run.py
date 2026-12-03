@@ -145,13 +145,15 @@ def build_simulation(atoms, evaluator, args, *, initialize: bool):
     )
     ensemble = build_ensemble(args.ensemble, evaluator, args)
     if initialize:
-        initializers = [RingPolymerInitializer(rng=cp.random.default_rng(args.seed))]
+        initializers = [RingPolymerInitializer()]
         if args.ensemble == "nph":
             initializers.append(MaxwellBoltzmannDistribution(target_temp=args.temperature))
     else:
         initializers = []
+    # Derive a separate ring-initialization stream. The explicit OU seeds in
+    # build_ensemble also allow existing CLI checkpoints to resume.
     simulation = Simulation(
-        state, context, args.dt_fs * 0.001, initializers, ensemble
+        state, context, args.dt_fs * 0.001, initializers, ensemble, trajectory_seed=args.seed
     )
     if initialize:
         simulation.initialize()

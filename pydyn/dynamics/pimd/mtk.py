@@ -567,7 +567,11 @@ class PIMDMTKNPT(PIMDBase):
         """
         self.check_preconditions(state, context)
         extension = _extension_geometry(state)
-        reference = extension.T_ref if extension.T_ref is not None else context.target_temp
+        reference = extension.T_ref
+        if reference is None:
+            reference = getattr(context, "reference_target_temp", None)
+        if reference is None:
+            reference = context.target_temp
         atoms = int(state.m.shape[0])
         beads = int(extension.P)
         kT = Constants.kB * float(reference)

@@ -37,6 +37,7 @@ from typing import Any, Dict, FrozenSet, Optional, Sequence, Tuple
 
 import cupy as cp
 import numpy as np
+from ase import Atoms
 
 from ...forces.cache import copy_key, exact_equal
 from ...forces.evaluator import (
@@ -199,6 +200,16 @@ class BeadView:
         if xp is np:
             owned.setflags(write=False)
         return owned
+
+    def to_atoms(self) -> Atoms:
+        """Build an independent ASE geometry for this bead's force calculation."""
+        return Atoms(
+            numbers=cp.asnumpy(self.atomic_number),
+            positions=cp.asnumpy(self.r),
+            masses=cp.asnumpy(self.m),
+            cell=None if self.box is None else cp.asnumpy(self.box),
+            pbc=None if self.pbc is None else cp.asnumpy(self.pbc),
+        )
 
     def has_extension(self, name: str) -> bool:
         """Report that no per-bead extension exists.
