@@ -270,6 +270,7 @@ def test_prepopulated_rings_keep_reference_piston_mass_during_ramp(
     for temperature in (300.0, 600.0):
         sim.step()
         assert sim.conditions.target_temp == temperature
+        ensemble.prepare_barostat(state, sim.context)
         np.testing.assert_array_equal(state.mttk_barostat.W, np.full(3, expected_mass))
 
 

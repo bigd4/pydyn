@@ -18,8 +18,8 @@ from ...state import (
     NHThermostatExtension,
     TSPINNHThermostatExtension,
 )
-from .barostat import BarostatConfig
-from .barostat_work import build_static_external_work, build_target_stress_tensor
+from .barostat import _check_bound_target, _is_pimd_piston_config, _validate_classical_piston
+from .barostat_work import build_static_external_work
 from . import _chain_kernels
 
 
@@ -78,43 +78,32 @@ class MTTKNPTBarostatOp(Operator):
         """
         self._extend_state(state, context, self.config.pressure_dof)
 
-    def _extend_state(self, state, context, pressure_dof):
+    def _validate_piston(self, barostat, pressure_dof):
+        if (barostat.components != self.config.components
+                or barostat.component_taus != self.config.component_taus
+                or barostat.pressure_dof != pressure_dof):
+            raise ValueError("Existing barostat extension does not match BarostatConfig")
+        validate = getattr(self.config, "validate_extension", None)
+        if not _is_pimd_piston_config(self.config):
+            _validate_classical_piston(self.config, barostat)
+        if validate is not None and getattr(validate, "__func__", None) is not _validate_classical_piston:
+            validate(barostat)
+
+    def check_binding(self, piston, context):
+        self._validate_piston(piston, self.config.pressure_dof)
+
+    def _extend_state(self, state, context, pressure_dof, coupling_field=None):
         """Bind a chain with the ensemble's number of independent pistons."""
+        ring = _is_pimd_piston_config(self.config)
+        coupling_field = coupling_field or ("_pimd_couple" if ring else "_npt_couple")
+        bind_mass = self.config.bind_piston_mass if ring else None
         if state.has_extension("mttk_barostat"):
             barostat = state.get_extension("mttk_barostat", required=True)
-            # Older custom configs use the ordinary classical piston contract.
-            validate_extension = getattr(self.config, "validate_extension", BarostatConfig.validate_extension)
-            validate_extension(barostat)
-            if (
-                barostat.components != self.config.components
-                or barostat.component_taus != self.config.component_taus
-                or barostat.pressure_dof != pressure_dof
-            ):
-                raise ValueError(
-                    "Existing barostat extension does not match "
-                    "BarostatConfig"
-                )
-            if context.target_stress_is_static:
-                expected_target = build_target_stress_tensor(
-                    context.target_stress,
-                    self.config.components,
-                )
-                if (
-                    barostat.reference_target_stress is None
-                    or not cp.allclose(
-                        barostat.reference_target_stress,
-                        expected_target,
-                    )
-                ):
-                    raise ValueError(
-                        "Existing barostat extension has incompatible "
-                        "static target stress"
-                    )
-            elif barostat.reference_target_stress is not None:
-                raise ValueError(
-                    "Existing barostat extension has incompatible "
-                    "scheduled target stress"
-                )
+            self._validate_piston(barostat, pressure_dof)
+            _check_bound_target(self.config, barostat, context)
+            if bind_mass is not None:
+                bind_mass(state, context, barostat, new=False)
+            setattr(barostat, coupling_field, self.config.couple)
             return
 
         self.config.validate(state, context)
@@ -158,12 +147,16 @@ class MTTKNPTBarostatOp(Operator):
                 work.deviatoric_sigma if work is not None else None
             ),
         )
+        if bind_mass is not None:
+            bind_mass(state, context, barostat, new=True)
+        setattr(barostat, coupling_field, self.config.couple)
         state.register_extension(barostat)
 
     def apply(self, state, context, dt):
         """Apply barostat update with 4th-order integration.
         应用4阶积分的气压调节器更新。
         """
+        self.check_binding(state.get_extension("mttk_barostat", required=True), context)
         # 4th-order loop
         for _ in range(self.ploop):
             for coeff in FOURTH_ORDER_COEFFS:
@@ -593,7 +586,7 @@ _NATIVE_CHAIN_METHOD_NAMES = (
     'apply', '_integrate_step', '_integrate_p_eta_j', '_integrate_p_xi_j',
     '_twice_kinetic_energy', '_scale_momenta', '_degrees_of_freedom',
     '_make_extension', '_validate_target_temperature', '_validate_runtime_domain',
-    '_validate_chain_structure',
+    '_validate_chain_structure', 'check_binding', '_validate_piston',
 )
 _NATIVE_CHAIN_ORIGINALS = {
     cls: {name: getattr(cls, name, None) for name in _NATIVE_CHAIN_METHOD_NAMES}

@@ -357,13 +357,21 @@
   the PIMD MTK piston mass during a ramp. Bind classical
   NPH pistons to their coupling on reuse, copy and component
   restart. Accept untagged layouts only when the historical mode is unambiguous.
+  Check a live piston's family and coupling before use, including when passing
+  copied states between ensembles. A changed static pressure target requires
+  fresh external-work binding before classical NPH advances. PIMD MTK must
+  request the virial before initializing its piston.
   PIMD step entry checks finite bead and centroid coordinates and momenta
   before accepting their agreement and consuming stochastic draws. Preserve a
   missing cell for isolated NVT on disk and verify boundary flags at restore.
 - Keep normal-mode matrix and coefficient caches bounded across temperature ramps
-  and scoped to the actual propagation device/stream. Bead-force cache keys follow
+  and scoped to the actual propagation device/stream. Built-in PIMD Cayley
+  propagation uses a full-step map across the centroid-only stages. Exercise
+  its stability with a harmonic external force on a high ring mode.
+  Bead-force cache keys follow
   live property routes, transforming layers and their dependencies. Use these same
-  property routes for provenance. Incomplete routing requires recomputation.
+  property routes for provenance. Check current property support before
+  reusing scalar bead results. Incomplete routing requires recomputation.
 - Physical PIMD kinetic energy uses the centroid-virial estimator; expose centroid
   momentum energy and temperature separately. Pressure and stress require the bead
   virial and a finite positive volume. Undefined volume-based observables are
@@ -371,7 +379,7 @@
   explicitly requested units. A ramped spring Hamiltonian is an instantaneous
   diagnostic for multi-bead NVE.
 - Trajectory seeds derive separate initializer, particle and piston streams. Preserve
-  explicit component RNG settings and shared active slots. Examples using a
+  explicit component RNG settings and shared active slots. Examples and acceptance tools using a
   single CLI seed must keep ring initialization independent of PILE noise.
   ASE-based scalar forces consume the current bead's own geometry.
   Batch bead forces only
@@ -410,7 +418,9 @@
   the same evaluation. Report their physical mean as ``PE`` and feed the composed
   energy to integration. Validate shapes and configured finite checks before bias
   results or cache entries are published. Variable-cell PIMD rejects centroid bias
-  before advancing. ``V(mean_b(s_b))`` is a different quantity.
+  before advancing. If a dispatcher declares a potentially biased candidate,
+  resolve the active property route before permitting variable-cell integration.
+  ``V(mean_b(s_b))`` is a different quantity.
 
 - Biased PIMD is outside the checkpoint surface. ``capture_simulation`` must refuse it at
   capture time, not at restore, so a file that omits the bias is never written. A bias is

@@ -6,14 +6,13 @@ from ..constants import Constants
 
 
 def compile_nodes(sim, module):
-    from ._execution import function
+    from ._execution import trusted_operator
     if not hasattr(module, 'ChainExecutor'):
         return {}
     nodes={}
     for index, (op, scale) in enumerate(sim.ensemble.op_list):
-        originals=nhc._NATIVE_CHAIN_ORIGINALS.get(type(op))
-        if originals is None or any(function(getattr(op,name,None)) is not original
-                                    for name,original in originals.items()):
+        # Native loops bypass Python recurrence and piston binding callbacks.
+        if type(op) not in nhc._NATIVE_CHAIN_ORIGINALS or not trusted_operator(op):
             continue
         thermostat=type(op) is nhc.NoseHooverChainThermostatOp
         loops=op.tloop if thermostat else op.ploop

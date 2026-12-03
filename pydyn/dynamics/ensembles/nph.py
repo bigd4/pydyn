@@ -31,7 +31,8 @@ import cupy as cp
 
 from ...constants import Constants
 from .barostat import (
-    BarostatConfig, COUPLING_COMPONENTS, _independent_pressure_dof, _projected_momentum_rate_tensor,
+    BarostatConfig, _check_bound_target, _check_old_coupling, _classical_barostat_config,
+    _independent_pressure_dof, _projected_momentum_rate_tensor,
 )
 from .barostat_work import external_work_energy
 from .npt import BoxMomentumOp, BoxOp, MomentumOp, PositionOp, _configured_evolution
@@ -41,48 +42,16 @@ from .base import Ensemble
 __all__ = ["MTTKNPH"]
 
 
-def _check_old_coupling(config, pressure_dof):
-    """Only adopt an untagged piston when historical metadata identifies its coupling."""
-    candidates = []
-    damping = dict(zip(config.components, config.component_taus))
-    for name, axes in COUPLING_COMPONENTS.items():
-        if any(axis not in damping for axis in axes) or len({damping[axis] for axis in axes}) > 1:
-            continue
-        # Before NPH tracked independent pistons, only full xyz coupling of
-        # exactly the three normal components received a distinct degree count.
-        old_dof = 1 if name == "xyz" and config.components == ("x", "y", "z") else len(damping)
-        if old_dof == pressure_dof:
-            candidates.append(name)
-    if candidates != [config.couple]:
-        raise ValueError("The legacy barostat extension does not establish the configured coupling")
-
-
 class _NPHBarostatOp(MTTKNPTBarostatOp):
     """Check the live piston binding before its first momentum or chain update."""
 
-    def _check_piston(self, piston, *, allow_legacy=False):
-        config = self.config
-        if (piston.components != config.components or piston.component_taus != config.component_taus
-                or piston.pressure_dof != _independent_pressure_dof(config)):
-            raise ValueError("Existing barostat extension does not match the NPH configuration")
-        if hasattr(piston, "_pimd_couple"):
-            raise ValueError("Classical NPH cannot reuse a PIMD barostat extension")
-        couple = getattr(piston, "_nph_couple", None)
-        if couple is None and allow_legacy:
-            _check_old_coupling(config, piston.pressure_dof)
-        elif couple != config.couple:
-            raise ValueError("Existing barostat extension has a different NPH coupling")
-
     def extend_state(self, state, context):
-        piston = state.get_extension("mttk_barostat")
-        if piston is not None:
-            self._check_piston(piston, allow_legacy=True)
-        self._extend_state(state, context, _independent_pressure_dof(self.config))
-        state.get_extension("mttk_barostat", required=True)._nph_couple = self.config.couple
+        self._extend_state(state, context, _independent_pressure_dof(self.config), "_nph_couple")
 
-    def apply(self, state, context, dt):
-        self._check_piston(state.get_extension("mttk_barostat", required=True))
-        super().apply(state, context, dt)
+    def check_binding(self, piston, context):
+        self._validate_piston(piston, _independent_pressure_dof(self.config))
+        self.config.validate_specification(context)
+        _check_bound_target(self.config, piston, context)
 
 
 class _NPHMomentumOp(MomentumOp):
@@ -111,6 +80,7 @@ class MTTKNPH(Ensemble):
 
     def __init__(self, barostat: BarostatConfig, force_evaluator: Any) -> None:
         self.force_evaluator = force_evaluator
+        barostat = _classical_barostat_config(barostat)
         self.barostat = barostat
         self.barostat_op = _NPHBarostatOp(barostat)
         box_momentum = BoxMomentumOp(force_evaluator, barostat)
@@ -134,6 +104,14 @@ class MTTKNPH(Ensemble):
     def validate_context(self, context: Any) -> None:
         """Validate schedule-level barostat requirements."""
         self.barostat.validate_specification(context)
+
+    def check_step_entry(self, state, context):
+        """Validate an existing piston before initializers or step callbacks can write."""
+        piston = state.get_extension("mttk_barostat")
+        if piston is not None:
+            self.barostat_op.check_binding(piston, context)
+
+    _check_initial_extensions = check_step_entry
 
     def get_pressure(self, state: Any, context: Any) -> float:
         """Instantaneous pressure in GPa. / 瞬时压力（GPa）。
@@ -183,7 +161,7 @@ class MTTKNPH(Ensemble):
                 or not getattr(context, "target_temp_is_static", True)):
             return None
         barostat = state.get_extension("mttk_barostat", required=True)
-        self.barostat_op._check_piston(barostat)
+        self.barostat_op.check_binding(barostat, context)
         work = barostat.static_external_work()
         if work is None:
             return None

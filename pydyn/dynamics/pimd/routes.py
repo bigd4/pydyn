@@ -22,16 +22,34 @@ class PropertyRoute:
     members: tuple
 
 
-def describe_force_routes(evaluator, properties, *, bead_wrappers=False, inspect_candidates=False):
+def _declares_forwarding(node):
+    # A subclass that replaces the implementation needs its own declaration.
+    return getattr(node, "__dict__", {}).get(
+        "bead_route_passthrough", vars(type(node)).get("bead_route_passthrough")) is True
+
+
+def _selected_child(model_for, prop):
+    try:
+        return model_for(prop)
+    except (KeyError, NotImplementedError):
+        return None
+
+
+def describe_force_routes(evaluator, properties, *, bead_wrappers=False, inspect_candidates=False,
+                          check_capabilities=False, variable_cell=False):
     """Resolve only requested properties and retain every layer that changes their values.
 
     A custom adapter can explicitly declare pure dispatch with
     `bead_route_passthrough = True`. Its model_for(property), or a single
     providers() entry, identifies the live child. Additional declared dependencies
     and parameter keys still apply. Ambiguous or overridden routing stays opaque.
-    Checkpoint validation may inspect declared candidates behind an unresolved
-    route to reject unverifiable chunk settings. They never establish dispatch.
+    Safety checks may inspect declared candidates behind an unresolved route.
+    Those candidates never establish dispatch for caching or execution.
+    When rechecking a cached route, an unavailable registry property forces
+    scalar dispatch so that the actual adapter can handle or reject the request.
     """
+    if variable_cell:
+        bead_wrappers = inspect_candidates = True
     registry = _checked_force_registry(evaluator)
     children = {}
 
@@ -56,8 +74,21 @@ def describe_force_routes(evaluator, properties, *, bead_wrappers=False, inspect
 
             if callable(getattr(node, "bias_component_name", None)):
                 return [RouteMember(path, "bias", node)]
+            if (variable_cell and isinstance(node, (BeadForceEvaluator, ForceEvaluator))
+                    and type(node) not in (BeadForceEvaluator, ForceEvaluator)
+                    and _declares_forwarding(node)):
+                model_for = getattr(node, "model_for", None)
+                child = _selected_child(model_for, prop) if callable(model_for) else None
+                if child is not None and child is not node:
+                    return [RouteMember(path, "forward", node)] + visit(
+                        child, prop, path + ("child",), ancestors)
             if isinstance(node, BeadForceEvaluator):
                 role = "dispatch" if _original_bead_routing(node) else "unresolved"
+                if role == "unresolved" and variable_cell:
+                    providers = getattr(node, "providers", None)
+                    candidates = declared_children(node, providers) if callable(providers) else ()
+                    return unresolved(node, prop, path, ancestors,
+                                      (*candidates, getattr(node, "_evaluator", None)))
                 return [RouteMember(path, role, node)] + visit(
                     node._evaluator, prop, path + ("beads",), ancestors)
         if isinstance(node, ForceEvaluator):
@@ -73,6 +104,11 @@ def describe_force_routes(evaluator, properties, *, bead_wrappers=False, inspect
                             and getattr(providers, "__func__", None) is not ForceEvaluator.providers):
                         candidates = (*candidates, *ForceEvaluator.providers(node))
                 return unresolved(node, prop, path, ancestors, candidates)
+            if check_capabilities:
+                try:
+                    current.validate_properties((prop,))
+                except (KeyError, ValueError):
+                    return [RouteMember(path, "unresolved", node)]
             try:
                 model = current.model_for(prop)
             except KeyError:
@@ -107,10 +143,7 @@ def describe_force_routes(evaluator, properties, *, bead_wrappers=False, inspect
                     inner, prop, path + ("evaluator",), ancestors)
             return [RouteMember(path, "model", node)]
         if callable(model_for):
-            try:
-                child = model_for(prop)
-            except (KeyError, NotImplementedError):
-                child = None
+            child = _selected_child(model_for, prop)
         else:
             entries = declared_children(node, providers)
             child = entries[0] if len(entries) == 1 else None
@@ -118,10 +151,7 @@ def describe_force_routes(evaluator, properties, *, bead_wrappers=False, inspect
             return unresolved(node, prop, path, ancestors, declared_children(node, providers))
         if child is node:
             return [RouteMember(path, "model", node)]
-        # Replacing a forwarding implementation in a subclass needs a new declaration.
-        declared = getattr(node, "__dict__", {}).get(
-            "bead_route_passthrough", vars(type(node)).get("bead_route_passthrough"))
-        role = "forward" if declared is True else "transform"
+        role = "forward" if _declares_forwarding(node) else "transform"
         return [RouteMember(path, role, node)] + visit(child, prop, path + ("child",), ancestors)
 
     routes = []
@@ -148,8 +178,8 @@ def same_force_routes(previous, current):
     return True
 
 
-def centroid_bias_name(evaluators):
-    """Find a bias on a configured bead property, including declared adapter dispatch."""
+def centroid_bias_name(evaluators, *, variable_cell=False):
+    """Find a routed centroid bias, optionally including candidates on unresolved routes."""
     from ...forces.properties import FORCES, VIRIAL
     seen = set()
     for evaluator in evaluators:
@@ -157,7 +187,9 @@ def centroid_bias_name(evaluators):
             continue
         seen.add(id(evaluator))
         properties = getattr(evaluator, "properties", (FORCES, POTENTIAL_ENERGY, VIRIAL))
-        _, routes = describe_force_routes(evaluator, properties, bead_wrappers=True)
+        _, routes = describe_force_routes(
+            evaluator, properties, bead_wrappers=True, variable_cell=variable_cell
+        )
         for route in routes:
             for member in route.members:
                 if member.role == "bias":

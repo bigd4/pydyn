@@ -173,6 +173,34 @@ def test_unknown_or_unsupported_batch_property_uses_scalar_registry(cpu_state, d
     assert model.batch_calls == []
 
 
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "forwarded"])
+def test_scalar_packet_cache_rechecks_the_default_models_live_properties(cpu_state, wrapped):
+    model = HarmonicModel(np)
+    inner = ForceEvaluator.from_model(model)
+
+    class Forward:
+        bead_route_passthrough = True
+
+        def providers(self):
+            return (inner,)
+
+        def compute_fresh(self, *args):
+            return inner.compute_fresh(*args)
+
+    evaluator = BeadForceEvaluator(Forward() if wrapped else inner, (FORCES,))
+    packet = evaluator.compute(cpu_state)
+    assert evaluator.compute(cpu_state) is packet
+
+    model.implemented_properties = ()
+    with pytest.raises(ValueError, match="cannot provide required properties.*forces"):
+        evaluator.compute(cpu_state)
+    assert model.serial_calls == [(FORCES,)] * P
+
+    # An explicit mapping still authorizes the property on the scalar route.
+    inner.registry.register(FORCES, model)
+    np.testing.assert_array_equal(evaluator.compute(cpu_state).forces, packet.forces)
+
+
 def test_unknown_evaluator_uses_checked_serial_calls(cpu_state):
     class Adapter:
         def providers(self):
@@ -230,6 +258,25 @@ def test_metadata_route_change_uses_live_registry(cpu_state):
     assert first.batch_calls == [PROPERTIES]
     assert second.batch_calls == []
     assert second.serial_calls == [PROPERTIES] * P
+
+
+def test_metadata_replacing_evaluator_validates_the_live_owner(cpu_state):
+    first, second = HarmonicModel(np), HarmonicModel(np, sign=-1.0)
+    replacement = ForceEvaluator.from_model(second)
+    replace = False
+
+    def extra_key(state):
+        if replace:
+            evaluator._evaluator = replacement
+            first.implemented_properties = ()
+        return ()
+
+    evaluator = BeadForceEvaluator(ForceEvaluator.from_model(first), (FORCES,), extra_key=extra_key)
+    original = evaluator.compute(cpu_state)
+    replace = True
+    current = evaluator.compute(cpu_state)
+    np.testing.assert_array_equal(current.forces, -original.forces)
+    assert first.serial_calls == second.serial_calls == [(FORCES,)] * P
 
 
 def test_unsupported_positions_use_scalar_evaluation(cpu_state):

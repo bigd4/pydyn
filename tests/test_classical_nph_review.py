@@ -7,6 +7,7 @@ from ase import Atoms
 
 from pydyn import ForceEvaluator, SimulationContext, State, TargetStress
 from pydyn.constraints import RemoveCOMMomentum
+from pydyn.constants import Constants
 from pydyn.dynamics import BarostatConfig, MTTKNPH, MTTKNPT, Simulation
 from pydyn.dynamics.ensembles.nhc import MTTKNPTBarostatOp
 from pydyn.forces.base import ForceModel
@@ -293,3 +294,242 @@ def test_classical_npt_binds_a_classical_piston_and_rejects_a_copied_pimd_piston
         compatible = as_classical_npt(frame)
         compatible.run(1)
         cp.testing.assert_array_equal(frame.mttk_barostat.W, classical.state.mttk_barostat.W)
+
+
+@pytest.mark.parametrize("completed", [0, 2])
+@pytest.mark.parametrize("backend", [None, "auto", "device"])
+def test_changed_nph_pressure_rejects_bound_work_before_writes(completed, backend):
+    def pressure(p):
+        return TargetStress.constant(dict.fromkeys("xyz", p), unit="GPa")
+
+    sim = free_gas(BarostatConfig.iso(.15), stress=pressure(1.), dt=.0002)
+    if backend:
+        sim.prepare(backend=backend)
+    sim.run(completed)
+    state, piston = sim.state, sim.state.mttk_barostat
+    arrays = (state.r, state.p, state.box, piston.box_p, piston.W, piston.xi, piston.p_xi)
+    before = [a.copy() for a in arrays]
+    clock = sim.step_count, sim.time
+    sim.context.target_stress = pressure(8.)
+    conditions = sim.context.resolve(step=sim.step_count, time=sim.time)
+    with pytest.raises(ValueError, match="bound reference target"):
+        sim.ensemble.get_conserved_energy(state, conditions)
+    with pytest.raises(ValueError, match="bound reference target"):
+        sim.run(1)
+    assert (sim.step_count, sim.time) == clock
+    for actual, expected in zip((state.r, state.p, state.box, piston.box_p, piston.W,
+                                 piston.xi, piston.p_xi), before):
+        cp.testing.assert_array_equal(actual, expected)
+
+
+def _piston_simulation(family, state, config, context, *, beads=4, reference=300.):
+    from pydyn.dynamics import BeadForceEvaluator, PIMDMTKNPH, PIMDMTKNPT, RingPolymerInitializer
+    from pydyn.state import RingPolymerExtension
+
+    evaluator = ForceEvaluator.from_model(FreeParticles())
+    initializers = []
+    if family.startswith("pimd"):
+        if not state.has_extension("ring_polymer"):
+            state.register_extension(RingPolymerExtension(P=beads, T_ref=reference))
+            initializers = [RingPolymerInitializer(rng=cp.random.default_rng(73))]
+        from tests.gpu_checks.pimd_mtk.test_mtk import DeviceHarmonicProvider
+        kind = PIMDMTKNPT if family == "pimd-npt" else PIMDMTKNPH
+        ensemble = kind(BeadForceEvaluator(DeviceHarmonicProvider(), (FORCES, POTENTIAL_ENERGY, VIRIAL)), config,
+                        seed=80)
+    elif family == "npt":
+        ensemble = MTTKNPT(.1, config, evaluator)
+    else:
+        ensemble = MTTKNPH(config, evaluator)
+    return Simulation(state, context, .0005, initializers, ensemble)
+
+
+@pytest.mark.parametrize("source,target,couple", [
+    ("npt", "pimd-npt", "none"), ("npt", "pimd-nph", "none"),
+    ("pimd-npt", "npt", "none"), ("pimd-nph", "nph", "none"),
+    ("nph", "npt", "xy"), ("npt", "npt", "xy"),
+    ("npt", "nph", "xy"),
+])
+@pytest.mark.parametrize("live", [False, True], ids=["copied-frame", "live-swap"])
+def test_piston_family_and_coupling_checked_before_updates(source, target, couple, live):
+    config = BarostatConfig.aniso(.2)
+    fresh = free_gas(config)
+    state = State().from_atoms(fresh.state.to_atoms())
+    origin = _piston_simulation(source, state, config, fresh.context)
+    origin.run(2)
+    target_config = BarostatConfig(tuple("xyz"), couple, .2)
+    frame = origin.state.copy()
+    frame.remove_extension("nh_thermostat")
+    frame.remove_extension("ring_polymer")
+    piston = frame.mttk_barostat
+    if live:
+        frame.remove_extension("mttk_barostat")
+    sim = _piston_simulation(target, frame, target_config, fresh.context)
+    if live:
+        sim.run(1)
+        frame.register_extension(piston)
+    before = [a.copy() for a in (frame.r, frame.p, frame.box, piston.W, piston.box_p,
+                                 piston.xi, piston.p_xi)]
+    tags = {k: getattr(piston, k, None) for k in ("_nph_couple", "_pimd_couple", "_npt_couple")}
+    count = sim.step_count
+    with pytest.raises(ValueError, match="cannot reuse|coupling|does not match"):
+        sim.step()
+    assert sim.step_count == count
+    assert tags == {k: getattr(piston, k, None) for k in tags}
+    for actual, expected in zip((frame.r, frame.p, frame.box, piston.W, piston.box_p,
+                                 piston.xi, piston.p_xi), before):
+        cp.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("backend", ["auto", "device"])
+def test_prepared_npt_validates_replaced_piston(backend):
+    base = free_gas(BarostatConfig.aniso(.5))
+    state = State().from_atoms(base.state.to_atoms())
+    target = _piston_simulation("npt", state, BarostatConfig(tuple("xyz"), "xy", .5), base.context)
+    target.prepare(backend=backend)
+    foreign = base.state.mttk_barostat.copy()
+    state.register_extension(foreign)
+    old_xi = foreign.xi.copy()
+    with pytest.raises((RuntimeError, ValueError), match="coupling|changed"):
+        target.step()
+    cp.testing.assert_array_equal(foreign.xi, old_xi)
+    assert target.step_count == 0
+
+
+@pytest.mark.parametrize("family,target,compatible", [
+    ("npt", "nph", True), ("nph", "npt", True), ("npt", "npt", True),
+    ("pimd-npt", "pimd-nph", True), ("pimd-nph", "pimd-npt", True),
+    ("pimd-nph", "pimd-nph", False),
+])
+def test_matching_piston_reuse_and_ring_inertia(family, target, compatible):
+    config = BarostatConfig.aniso(.2)
+    fresh = free_gas(config)
+    state = State().from_atoms(fresh.state.to_atoms())
+    origin = _piston_simulation(family, state, config, fresh.context)
+    origin.initialize()
+    if family.startswith("pimd"):
+        mass = .2**2 * (4 * state.N) * Constants.kB * 300.
+        cp.testing.assert_allclose(state.mttk_barostat.W, mass, rtol=3e-16)
+    origin.run(2)
+    frame = state.copy()
+    frame.remove_extension("nh_thermostat")
+    if not compatible:
+        frame.remove_extension("ring_polymer")
+    second = _piston_simulation(target, frame, config, fresh.context, beads=8)
+    piston = frame.mttk_barostat
+    before = [a.copy() for a in (piston.W, piston.box_p, piston.xi, piston.p_xi)]
+    if compatible:
+        second.initialize()
+    else:
+        with pytest.raises(ValueError, match="piston inertia"):
+            second.initialize()
+    for actual, expected in zip((piston.W, piston.box_p, piston.xi, piston.p_xi), before):
+        cp.testing.assert_array_equal(actual, expected)
+    if compatible:
+        second.step()
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("mapping", [False, True])
+def test_barostat_damping_requires_finite_times(value, mapping):
+    with pytest.raises(ValueError, match="finite and positive"):
+        BarostatConfig(("x", "z"), p_tau={"x": .2, "z": value} if mapping else value)
+
+
+@pytest.mark.parametrize("kind", ["npt", "nph"])
+def test_pimd_mtk_requires_virial_for_pressure(kind):
+    from pydyn.dynamics import BeadForceEvaluator, PIMDMTKNPH, PIMDMTKNPT
+
+    from tests.gpu_checks.pimd_mtk.test_mtk import DeviceHarmonicProvider
+    evaluator = BeadForceEvaluator(DeviceHarmonicProvider(), (FORCES, POTENTIAL_ENERGY))
+    ensemble = PIMDMTKNPT if kind == "npt" else PIMDMTKNPH
+    with pytest.raises(ValueError, match="requires the bead virial"):
+        ensemble(evaluator, BarostatConfig.iso(.5))
+
+
+@pytest.mark.parametrize("target", ["npt", "nph"])
+def test_custom_config_cannot_waive_classical_piston_identity(target):
+    class Permissive(BarostatConfig):
+        def validate_extension(self, piston):
+            pass
+
+    source = free_gas(BarostatConfig.iso(.2))
+    sim = _piston_simulation(target, State().from_atoms(source.state.to_atoms()),
+                             Permissive.iso(.2), source.context)
+    sim.run(1)
+    wrong = sim.state.mttk_barostat.copy()
+    wrong._pimd_couple = "xyz"
+    wrong.W *= 4
+    sim.state.register_extension(wrong)
+    before = wrong.p_xi.copy()
+    with pytest.raises(ValueError, match="cannot reuse a PIMD"):
+        sim.run(1)
+    cp.testing.assert_array_equal(before, wrong.p_xi)
+    assert sim.step_count == 1
+
+
+@pytest.mark.parametrize("family", ["npt", "nph"])
+def test_actual_mtk_virial_route_checked_before_initializers(family):
+    from pydyn.dynamics import BeadForceEvaluator, PIMDMTKNPH, PIMDMTKNPT, RingPolymerInitializer
+    from pydyn.state import RingPolymerExtension
+    class EnergyAndForces(FreeParticles):
+        implemented_properties = (POTENTIAL_ENERGY, FORCES)
+        cache_state_fields = frozenset({"r"})
+        cache_context_fields = frozenset()
+
+    config = BarostatConfig.aniso(.2)
+    fresh = free_gas(config)
+    state = State().from_atoms(fresh.state.to_atoms())
+    ring = RingPolymerExtension(P=4, T_ref=300.)
+    state.register_extension(ring)
+    evaluator = BeadForceEvaluator(ForceEvaluator.from_model(EnergyAndForces()),
+                                   (FORCES, POTENTIAL_ENERGY, VIRIAL))
+    kind = PIMDMTKNPT if family == "npt" else PIMDMTKNPH
+    rng = cp.random.default_rng(73)
+    before = cp.asarray(rng.bit_generator.state()).copy()
+    sim = Simulation(state, fresh.context, .0005, [RingPolymerInitializer(rng=rng)], kind(evaluator, config))
+    with pytest.raises(ValueError, match="virial"):
+        sim.initialize()
+    assert ring.bead_r is None and ring.bead_p is None
+    assert not state.has_extension("mttk_barostat")
+    cp.testing.assert_array_equal(cp.asarray(rng.bit_generator.state()), before)
+
+
+@pytest.mark.parametrize("target", ["npt", "nph"])
+def test_classical_ensemble_using_pimd_axes_still_requires_a_classical_piston(target):
+    config = BarostatConfig.aniso(.2)
+    fresh = free_gas(config)
+    state = State().from_atoms(fresh.state.to_atoms())
+    source = _piston_simulation("pimd-nph", state, config, fresh.context)
+    source.initialize()
+    frame = state.copy()
+    transferred = _piston_simulation(target, frame, source.ensemble.config, fresh.context)
+    with pytest.raises(ValueError, match="cannot reuse a PIMD"):
+        transferred.step()
+    assert transferred.step_count == 0
+
+
+@pytest.mark.parametrize("ensemble_class", [MTTKNPH, MTTKNPT])
+def test_classical_mtk_keeps_subclass_initialization_checks(ensemble_class):
+    calls = []
+
+    class Guarded(ensemble_class):
+        def check_constraints(self, constraints):
+            calls.append("constraints")
+
+        def check_context(self, conditions):
+            calls.append("context")
+
+        def check_state(self, state):
+            calls.append("state")
+            raise ValueError("custom state check")
+
+    config = BarostatConfig.iso(.2)
+    fresh = free_gas(config)
+    state = State().from_atoms(fresh.state.to_atoms())
+    evaluator = ForceEvaluator.from_model(FreeParticles())
+    args = (config, evaluator) if ensemble_class is MTTKNPH else (.1, config, evaluator)
+    sim = Simulation(state, fresh.context, fresh.dt, [], Guarded(*args))
+    with pytest.raises(ValueError, match="custom state check"):
+        sim.initialize()
+    assert calls == ["constraints", "context", "state"]
+    assert not state.has_extension("mttk_barostat")

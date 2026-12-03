@@ -1,5 +1,6 @@
 """Configuration for LAMMPS-style directional stress control."""
 
+import math
 from numbers import Real
 from typing import Mapping
 
@@ -57,6 +58,61 @@ def _projected_momentum_rate_tensor(config, rates, n_atoms):
     return tensor
 
 
+def _check_old_coupling(config, pressure_dof):
+    """Only adopt an untagged piston when historical metadata identifies its coupling."""
+    candidates = []
+    damping = dict(zip(config.components, config.component_taus))
+    for name, axes in COUPLING_COMPONENTS.items():
+        if any(axis not in damping for axis in axes) or len({damping[axis] for axis in axes}) > 1:
+            continue
+        # Before NPH tracked independent pistons, only full xyz coupling of
+        # exactly the three normal components received a distinct degree count.
+        old_dof = 1 if name == "xyz" and config.components == ("x", "y", "z") else len(damping)
+        if old_dof == pressure_dof:
+            candidates.append(name)
+    if candidates != [config.couple]:
+        raise ValueError("The legacy barostat extension does not establish the configured coupling")
+
+
+def _check_bound_target(config, piston, conditions):
+    """Match static work to its pressure before using the piston."""
+    reference = piston.reference_target_stress
+    if conditions.target_stress_is_static != (reference is not None):
+        raise ValueError("MTK target schedule differs from the bound external work; start with a fresh piston")
+    targets = conditions.target_stress
+    if any(name not in targets for name in config.components):
+        raise ValueError("Missing target stress for active barostat components")
+    if reference is not None:
+        host = reference.get() if hasattr(reference, "get") else reference
+        if any(host[COMPONENT_INDICES[name]] != targets[name] for name in config.components):
+            raise ValueError("static target stress differs from the bound reference target; start with a fresh piston")
+
+
+def _validate_classical_piston(config, barostat):
+    """Require a classical piston when adopting an existing barostat."""
+    if hasattr(barostat, "_pimd_couple"):
+        raise ValueError("Classical MTK cannot reuse a PIMD barostat extension")
+    couple = getattr(barostat, "_nph_couple", getattr(barostat, "_npt_couple", None))
+    if couple is None:
+        _check_old_coupling(config, barostat.pressure_dof)
+    elif couple != config.couple:
+        raise ValueError("Existing barostat extension has a different classical coupling")
+
+
+def _is_pimd_piston_config(config):
+    if getattr(config, "_piston_coupling_field", None) != "_pimd_couple":
+        return False
+    from ..pimd.mtk import _PIMDBarostatConfig
+    return type(config) is _PIMDBarostatConfig
+
+
+def _classical_barostat_config(config):
+    if _is_pimd_piston_config(config):
+        return BarostatConfig(config.components, config.couple,
+                              dict(zip(config.components, config.component_taus)))
+    return config
+
+
 class BarostatConfig:
     """Active cell components, diagonal coupling, and damping times."""
 
@@ -97,8 +153,8 @@ class BarostatConfig:
             taus = {name: float(p_tau[name]) for name in self.components}
         else:
             raise TypeError("p_tau must be a real number or component mapping")
-        if any(value <= 0.0 for value in taus.values()):
-            raise ValueError("p_tau values must be positive")
+        if any(not math.isfinite(value) or value <= 0.0 for value in taus.values()):
+            raise ValueError("p_tau values must be finite and positive")
         if coupled:
             coupled_taus = {taus[name] for name in coupled}
             if len(coupled_taus) != 1:
@@ -171,11 +227,7 @@ class BarostatConfig:
                 values[name] = average
         return values
 
-    @staticmethod
-    def validate_extension(barostat):
-        """Require a classical piston when adopting an existing barostat."""
-        if hasattr(barostat, "_pimd_couple"):
-            raise ValueError("Classical MTK cannot reuse a PIMD barostat extension")
+    validate_extension = _validate_classical_piston
 
     def validate_specification(self, context):
         """Validate schedule-level requirements unavailable after resolution."""
@@ -225,4 +277,4 @@ __all__ = [
 
 
 _COMPILER_METHODS = {name: getattr(BarostatConfig, name)
-                     for name in ('rate_tensor', 'component_values', 'coupled_values')}
+                     for name in ('rate_tensor', 'component_values', 'coupled_values', 'validate_extension')}

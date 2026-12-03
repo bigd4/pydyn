@@ -453,8 +453,10 @@ class BeadForceEvaluator:
             )
         self._evaluator.validate_properties(list(requested))
 
-    def _provider_routes(self, properties):
-        registry, routes = describe_force_routes(self._evaluator, properties)
+    def _provider_routes(self, properties, *, check_capabilities=False):
+        registry, routes = describe_force_routes(
+            self._evaluator, properties, check_capabilities=check_capabilities
+        )
         checked = set()
         for route in routes:
             for member in route.members:
@@ -597,10 +599,15 @@ class BeadForceEvaluator:
         # The scalar call below resolves it again. Never publish under the old key or
         # bypass dispatch with a batch method selected from the previous configuration.
         if current is not None or batch_method is not None:
+            # A cached packet and a batch call both bypass scalar property validation.
+            # Check live capabilities before confirming the route after metadata reads.
+            validate = getattr(self._evaluator, "validate_properties", None)
+            if callable(validate):
+                validate(list(requested))
             has_adapter = any(member.role in ("forward", "transform", "sum")
                               for route in routes for member in route.members)
             if self._evaluator is not evaluator or has_adapter:
-                live_registry, live_routes = self._provider_routes(requested)
+                live_registry, live_routes = self._provider_routes(requested, check_capabilities=True)
                 matches = live_registry is registry and same_force_routes(routes, live_routes)
             elif registry is not None:
                 matches = _force_routes_match(evaluator, registry, requested, models)

@@ -1,6 +1,7 @@
 """Spin dynamics with NPT (isothermal-isobaric) ensemble.
 自旋动力学与NPT（等温等压）系综。
 """
+from .barostat import _classical_barostat_config
 from .base import Ensemble
 import cupy as cp
 from .nhc import (
@@ -20,6 +21,7 @@ class SpinMTTKNPT(Ensemble):
     def __init__(self, t_tau, barostat, force_evaluator):
         self.force_evaluator = force_evaluator
         self.t_tau = t_tau
+        barostat = _classical_barostat_config(barostat)
         self.barostat = barostat
         self.op_list = [
             (MTTKNPTBarostatOp(barostat), 0.5),

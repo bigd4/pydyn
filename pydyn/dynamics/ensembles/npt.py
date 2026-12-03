@@ -2,6 +2,7 @@
 NPT（等温等压）系综实现。
 """
 
+from .barostat import _classical_barostat_config
 from .base import Ensemble, Operator
 from . import _linear_kernels, _drive_kernels
 import cupy as cp
@@ -237,6 +238,7 @@ class MTTKNPT(Ensemble):
     def __init__(self, t_tau, barostat, force_evaluator):
         self.force_evaluator = force_evaluator
         self.t_tau = t_tau
+        barostat = _classical_barostat_config(barostat)
         self.barostat = barostat
         self.op_list = [
             (MTTKNPTBarostatOp(barostat), 0.5),
@@ -254,6 +256,16 @@ class MTTKNPT(Ensemble):
     def validate_context(self, context):
         """Validate schedule-level barostat requirements."""
         self.barostat.validate_specification(context)
+
+    def check_step_entry(self, state, context):
+        """Validate an existing piston before initializers or step callbacks can write."""
+        piston = state.get_extension("mttk_barostat")
+        if piston is not None:
+            for op, _ in self.op_list:
+                if isinstance(op, MTTKNPTBarostatOp):
+                    op.check_binding(piston, context)
+
+    _check_initial_extensions = check_step_entry
 
     def get_conserved_energy(self, state, context):
         """Calculate conserved quantity for MTTK NPT ensemble.

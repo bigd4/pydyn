@@ -44,6 +44,15 @@ __all__ = ["PIMDBase", "PIMDNVE", "PIMDNVT", "PIMDNPT"]
 _ORIGINAL_REMOVE_COM_APPLY = RemoveCOMMomentum.apply
 
 
+def _free_ring_steps(kind, first_drift, second_drift):
+    """Combine commuting centroid and internal-mode flows for one MD timestep."""
+    modes = ModePropagationOp(kind)
+    if kind == "cayley":
+        # Two half-duration Cayley maps do not compose to the full Cayley map.
+        return [(first_drift, 0.5), (modes, 1.0), (second_drift, 0.5)]
+    return [(first_drift, 0.5), (modes, 0.5), (second_drift, 0.5), (modes, 0.5)]
+
+
 def _trajectory_entropy(seed: int) -> bytes:
     # Include every bit of the root, while keeping checkpoint integers bounded.
     return sha256(seed.to_bytes((seed.bit_length() + 7) // 8, "little")).digest()
@@ -221,13 +230,13 @@ class PIMDBase(Ensemble):
         self.check_constraints(getattr(context, "constraints", ()))
         if self._variable_cell:
             owners = (self, *(op for op, _ in self.op_list))
-            name = _centroid_bias_name(
-                evaluator for owner in owners for evaluator in component_evaluators(owner)
-            )
+            evaluators = (evaluator for owner in owners for evaluator in component_evaluators(owner))
+            name = _centroid_bias_name(evaluators, variable_cell=True)
             if name is not None:
                 raise ValueError(
                     f"centroid bias {name} requires a fixed cell; "
-                    f"{type(self).__name__} changes the cell"
+                    f"{type(self).__name__} changes the cell. If the bias is an inactive "
+                    "candidate, declare the selected provider with model_for(property)."
                 )
         check_context = getattr(self, "check_context", None)
         if callable(check_context):
@@ -624,14 +633,10 @@ class PIMDNVT(PIMDBase):
             pilescale=pilescale, tau=tau, rng=rng, seed=seed
         )
         kick = BeadKickOp(force_evaluator)
-        propagate = ModePropagationOp(kind)
         self.op_list = [
             (self.thermostat, 0.5),
             (kick, 0.5),
-            (CentroidDriftOp(), 0.5),
-            (propagate, 0.5),
-            (CentroidDriftOp(), 0.5),
-            (propagate, 0.5),
+            *_free_ring_steps(kind, CentroidDriftOp(), CentroidDriftOp()),
             (kick, 0.5),
             (self.thermostat, 0.5),
         ]
@@ -721,16 +726,12 @@ class PIMDNPT(PIMDBase):
         )
         piston_kick.force_evaluator = force_evaluator
         affine = BZPCentroidCellOp(self.barostat)
-        propagate = ModePropagationOp(kind)
         self.op_list = [
             (self.thermostat, 0.5),
             (self.barostat, 0.5),
             (piston_kick, 0.5),
             (kick, 0.5),
-            (affine, 0.5),
-            (propagate, 0.5),
-            (affine, 0.5),
-            (propagate, 0.5),
+            *_free_ring_steps(kind, affine, affine),
             (piston_kick, 0.5),
             (kick, 0.5),
             (self.thermostat, 0.5),
@@ -887,16 +888,15 @@ class PIMDNPT(PIMDBase):
 
 
 class PIMDNVE(PIMDBase):
-    """Exact free-ring propagation with physical forces, constant energy.
-    自由环精确传播 + 物理力，能量守恒。
+    """Microcanonical ring-polymer dynamics with physical forces.
+    含物理力的微正则环聚合物动力学。
 
-    The split is ``B(dt/2) [qc(dt/2) A(dt/2)]^2 B(dt/2)``: two exact half steps
-    of the free ring interleaved with half centroid drifts, bracketed by two
-    half kicks.  The two kicks see the same geometry at the step boundary, so the
-    force packet is evaluated once per step rather than twice.
+    Two physical half kicks enclose the free ring evolution. Exact propagation
+    interleaves the two centroid half drifts with two exact internal half steps.
+    Cayley propagation applies one full internal step between the centroid drifts.
 
-    分裂形式为 ``B(dt/2) [qc(dt/2) A(dt/2)]^2 B(dt/2)``：两个自由环精确半步与两个半程质心
-    漂移交错，两端各一个半程力踢。两次力踢在步边界面对相同几何，因此每步只求值一次。
+    两个物理力半踢之间推进自由环。精确传播时，两个质心半步漂移各跟一个内部模精确半步。
+    Cayley 传播时，在两个质心半步漂移之间对内部模施加一个整步 Cayley 变换。
 
     Attributes:
         force_evaluator: The bead force evaluator. / bead 力求值器。
@@ -922,13 +922,9 @@ class PIMDNVE(PIMDBase):
         super().__init__(force_evaluator)
         self.kind = kind
         kick = BeadKickOp(force_evaluator)
-        propagate = ModePropagationOp(kind)
         self.op_list = [
             (kick, 0.5),
-            (CentroidDriftOp(), 0.5),
-            (propagate, 0.5),
-            (CentroidDriftOp(), 0.5),
-            (propagate, 0.5),
+            *_free_ring_steps(kind, CentroidDriftOp(), CentroidDriftOp()),
             (kick, 0.5),
         ]
 

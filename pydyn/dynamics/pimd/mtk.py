@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from ...constants import Constants
-from ...forces.properties import FORCES
+from ...forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from ..ensembles.barostat import (
     BarostatConfig,
     COMPONENT_AXES,
@@ -44,17 +44,17 @@ from ..ensembles.barostat import (
     COUPLING_COMPONENTS,
     NORMAL_COMPONENTS,
     _COMPILER_METHODS,
+    _check_bound_target,
     _independent_pressure_dof,
     _projected_momentum_rate_tensor,
 )
 from ..ensembles.base import Operator
 from ..ensembles.nhc import MTTKNPTBarostatOp
 from .beadforce import BeadForceEvaluator
-from .ensembles import PIMDBase
+from .ensembles import PIMDBase, _free_ring_steps
 from .estimators import _has_positive_volume
 from .operators import (
     CentroidDriftOp,
-    ModePropagationOp,
     PILELangevinOp,
     _extension,
     _extension_geometry,
@@ -76,6 +76,8 @@ _BAROSTAT_BEHAVIOR = {
 @dataclass(frozen=True, eq=False, init=False)
 class _PIMDBarostatConfig(BarostatConfig):
     """Read-only PIMD-MTK settings, shared by validation and every operator."""
+
+    _piston_coupling_field = "_pimd_couple"
 
     components: tuple[str, ...]
     couple: str
@@ -106,6 +108,28 @@ class _PIMDBarostatConfig(BarostatConfig):
             if bool(xp.isfinite(box).all() & xp.isfinite(determinant) & (determinant > 0.0)):
                 return
         raise ValueError("PIMD-MTK requires a finite, right-handed cell with a positive determinant")
+
+    def bind_piston_mass(self, state, context, piston, *, new):
+        # The standalone chain operator can also be used without a ring, in
+        # which case its ordinary chain fixture has no ring-polymer inertia.
+        if not state.has_extension("ring_polymer"):
+            return
+        binding = _ring_inertia_binding(state, context)
+        if new:
+            piston.W = _ring_piston_mass(self, binding, piston.W)
+        else:
+            self.validate_piston_mass(binding, piston)
+        piston._pimd_inertia = binding
+
+    def validate_piston_mass(self, binding, piston):
+        previous = getattr(piston, "_pimd_inertia", None)
+        if previous is not None:
+            compatible = previous == binding
+        else:
+            xp = _array_module(piston.W)
+            compatible = bool(xp.array_equal(piston.W, _ring_piston_mass(self, binding, piston.W)))
+        if not compatible:
+            raise ValueError("PIMD-MTK piston inertia differs; start with a fresh piston")
 
     def validate_extension(self, barostat: Any) -> None:
         if (
@@ -139,14 +163,31 @@ def _as_pimd_barostat_config(barostat: BarostatConfig) -> _PIMDBarostatConfig:
 
 
 def _validate_bound_coupling(barostat: Any, couple: str) -> None:
-    if hasattr(barostat, "_nph_couple"):
-        raise ValueError("PIMD-MTK cannot reuse a classical NPH barostat extension")
     previous = getattr(barostat, "_pimd_couple", None)
-    if previous is not None and previous != couple:
+    if previous is None or hasattr(barostat, "_nph_couple") or hasattr(barostat, "_npt_couple"):
+        raise ValueError("PIMD-MTK cannot reuse a classical or unbound barostat extension")
+    if previous != couple:
         raise ValueError(
             f"Existing barostat extension has couple={previous!r}, "
             f"cannot reuse with couple={couple!r}"
         )
+
+
+def _ring_inertia_binding(state, context):
+    extension = _extension_geometry(state)
+    chain_temperature = getattr(context, "reference_target_temp", None)
+    if chain_temperature is None:
+        chain_temperature = context.target_temp
+    temperature = extension.T_ref if extension.T_ref is not None else chain_temperature
+    return int(extension.P), int(state.N), float(temperature), float(chain_temperature)
+
+
+def _ring_piston_mass(config, binding, template):
+    beads, atoms, temperature, _ = binding
+    kT = Constants.kB * temperature
+    xp = _array_module(template)
+    return xp.asarray([tau * tau * (beads * atoms) * kT for tau in config.component_taus],
+                      dtype=template.dtype)
 
 
 def _exprel(x: Any, xp: Any) -> Any:
@@ -230,18 +271,8 @@ class _MTKCentroidCellOp:
         self._shear = _has_shear(config)
         self._axes = _active_axes(config)
 
-    def _bind_piston(self, state: Any) -> Any:
-        barostat = state.get_extension("mttk_barostat", required=True)
-        _validate_bound_coupling(barostat, self.config.couple)
-        barostat._pimd_couple = self.config.couple
-        return barostat
-
-    def extend_state(self, state: Any, context: Any) -> None:
-        """Bind the cell-flow coupling to the piston created by the preceding chain."""
-        self._bind_piston(state)
-
     def apply(self, state: Any, context: Any, dt: float) -> None:
-        barostat = self._bind_piston(state)
+        barostat = state.get_extension("mttk_barostat", required=True)
         extension = _extension(state)
         xp = _array_module(extension.bead_r, state.box)
 
@@ -371,6 +402,8 @@ class _MTKBoxMomentumOp:
     膨胀 15%、焓漂移 2%。
     """
 
+    required_properties = (VIRIAL,)
+
     def __init__(self, ensemble: Any, config: BarostatConfig) -> None:
         self.ensemble = ensemble
         self.config = config
@@ -455,6 +488,8 @@ class PIMDMTKNPT(PIMDBase):
         kind: str = "exact",
     ) -> None:
         super().__init__(force_evaluator)
+        if VIRIAL not in force_evaluator.properties:
+            raise ValueError("PIMD-MTK pressure control requires the bead virial")
         self._config = _as_pimd_barostat_config(barostat)
         self.tau_t = float(tau_t)
         self.seed = None if seed is None else int(seed)
@@ -480,7 +515,6 @@ class PIMDMTKNPT(PIMDBase):
             tau=self.tau_t, rng=None, seed=self.seed, stream_id=0
         )
         kick = _MTKBeadKickOp(force_evaluator, self._config)
-        propagate = ModePropagationOp(kind)
         affine = _MTKCentroidCellOp(self._config)
         # Order follows the classical MTTKNPT chain: the box momentum is driven at both
         # ends, around the particle and cell updates.
@@ -490,10 +524,7 @@ class PIMDMTKNPT(PIMDBase):
             (self.box_momentum, 0.5),
             (self.thermostat, 0.5),
             (kick, 0.5),
-            (affine, 0.5),
-            (propagate, 0.5),
-            (affine, 0.5),
-            (propagate, 0.5),
+            *_free_ring_steps(kind, affine, affine),
             (kick, 0.5),
             (self.thermostat, 0.5),
             (self.box_momentum, 0.5),
@@ -516,6 +547,9 @@ class PIMDMTKNPT(PIMDBase):
         """Validate schedule-level barostat requirements and constraint compatibility."""
         self.config.validate_specification(context)
         self.check_constraints(getattr(context, "constraints", ()))
+        validate = getattr(self.force_evaluator, "validate_properties", None)
+        if validate is not None:
+            validate((FORCES, POTENTIAL_ENERGY, VIRIAL))
 
     def check_preconditions(self, state: Any, context: Any) -> None:
         """Verify the cell, active axes, coupled schedules and bound work before any writes."""
@@ -528,23 +562,20 @@ class PIMDMTKNPT(PIMDBase):
         resolve = getattr(context, "resolve", None)
         conditions = resolve(step=0, time=0.0) if callable(resolve) else context
         config.validate(state, conditions)
-        targets = conditions.target_stress
         coupled = COUPLING_COMPONENTS[config.couple]
+        targets = conditions.target_stress
         if coupled and any(targets[name] != targets[coupled[0]] for name in coupled[1:]):
             raise ValueError("coupled barostat axes require equal resolved pressures")
         barostat = state.get_extension("mttk_barostat")
         if barostat is None:
             return
         config.validate_extension(barostat)
-        reference = barostat.reference_target_stress
-        if conditions.target_stress_is_static != (reference is not None):
-            raise ValueError("the MTK target schedule is incompatible with the bound external work")
-        if reference is not None:
-            if barostat.reference_volume is None or not _has_positive_volume(barostat.reference_volume):
-                raise ValueError("PIMD-MTK requires a finite, positive determinant for the reference cell")
-            host = reference.get() if hasattr(reference, "get") else reference
-            if any(host[COMPONENT_INDICES[name]] != targets[name] for name in config.components):
-                raise ValueError("the static MTK pressure differs from the bound reference target")
+        config.validate_piston_mass(_ring_inertia_binding(state, conditions), barostat)
+        _check_bound_target(config, barostat, conditions)
+        if barostat.reference_target_stress is not None and (
+            barostat.reference_volume is None or not _has_positive_volume(barostat.reference_volume)
+        ):
+            raise ValueError("PIMD-MTK requires a finite, positive determinant for the reference cell")
 
     def prepare_barostat(self, state: Any, context: Any) -> None:
         """Set the per-component piston masses from the reference temperature.
@@ -565,45 +596,15 @@ class PIMDMTKNPT(PIMDBase):
         ``P*N``——按 bead 展开的原子数——正是它与经典 ``(N+1)*kT*tau^2`` 的区别。用经典质量
         会让活塞惯性小 P 倍，采到的体积因此是错的。
         """
+        resolve = getattr(context, "resolve", None)
+        if callable(resolve):
+            context = resolve(step=0, time=0.0)
         self.check_preconditions(state, context)
-        extension = _extension_geometry(state)
-        reference = extension.T_ref
-        if reference is None:
-            reference = getattr(context, "reference_target_temp", None)
-        if reference is None:
-            reference = context.target_temp
-        atoms = int(state.m.shape[0])
-        beads = int(extension.P)
-        kT = Constants.kB * float(reference)
-        taus = self.config.component_taus
-        mass = [tau * tau * (beads * atoms) * kT for tau in taus]
-        # The barostat extension holds W, and extend_state seeds it from the classical
-        # formula; overwrite before the first step so the P factor is not lost.
-        # 恒压器扩展持有 W，而 extend_state 用经典公式初始化；在首步之前覆盖，避免丢掉 P 因子。
-        barostat = state.get_extension("mttk_barostat", required=True)
-        xp = _array_module(barostat.W)
-        barostat.W = xp.asarray(mass, dtype=xp.asarray(barostat.W).dtype)
+        piston = state.get_extension("mttk_barostat", required=True)
+        piston.W = _ring_piston_mass(self.config, _ring_inertia_binding(state, context), piston.W)
 
     def _prepare_step(self, state: Any, context: Any) -> None:
-        """Enforce the PIMD piston masses, then integrate one step.
-
-        ``Simulation.initialize`` calls ``extend_state`` before the first step, and that
-        seeds ``W`` from the *classical* ``(N+1)*kT*tau^2``.  Guarding this on "the
-        extension does not exist yet" therefore never fired: the extension always exists
-        by the time a step runs, so the classical mass survived and the piston inertia was
-        too small by exactly P.  A device run caught it as a mass ratio of 0.251 for P=4,
-        and the frozen cell was the same bug, not a separate one.
-
-        The check is on the value, not the presence: rewriting the mass every step is
-        cheap and keeps the invariant independent of how the extension was created.
-
-        ``Simulation.initialize`` 会在首步之前调用 ``extend_state``，而它用**经典**公式
-        ``(N+1)*kT*tau^2`` 初始化 ``W``。因此"扩展还不存在"这个判据永远不会成立：跑步进时
-        扩展总是已存在，经典质量被保留下来，活塞惯性正好小了 P 倍。设备运行以 P=4 时质量比
-        0.251 暴露了它，盒子不动是同一个 bug 而非另一个。
-
-        判据改为检查数值而非存在性：每步重写质量开销很小，且让这一不变式不依赖扩展如何创建。
-        """
+        """Refresh the reference-temperature mass after validating the live piston."""
         self.prepare_barostat(state, context)
 
     def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:

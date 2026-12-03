@@ -9,11 +9,11 @@ def function(value):
 
 
 def configuration(value):
-    from .ensembles.barostat import BarostatConfig
+    from .ensembles.barostat import BarostatConfig, _COMPILER_METHODS
     if type(value) is BarostatConfig:
         return (id(value), value.components, value.couple, value.component_taus,
                 tuple((k, id(v)) for k, v in sorted(vars(value).items()) if callable(v)),
-                tuple(id(function(getattr(value,k))) for k in ('rate_tensor','component_values','coupled_values')))
+                tuple(id(function(getattr(value,k))) for k in _COMPILER_METHODS))
     if isinstance(value, (str, int, float, bool, type(None))):
         return value
     if isinstance(value, (tuple, list)):
@@ -34,7 +34,13 @@ def state_layout(state):
     extensions = tuple((k, type(v), tuple((name, layout(a)) for name, a in
                        sorted(vars(v).items()) if hasattr(a, 'shape')))
                        for k, v in sorted(getattr(state, '_extensions', {}).items()))
-    return state.N, fields, extensions
+    # Fused pressure operators can bypass the Python chain's live binding check.
+    piston = getattr(state, "mttk_barostat", None)
+    binding = None if piston is None else tuple(
+        getattr(piston, name, None) for name in
+        ("components", "component_taus", "pressure_dof", "_npt_couple", "_nph_couple", "_pimd_couple")
+    )
+    return state.N, fields, extensions, binding
 
 
 def ownership_key(obj):
@@ -132,6 +138,11 @@ def trusted_operator(op):
     cls = type(op)
     if 'apply' in vars(op):
         return False
+    if cls is nhc.MTTKNPTBarostatOp:
+        from .ensembles.barostat import BarostatConfig, _COMPILER_METHODS
+        if (type(op.config) is not BarostatConfig or
+                function(op.config.validate_extension) is not _COMPILER_METHODS['validate_extension']):
+            return False
     if cls in (nhc.MTTKNPTBarostatOp, nhc.NoseHooverChainThermostatOp):
         return all(function(getattr(op, name, None)) is original
                    for name, original in nhc._NATIVE_CHAIN_ORIGINALS[cls].items())
@@ -200,6 +211,12 @@ class ExecutionPlan:
         self.buffer_bytes = 0
         self.device_executors = []
         self.sim = sim
+        from .ensembles.nhc import MTTKNPTBarostatOp
+        piston = getattr(sim.state, "mttk_barostat", None)
+        if piston is not None:
+            for op, _ in sim.ensemble.op_list:
+                if type(op) is MTTKNPTBarostatOp and trusted_operator(op):
+                    op.check_binding(piston, sim.conditions)
         self.expected = signature(sim)
         self.generic = function(sim.ensemble.step) is not Ensemble.step
         self.nodes = []

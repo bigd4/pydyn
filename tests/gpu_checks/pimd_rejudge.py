@@ -11,7 +11,7 @@ evidence untouched; re-running the GPU would cost three hours and produce a
 
 Usage::
 
-    python tests/gpu_checks/pimd_rejudge.py --run <dir with series/> \
+    python tests/gpu_checks/pimd_rejudge.py --run <acceptance output directory> \
         [--ensemble nvt|npt] [--pressure-gpa 0.5]
 """
 
@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", required=True,
-                        help="directory holding series/ and meta.json")
+                        help="acceptance output directory or its series/ directory")
     parser.add_argument("--ensemble", choices=("nvt", "npt"), default=None,
                         help="defaults to the recorded value")
     parser.add_argument("--pressure-gpa", type=float, default=None,
@@ -45,7 +45,8 @@ def main() -> int:
     from pydyn.dynamics.pimd_record import ScalarRecorder
 
     run = Path(args.run)
-    series, meta = ScalarRecorder.load(run)
+    series_dir = run / "series" if (run / "series").is_dir() else run
+    series, meta = ScalarRecorder.load(series_dir)
     identity = meta["identity"]
     ensemble = args.ensemble or identity["ensemble"]
     pressure = (
@@ -76,7 +77,7 @@ def main() -> int:
     # 判据按未完成处理。
     recorded_complete = meta.get("complete")
     if recorded_complete is None:
-        recorded_complete = (run / "finished").is_file()
+        recorded_complete = (series_dir / "finished").is_file()
 
     # The rejudge shares the online criteria, and it distinguishes a completed
     # protocol run from a prefix: a flushed-but-interrupted series is judgeable,

@@ -846,6 +846,9 @@ class MTTKBarostatExtension(Extension):
         p_xi: Momentum conjugate to xi. / 与 xi 共轭的动量。
     """
 
+    # Keep the live NPT coupling through State.copy without changing its historical
+    # component-checkpoint payload. PIMD and NPH already serialize their own tags.
+    __slots__ = ("_npt_couple", "_pimd_inertia")
     descriptor: str = "mttk_barostat"
 
     def __init__(
@@ -936,7 +939,7 @@ class MTTKBarostatExtension(Extension):
                 else None
             ),
         )
-        for name in ("_pimd_couple", "_nph_couple"):
+        for name in ("_pimd_couple", "_nph_couple", "_npt_couple", "_pimd_inertia"):
             if hasattr(self, name):
                 setattr(new, name, getattr(self, name))
         return new
@@ -971,7 +974,9 @@ class MTTKBarostatExtension(Extension):
             and self.component_taus == other.component_taus
             and self.pressure_dof == other.pressure_dof
             and getattr(self, "_pimd_couple", None) == getattr(other, "_pimd_couple", None)
-            and getattr(self, "_nph_couple", None) == getattr(other, "_nph_couple", None)
+            and getattr(self, "_pimd_inertia", None) == getattr(other, "_pimd_inertia", None)
+            and getattr(self, "_nph_couple", getattr(self, "_npt_couple", None))
+            == getattr(other, "_nph_couple", getattr(other, "_npt_couple", None))
             and self._optional_allclose(self.reference_box, other.reference_box)
             and self._optional_allclose(
                 self.reference_volume,

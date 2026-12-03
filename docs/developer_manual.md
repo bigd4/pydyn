@@ -1377,6 +1377,10 @@ to the same objects.
 - Normal-mode propagation retains coefficients for a bounded number of current
   timestep/temperature combinations. Exact and Cayley propagation both regenerate
   discarded coefficients on the current device and stream.
+  In the built-in ensembles the two centroid updates leave internal modes
+  unchanged. Apply one full-step Cayley map between those updates.
+  Two ordinary Cayley half steps have a different rotation angle and can
+  destabilize a ring mode when combined with physical forces.
 - Cartesian collective variables used by centroid umbrellas differentiate both
   positions and the cell under strain. The built-in `MolecularCount` uses
   `pydyn.bias.colvars.CartesianPCVectorLB` for the cell derivative at fixed
@@ -1461,8 +1465,13 @@ expose `model_for(property)` or one child through `providers()`. Declare the
 adapter's own dependencies and parameter keys when they affect the result.
 Unknown dependencies prevent geometry-only reuse. Portable model digests are
 computed at checkpoint boundaries.
-- Units: Angstrom, amu, ps, eV. `omega_max = 2P/(beta*hbar)`, so the stable
-  timestep shrinks as `1/P`; holding `omega_max*dt` fixed is the usual rule.
+Check live property support on the selected scalar route before serving a cached
+bead packet. During variable-cell preflight inspect declared candidates if the
+dispatcher cannot resolve the active route and a candidate may apply a centroid bias.
+- Units: Angstrom, amu, ps, eV. The largest ring frequency for even `P` is
+  `omega_max = 2P/(beta*hbar)`. Holding `omega_max*dt` fixed preserves time
+  resolution of that mode as the bead count increases. Choose the step to
+  resolve the physical forces and observables of interest as well.
 
 ### Anisotropic / shear MTK NPT and NPH (`PIMDMTKNPT`, `PIMDMTKNPH`)
 
@@ -1482,6 +1491,11 @@ computed at checkpoint boundaries.
     carries its coupling mode and classical identity. PIMD and classical MTK
     reject each other’s piston before integration. Untagged classical component checkpoints require
     a unique historical mode for the saved axes, damping times and degree count.
+    Live reuse checks both the mass convention and the axis coupling. Classical
+    NPH also checks the active stress target against the bound external work
+    before advancing. PIMD MTK requires virial support before barostat initialization.
+    A copied PIMD piston retains its bead and atom counts and the reference
+    temperatures used for the ring and piston chain. These must match on reuse.
     The PIMD and classical piston
     mass factors are `P*N` and `N+1`, respectively. Shear applies symmetric strain.
   - Purely diagonal configurations use `_evolve_diagonal_linear` (no `eigh` or
@@ -1495,10 +1509,9 @@ computed at checkpoint boundaries.
   separately assembled virial or omitting the `* volume` factor decouples the
   piston from the reported centroid-virial pressure.
 - **Piston mass and conserved enthalpy `P` scaling**:
-  - `prepare_barostat` overwrites `barostat.W` before every step with
-    `tau_i^2 * (P * N) * k_B * T_ref` (following i-PI `BaroMTK`), overriding the
-    classical `(N + 1) * k_B * T_ref * tau_i^2` seeded by
-    `MTTKNPTBarostatOp.extend_state`.
+  - The PIMD piston has `barostat.W[i] = tau_i^2 * (P * N) * k_B * T_ref`
+    at initialization, before the first observable is read. The integrator
+    uses the same reference-temperature mass throughout a temperature ramp.
   - Because `MTTKNPTBarostatOp` thermostats `box_p` at physical `k_B * T` (unlike
     BZP's `P * k_B * T`), `PIMDMTKNPH.get_conserved_energy` divides only the
     ring-polymer internal Hamiltonian by `P`:
@@ -1550,12 +1563,18 @@ same path. A completed snapshot is protected against overwrite. The reader
 supports legacy v2 top-level file pairs and checks their recorded provenance.
 MTK and biased PIMD drivers are outside this checkpoint format.
 
-**Restart TODO.** When PyDyn provides complete MD restart across its supported
-drivers, revisit low-level PIMD disk checkpoints for `numpy.random.RandomState`.
-Today an in-memory checkpoint can restore that generator, but the disk round
-trip with `allow_opaque=True` can silently resume a different random stream.
-Verify that the next draws match uninterrupted execution after a disk round
-trip, or reject an unsupported or missing generator state before applying it.
+<a id="pimd-restart-todo"></a>
+
+**PIMD restart TODO.** Address these cases with end-to-end MD restart. For each supported case, compare the first force, momenta and subsequent trajectory against uninterrupted integration. Refuse unsupported cases before publishing a snapshot or mutating the target.
+
+| Case | What can go wrong |
+|---|---|
+| Low-level disk save with `allow_opaque=True` and NumPy `RandomState` | The in-memory snapshot restores the generator, but the disk round trip can lose its state and change subsequent draws. Compare the next draws explicitly. |
+| Capturing step zero with a pending initializer | Copied beads can look valid before the source driver has run its initializer. The source initializes on its first step and the restored driver skips that work. Distinguish this from a completed initialization at step zero. |
+| One bead with scheduled Verlet updates and disabled displacement checks | If a pair crosses the cutoff between rebuilds, the continuous trajectory may still use stale candidates. Restoring rebuilds the list and can give a different force on the same frame. Check or capture the actual neighbor state before promising identical continuation. |
+| Fixed-cell bias behind a custom dispatcher with several candidate providers | The active umbrella may be missing from the recorded identity. A strict restore can then accept a force model that omits the bias and changes the next kick. Require an identifiable active route or refuse the snapshot. |
+| Overridden HotPP execution | Replacing `run_model` on an instance can change forces while keeping identical weights. Verify the execution identity or refuse automatic strong identification for such overrides. |
+| Earlier Cayley operator sequences | Runs that used two ordinary Cayley half steps follow a different numerical trajectory from the corrected full-step map. Check old operator signatures explicitly before claiming cross-version continuation. |
 
 ### Tests
 

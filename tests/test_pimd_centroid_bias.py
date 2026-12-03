@@ -20,8 +20,11 @@ import numpy as np
 import pytest
 
 from pydyn.bias.centroid import CentroidBiasBeadEvaluator, HarmonicUmbrella, centroid_of
-from pydyn.dynamics import BeadForceEvaluator, PIMDNPT, RingPolymerInitializer
+from pydyn.dynamics import (
+    BeadForceEvaluator, PIMDMTKNPH, PIMDMTKNPT, PIMDNPT, RingPolymerInitializer,
+)
 from pydyn.dynamics.beadforce import BeadForcePacket
+from pydyn.dynamics.ensembles import BarostatConfig
 from pydyn.forces import ForceEvaluator
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from pydyn.state import RingPolymerExtension, use_backend
@@ -471,13 +474,16 @@ def test_bzp_rejects_centroid_bias_before_initialization_or_a_step():
 
 
 @pytest.mark.parametrize("active_bias", [True, False])
-def test_bzp_checks_only_the_selected_transparent_property_routes(active_bias):
-    class Forward:
+@pytest.mark.parametrize("base", [object, ForceEvaluator])
+def test_bzp_checks_only_the_selected_transparent_property_routes(active_bias, base):
+    class Forward(base):
         bead_route_passthrough = True
         properties = PROPERTIES
 
         def __init__(self, bare, biased):
             self.bare, self.biased = bare, biased
+            if base is ForceEvaluator:
+                super().__init__(ForceEvaluator.from_model(bare).registry)
 
         def providers(self):
             return self.bare, self.biased
@@ -487,6 +493,9 @@ def test_bzp_checks_only_the_selected_transparent_property_routes(active_bias):
 
         def validate_properties(self, properties):
             self.model_for(FORCES).validate_properties(properties)
+
+        def invalidate(self, *args, **kwargs):
+            self.model_for(FORCES).invalidate(*args, **kwargs)
 
         def compute(self, *args, **kwargs):
             return self.model_for(FORCES).compute(*args, **kwargs)
@@ -503,6 +512,55 @@ def test_bzp_checks_only_the_selected_transparent_property_routes(active_bias):
             )
             sim.step()
             assert sim.step_count == 1
+
+
+class _BeadEvaluatorChoice:
+    properties = PROPERTIES
+
+    def __init__(self, first, second):
+        self.choices = (first, second)
+
+    def providers(self):
+        return self.choices
+
+    def validate_properties(self, properties):
+        self.choices[1].validate_properties(properties)
+
+    def compute(self, *args, **kwargs):
+        return self.choices[1].compute(*args, **kwargs)
+
+
+@pytest.mark.parametrize("ensemble_type", [PIMDNPT, PIMDMTKNPT, PIMDMTKNPH])
+def test_changing_cell_rejects_unresolved_centroid_bias_candidates(ensemble_type):
+    with use_backend("numpy"):
+        bare = BeadForceEvaluator(HarmonicProvider(), PROPERTIES)
+        route = _BeadEvaluatorChoice(bare, CentroidBiasBeadEvaluator(bare, HarmonicUmbrella()))
+        sim, _, beads = _seeded_driver(
+            _atoms(), initialize=False, ensemble_name="npt", force_evaluator=route
+        )
+        if ensemble_type is not PIMDNPT:
+            sim.ensemble = ensemble_type(route, BarostatConfig.iso(0.5))
+        sim.initializer = [RingPolymerInitializer(rng=np.random.default_rng(7))]
+        with pytest.raises(ValueError, match=r"centroid bias.*model_for"):
+            sim.initialize()
+        assert sim.step_count == 0
+        assert beads.bead_r is None and beads.bead_p is None
+
+
+@pytest.mark.parametrize("ensemble_name", ["npt", "nvt"])
+def test_unresolved_routes_can_run_when_their_candidates_are_compatible(ensemble_name):
+    with use_backend("numpy"):
+        bare = BeadForceEvaluator(HarmonicProvider(), PROPERTIES)
+        second = (CentroidBiasBeadEvaluator(bare, HarmonicUmbrella()) if ensemble_name == "nvt"
+                  else BeadForceEvaluator(HarmonicProvider(), PROPERTIES))
+        route = _BeadEvaluatorChoice(bare, second)
+        sim, _, _ = _seeded_driver(
+            _atoms(), initialize=True, ensemble_name=ensemble_name, force_evaluator=route
+        )
+        sim.step()
+        assert sim.step_count == 1
+        if ensemble_name == "nvt":
+            assert route.compute(sim.state, sim.conditions).bias_energy > 0.0
 
 
 @pytest.mark.parametrize("check_finite", [True, False])

@@ -131,3 +131,50 @@ def test_substep_weight_change_invalidates_plan(native, monkeypatch):
     monkeypatch.setattr(nhc, 'FOURTH_ORDER_COEFFS', (1., 0., 0.))
     with pytest.raises(RuntimeError, match='prepare'):
         sim.run(1)
+
+
+def _override_piston_check(sim, monkeypatch, method, level):
+    operator = sim.ensemble.op_list[0][0]
+    owner = operator.config if method == "validate_extension" else operator
+    target = type(owner) if level == "class" else owner
+    original = getattr(target, method)
+    calls = []
+
+    def check(*args, **kwargs):
+        calls.append(method)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(target, method, check)
+    return calls
+
+
+@pytest.mark.parametrize("method", ["check_binding", "_validate_piston", "validate_extension"])
+@pytest.mark.parametrize("level", ["instance", "class"])
+@pytest.mark.parametrize("backend", ["auto", "device"])
+def test_piston_validation_override_runs_on_prepared_step(native, monkeypatch, method, level, backend):
+    from pydyn.dynamics.compiler.npt import lower_program
+
+    sim = simulation()
+    sim.initialize()
+    calls = _override_piston_check(sim, monkeypatch, method, level)
+    program, _ = lower_program(sim)
+    assert program is None
+    sim.prepare(backend=backend)
+    calls.clear()
+    sim.step()
+    # There are two distinct chain operators and one shared configuration.
+    expected = 1 if method != "validate_extension" and level == "instance" else 2
+    assert len(calls) == expected
+
+
+@pytest.mark.parametrize("method", ["check_binding", "_validate_piston", "validate_extension"])
+@pytest.mark.parametrize("level", ["instance", "class"])
+def test_piston_validation_edit_invalidates_a_prepared_plan(native, monkeypatch, method, level):
+    sim = simulation()
+    sim.prepare()
+    before = sim.state.mttk_barostat.box_p.copy()
+    _override_piston_check(sim, monkeypatch, method, level)
+    with pytest.raises(RuntimeError, match="prepare"):
+        sim.step()
+    assert sim.step_count == 0
+    cp.testing.assert_array_equal(sim.state.mttk_barostat.box_p, before)

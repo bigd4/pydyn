@@ -504,6 +504,8 @@ An ensemble advances a `State` by one time step. Common choices:
   classical and PIMD dynamics. Older component checkpoints can resume when their
   saved settings identify the original coupling uniquely. The conserved enthalpy
   is available when the piston-chain temperature and stress targets are static.
+  To start a new constant-pressure stage at a different target, create a fresh
+  piston. Classical NPH checks the target against the bound external work before stepping.
 - `SpinLLG`: spin dynamics through LLG.
 
 The `Simulation` driver owns initialization, stepping, time, step count, and
@@ -809,6 +811,8 @@ input boundary when convenient.
 
 RPMD uses physical bead masses. The five ensembles live in `pydyn.dynamics.pimd`
 and are also available through `pydyn.dynamics`. All use the standard `Simulation`.
+The default internal-mode propagator is `kind="exact"`. Select `kind="cayley"`
+to apply one full-step Cayley rotation per integration step.
 
 | Ensemble | Class | Notes |
 |---|---|---|
@@ -833,9 +837,11 @@ The optional nonnegative integer `trajectory_seed` supplies independent streams
 for ring initialization, PILE particle noise and, for BZP, piston noise. An
 explicit component seed (including zero) or generator takes precedence. Omitting
 the trajectory seed preserves existing component and backend RNG behavior.
-The PIMD ensemble and coordination umbrella examples derive a separate ring
-initialization stream from `--seed`. Fresh trajectories use new initial draws;
-existing seeded ensemble checkpoints keep their thermostat and piston streams.
+The ensemble and coordination umbrella examples and the GPU acceptance runner
+derive a separate ring initialization stream from `--seed`. To rejudge a recorded
+acceptance run, pass its output directory to `pimd_rejudge.py --run`.
+Fresh trajectories use the new initial draws. Existing seeded ensemble
+checkpoints retain their thermostat and piston random streams.
 
 Bead forces normally use one scalar evaluation per bead. A model registered with
 `ForceEvaluator.from_model(model)` can implement `compute_batch` for a single
@@ -943,7 +949,10 @@ ensemble = PIMDNVT(
 ```
 
 Use a static umbrella with **fixed-box NVT**. A variable-cell ensemble rejects
-this bias before integration. Checkpoint capture also rejects a biased trajectory.
+this bias before integration. A custom evaluator that lists both biased and
+ordinary providers must identify the active provider for each property with
+`model_for(property)` before variable-cell integration.
+Checkpoint capture rejects an identified centroid bias.
 Adaptive and per-bead biases are outside this interface.
 
 For a coordination umbrella, `MolecularCount` uses the shortest Cartesian
@@ -1011,6 +1020,10 @@ stream. What is guaranteed:
   from that artifact at capture and independently at restore.
 - Capture or restore between complete steps. A call from an initializer or a
   force evaluation during a step raises before any checkpoint state is applied.
+  Complete initialization before saving step zero. For exact single-bead
+  continuation, keep Verlet displacement checks enabled. Other known limitations
+  include bias hidden by custom dispatch and runtime HotPP overrides.
+  [Deferred restart cases](developer_manual.md#pimd-restart-todo)
 - **No unknown dynamical components.** A driver carrying constraints, observers,
   updaters or hooks is refused, because none of them is captured.
 - **The resume driver is built with `initializer=[]`.** One that still carries

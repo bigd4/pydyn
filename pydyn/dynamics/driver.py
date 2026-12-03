@@ -226,6 +226,9 @@ class Simulation:
                 if callable(checker):
                     checker(argument)
 
+        check_extensions = getattr(self.ensemble, "_check_initial_extensions", None)
+        if callable(check_extensions):
+            check_extensions(self.state, conditions)
         initializers = self.initializer
         if initializers and self._trajectory_seed is not None:
             seeded_initializers = getattr(self.ensemble, "_trajectory_initializers", None)
