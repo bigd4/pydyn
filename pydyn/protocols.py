@@ -87,7 +87,11 @@ class DeclaredForceProviderLike(ForceProviderLike, Protocol):
 
 
 class BatchForceProviderLike(DeclaredForceProviderLike, Protocol):
-    """Optional batch evaluation of independent bead states on one device."""
+    """Optional batch evaluation of independent bead states on one device.
+
+    A provider may also declare a pure ``supports_bead_batch(bead_count, properties)``
+    predicate to select scalar dispatch before evaluation for unsupported requests.
+    """
 
     def compute_batch(
         self,

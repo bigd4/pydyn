@@ -1424,6 +1424,20 @@ empty packet. The existing `compute` method serves the configured superset.
 Packets own their arrays. A selected batch method's exception propagates to
 the caller; unknown and mixed routes use scalar evaluation.
 
+A provider may declare a pure `supports_bead_batch(bead_count, properties)`
+predicate. The evaluator checks it before the first provider call. The ordinary
+non-spin `MiaoForceModel` opts in only for an enabled multi-bead route. Each
+bead's neighbor query runs at its own geometry. Copy its borrowed directed
+edges and Cartesian image offsets before the next query, then shift atom
+indices into disjoint graphs. Each graph retains its own cell, volume and
+strain variable for virial differentiation. Process bounded groups in bead
+order on the current CuPy stream, order the Torch stream at entry and exit, and
+copy requested outputs before the next forward. Publish the packet only after
+all groups succeed. The scalar provider's cached geometry and results are
+independent. The edge cap applies to scalar forwards as well. Strict snapshots
+record enabled grouping on each force route independently of weight provenance.
+Legacy snapshots need matching evidence for a target with grouping enabled.
+
 Bead cache eligibility and checkpoint provenance follow the active route for each
 property, including transforming wrappers and ordered weighted components.
 A custom dispatch-only adapter can declare `bead_route_passthrough = True` and

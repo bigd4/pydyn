@@ -839,6 +839,29 @@ Bead forces normally use one scalar evaluation per bead. A model registered with
 call over the beads when it declares every requested property. Mixed routes and
 ordinary scalar models use their existing per-bead evaluation.
 
+For a non-spin HotPP TorchScript export that accepts atomic numbers and supports
+multiple independent graphs (the HotPP `ase-*.pt` export), set the maximum beads
+per forward on the model. Use a full directed neighbor list with the model cutoff.
+
+```python
+from pydyn import ForceEvaluator, MiaoForceModel
+from pydyn.dynamics import BeadForceEvaluator
+from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+
+model = MiaoForceModel(neighbor, "ase-model.pt", bead_batch_size=4)
+bead_evaluator = BeadForceEvaluator(ForceEvaluator.from_model(model), (POTENTIAL_ENERGY, FORCES, VIRIAL))
+```
+
+The default `bead_batch_size=1` and a one-bead ring both use scalar evaluation.
+Larger batches can improve GPU utilization and use more activation memory. Set
+`bead_batch_max_edges` to cap the total directed image edges in a forward. A
+single bead over the cap raises an error before model execution, including
+when a one-bead ring uses scalar evaluation. Strict restart checks the enabled
+batch size and edge cap even when model provenance was omitted.
+HotPP's `lammps-*.pt` export uses compact species indices and is incompatible
+with this input. In the PIMD ensembles example, select
+`--force-backend torchscript --bead-batch-size 4`.
+
 `get_estimators()` returns `K_cv`, `K_prim`, `K_vir`, `V_spring`, `PE`, `stress_cv`,
 `p_prim` and `p_cv`. Quote **`K_cv`**: it is the physical kinetic energy and has the
 smallest variance; `K_prim` is noisier and can come out negative with few beads.

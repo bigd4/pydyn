@@ -254,6 +254,7 @@ SIGNATURE_FIELDS = (
     "noise_algorithm",
     "ensemble",
     "bead_count",
+    "bead_batch",
     "temperature",
     "dt_ps",
     "propagator",
@@ -526,7 +527,7 @@ def validate(payload, state, extension, *, signature=None, allow_opaque=False,
     if compare_fields is not None:
         compare_fields = set(compare_fields)
         if signature is not None:
-            compare_fields.add("model_fingerprint")
+            compare_fields.update(("model_fingerprint", "bead_batch"))
         recorded_signature = {
             field: value for field, value in recorded_signature.items()
             if field in compare_fields
@@ -564,7 +565,7 @@ def validate(payload, state, extension, *, signature=None, allow_opaque=False,
             else:
                 same = saved == current
             if not same:
-                if field in PROVENANCE_FIELDS and isinstance(saved, list) and isinstance(current, list):
+                if field in (*PROVENANCE_FIELDS, "bead_batch") and isinstance(saved, list) and isinstance(current, list):
                     differing = next((i for i, (left, right) in enumerate(zip(saved, current))
                                       if left != right), min(len(saved), len(current)))
                     raise ValueError(
@@ -1478,9 +1479,12 @@ def restore_simulation(payload, simulation, *, thermostat=None, barostat=None,
         if legacy and "noise_algorithm" in payload_signature:
             raise ValueError("checkpoint noise_algorithm is missing its identity schema")
         verify_provenance = provenance or any(key in payload_signature for key in PROVENANCE_FIELDS)
+        # Older batched snapshots could record these limits in the provider digest.
+        batch_in_provider_identity = (schema == _IDENTITY_SCHEMA and "provider" in payload_signature
+                                      and "bead_batch" not in payload_signature)
         signature = require_signature(_build_signature(
             simulation, model_fingerprint=artifact, provenance=verify_provenance,
-            require_weights=False, legacy=legacy,
+            require_weights=False, legacy=legacy, batch_in_provider_identity=batch_in_provider_identity,
         ))
         compare_fields = set(signature)
     else:

@@ -331,7 +331,7 @@ def _force_routes_match(evaluator, registry, properties, routes):
         return False
 
 
-def _batch_force_method(registry, properties, routes):
+def _batch_force_method(registry, properties, routes, bead_count):
     """Resolve the opt-in callable for the requested, homogeneous routes."""
     if not routes:
         return None
@@ -343,5 +343,8 @@ def _batch_force_method(registry, properties, routes):
         return None
     declared = registry._declared_properties(provider)
     if declared is None or not declared.issuperset(properties):
+        return None
+    supports = getattr(provider, 'supports_bead_batch', None)
+    if supports is not None and (not callable(supports) or not supports(bead_count, properties)):
         return None
     return method
