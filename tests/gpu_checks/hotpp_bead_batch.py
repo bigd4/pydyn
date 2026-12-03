@@ -194,6 +194,49 @@ def test_cutoff_crossing_preserves_bead_isolation_and_centroid_bias(model_file):
     assert combined.bias_energy == expected.bias_energy and combined.bias_energy > 0
 
 
+@pytest.mark.parametrize(("batch_size", "forward_sizes"), [(1, [1, 1]), (2, [2])])
+@pytest.mark.parametrize(("distances", "builds"), [
+    pytest.param((2.60, 2.20), 2, id="outside-candidate-list"),
+    pytest.param((2.32, 2.28), 1, id="within-half-skin"),
+])
+def test_unchecked_verlet_schedule_checks_each_bead(model_file, monkeypatch, batch_size,
+                                                   forward_sizes, distances, builds):
+    state = ring(2)
+    state.box = cp.eye(3) * 12.0
+    coords = state.ring_polymer.bead_r
+    coords[:] = 0.0
+    # Both rings cross the physical cutoff. Only the large jump needs a rebuild.
+    coords[:, 1, 0] = cp.array(distances)
+    state.r = coords.mean(axis=0)
+    neighbor = VerletCudaNeighborList(2, 16, 2.3, skin=0.1, every=10, safety_check=False)
+    model, evaluator = make(model_file, batch_size, neighbor=neighbor)
+    calls = count_calls(model, monkeypatch)
+    _, reference = make(model_file, neighbor=SmallCellNeighborList(2.3))
+
+    expected = reference.evaluate(state)
+    cp.testing.assert_array_equal(expected.forces[0], 0.0)
+    assert float(expected.forces[1, 1, 0]) == pytest.approx(-0.06 * distances[1])
+    actual = evaluator.evaluate(state)
+    assert [size for size, _ in calls] == forward_sizes
+    compare(actual, expected)
+    assert neighbor.rebuild_count == builds
+    assert neighbor.reuse_count == 2 - builds
+
+
+def test_direct_hotpp_batch_uses_geometry_and_restores_singleton_schedule(model_file):
+    state = ring(2)
+    coords = state.ring_polymer.bead_r
+    coords[1] = coords[0] + 0.01
+    views = [BeadView(state, index) for index in range(2)]
+    neighbor = VerletCudaNeighborList(2, 16, 2.3, skin=0.1, every=1, check=False)
+    model, _ = make(model_file, 2, neighbor=neighbor)
+
+    model.compute_batch(views, None, properties=PROPS)
+    assert neighbor.rebuild_count == 1 and neighbor.reuse_count == 1
+    model.compute_batch(views[:1], None, properties=PROPS)
+    assert neighbor.rebuild_count == 2 and neighbor.last_rebuild_reason == "scheduled"
+
+
 def test_reject_standard_compact_species_embedding_before_forward(model_file, tmp_path):
     embeddings = pytest.importorskip("hotpp.layer.embedding")
     module = PairPotential()

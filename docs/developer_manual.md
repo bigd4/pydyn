@@ -1424,6 +1424,19 @@ empty packet. The existing `compute` method serves the configured superset.
 Packets own their arrays. A selected batch method's exception propagates to
 the caller; unknown and mixed routes use scalar evaluation.
 
+A built-in Verlet list serving a multi-bead force query checks each bead against
+the last build's displacement and cell bounds, including between scheduled
+checks with `safety_check=False`. Both scalar and batch paths apply the existing
+skin and cell policy. When candidates remain valid, filter them at the physical
+cutoff using the current bead geometry and preserve distinct periodic images.
+This includes eligible queries with `check=False`. Single-bead rings and
+ordinary MD retain their configured schedule.
+
+**Performance TODO.** Measure the rebuild rate as rebuilds per bead query for
+representative bead counts and systems. Where rebuilds are frequent, compare
+one candidate cache per bead with the shared list on the same trajectory and
+GPU. Record complete MD step time and peak GPU memory to assess the trade-off.
+
 A provider may declare a pure `supports_bead_batch(bead_count, properties)`
 predicate. The evaluator checks it before the first provider call. The ordinary
 non-spin `MiaoForceModel` opts in only for an enabled multi-bead route. Each

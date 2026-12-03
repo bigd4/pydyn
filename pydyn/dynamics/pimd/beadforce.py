@@ -44,6 +44,7 @@ from ...forces.evaluator import (
     _force_routes_match,
 )
 from ...forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+from ...neighbors._rebuild_policy import check_independent_geometries
 from .ringpolymer import _array_module
 from .routes import describe_force_routes, same_force_routes
 
@@ -617,7 +618,8 @@ class BeadForceEvaluator:
         # the previous packet as if it belonged to the new geometry.
         # 先在局部完成求值，全部成功后再发布。若先发布键，一旦 provider 抛异常就会留下
         # 「新身份 + 旧结果」的组合，下一次调用会把上一个力包当成新几何的结果返回。
-        packet = self._evaluate(state, context, bead_r, xp, requested, batch_method)
+        with check_independent_geometries(bead_r.shape[0]):
+            packet = self._evaluate(state, context, bead_r, xp, requested, batch_method)
         if current is not None:
             self._packet = packet
             self._geometry = current

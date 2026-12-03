@@ -839,6 +839,14 @@ Bead forces normally use one scalar evaluation per bead. A model registered with
 call over the beads when it declares every requested property. Mixed routes and
 ordinary scalar models use their existing per-bead evaluation.
 
+When multiple beads query the same built-in Verlet list, PyDyn checks each bead's
+coordinates and cell against the geometry at the last build. Nearby beads can
+reuse the candidates. If the skin no longer covers the bead, PyDyn rebuilds
+before computing forces, even between scheduled checks with `safety_check=False`.
+This applies to scalar and batched force evaluation. Even with `check=False`,
+a scheduled query can reuse valid candidates during a multi-bead call.
+Single-bead rings and ordinary MD use the configured neighbor schedule.
+
 For a non-spin HotPP TorchScript export that accepts atomic numbers and supports
 multiple independent graphs (the HotPP `ase-*.pt` export), set the maximum beads
 per forward on the model. Use a full directed neighbor list with the model cutoff.

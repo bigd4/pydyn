@@ -369,6 +369,10 @@
   explicit component RNG settings and shared active slots. Batch bead forces only
   when an unchanged built-in route resolves to one declared batch provider. Preserve
   per-bead input isolation, result ownership, requested properties and failure behavior.
+- Multi-bead force queries sharing a built-in Verlet list must validate every
+  bead against the rebuild geometry and skin/cell bounds, even off schedule
+  with `safety_check=False`. Reuse valid candidates with current-bead filtering
+  on scalar and batch routes. Preserve ordinary MD and single-bead scheduling.
 - Ordinary HotPP bead batching is opt-in. Snapshot each bead's directed image
   edges before the next neighbor query, preserve graph-local strain/virial and
   bead order, and copy chunk outputs on the caller's stream. Include enabled

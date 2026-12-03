@@ -6,6 +6,7 @@ from typing import Any, NamedTuple
 import cupy as cp
 import torch
 
+from ..neighbors._rebuild_policy import check_independent_geometries
 from .properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 
 
@@ -146,7 +147,8 @@ def evaluate_beads(provider, states, properties):
     device = torch.device("cuda", device_id)
     model_properties = provider.map_properties(list(props))
     result = {p: cp.empty((len(states), *tails[p]), dtype=cp.float64) for p in props}
-    with _torch_on_cupy_stream(device), torch.inference_mode(False), torch.enable_grad():
+    with (check_independent_geometries(len(states)), _torch_on_cupy_stream(device),
+          torch.inference_mode(False), torch.enable_grad()):
         start = 0
         for group in _groups(provider, states, n, device_id):
             _fill_group(provider, group, n, device, model_properties, result, start)
