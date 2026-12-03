@@ -369,6 +369,11 @@
   explicit component RNG settings and shared active slots. Batch bead forces only
   when an unchanged built-in route resolves to one declared batch provider. Preserve
   per-bead input isolation, result ownership, requested properties and failure behavior.
+- Ordinary HotPP bead batching is opt-in. Snapshot each bead's directed image
+  edges before the next neighbor query, preserve graph-local strain/virial and
+  bead order, and copy chunk outputs on the caller's stream. Include enabled
+  chunk limits in strict restart identity independently of optional provenance.
+  Enforce an enabled edge limit on scalar forwards, including one-bead rings.
 - Cartesian CV virials include both position and cell derivatives. Periodic vector
   code used inside a composed Cartesian CV must supply the partial cell derivative
   at fixed positions so a molecular virial is counted once. Select the shortest

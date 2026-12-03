@@ -794,6 +794,24 @@ simulation.run(steps)
 普通模型按 bead 逐次求力。通过 `ForceEvaluator.from_model(model)` 注册并明确声明所需属性的模型
 可以实现 `compute_batch`，用一次调用处理全部 bead。属性分配给多个模型时仍逐 bead 计算。
 
+对于按原子序数索引、支持多个独立图的非自旋 HotPP TorchScript 模型（HotPP 的 `ase-*.pt` 导出），
+可以在模型上设置每次前向最多处理多少个珠子。邻居表使用与模型截断半径相符的完整有向邻居表。
+
+```python
+from pydyn import ForceEvaluator, MiaoForceModel
+from pydyn.dynamics import BeadForceEvaluator
+from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+
+model = MiaoForceModel(neighbor, "ase-model.pt", bead_batch_size=4)
+bead_evaluator = BeadForceEvaluator(ForceEvaluator.from_model(model), (POTENTIAL_ENERGY, FORCES, VIRIAL))
+```
+
+默认的 `bead_batch_size=1` 和单珠环都走逐珠求力路径。较大批次有机会提高 GPU 利用率，
+也会增加模型中间激活的显存占用。可用 `bead_batch_max_edges` 限制一次前向的有向周期像边总数。
+单个珠子超过上限时会在模型前向前报错，单珠环逐珠求力时也检查。
+严格续跑会核对已启用的分块大小和边数上限，即使未记录模型来源也是如此。HotPP 的 `lammps-*.pt` 导出使用紧凑的
+元素编号，与此输入不兼容。PIMD 系综示例可用 `--force-backend torchscript --bead-batch-size 4` 开启。
+
 `get_estimators()` 返回 `K_cv`、`K_prim`、`K_vir`、`V_spring`、`PE`、`stress_cv`、
 `p_prim`、`p_cv`。**引用 `K_cv`**：它是物理动能且方差最小；`K_prim` 噪声更大，bead 少时
 可能为负。所有估计量都带有限 bead 离散化误差，量级随 `beta * hbar * omega` 增长，因此

@@ -233,6 +233,42 @@ def _active_routes(evaluator):
     return describe_force_routes(inner, properties, bead_wrappers=True)[1]
 
 
+def _bead_batch_settings(ensemble, *, require_model_identity=False):
+    """Record chunk limits by active route, independent of optional weight provenance."""
+    from ...forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+    from .routes import describe_force_routes
+
+    entries, providers, evaluators = [], {}, {}
+    for slot, evaluator in _ensemble_evaluators(ensemble):
+        if id(evaluator) not in evaluators:
+            properties = getattr(evaluator, "properties", (FORCES, POTENTIAL_ENERGY, VIRIAL))
+            evaluators[id(evaluator)] = describe_force_routes(
+                evaluator, properties, bead_wrappers=True, inspect_candidates=True
+            )[1]
+        for route in evaluators[id(evaluator)]:
+            unresolved = any(member.role == "unresolved" for member in route.members)
+            for member in route.members:
+                if member.role != "model":
+                    continue
+                owner = member.owner
+                if id(owner) not in providers:
+                    limits = _declared_mapping(owner, "checkpoint_bead_batch")
+                    if limits and require_model_identity:
+                        # Previous writers only preserved chunk settings in this digest.
+                        identity = _declared_mapping(owner, "checkpoint_model_identity")
+                        if not identity or any(key not in identity or identity[key] != value
+                                               for key, value in limits.items()):
+                            raise ValueError("the old checkpoint cannot verify this provider's bead_batch settings")
+                    providers[id(owner)] = limits
+                limits = providers[id(owner)]
+                if limits:
+                    if unresolved:
+                        raise ValueError(f"cannot verify bead_batch settings on unresolved {slot}/{route.property} route")
+                    entries.append({"slot": slot, "property": route.property,
+                                    "path": list(member.path), "limits": dict(limits)})
+    return entries
+
+
 def _artifact(node):
     identity = getattr(node, "model_fingerprint", None)
     if callable(identity):
@@ -535,7 +571,8 @@ def build_signature(simulation, *, model_fingerprint=None, require_weights=False
                             require_weights=require_weights, provenance=provenance, legacy=False)
 
 
-def _build_signature(simulation, *, model_fingerprint, require_weights, provenance, legacy):
+def _build_signature(simulation, *, model_fingerprint, require_weights, provenance, legacy,
+                     batch_in_provider_identity=False):
     # Fail with a named cause rather than an AttributeError deep inside.
     # 以具名原因失败，而不是在深处抛 AttributeError。
     for attribute in ("state", "ensemble", "context", "dt"):
@@ -576,6 +613,9 @@ def _build_signature(simulation, *, model_fingerprint, require_weights, provenan
         "coupling": _COUPLING,
     }
 
+    bead_batch = _bead_batch_settings(ensemble, require_model_identity=batch_in_provider_identity)
+    if bead_batch and not batch_in_provider_identity:
+        signature["bead_batch"] = bead_batch
     if not legacy:
         signature["identity_schema"] = _IDENTITY_SCHEMA
         signature["noise_algorithm"] = _noise_algorithm(simulation.state, extension)
@@ -607,11 +647,8 @@ def _build_signature(simulation, *, model_fingerprint, require_weights, provenan
         signature["tau_p"] = float(barostat.tau_p)
         signature["piston_mass"] = _piston_mass(ensemble, simulation.state, extension, temperature)
 
-    # Provenance: which objects the run used.  Off by default -- the core signature is
-    # what a driver can read directly, and the default restore does not recurse into
-    # providers or hash operator implementations.
-    # provenance：运行用了哪些对象。默认关闭——核心签名是 driver 能直接读到的部分，默认恢复
-    # 不递归 provider，也不哈希算子实现。
+    # Model weights and operator identities are opt-in. Checking public chunk limits
+    # in the core signature does not require serializing models or hashing operators.
     if provenance or require_weights:
         if legacy:
             from . import _legacy_provenance

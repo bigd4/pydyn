@@ -2,6 +2,9 @@
 
 from collections import OrderedDict
 from contextlib import nullcontext
+from pathlib import Path
+import subprocess
+import sys
 
 import cupy as cp
 import numpy as np
@@ -17,6 +20,12 @@ from pydyn.state import RingPolymerExtension, State, use_backend
 PROPERTIES = (FORCES, POTENTIAL_ENERGY, VIRIAL)
 P = 4
 N = 3
+
+
+def test_hotpp_bead_graphs_with_real_torch():
+    suite = Path(__file__).resolve().parent / "gpu_checks" / "hotpp_bead_batch.py"
+    subprocess.run([sys.executable, "-m", "pytest", str(suite), f"--confcutdir={suite.parent}",
+                    "-q", "-p", "no:cacheprovider"], check=True)
 
 
 def _make_state(xp):

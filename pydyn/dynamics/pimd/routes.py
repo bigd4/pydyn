@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ...forces.composite import LinearCombinationForceModel, _EXECUTION_ORIGINALS
-from ...forces.evaluator import ForceEvaluator, _checked_force_registry
+from ...forces.evaluator import ForceEvaluator, ForceRegistry, _checked_force_registry
 from ...forces.properties import POTENTIAL_ENERGY
 
 
@@ -22,16 +22,30 @@ class PropertyRoute:
     members: tuple
 
 
-def describe_force_routes(evaluator, properties, *, bead_wrappers=False):
+def describe_force_routes(evaluator, properties, *, bead_wrappers=False, inspect_candidates=False):
     """Resolve only requested properties and retain every layer that changes their values.
 
     A custom adapter can explicitly declare pure dispatch with
     `bead_route_passthrough = True`. Its model_for(property), or a single
     providers() entry, identifies the live child. Additional declared dependencies
     and parameter keys still apply. Ambiguous or overridden routing stays opaque.
+    Checkpoint validation may inspect declared candidates behind an unresolved
+    route to reject unverifiable chunk settings. They never establish dispatch.
     """
     registry = _checked_force_registry(evaluator)
     children = {}
+
+    def declared_children(node, providers):
+        if id(node) not in children:
+            declared = providers()
+            children[id(node)] = tuple(declared) if declared is not None else ()
+        return children[id(node)]
+
+    def unresolved(node, prop, path, ancestors, candidates):
+        members = [RouteMember(path, "unresolved", node)]
+        for index, child in enumerate(candidates):
+            members.extend(visit(child, prop, path + ("candidate", index), ancestors))
+        return members
 
     def visit(node, prop, path, ancestors):
         if node is None or id(node) in ancestors:
@@ -49,7 +63,16 @@ def describe_force_routes(evaluator, properties, *, bead_wrappers=False):
         if isinstance(node, ForceEvaluator):
             current = registry if node is evaluator else _checked_force_registry(node)
             if current is None:
-                return [RouteMember(path, "unresolved", node)]
+                candidates = ()
+                if inspect_candidates:
+                    providers = getattr(node, "providers", None)
+                    if callable(providers):
+                        candidates = declared_children(node, providers)
+                    # An override can omit registered models still reachable by scalar routing.
+                    if (type(getattr(node, "registry", None)) is ForceRegistry
+                            and getattr(providers, "__func__", None) is not ForceEvaluator.providers):
+                        candidates = (*candidates, *ForceEvaluator.providers(node))
+                return unresolved(node, prop, path, ancestors, candidates)
             try:
                 model = current.model_for(prop)
             except KeyError:
@@ -61,7 +84,8 @@ def describe_force_routes(evaluator, properties, *, bead_wrappers=False):
                 name in vars(node) or getattr(type(node), name) is not original
                 for name, original in _EXECUTION_ORIGINALS.items()
             ):
-                return [RouteMember(path, "unresolved", node)]
+                candidates = node.components.values() if inspect_candidates else ()
+                return unresolved(node, prop, path, ancestors, candidates)
             weights = tuple(node.weights.items())
             members = [RouteMember(path, "sum", node, (weights, node.retain_component_energy))]
             for index, (name, child) in enumerate(node.components.items()):
@@ -88,11 +112,10 @@ def describe_force_routes(evaluator, properties, *, bead_wrappers=False):
             except (KeyError, NotImplementedError):
                 child = None
         else:
-            if id(node) not in children:
-                declared = providers()
-                children[id(node)] = tuple(declared) if declared is not None else ()
-            entries = children[id(node)]
+            entries = declared_children(node, providers)
             child = entries[0] if len(entries) == 1 else None
+        if child is None and inspect_candidates and callable(providers):
+            return unresolved(node, prop, path, ancestors, declared_children(node, providers))
         if child is node:
             return [RouteMember(path, "model", node)]
         # Replacing a forwarding implementation in a subclass needs a new declaration.

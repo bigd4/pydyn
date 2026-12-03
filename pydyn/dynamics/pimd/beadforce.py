@@ -580,7 +580,7 @@ class BeadForceEvaluator:
             if _supports_batch_storage(bead_r, state.r, xp) and all(
                 member.role != "unresolved" for route in routes for member in route.members
             ):
-                batch_method = _batch_force_method(registry, requested, models)
+                batch_method = _batch_force_method(registry, requested, models, bead_r.shape[0])
         # Reading a provider parameter key or extra_key can change the active route.
         # The scalar call below resolves it again. Never publish under the old key or
         # bypass dispatch with a batch method selected from the previous configuration.

@@ -687,7 +687,12 @@ def test_example_cli_resume_uses_the_supplied_fingerprint(tmp_path, monkeypatch,
     ))
     monkeypatch.setattr(example, "read", lambda path: _atoms())
     monkeypatch.setattr(example, "VerletCudaNeighborList", ignore)
-    monkeypatch.setattr(example, "OptimizedMiaoForceModel", lambda *args, **kwargs: HarmonicProvider())
+    def optimized(neighbor, model, *, runtime_properties):
+        # Existing eager checkpoints include the order of this tuple in provider identity.
+        assert runtime_properties == ("potential_energy", "forces", "virial")
+        return HarmonicProvider()
+
+    monkeypatch.setattr(example, "OptimizedMiaoForceModel", optimized)
     monkeypatch.setattr(example, "build_simulation", lambda *args, **kwargs: (target.state, beads, ensemble, target))
     argv = [str(script), "--structure", "input.xyz", "--model-file", "model.pt",
             "--steps", "1", "--resume-from", str(tmp_path)]

@@ -31,6 +31,7 @@ from ase.io import read
 
 from pydyn import (
     ForceEvaluator,
+    MiaoForceModel,
     OptimizedMiaoForceModel,
     RingPolymerExtension,
     SimulationContext,
@@ -244,6 +245,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--structure", required=True)
     parser.add_argument("--model-file", required=True)
+    parser.add_argument("--force-backend", choices=("optimized", "torchscript"), default="optimized",
+                        help="optimized eager HotPP or an atomic-number-indexed TorchScript export")
+    parser.add_argument("--bead-batch-size", type=int, default=1,
+                        help="maximum beads per TorchScript forward (1 uses scalar evaluation)")
+    parser.add_argument("--bead-batch-max-edges", type=int,
+                        help="optional directed-edge budget for each multi-bead forward")
     parser.add_argument(
         "--ensemble",
         choices=("nve", "nvt", "npt", "npt-mtk", "nph"),
@@ -280,6 +287,12 @@ def main() -> int:
 
     if args.beads < 1 or args.steps < 1 or args.dt_fs <= 0.0:
         parser.error("require beads >= 1, steps >= 1 and dt-fs > 0")
+    if args.bead_batch_size < 1:
+        parser.error("--bead-batch-size must be positive")
+    if args.bead_batch_max_edges is not None and (args.bead_batch_max_edges < 1 or args.bead_batch_size == 1):
+        parser.error("--bead-batch-max-edges requires a positive limit and --bead-batch-size > 1")
+    if args.bead_batch_size > 1 and args.force_backend != "torchscript":
+        parser.error("bead batching requires --force-backend torchscript")
     if args.verify_restart and (args.save_checkpoint or args.resume_from):
         parser.error("--verify-restart cannot be combined with --save-checkpoint/--resume-from")
     if (args.save_checkpoint or args.resume_from or args.verify_restart) and args.ensemble not in ("nvt", "npt"):
@@ -291,15 +304,23 @@ def main() -> int:
     torch.set_float32_matmul_precision("highest")
     cp.random.seed(args.seed)
 
-    model = torch.load(args.model_file, map_location="cuda", weights_only=False)
     atoms = read(args.structure)
+    if args.force_backend == "torchscript":
+        cutoff = float(torch.jit.load(args.model_file, map_location="cpu").cutoff)
+    else:
+        model = torch.load(args.model_file, map_location="cuda", weights_only=False)
+        cutoff = float(model.cutoff)
     neighbor = VerletCudaNeighborList(
-        atoms.get_global_number_of_atoms(), args.max_neighbors, float(model.cutoff),
+        atoms.get_global_number_of_atoms(), args.max_neighbors, cutoff,
         skin=args.skin,
     )
-    provider = OptimizedMiaoForceModel(
-        neighbor, model, runtime_properties=(POTENTIAL_ENERGY, FORCES, VIRIAL)
-    )
+    if args.force_backend == "torchscript":
+        provider = MiaoForceModel(neighbor, args.model_file, bead_batch_size=args.bead_batch_size,
+                                  bead_batch_max_edges=args.bead_batch_max_edges)
+    else:
+        provider = OptimizedMiaoForceModel(
+            neighbor, model, runtime_properties=(POTENTIAL_ENERGY, FORCES, VIRIAL)
+        )
     evaluator = ForceEvaluator.from_model(provider)
 
     if args.verify_restart:

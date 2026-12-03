@@ -13,16 +13,25 @@ checkpoint/restart verification through the standard `Simulation` interface:
 
 ## Run an ensemble
 
-The CLI loads an eager MiaoNet through `OptimizedMiaoForceModel` and requires
-HotPP's `hotpp.inference.PreparedInference`. For a TorchScript carbon model,
-the Python interface accepts a `BeadForceEvaluator` wrapping the ordinary
-`MiaoForceModel`. Both use the same PIMD ensembles and restart functions.
+The default backend loads an eager MiaoNet through `OptimizedMiaoForceModel`
+and requires HotPP's `hotpp.inference.PreparedInference`. The `torchscript`
+backend uses `MiaoForceModel` with an atomic-number-indexed HotPP export.
+For a non-spin multi-graph export, set `--bead-batch-size` to group beads
+in one forward. The default is 1. The optional `--bead-batch-max-edges`
+caps directed edges per forward, including a single-bead forward. Strict restart
+checks both enabled limits even when only a model fingerprint was supplied.
 
 ```bash
 # NVT
 python examples/dynamics/pimd-ensembles/run.py \
     --ensemble nvt --beads 8 --temperature 300 \
     --structure cell.xyz --model-file model.pt
+
+# NVT with groups of up to four beads in the same HotPP forward
+python examples/dynamics/pimd-ensembles/run.py \
+    --ensemble nvt --beads 8 --temperature 300 \
+    --structure cell.xyz --model-file ase-model.pt \
+    --force-backend torchscript --bead-batch-size 4
 
 # Full triclinic MTK NPT with shear stress
 python examples/dynamics/pimd-ensembles/run.py \
