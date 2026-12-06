@@ -361,3 +361,13 @@ def test_boundary_refresh_failure_notifies_sampling_after_publication(factory):
     assert sim._failed
     with pytest.raises(RuntimeError, match='fresh'):
         sim.prepare(backend='device')
+
+
+@pytest.mark.parametrize("direct_step", [False, True], ids=["run", "step"])
+def test_resident_mtk_rejects_external_cell_swap(factory, direct_step):
+    from tests.test_mtk_cell_handedness import assert_external_cell_swap_rejected
+
+    sim, _, _ = factory()
+    report = sim.prepare(backend="device")
+    assert report["execution_type"] == "resident", report
+    assert_external_cell_swap_rejected(sim, direct_step)

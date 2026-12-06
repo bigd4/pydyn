@@ -1,5 +1,6 @@
 """Configuration for LAMMPS-style directional stress control."""
 
+import math
 from numbers import Real
 from typing import Mapping
 
@@ -31,6 +32,16 @@ COMPONENT_INDICES = {
     "xz": (0, 2),
     "yz": (1, 2),
 }
+
+
+def validate_mtk_cell(box):
+    """Classical MTK external work is defined for a right-handed cell."""
+    determinant = float(cp.linalg.det(cp.asarray(box, dtype=float)))
+    if not math.isfinite(determinant) or determinant <= 0:
+        raise ValueError(
+            "Classical MTK pressure control requires a finite, right-handed cell "
+            "with det(box) > 0"
+        )
 
 
 class BarostatConfig:

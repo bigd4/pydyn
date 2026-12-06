@@ -227,6 +227,10 @@
   constraint projection; do not substitute reduced DOF before that projection.
 - `State.volume` is nonnegative and remains a device scalar for a populated box;
   backend handedness/geometry validation remains independent.
+- Classical MTK pressure control requires a finite, positive signed cell
+  determinant at initialization and public `run`/direct `step` entry, including
+  with a copied piston. Check once per call across backends. Custom components
+  that write the cell must preserve handedness.
 - Fixed-spin `magnetic_moment` means dimensionless normalized magnetization.
   Spin NPT temperature reuses the extension's direction-based estimator and
   zero-denominator handling.

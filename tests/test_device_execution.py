@@ -161,3 +161,14 @@ def test_device_prepare_plain_ensemble_without_native(monkeypatch):
     sim.run(2)
     cp.testing.assert_allclose(sim.state.r, 0.02)
     assert sim.step_count == 2
+
+
+@pytest.mark.parametrize("direct_step", [False, True], ids=["run", "step"])
+def test_hybrid_mtk_rejects_external_cell_swap(native, direct_step):
+    from tests.test_mtk_cell_handedness import assert_external_cell_swap_rejected
+
+    require_verified_pressure_capture()
+    sim = simulation()
+    report = sim.prepare(backend="device")
+    assert report["execution_type"] == "hybrid", report
+    assert_external_cell_swap_rejected(sim, direct_step)
