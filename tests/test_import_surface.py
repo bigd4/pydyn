@@ -99,6 +99,24 @@ def test_importing_context_and_schedules_does_not_load_cupy():
     )
 
 
+def test_numpy_cell_basis_transformation_does_not_load_gpu_backends():
+    run_import_check(
+        """
+        import sys
+        import numpy as np
+        from pydyn import transform_cell_basis
+
+        source = np.diag([2., 3., -4.])
+        box, u = transform_cell_basis(source, True, reduce_cell=True, right_handed=True)
+        np.testing.assert_array_equal(box, u @ source)
+        assert np.linalg.det(box) > 0
+        assert "pydyn.state" not in sys.modules
+        assert "cupy" not in sys.modules
+        assert "torch" not in sys.modules
+        """
+    )
+
+
 def test_importing_pydyn_does_not_load_heavy_or_core_submodules():
     run_import_check(
         """

@@ -392,6 +392,49 @@ state = State().from_atoms(atoms)
 使用同一方向矢量估计式，分母接近零时返回零。对于只依赖方向的 Heisenberg 模型，
 仅改变磁矩大小不会缩放这一诊断温度。
 
+#### 导入时选择晶格基
+
+NumPy 或 CuPy 晶胞可直接传给 `transform_cell_basis(box, pbc, *, reduce_cell=False, right_handed=False)`。从 ASE 导入时，`State.from_atoms` 接受相同选项，默认返回状态。两个选项彼此独立，默认均关闭，保留输入基矢的顺序和朝向。
+
+- `reduce_cell=True` 保留手性。三根基矢均周期时做 Niggli 约化。两根周期时，在这两根基矢张成的平面内做 Gauss 约化，保留非周期基矢及其槽位。只有一根或没有周期基矢时保留输入基。
+- `right_handed=True` 将满秩左手胞转换为右手胞。三根输入基矢不张成三维空间时抛出 `ValueError`。已经约化的立方盒也可能是左手胞，控压器要求行列式为正时可开启此选项。
+
+下面的倾斜薄膜沿第一、三根基矢周期，中间一行指向真空方向。两个选项都在实验室坐标系中换基，保留粒子笛卡尔位置（含晶胞外的原子）和动量，并保留输入的 ASE `Atoms` 对象。
+
+```python
+import numpy as np
+from ase import Atoms
+from pydyn import State
+
+slab = Atoms("Si2", positions=[[0, 0, 0], [9, 1.5, 4.5]],
+             cell=[[4, 0, 2], [-6, -2, 12], [7, 3, 4]],
+             pbc=[True, False, True])
+state, U = State().from_atoms(
+    slab, reduce_cell=True, right_handed=True, return_transform=True,
+)
+np.testing.assert_allclose(state.box.get(), U @ slab.cell.array)
+np.testing.assert_array_equal(state.box.get()[1], slab.cell.array[1])
+```
+
+`return_transform=True` 一并返回状态和总整数换基矩阵 `U`，后者是主机上的 NumPy 数组。按行存储基矢时，`H_new = U @ H_old` 且 `abs(det(U)) = 1`。分数坐标行向量按 `s_old = s_new @ U` 映回原表示，周期映像的整数行向量也使用同一公式。复制状态、恢复检查点、创建或推进模拟均直接使用保存的晶胞。请按导入后的晶格基设置分方向的控压参数。
+
+直接用数组创建状态时，先对晶胞换基。函数返回独立的 `float64` 晶胞数组和 `int64` 矩阵 `U`。输入为 NumPy 晶胞时，两者均为 NumPy 数组。输入为 CuPy 晶胞时，两者均为 CuPy 数组，且位于输入晶胞所在的设备。PBC 可用一个标志设置全部三行，也可按行分别指定。下面用笛卡尔坐标直接创建同一个薄膜体系。
+
+```python
+import cupy as cp
+from pydyn import State, transform_cell_basis
+
+box = cp.array([[4., 0., 2.], [-6., -2., 12.], [7., 3., 4.]])
+pbc = cp.array([True, False, True])
+new_box, U = transform_cell_basis(box, pbc, reduce_cell=True, right_handed=True)
+r = cp.array([[0., 0., 0.], [9., 1.5, 4.5]])
+state = State(r=r, p=cp.zeros_like(r), m=cp.full(2, 28.085),
+              atomic_number=cp.array([14, 14]), box=new_box, pbc=pbc)
+cp.testing.assert_allclose(state.box, U @ box)
+```
+
+三维约化需要匹配的 ASE 和 NumPy 版本。ASE 3.20.0 和 3.20.1 的 Niggli 实现使用了自 NumPy 1.24 起移除的 `np.int`。已验证的组合包括 ASE 3.20.0 与 NumPy 1.23.5，以及 ASE 3.25.0 与 NumPy 2.2.6。
+
 ### 界面 DMI 与冻结 eager SOC 场
 
 `InterfacialDMIForceModel` 接收有向半键 `bonds` 和可选整数镜像 `images`，

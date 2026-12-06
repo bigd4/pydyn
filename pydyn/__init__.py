@@ -16,6 +16,7 @@ __version__ = "0.1.0"
 _LAZY_EXPORTS = {
     # Core classes
     "State": ".state",
+    "transform_cell_basis": "._cell_basis",
     "CanonicalSpinExtension": ".state",
     "TSPINNHThermostatExtension": ".state",
     "SimulationContext": ".context",
@@ -87,6 +88,7 @@ __all__ = [
     "UFMForceModel",
     "NEPForceModel",
     "State",
+    "transform_cell_basis",
     "CanonicalSpinExtension",
     "TSPINNHThermostatExtension",
     "SimulationContext",

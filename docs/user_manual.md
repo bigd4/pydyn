@@ -391,6 +391,74 @@ vectors in `atoms.info["spin"]`.
 denominator is near zero. Changing only the moment magnitudes in a
 direction-only Heisenberg model does not rescale this diagnostic temperature.
 
+#### Choosing the cell basis on import
+
+Use `transform_cell_basis(box, pbc, *, reduce_cell=False, right_handed=False)`
+with a NumPy or CuPy cell, or pass the same options to `State.from_atoms`
+when importing ASE atoms. The default basis preserves the input cell vectors
+in their original order and orientation. By default, `State.from_atoms` returns
+the state.
+
+- `reduce_cell=True` preserves handedness. With three periodic vectors it
+  performs Niggli reduction. With two it Gauss-reduces the pair in its own
+  plane and keeps the nonperiodic vector in its original slot. With one or zero
+  periodic vectors it keeps the input basis.
+- `right_handed=True` converts a left-handed full-rank cell to a right-handed
+  basis. It raises `ValueError` if the three input vectors do not span space.
+  A reduced cubic cell can still be left-handed, so request this option if
+  your barostat requires a positive determinant.
+
+This tilted film is periodic along the first and third cell vectors. The middle
+row spans the vacuum. Both options act on the lattice basis in the laboratory
+frame, preserving Cartesian positions (including atoms outside the cell) and
+momenta. The input ASE `Atoms` is preserved.
+
+```python
+import numpy as np
+from ase import Atoms
+from pydyn import State
+
+slab = Atoms("Si2", positions=[[0, 0, 0], [9, 1.5, 4.5]],
+             cell=[[4, 0, 2], [-6, -2, 12], [7, 3, 4]],
+             pbc=[True, False, True])
+state, U = State().from_atoms(
+    slab, reduce_cell=True, right_handed=True, return_transform=True,
+)
+np.testing.assert_allclose(state.box.get(), U @ slab.cell.array)
+np.testing.assert_array_equal(state.box.get()[1], slab.cell.array[1])
+```
+
+`return_transform=True` returns the state together with the total integer
+matrix `U` as a NumPy array on the host. For row-vector cells,
+`H_new = U @ H_old` and `abs(det(U)) = 1`. A row of fractional coordinates
+maps back as `s_old = s_new @ U`. Integer periodic-image rows use the same rule.
+Copying the state, restoring a checkpoint and starting or advancing a simulation
+use the stored cell directly. Configure direction-dependent barostat settings
+for the basis you import.
+
+With array inputs, transform the box before constructing the state. The
+function returns a separate `float64` cell and an `int64` matrix `U`. Both are NumPy
+arrays for a NumPy box, or CuPy arrays on the box's device for a CuPy box.
+Use one PBC flag for all three rows or one flag per row. Here the same film
+is constructed directly from its Cartesian coordinates.
+
+```python
+import cupy as cp
+from pydyn import State, transform_cell_basis
+
+box = cp.array([[4., 0., 2.], [-6., -2., 12.], [7., 3., 4.]])
+pbc = cp.array([True, False, True])
+new_box, U = transform_cell_basis(box, pbc, reduce_cell=True, right_handed=True)
+r = cp.array([[0., 0., 0.], [9., 1.5, 4.5]])
+state = State(r=r, p=cp.zeros_like(r), m=cp.full(2, 28.085),
+              atomic_number=cp.array([14, 14]), box=new_box, pbc=pbc)
+cp.testing.assert_allclose(state.box, U @ box)
+```
+
+For 3D reduction, use compatible ASE and NumPy versions. The Niggli routine
+in ASE 3.20.0 and 3.20.1 uses `np.int`, removed in NumPy 1.24. Tested combinations
+include ASE 3.20.0 with NumPy 1.23.5 and ASE 3.25.0 with NumPy 2.2.6.
+
 ### Interfacial DMI and frozen eager SOC fields
 
 `InterfacialDMIForceModel` accepts oriented half `bonds` and optional integer

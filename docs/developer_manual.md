@@ -515,6 +515,30 @@ class MyEnsemble(Ensemble):
 `Simulation.initialize()` validates `ensemble.required_properties` and
 `ensemble.required_extensions`, so metadata is not just documentation.
 
+## Cell basis on structure import
+
+`pydyn.transform_cell_basis` takes a 3×3 row-vector box and scalar or length-three
+PBC flags (booleans or integer 0/1). It returns a `float64` cell and an `int64`
+map as `(new_box, U)`. Both arrays own their storage and use the box's array
+backend and device. With both options off, return the
+original basis and identity map. Array callers can pass the chosen basis into
+the State constructor. `State.from_atoms` shares this implementation for ASE
+cell conversion before moving the cell to the device. Its default return is
+the state. Setting `return_transform=True` also returns the host NumPy map. Copies,
+checkpoint restoration and propagation use the stored cell.
+
+Use row vectors and compose every basis operation in the integer matrix `U`.
+Build `H_new = U @ H_old` from the original laboratory vectors. Pure reduction
+has `det(U) = +1`. Conversion of a left-handed cell has `det(U) = -1`.
+Three periodic vectors require a Niggli-reduced metric. Two require an
+in-plane Gauss reduction restricted to their rows and columns in `U`,
+including nonadjacent slots. Reduction is the identity in one or zero periodic
+dimensions. Right-handed conversion requires a full-rank cell even with
+partial PBC. Fractional coordinate and periodic-image rows transform by
+right multiplication with `U⁻¹` from old to new and with `U` from new to old.
+Cartesian arrays retain their laboratory components and positions retain their
+input images.
+
 ## State Extensions
 
 ### Fused thermostat chains

@@ -6,8 +6,9 @@ atomic positions, momenta, masses, and auxiliary properties like spins
 and thermostat/barostat variables.
 """
 
-from typing import Optional, Dict, Any, Union
+from typing import Optional, Dict, Any, Literal, Union, overload
 import cupy as cp
+import numpy as np
 from .constants import Constants
 from ase import Atoms
 
@@ -206,26 +207,58 @@ class State:
             return 0.0
         return cp.abs(cp.linalg.det(self.box))
 
-    def from_atoms(self, atoms: Atoms) -> "State":
-        """Load state from an ASE Atoms object.
-        从 ASE Atoms 对象加载状态。
+    @overload
+    def from_atoms(
+        self, atoms: Atoms, *, reduce_cell: bool = False, right_handed: bool = False,
+        return_transform: Literal[False] = False,
+    ) -> "State": ...
 
-        Args:
-            atoms: ASE Atoms object. / ASE Atoms 对象。
+    @overload
+    def from_atoms(
+        self, atoms: Atoms, *, reduce_cell: bool = False, right_handed: bool = False,
+        return_transform: Literal[True],
+    ) -> tuple["State", np.ndarray]: ...
 
-        Returns:
-            Self for method chaining. / 自身以便方法链接。
+    @overload
+    def from_atoms(
+        self, atoms: Atoms, *, reduce_cell: bool = False, right_handed: bool = False,
+        return_transform: bool,
+    ) -> Union["State", tuple["State", np.ndarray]]: ...
+
+    def from_atoms(
+        self, atoms: Atoms, *, reduce_cell: bool = False, right_handed: bool = False,
+        return_transform: bool = False,
+    ) -> Union["State", tuple["State", np.ndarray]]:
+        """Import an ASE structure, preserving Cartesian positions and momenta.
+
+        By default the input cell is copied as supplied. `reduce_cell` selects
+        Niggli reduction for three periodic vectors or in-plane Gauss reduction
+        for two. `right_handed` independently requests a positive determinant
+        and requires a full-rank cell. Neither option wraps the atoms.
+
+        Return self, or (self, U) when `return_transform=True`. U is a NumPy
+        integer matrix satisfying H_new = U @ H_input for row cell vectors.
+        仅在显式导入时换基；分数坐标和周期映像均按 s_input = s_new @ U 映射。
         """
+        cell = atoms.get_cell()
+        pbc = atoms.get_pbc()
+        if reduce_cell or right_handed or return_transform:
+            from ._cell_basis import transform_cell_basis
+
+            cell, transform = transform_cell_basis(
+                cell, pbc, reduce_cell=reduce_cell, right_handed=right_handed,
+            )
+
         self.N = len(atoms)
         self.r = cp.array(atoms.get_positions())
         self.p = cp.array(atoms.get_momenta())
         self.m = cp.array(atoms.get_masses())
-        self.box = cp.array(atoms.get_cell())
+        self.box = cp.array(cell)
         self.atomic_number = cp.array(atoms.get_atomic_numbers())
-        self.pbc = atoms.get_pbc()
+        self.pbc = pbc
         for _, ext in self.iter_extensions():
             ext.from_atoms(atoms)
-        return self
+        return (self, transform) if return_transform else self
 
     def to_atoms(self) -> Atoms:
         """Convert state to an ASE Atoms object.
