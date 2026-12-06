@@ -227,6 +227,12 @@
   constraint projection; do not substitute reduced DOF before that projection.
 - `State.volume` is nonnegative and remains a device scalar for a populated box;
   backend handedness/geometry validation remains independent.
+- `transform_cell_basis` supplies one implementation of optional Niggli (3D)
+  or in-plane Gauss (2D) reduction and independent right-handed conversion for
+  array callers and ASE import. Return an owned FP64 cell and an int64 row
+  map `U` on the input box's backend and device, with `H_new = U @ H_old`.
+  Pure reduction preserves handedness and nonperiodic rows. Apply the result
+  when constructing a State. Copies, restoration and dynamics use its stored basis.
 - Classical MTK pressure control requires a finite, positive signed cell
   determinant at initialization and public `run`/direct `step` entry, including
   with a copied piston. Check once per call across backends. Custom components
