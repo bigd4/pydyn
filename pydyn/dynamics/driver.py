@@ -100,6 +100,7 @@ class Simulation:
         self._initialized: bool = False
         self._execution_plan = None
         self._prepared_run_depth = 0
+        self._step_from_run = False
 
     def attach(self, callback: ObserverCallable, interval: int = 1) -> CallbackObserver:
         """Register ``callback(sim)`` after every N completed steps.
@@ -155,6 +156,15 @@ class Simulation:
         )
         return self.conditions
 
+    def _uses_mtk_barostat(self):
+        return any("mttk_barostat" in getattr(op, "required_extensions", ())
+                   for op, _ in getattr(self.ensemble, "op_list", ()))
+
+    def _validate_mtk_cell(self):
+        if self._uses_mtk_barostat():
+            from .ensembles.barostat import validate_mtk_cell
+            validate_mtk_cell(self.state.box)
+
     def initialize(self) -> None:
         """Initialize state, extensions, hooks and observers once."""
         if self._failed:
@@ -178,6 +188,7 @@ class Simulation:
         if self._initialized:
             return
 
+        self._validate_mtk_cell()
         if self.hooks:
             try:
                 inspect.signature(self.ensemble.step).bind(self.state, None, self.dt, hooks=self.hooks)
@@ -305,6 +316,8 @@ class Simulation:
             python_boundaries = (["step lifecycle", *sorted({b.reason for b in hybrid.boundaries})]
                                  if hybrid is not None else ["per-step Python dispatch"])
             readback_boundaries = ["existing provider checks"]
+        if self._uses_mtk_barostat():
+            readback_boundaries.append("MTK cell determinant at public run/step entry")
         return {
             "optimized": list(plan.optimized),
             "fallbacks": list(plan.fallbacks),
@@ -326,8 +339,13 @@ class Simulation:
 
     def step(self) -> None:
         """Advance one full timestep, then commit hooks before observation."""
+        # Only the run loop's own call shares its entry check.
+        from_run = self._step_from_run
+        self._step_from_run = False
         if self._failed:
             raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
+        if self._initialized and not from_run:
+            self._validate_mtk_cell()
         if self._execution_plan is not None and not self._prepared_run_depth:
             self._execution_plan.validate()
         try:
@@ -416,6 +434,11 @@ class Simulation:
         Args:
             nsteps: Number of timesteps to simulate. / 要模拟的时间步数。
         """
+        if self._failed:
+            raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
+        # A fresh positive-length run checks once, at initialization.
+        if self._initialized or nsteps <= 0:
+            self._validate_mtk_cell()
         if self._execution_plan is not None:
             self._execution_plan.validate()
         begin_run = getattr(self.ensemble, "begin_run", None)
@@ -429,8 +452,6 @@ class Simulation:
             try:
                 native = getattr(self._execution_plan, "resident_execution", None)
                 if native is not None:
-                    if self._failed:
-                        raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
                     try:
                         native.run(nsteps)
                     except BaseException as error:
@@ -438,6 +459,7 @@ class Simulation:
                         raise
                 else:
                     for _ in range(nsteps):
+                        self._step_from_run = True
                         self.step()
             except BaseException:
                 if end_run is not None:
@@ -450,6 +472,7 @@ class Simulation:
                 if end_run is not None:
                     end_run()
         finally:
+            self._step_from_run = False
             self._prepared_run_depth -= 1
 
     def finalize(self) -> None:

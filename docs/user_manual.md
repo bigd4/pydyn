@@ -560,6 +560,12 @@ See [atomic-fire](../examples/minimize/atomic-fire/README.md) and
 
 ## Directional NPT
 
+`MTTKNPT` and `SpinMTTKNPT` require a right-handed cell with a finite,
+positive `det(state.box)`. Exchanging two rows of an 8 Å cubic cell gives
+a determinant of −512 Å³ and a physical volume of 512 Å³. Initialization,
+public `run()` and direct `step()` raise `ValueError` for this cell,
+including when resuming with an existing piston.
+
 NPT uses LAMMPS-style component names:
 
 - normal components: `x`, `y`, `z`

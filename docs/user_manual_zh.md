@@ -536,6 +536,11 @@ driver.run(max_steps=2000, fmax=0.01)
 
 ## 分方向 NPT
 
+`MTTKNPT` 和 `SpinMTTKNPT` 要求晶胞为右手系，且 `det(state.box)` 有限并严格大于零。
+交换边长 8 Å 的立方晶胞的两行后，行列式为 −512 Å³，物理体积为 512 Å³。
+初始化、公开 `run()` 或直接调用 `step()` 遇到这种晶胞时均抛出 `ValueError`，
+沿用已有活塞续算时也会检查。
+
 NPT 使用 LAMMPS 风格的分量名称：
 
 - 法向分量：`x`、`y`、`z`

@@ -726,6 +726,11 @@ diagnostic/control tools.
 `BarostatConfig` defines active cell components and coupling. Follow these
 rules when changing NPT behavior:
 
+- Classical MTK static external work uses the signed cell determinant.
+  Check that `det(state.box)` is finite and positive before initializers or
+  piston setup and at each public `run` or direct `step` entry, including
+  prepared execution and copied pistons. A batched run needs one entry check.
+  Custom components that write the cell must preserve this condition.
 - Active components must have matching target stress entries.
 - A component requiring an axis also requires that axis to be periodic.
 - Coupled normal components must use identical schedules.
