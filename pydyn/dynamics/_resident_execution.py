@@ -35,19 +35,17 @@ def observer_interval(observer):
     return scheduled_interval(observer)
 
 
-def runtime_methods(sim):
+def runtime_methods(sim, target):
     from ._execution import function
     from ..schedules import as_schedule
     sources=[as_schedule(sim.context.target_temp if sim.context.target_temp is not None else 1.)]
-    target = sim.context.target_stress
-    sources.extend(v.source for v in stress_schedules(sim).values())
+    sources.extend(v.source for v in stress_schedules(target).values())
     return (function(sim.context.resolve),function(target.resolve) if target is not None else None,
             tuple(function(s.value_at) for s in sources),
             tuple((function(c.apply),c.removed_dof) for c in sim.context.constraints))
 
 
-def stress_schedules(sim):
-    target = sim.context.target_stress
+def stress_schedules(target):
     return {} if target is None else target._schedules
 
 
@@ -102,12 +100,16 @@ def native_support(sim, instructions=None):
     from ..schedules import Constant, LinearRamp, as_schedule, _RESIDENT_SCHEDULE_VALUES
     if type(as_schedule(sim.context.target_temp if sim.context.target_temp is not None else 1.)) not in (Constant, LinearRamp):
         return 'Custom temperature schedule retains Python execution'
-    if any(type(v.source) not in (Constant, LinearRamp) for v in stress_schedules(sim).values()):
+    if any(type(v.source) not in (Constant, LinearRamp) for v in stress_schedules(target).values()):
         return 'Custom pressure schedule retains Python execution'
     sources=[as_schedule(sim.context.target_temp if sim.context.target_temp is not None else 1.)]
-    sources.extend(v.source for v in stress_schedules(sim).values())
+    sources.extend(v.source for v in stress_schedules(target).values())
     if any(function(s.value_at) is not _RESIDENT_SCHEDULE_VALUES[type(s)] for s in sources):
         return 'Overridden schedules retain Python execution'
+    if config is not None:
+        # Native chunks skip Python step entry. Certify the current built-in
+        # curves even when the caller replaced them after initialization.
+        config.validate_specification(sim.context)
     base = binding.base
     physical = base.registry.default_model
     if type(physical) is not NEPForceModel or any(v is not physical for v in base.registry._providers.values()):
@@ -156,8 +158,10 @@ class ResidentExecution:
         self.service = service
         state = sim.state
         self.barostat = barostat = state.get_extension('mttk_barostat')
+        self.pressure_spec = sim.context.target_stress
         from .compiler.npt import pressure_config
         config = pressure_config(sim)
+        self.can_switch_pressure = config is not None and callable(getattr(sim.ensemble, "prepare_pressure_step", None))
         self.tensors = {}
         def tensor(a):
             return torch.from_dlpack(a)
@@ -212,7 +216,7 @@ class ResidentExecution:
             self.blas_scratch = (cp.empty((3,3)),cp.empty(3,dtype=cp.int32),cp.empty((),dtype=cp.int32))
             lu,piv,info=self.blas_scratch
             self.lu_addresses=cp.asarray([lu.data.ptr],dtype=cp.uintp)
-            from .ensembles.barostat import CELL_COMPONENTS,COUPLING_COMPONENTS
+            from .ensembles.barostat import CELL_COMPONENTS,COUPLING_COMPONENTS,active_stress_is_static
             dynamic_source = _drive_kernels.dynamic_source()
             self.dynamic_drive=cp.RawKernel(dynamic_source,'box_drive',options=('--fmad=false',))
             active=sum(1<<CELL_COMPONENTS.index(c) for c in config.components)
@@ -227,7 +231,7 @@ class ResidentExecution:
             cp.copyto(lu,s.box)
             self.blas.lu(self.lu_addresses.data.ptr,piv.data.ptr,info.data.ptr,stream)
             work=b.static_external_work()
-            if sim.conditions.target_stress_is_static and work is not None:
+            if active_stress_is_static(sim.conditions, config.components) and work is not None:
                 gradient=cp.empty((3,3))
                 _gradient((1,),(1,),(s.box,work.deviatoric_sigma,lu,piv,info,np.float64(work.hydrostatic_pressure),gradient))
                 if not _drive_kernels.update(config,v,kinetic,b.box_p,s.N,dt,gradient=gradient,physical=True):
@@ -344,7 +348,7 @@ class ResidentExecution:
             s=as_schedule(source)
             return ([s.value,s.value,0.,0.,factor] if type(s) is Constant
                     else [s.start,s.stop,s.start_time,s.end_time,factor])
-        stress=stress_schedules(self.sim)
+        stress=stress_schedules(self.pressure_spec)
         return [encode(self.sim.context.target_temp if self.sim.context.target_temp is not None else 1.,Constants.kB)]+[
             encode(stress[k].source,stress[k].factor) if k in stress else [0.,0.,0.,0.,1.]
             for k in ('x','y','z','xy','xz','yz')]
@@ -354,7 +358,10 @@ class ResidentExecution:
         p=self.physical; s=self.service
         from ..forces.nep_force import _RESIDENT_ORIGINALS as nep_methods
         from ._execution import function
-        return (runtime_methods(self.sim),self.sim.context.target_temp,repr(stress_schedules(self.sim)),
+        # Still validate the methods and values baked into the captured graphs.
+        # A replacement target is handled before launching another chunk.
+        target = self.pressure_spec if self.can_switch_pressure else self.sim.context.target_stress
+        return (runtime_methods(self.sim,target),self.sim.context.target_temp,repr(stress_schedules(target)),
                 tuple(id(function(getattr(p,k))) for k in nep_methods),
                 self.binding.key(),
                 (s._master.delay,s._master.every,s._master.check,s._master.safety_check) if s._master is not None else None,
@@ -387,6 +394,15 @@ class ResidentExecution:
             return
         stop = self.sim.step_count + nsteps
         while self.sim.step_count < stop:
+            if self.can_switch_pressure and self.sim.context.target_stress is not self.pressure_spec:
+                # The captured drive binds a reference stress tensor or a
+                # specific pressure schedule. Resume from the published state
+                # using the ordinary step entry to validate and bind the stage.
+                self.sim._clear_execution_plan()
+                for _ in range(stop - self.sim.step_count):
+                    self.sim._step_from_run = True
+                    self.sim.step()
+                return
             remaining = stop-self.sim.step_count
             for observer in self.sim.observers:
                 interval = observer_interval(observer) or 1

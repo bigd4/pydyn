@@ -1266,6 +1266,25 @@ def test_tspin_nve_energy_error_is_bounded_under_refinement():
     assert fine_max_error < coarse_max_error / 3.5
 
 
+@pytest.mark.parametrize("bound,toward", [(1., 0.), (-1., 0.), (0., -1.)])
+def test_pressure_roundoff_counts_two_representable_steps(bound, toward):
+    from pydyn.dynamics.ensembles.barostat_work import _same_pressure
+
+    second = math.nextafter(math.nextafter(bound, toward), toward)
+    third = math.nextafter(second, toward)
+    assert _same_pressure(bound, second) and _same_pressure(second, bound)
+    assert not _same_pressure(bound, third) and not _same_pressure(third, bound)
+
+
+def test_pressure_binding_compares_only_finite_values():
+    from pydyn.dynamics.ensembles.barostat_work import _same_pressure
+
+    assert _same_pressure(-0., 0.)
+    for value in (math.inf, -math.inf, math.nan):
+        assert not _same_pressure(value, value)
+        assert not _same_pressure(value, 0.)
+
+
 def test_static_external_work_decomposes_xy_nonhydrostatic_target(mock_state):
     from pydyn.dynamics.ensembles.barostat_work import build_static_external_work
 
@@ -1340,12 +1359,13 @@ class TestBarostatConfig:
         [
             (("x", "y", "z"), "xyz", 1),
             (("x", "y", "z"), "none", 3),
-            (("x", "y"), "xy", 2),
+            (("x", "y", "z"), "xy", 2),
+            (("x", "y"), "xy", 1),
             (("x",), "none", 1),
             (("x", "y", "z", "xy", "xz", "yz"), "none", 6),
         ],
     )
-    def test_pressure_dof_matches_lammps_semantics(
+    def test_pressure_dof_counts_independent_piston_modes(
         self,
         components,
         couple,
@@ -1828,7 +1848,7 @@ class TestThermostatAndBarostatDof:
         extension = mock_state.get_extension("mttk_barostat", required=True)
         kT = Constants.kB * 300.0
         assert extension.components == ("x", "y")
-        assert extension.pressure_dof == 2
+        assert extension.pressure_dof == 1
         assert cp.allclose(
             extension.W,
             cp.full(2, (mock_state.N + 1) * kT * 4.0),

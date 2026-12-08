@@ -26,9 +26,16 @@ tests/
 
 ## Running Tests
 
-### Run all tests
+During development and MR review, run the tests covering the current change.
+When all planned work and review fixes are complete, run the full suite on
+the final code and record the tested commit, results, skips and blockers in
+the MR. A completed passing run can be reused for the same code and tests.
+Documentation-only updates need a content and diff check.
+
+### Run all tests before merge
+
 ```bash
-python -m pytest tests/ -v
+python -m pytest tests/ -q
 ```
 
 ### Run specific test file
@@ -213,10 +220,10 @@ the CuPy NPT implementation:
 | --- | --- | ---: | --- |
 | `iso` | `x,y,z`, `couple=xyz` | 1 | Positive pressure reduces volume isotropically |
 | x-only | `x` | 1 | x changes while y and z remain bitwise fixed |
-| slab | `x,y`, `couple=xy` | 2 | x/y scale together and the z vacuum remains fixed |
+| slab | `x,y`, `couple=xy` | 1 | x/y scale together and the z vacuum remains fixed |
 | planar anisotropic | `x,y`, no coupling | 2 | Different targets produce different x/y strains |
 | shear | `xy` | 1 | Cell shape changes without changing volume or z vacuum |
-| ramp | scheduled `x,y`, `couple=xy` | 2 | Split and uninterrupted `run()` calls produce the same trajectory |
+| ramp | scheduled `x,y`, `couple=xy` | 1 | Split and uninterrupted `run()` calls produce the same trajectory |
 
 Run only this physical trend matrix with:
 
@@ -255,10 +262,10 @@ Key areas covered:
 
 ## Test Results
 
-Run the complete project suite on a working CuPy/CUDA environment:
+Run the pre-merge suite on a working CuPy/CUDA environment:
 
 ```bash
-python -m pytest -q
+python -m pytest tests/ -q
 ```
 
 The suite includes unit conversion, schedule resolution, pressure and particle

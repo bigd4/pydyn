@@ -172,6 +172,11 @@ def prepare(plan, sim):
     from .. import _native_device
     if getattr(_native_device, 'operator_plan_abi', None) != 4:
         raise RuntimeError('Native operator-plan ABI mismatch; rebuild the device extensions')
+    config = pressure_config(sim)
+    if (config is not None and len(config.active_normal_components) < 3
+            and not getattr(_native_device, 'active_axis_mtk', False)):
+        plan.fallbacks.append('Native device extension requires a rebuild for partial-axis MTK momentum')
+        return False
     from .._resident_state import ResidentState
     from .._device_execution import ResidentThermostatGraph
     import cupy as cp

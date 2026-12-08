@@ -78,13 +78,15 @@
   weights and retain an independent ASE-neighbor/FP64 reference for E/F/virial.
 
 - Keep reproducible tests under `tests/` for public behavior, scientific definitions, and meaningful regressions.
-- During feature development and fixes, run only the tests needed to validate the affected behavior. Batch related edits before testing; do not run the full suite after each edit or rerun passing tests without relevant changes or new evidence.
+- During development and MR review, batch related edits and run only the tests covering the affected behavior. Record the results in the MR and reuse passing results until relevant changes or new evidence warrant a rerun.
 - The isolated real-Torch sampling subprocess includes native spin checks; allow up to 3600 seconds for it to finish before treating a timeout as an infrastructure failure.
-- Before handing off a merge request containing code changes as ready for review, run the full suite once: `python -m pytest tests/ -q`. Fix failures caused by the change and rerun affected tests; repeat the full suite only when subsequent changes create broader regression risk.
-- For documentation-only changes, check the content and diff without running code tests. Report actual test results and any environment blockers or skipped coverage in the merge request; do not describe an incomplete run as passing.
+- Once planned work and review fixes are complete and a code MR is ready to merge, run `python -m pytest tests/ -q` once on the final code. Record the tested commit, results, skips and environment blockers in the MR. Label incomplete runs as such. Reuse a completed passing run for the same code and tests. If either changes, run the affected tests during development and the full suite on the new merge candidate.
+- For documentation-only changes, check the content and diff. Documentation-only commits can reuse the previous code revision's full-suite result with its tested commit identified.
 
 ## Merge requests
 
+- Place validation where a supported operation introduces or can change an input. Reuse that check while its assumptions hold. A repeated check in an integration loop or a GPU-to-host synchronization needs a concrete failure it prevents in that workflow.
+- When an edge case might block a merge, identify the simulation or extension workflow (or explicit API guarantee), how the failure is reached, and its effect. Include foreseeable input mistakes. Deliberately assembling inconsistent internal state without such a use case or guarantee is insufficient grounds for a blocker.
 - Agents may create branches, commits, pushes, and merge requests for requested work. Complete relevant verification and fixes, update the merge request, then hand off for review.
 - Do not merge, enable automatic merging, or push directly to `main`; the project owner performs the merge.
 
@@ -199,7 +201,7 @@
 
 - Diagonal NPT affine flow may bypass the eigensolve only for built-in normal-only barostat configurations and supported FP64 arrays. Derive this from component semantics, never a tolerance on current rates. Preserve the spectral fallback for shear/custom configurations, the zero-rate limit, MTK correction, stream ordering and owned outputs; compare full trajectories and deposited-history restarts at existing tolerances.
 
-- Direct normal-only NPT coefficients are per-call temporaries. Preserve normal-rate summation order, the active-axis MTK denominator and inactive-axis correction, source unit/division order, and owned outputs. Retain matrix preparation for unsupported storage/configuration and compare against both matrix and spectral references.
+- Direct normal-only NPT coefficients are per-call temporaries. Preserve normal-rate summation order, the active-axis MTK denominator, projection of the trace correction onto the controlled normals, source unit/division order, and owned outputs. Retain matrix preparation for unsupported storage/configuration and compare against both matrix and spectral references.
 
 - Fused box-momentum drives retain full/shear component extraction, ordered active-normal MTK summation, coupling order, and multiply-before-add updates. Reuse existing kinetic virial, static external-work gradient and dynamic volume calculations; do not replace the external-work model with instantaneous target pressure. Custom configurations, overrides and unsupported storage retain the component reference.
 
@@ -214,6 +216,47 @@
   structural protocols shared. Preserve lightweight package and plugin imports.
 - Keep dynamics, Monte Carlo, and minimization driver semantics distinct;
   compose embedded MC updates through the updater protocol.
+
+- Classical `MTTKNPT` and `MTTKNPH` count each coupled normal group, independent
+  active normal and active shear as one piston thermostat degree of freedom.
+  With all three normals active, `couple="xy"` gives two. Reuse a copied piston
+  only when its layout and coupling match. Check both before initialization
+  writes and at public run/step entry, including the NPH-to-NPT transition.
+  Match the receiving operator's piston chain length. Each of `R`, `xi` and
+  `p_xi` has `pchain` physical entries plus a unit-mass, zero-position,
+  zero-momentum dummy. Preserve compatible chain history during ensemble switches.
+  Use only schedules on the piston's active stress components when binding
+  reference-cell work, selecting the pressure drive and reporting static energy.
+  In the same driver a changed static target starts a new stage at the next
+  step's initial cell. Rebuild its reference work once, preserving particle
+  state, piston inertia and momentum, and thermostat chains. A scheduled active
+  target uses the current step's stress. A new driver adopting a copied piston must validate the saved
+  static binding against the requested active targets before initialization writes.
+  Compare finite static targets to the bound active components in eV/Å³ with
+  a tolerance of two adjacent FP64 intervals for both live changes and copied
+  pistons. Equivalent unit conversions retain the original work reference.
+  Keep all stress schedules available in the global context.
+  `SimulationContext.update_target_stress` replaces only the listed schedules.
+  Omitted components retain their units and simulation clock. Direct assignment
+  replaces the entire specification. Reject missing active components before
+  publishing conditions, writing state or preparing the resident drive.
+  Coupled normals require equal resolved pressure targets. Check the current
+  values before any step hook or operator writes state, without reevaluating schedules.
+- Classical `MTTKNPH` keeps the piston chain. Its extended enthalpy includes
+  reference-cell external work for static stress and piston temperature. An
+  overridden constant schedule evaluator must be treated as scheduled. Use the
+  shared driver check for cell handedness. Validate controlled-axis periodicity
+  and any copied piston's coupling and target binding before initialization writes.
+  Only initialization may create a missing piston. At every NPH step, require
+  the piston and establish the current pressure stage before step hooks or operators
+  can write state. MTK pressure components use laboratory Cartesian axes.
+  Every axis of a controlled component must lie in the span of the cell rows
+  selected by PBC, independent of their order.
+  Fresh piston masses require a finite positive reference temperature. Particle
+  momenta may be zero.
+- Classical MTK pressure specifications use the current
+  `validate_specification(self, context, *, defer_custom=False)` override contract.
+  Pass the keyword through when a custom configuration delegates to the base class.
 
 ## Public state and thermodynamic contracts
 

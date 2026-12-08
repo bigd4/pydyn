@@ -7,7 +7,7 @@ from .ensembles import _drive_kernels, _work_kernels
 
 
 def capture_drive(sim,module,op,dt,state,dummy,virial):
-    from .ensembles.barostat import CELL_COMPONENTS, COUPLING_COMPONENTS
+    from .ensembles.barostat import CELL_COMPONENTS, COUPLING_COMPONENTS, active_stress_is_static
     from cupyx import geterr
     if cp.__version__!='13.6.0' or not _work_kernels._KNOWN_LU or geterr()['linalg']!='ignore':
         raise RuntimeError('Pressure capture requires verified CuPy FP64 LU interface')
@@ -30,7 +30,7 @@ def capture_drive(sim,module,op,dt,state,dummy,virial):
         cp.copyto(lu,s.box)
         blas.lu(addresses.data.ptr,piv.data.ptr,info.data.ptr,stream)
         work = b.static_external_work()
-        if sim.conditions.target_stress_is_static and work is not None:
+        if active_stress_is_static(sim.conditions, config.components) and work is not None:
             gradient = cp.empty((3,3))
             _work_kernels._gradient((1,),(1,),(s.box,work.deviatoric_sigma,lu,piv,info,
                 np.float64(work.hydrostatic_pressure),gradient))

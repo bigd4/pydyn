@@ -148,22 +148,55 @@ class Simulation:
                     except Exception:
                         pass  # Keep the original integration/commit error.
 
-    def _resolve_conditions(self):
-        """Resolve numeric thermodynamic targets at the current clock."""
-        self.conditions = self.context.resolve(
+    def _resolve_conditions(self, check_entry=None):
+        """Resolve and check this clock's conditions before publishing them."""
+        conditions = self.context.resolve(
             step=self.step_count,
             time=self.time,
         )
-        return self.conditions
+        validate = getattr(self.ensemble, "validate_resolved_targets", None)
+        if validate is not None:
+            validate(conditions)
+        if check_entry is not None:
+            check_entry(self.state, conditions)
+        self.conditions = conditions
+        return conditions
 
-    def _uses_mtk_barostat(self):
-        return any("mttk_barostat" in getattr(op, "required_extensions", ())
-                   for op, _ in getattr(self.ensemble, "op_list", ()))
+    def _mtk_operators(self):
+        return [op for op, _ in getattr(self.ensemble, "op_list", ())
+                if "mttk_barostat" in getattr(op, "required_extensions", ())]
 
-    def _validate_mtk_cell(self):
-        if self._uses_mtk_barostat():
+    def _check_step_entry(self, state, conditions):
+        if self._execution_plan is not None:
+            from ._execution import custom_conditions
+            if custom_conditions(self.context):
+                self._execution_plan.validate()
+        stage = getattr(self.ensemble, "prepare_pressure_step", None)
+        if stage is not None:
+            stage(state, self.conditions, conditions, self._clear_execution_plan)
+        else:
+            check = getattr(self.ensemble, "check_step_entry", None)
+            if check is not None:
+                check(state, conditions)
+
+    def _validate_mtk_entry(self):
+        operators = self._mtk_operators()
+        if operators:
             from .ensembles.barostat import validate_mtk_cell
             validate_mtk_cell(self.state.box)
+            piston = self.state.get_extension("mttk_barostat")
+            if piston is not None:
+                for op in operators:
+                    check_layout = getattr(op, "check_piston_layout", None)
+                    if check_layout is not None:
+                        try:
+                            check_layout(piston)
+                        except ValueError:
+                            # A changed prepared configuration requires a new plan.
+                            # Check its signature without rebinding resident arrays.
+                            if self._execution_plan is not None:
+                                self._execution_plan.validate_structure()
+                            raise
 
     def initialize(self) -> None:
         """Initialize state, extensions, hooks and observers once."""
@@ -188,19 +221,21 @@ class Simulation:
         if self._initialized:
             return
 
-        self._validate_mtk_cell()
+        self._validate_mtk_entry()
         if self.hooks:
             try:
                 inspect.signature(self.ensemble.step).bind(self.state, None, self.dt, hooks=self.hooks)
             except TypeError as error:
                 raise TypeError("Ensemble does not support simulation hooks") from error
-        self._call_hooks("validate", self)
-
         validate_context = getattr(self.ensemble, "validate_context", None)
         if validate_context is not None:
             validate_context(self.context)
 
-        conditions = self._resolve_conditions()
+        check_entry = getattr(self.ensemble, "check_initial_entry", None)
+        if check_entry is None:
+            check_entry = getattr(self.ensemble, "check_step_entry", None)
+        conditions = self._resolve_conditions(check_entry)
+        self._call_hooks("validate", self)
 
         for init in self.initializer:
             init.initialize(self.state, conditions)
@@ -293,6 +328,10 @@ class Simulation:
                 "prepare_seconds": time.perf_counter() - start,
             }
 
+        if (self._initialized and hasattr(self.ensemble, "prepare_pressure_step")
+                and getattr(self.conditions, "target_stress_spec", None) is not self.context.target_stress):
+            self.ensemble.validate_context(self.context)
+            self._resolve_conditions(self._check_step_entry)
         self.initialize()
         from ._execution import ExecutionPlan
 
@@ -316,7 +355,7 @@ class Simulation:
             python_boundaries = (["step lifecycle", *sorted({b.reason for b in hybrid.boundaries})]
                                  if hybrid is not None else ["per-step Python dispatch"])
             readback_boundaries = ["existing provider checks"]
-        if self._uses_mtk_barostat():
+        if self._mtk_operators():
             readback_boundaries.append("MTK cell determinant at public run/step entry")
         return {
             "optimized": list(plan.optimized),
@@ -345,7 +384,7 @@ class Simulation:
         if self._failed:
             raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
         if self._initialized and not from_run:
-            self._validate_mtk_cell()
+            self._validate_mtk_entry()
         if self._execution_plan is not None and not self._prepared_run_depth:
             self._execution_plan.validate()
         try:
@@ -370,11 +409,7 @@ class Simulation:
         if not self._initialized:
             self.initialize()
 
-        conditions = self._resolve_conditions()
-        if self._execution_plan is not None:
-            from ._execution import custom_conditions
-            if custom_conditions(self.context):
-                self._execution_plan.validate()
+        conditions = self._resolve_conditions(self._check_step_entry)
         self._call_hooks("before_step", self)
         if self._execution_plan is not None:
             self._execution_plan.execute(self.state, conditions, self.dt)
@@ -438,7 +473,7 @@ class Simulation:
             raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
         # A fresh positive-length run checks once, at initialization.
         if self._initialized or nsteps <= 0:
-            self._validate_mtk_cell()
+            self._validate_mtk_entry()
         if self._execution_plan is not None:
             self._execution_plan.validate()
         begin_run = getattr(self.ensemble, "begin_run", None)

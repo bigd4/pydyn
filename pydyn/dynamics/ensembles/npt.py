@@ -8,7 +8,11 @@ import cupy as cp
 from ...constants import Constants
 from ...context import pressure_from_eVA3
 from ...forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
-from .barostat_work import external_work_energy, external_work_gradient_tensor
+from .barostat import COMPONENT_INDICES, active_stress_is_static, validate_target_components
+from .barostat_work import (
+    build_static_external_work, external_work_energy, external_work_gradient_tensor,
+    matches_pressure_binding, static_pressure_target, validate_pressure_binding,
+)
 from .nhc import (
     NoseHooverChainThermostatOp,
     MTTKNPTBarostatOp,
@@ -137,7 +141,7 @@ class BoxMomentumOp(Operator):
             drives = self.config.component_values(drive_input)
         barostat = state.get_extension("mttk_barostat", required=True)
         work = barostat.static_external_work()
-        if context.target_stress_is_static and work is not None:
+        if work is not None and active_stress_is_static(context, self.config.components):
             gradient_tensor = external_work_gradient_tensor(work, state.box)
             if _drive_kernels.update(self.config, drive_input, kinetic_virial,
                     barostat.box_p, state.N, dt, gradient=gradient_tensor,
@@ -192,7 +196,7 @@ class MomentumOp(Operator):
     def apply(self, state, context, dt):
         """Update atomic momenta with box deformation coupling.
         更新原子动量并考虑晶胞变形耦合。
-        dp/dt = F - (box_p + Tr(box_p)*I/3N)/W · p
+        The MTK trace correction acts on the controlled normal directions.
         """
         results = self.force_evaluator.compute(state, context, properties=[FORCES])
         self._apply_forces(state, context, dt, results[FORCES])
@@ -210,15 +214,18 @@ class MomentumOp(Operator):
         rate_tensor = self.config.rate_tensor(rates)
         active_normals = self.config.active_normal_components
         if active_normals:
-            normal_rates = {
-                name: rates[self.config.components.index(name)]
-                for name in active_normals
-            }
-            mtk_rate = (
-                sum(normal_rates.values())
-                / (len(active_normals) * state.N)
+            mtk_rate = sum(rates[self.config.components.index(name)] for name in active_normals) / (
+                len(active_normals) * state.N
             )
-            rate_tensor = rate_tensor + mtk_rate * cp.eye(3)
+            if len(active_normals) == 3:
+                rate_tensor = rate_tensor + mtk_rate * cp.eye(3)
+            else:
+                # Match the kinetic contribution used by BoxMomentumOp.
+                # A custom rate_tensor may return borrowed storage.
+                rate_tensor = rate_tensor.copy()
+                for name in active_normals:
+                    axis = COMPONENT_INDICES[name][0]
+                    rate_tensor[axis, axis] += mtk_rate
 
         state.p = _configured_evolution(
             self.config,
@@ -229,7 +236,72 @@ class MomentumOp(Operator):
         )
 
 
-class MTTKNPT(Ensemble):
+class _MTTKPressureEnsemble(Ensemble):
+    """Classical virial pressure and stress-target validation."""
+
+    def validate_context(self, context):
+        """Validate schedule-level barostat requirements."""
+        self.barostat.validate_specification(context, defer_custom=True)
+
+    def validate_resolved_targets(self, conditions):
+        """Check the pressures used by this step before anyone can write state."""
+        self.barostat.validate_coupled_targets(conditions.target_stress)
+
+    def check_initial_entry(self, state, context):
+        validate_target_components(context.target_stress, self.barostat.components)
+        piston = state.get_extension("mttk_barostat")
+        if piston is not None:
+            validate_pressure_binding(piston, context, self.barostat.components)
+
+    def check_step_entry(self, state, context, *, previous=None):
+        piston = state.get_extension("mttk_barostat", required=True)
+        validate_pressure_binding(piston, context if previous is None else previous,
+                                  self.barostat.components)
+
+    def prepare_pressure_step(self, state, previous, context, before_rebind):
+        """Change the external load at the step boundary, retaining the evolved piston."""
+        components = self.barostat.components
+        # Two scheduled stages can both have no static work, even if a replacement
+        # dropped a controlled axis. Check the new targets before accepting it.
+        spec = getattr(context, "target_stress_spec", None)
+        if spec is None or spec is not getattr(previous, "target_stress_spec", None):
+            validate_target_components(context.target_stress, components)
+        target = static_pressure_target(context, components)
+        if target == static_pressure_target(previous, components):
+            self.check_step_entry(state, context)
+            return
+
+        # Check the old binding and the incoming conditions before replacing work.
+        self.check_step_entry(state, context, previous=previous)
+        piston = state.get_extension("mttk_barostat", required=True)
+        # Compare to the bound load so successive small edits cannot drift away.
+        if matches_pressure_binding(piston, target, components):
+            return
+        self.barostat.validate(state, context)
+        work = (build_static_external_work(state.box, context.target_stress, components)
+                if target is not None else None)
+        before_rebind()
+        piston.bind_static_external_work(work)
+
+    def get_pressure(self, state, context):
+        """Calculate instantaneous pressure from virial.
+        从维里定理计算瞬时压力。
+
+        Returns pressure in GPa for reporting.
+        / 返回 GPa 单位的压力用于输出。
+        """
+        stress = self.get_stress(state, context, unit="GPa")
+        return float(cp.trace(stress) / 3)
+
+    def get_stress(self, state, context, unit="GPa"):
+        """Return the full pressure tensor, positive in compression."""
+        results = self.force_evaluator.compute(state, context, properties=[VIRIAL])
+        total_virial = results[VIRIAL] + state.kinetic_virial
+        conversion = pressure_from_eVA3(1.0, unit)
+        return total_virial / state.volume * conversion
+
+
+class MTTKNPT(_MTTKPressureEnsemble):
     """NPT ensemble using MTTK (Martyna-Tobias-Tuckerman-Klein) algorithm.
     使用MTTK算法的NPT系综。
     """
@@ -251,10 +323,6 @@ class MTTKNPT(Ensemble):
             (MTTKNPTBarostatOp(barostat), 0.5),
         ]
 
-    def validate_context(self, context):
-        """Validate schedule-level barostat requirements."""
-        self.barostat.validate_specification(context)
-
     def get_conserved_energy(self, state, context):
         """Calculate conserved quantity for MTTK NPT ensemble.
         计算MTTK NPT系综的守恒量。
@@ -269,8 +337,9 @@ class MTTKNPT(Ensemble):
         thermostat = state.get_extension("nh_thermostat", required=True)
         tdof = context.particle_dof(state)
         work = barostat.static_external_work()
-        if not context.target_stress_is_static or work is None:
+        if work is None or not active_stress_is_static(context, self.barostat.components):
             return None
+        validate_pressure_binding(barostat, context, self.barostat.components)
         external_energy = external_work_energy(work, state.box)
         barostat_energy = (
             cp.sum(barostat.p_xi**2 / barostat.R) / 2
@@ -291,23 +360,6 @@ class MTTKNPT(Ensemble):
             + external_energy
         )
         return float(conserved_energy)
-
-    def get_pressure(self, state, context):
-        """Calculate instantaneous pressure from virial.
-        从维里定理计算瞬时压力。
-
-        Returns pressure in GPa for reporting.
-        / 返回 GPa 单位的压力用于输出。
-        """
-        stress = self.get_stress(state, context, unit="GPa")
-        return float(cp.trace(stress) / 3)
-
-    def get_stress(self, state, context, unit="GPa"):
-        """Return the full pressure tensor, positive in compression."""
-        results = self.force_evaluator.compute(state, context, properties=[VIRIAL])
-        total_virial = results[VIRIAL] + state.kinetic_virial
-        conversion = pressure_from_eVA3(1.0, unit)
-        return total_virial / state.volume * conversion
 
 
 # Definition-time identities for effect-aware preparation; later overrides remain opaque.

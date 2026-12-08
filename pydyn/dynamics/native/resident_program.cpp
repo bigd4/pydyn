@@ -225,6 +225,7 @@ public:
     double time()const{return clock;}double last_time()const{return last_clock;}int64_t force_calls()const{return calls;}
 };
 void bind_resident_program(py::module_& m) {
+    m.attr("active_axis_mtk") = true;
     m.attr("operator_plan_abi")=4;
     py::class_<ResidentProgram>(m,"ResidentProgram")
       .def(py::init<std::map<std::string,torch::Tensor>,std::map<std::string,torch::Tensor>,std::vector<std::shared_ptr<DeviceGraph>>,

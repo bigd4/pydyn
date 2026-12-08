@@ -28,7 +28,8 @@ def test_flow_matches_matrix_reference(components, mode, dt):
     if mode=='position':b=source/mass[:,None]
     if mode=='momentum':
         correction=sum(rates[k] for k in range(len(components)))/(len(components)*n)
-        A=-(A+correction*cp.eye(3));b=Constants.e_to_mv2*source
+        active_axes = cp.diag(cp.asarray([axis in components for axis in "xyz"], dtype=float))
+        A=-(A+correction*active_axes);b=Constants.e_to_mv2*source
     expected=npt._configured_evolution(config,A,X,dt,b)
     cp.cuda.get_current_stream().synchronize()
     with cp.cuda.Stream(non_blocking=True) as stream:

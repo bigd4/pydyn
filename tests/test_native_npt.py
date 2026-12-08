@@ -73,6 +73,23 @@ def test_missing_extension_retains_cupy():
     sim.run(2)
 
 
+def test_older_native_affine_uses_cupy_for_partial_pressure(native, monkeypatch):
+    from pydyn import TargetStress
+    from tests.test_npt_emt import make_copper_simulation
+
+    monkeypatch.delattr(native, "active_axis_mtk", raising=False)
+    config = BarostatConfig(("x", "y"))
+    targets = TargetStress.constant({"x": 0.0, "y": 0.0})
+    sim = make_copper_simulation(target_stress=targets, barostat=config)
+    report = sim.prepare()
+    assert any("CuPy fusion retained" in reason for reason in report["fallbacks"])
+    assert sim._execution_plan.native_executor is None
+    sim.run(2)
+    reference = make_copper_simulation(target_stress=targets, barostat=config)
+    reference.run(2)
+    cp.testing.assert_allclose(sim.state.p, reference.state.p, rtol=0, atol=1e-11)
+
+
 def test_native_plan_and_runtime_force_fallback(native):
     from pydyn import TargetStress
     from tests.test_npt_emt import make_copper_simulation

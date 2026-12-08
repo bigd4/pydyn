@@ -15,7 +15,7 @@ __global__ void advance(FlowConfig cfg, int mode, const double* x, const double*
         double correction = 0.0;
         for (int k=0; k<cfg.count; ++k) correction += bp[k] / w[k];
         correction /= (double)(cfg.count * cfg.n);
-        double z = -(rate + correction) * cfg.half_dt;
+        double z = index < 0 ? 0.0 : -(rate + correction) * cfg.half_dt;
         c[axis] = exp(z);
         c[3+axis] = fabs(z)<1e-12 ? 1.0+z/2.0+z*z/6.0 : expm1(z)/z;
         z = rate * cfg.dt;

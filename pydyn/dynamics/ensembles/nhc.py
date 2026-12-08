@@ -18,7 +18,8 @@ from ...state import (
     NHThermostatExtension,
     TSPINNHThermostatExtension,
 )
-from .barostat_work import build_static_external_work, build_target_stress_tensor
+from .barostat import COUPLING_COMPONENTS, active_stress_is_static
+from .barostat_work import build_static_external_work, validate_pressure_binding
 from . import _chain_kernels
 
 
@@ -36,7 +37,7 @@ Thermostat (NVT):          Barostat (NPT):
 eta, p_eta, Q              xi, p_xi, R
 p (atomic momenta)         box_p (cell momenta)
 sum(p^2/m)                 sum(box_p^2)/W
-dof * kT (3NkT)            cell_dof * kT (9kT)
+dof * kT                   independent piston modes * kT
 """
 
 FOURTH_ORDER_COEFFS = (
@@ -65,9 +66,9 @@ class MTTKNPTBarostatOp(Operator):
             - p: atomic momenta, (N,3)                         [amu*A/ps]
             - box: cell vectors, (3,3)                         [A]
             ------------------------------- extend:
-            - xi: barostat chain positions, (pchain,)          [unitless]
-            - p_xi: barostat chain momenta, (pchain,)          [eV*ps]
-            - R: barostat chain masses, (pchain,)              [eV*ps^2]
+            - xi: barostat chain positions, (pchain + 1,)      [unitless]
+            - p_xi: barostat chain momenta, (pchain + 1,)      [eV*ps]
+            - R: barostat chain masses, (pchain + 1,)          [eV*ps^2]
             - box_p: active component momenta, (P,)            [eV*ps]
             - W: active component masses, (P,)                 [eV*ps^2]
             -------------------------------------------
@@ -77,36 +78,8 @@ class MTTKNPTBarostatOp(Operator):
         """
         if state.has_extension("mttk_barostat"):
             barostat = state.get_extension("mttk_barostat", required=True)
-            if (
-                barostat.components != self.config.components
-                or barostat.component_taus != self.config.component_taus
-                or barostat.pressure_dof != self.config.pressure_dof
-            ):
-                raise ValueError(
-                    "Existing barostat extension does not match "
-                    "BarostatConfig"
-                )
-            if context.target_stress_is_static:
-                expected_target = build_target_stress_tensor(
-                    context.target_stress,
-                    self.config.components,
-                )
-                if (
-                    barostat.reference_target_stress is None
-                    or not cp.allclose(
-                        barostat.reference_target_stress,
-                        expected_target,
-                    )
-                ):
-                    raise ValueError(
-                        "Existing barostat extension has incompatible "
-                        "static target stress"
-                    )
-            elif barostat.reference_target_stress is not None:
-                raise ValueError(
-                    "Existing barostat extension has incompatible "
-                    "scheduled target stress"
-                )
+            self.check_piston_layout(barostat)
+            validate_pressure_binding(barostat, context, self.config.components)
             return
 
         self.config.validate(state, context)
@@ -122,7 +95,7 @@ class MTTKNPTBarostatOp(Operator):
         xi = cp.zeros(self.pchain + 1)  # barostat chain positions
         p_xi = cp.zeros(self.pchain + 1)  # barostat chain momenta
         work = None
-        if context.target_stress_is_static:
+        if active_stress_is_static(context, self.config.components):
             work = build_static_external_work(
                 state.box,
                 context.target_stress,
@@ -137,20 +110,63 @@ class MTTKNPTBarostatOp(Operator):
             p_xi=p_xi,
             components=self.config.components,
             component_taus=self.config.component_taus,
-            pressure_dof=self.config.pressure_dof,
-            reference_box=work.reference_box if work is not None else None,
-            reference_volume=work.reference_volume if work is not None else None,
-            reference_target_stress=(
-                work.target_stress if work is not None else None
-            ),
-            reference_hydrostatic_pressure=(
-                work.hydrostatic_pressure if work is not None else None
-            ),
-            reference_deviatoric_sigma=(
-                work.deviatoric_sigma if work is not None else None
-            ),
+            pressure_dof=self.pressure_dof,
+            couple=self.config.couple,
         )
+        barostat.bind_static_external_work(work)
         state.register_extension(barostat)
+
+    @property
+    def pressure_dof(self):
+        return self.config.pressure_dof
+
+    def check_piston_layout(self, piston):
+        """Validate a stored piston at a simulation boundary or during adoption."""
+        self._check_piston_metadata(piston)
+        if not bool((piston.R[-1] == 1) & (piston.xi[-1] == 0) & (piston.p_xi[-1] == 0)):
+            raise ValueError("Piston chain dummy must have unit mass and zero position and momentum")
+
+    def _check_piston_metadata(self, piston):
+        """Check coupling and chain dimensions without reading device values."""
+        if piston.couple is not None and piston.couple != self.config.couple:
+            raise ValueError("Existing barostat extension has a different coupling")
+        if (piston.components != self.config.components
+                or piston.component_taus != self.config.component_taus):
+            raise ValueError("Existing barostat extension does not match BarostatConfig")
+        if piston.couple is None:
+            self._check_legacy_coupling(piston)
+        if piston.pressure_dof != self.pressure_dof:
+            raise ValueError(
+                f"Stored piston has {piston.pressure_dof} degrees of freedom, "
+                f"but this coupling requires {self.pressure_dof}; start with a fresh piston"
+            )
+        expected_shape = (self.pchain + 1,)
+        for name in ("R", "xi", "p_xi"):
+            shape = getattr(getattr(piston, name, None), "shape", None)
+            if shape == expected_shape:
+                continue
+            if shape and len(shape) == 1 and shape[0] > 0:
+                raise ValueError(
+                    f"Stored piston chain {name} has {shape[0] - 1} links, "
+                    f"but the receiving operator requires {self.pchain}"
+                )
+            raise ValueError(
+                f"Piston chain {name} must have shape {expected_shape} including "
+                f"the final dummy, got {shape}"
+            )
+
+    def _check_legacy_coupling(self, piston):
+        """Identify untagged pistons using the counting rule of their writer."""
+        damping = dict(zip(piston.components, piston.component_taus))
+        candidates = []
+        for name, group in COUPLING_COMPONENTS.items():
+            if not all(axis in damping for axis in group) or len({damping[axis] for axis in group}) > 1:
+                continue
+            old_dof = 1 if name == "xyz" and piston.components == ("x", "y", "z") else len(damping)
+            if old_dof == piston.pressure_dof:
+                candidates.append(name)
+        if candidates != [self.config.couple]:
+            raise ValueError("Legacy piston metadata does not establish the configured coupling")
 
     def apply(self, state, context, dt):
         """Apply barostat update with 4th-order integration.

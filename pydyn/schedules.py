@@ -112,3 +112,12 @@ __all__ = [
 
 # Original implementations eligible for native execution.
 _RESIDENT_SCHEDULE_VALUES = {Constant: Constant.value_at, LinearRamp: LinearRamp.value_at}
+_BUILTIN_SCHEDULE_VALUES = {**_RESIDENT_SCHEDULE_VALUES, PiecewiseConstant: PiecewiseConstant.value_at}
+
+
+def _is_constant_schedule(schedule):
+    """Only the original constant evaluator certifies a static target."""
+    return (
+        isinstance(schedule, Constant)
+        and getattr(schedule.value_at, "__func__", None) is _RESIDENT_SCHEDULE_VALUES[Constant]
+    )
