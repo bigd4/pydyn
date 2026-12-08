@@ -171,6 +171,19 @@
 - Result invalidation must not replace independent neighbor-list safety checks. Optimized integrators must own saved forces and receive external state-mutation notifications.
 - Property planning may expand requests only within explicitly declared read-before-write operators and provider input lifetimes; preserve operation order, time coefficients, and opaque predictor evaluations.
 
+## Fixed-cell PIMD
+
+- Treat unwrapped bead arrays as primary. Publish their means to State after
+  propagation and preserve internal modes when applying centroid constraints.
+  Use physical bead masses, the orthonormal centroid normalization, and one
+  full Cayley rotation per step between physical half kicks.
+- With `RemoveCOMMomentum`, subtract one `kB*T/V` from `p_prim` for the
+  whole system at every bead count. Use the actual centroid momenta in
+  `stress_cv` and preserve the one-bead classical mechanical pressure in `p_cv`.
+- Enforce per-bead neighbor validity on scalar and batch routes even with
+  scheduled safety checks disabled. Keep distinct periodic image edges and
+  own each bead's results/graph buffers before a provider can reuse them.
+
 ## Dynamics package boundaries
 
 - Defer automatic cyclic garbage collection while Python submits a CUDA graph

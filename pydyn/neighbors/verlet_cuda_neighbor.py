@@ -11,6 +11,7 @@ import numpy as np
 from ._cell_list import build_candidates, smallest_stretch
 from ._candidate_sort import sort_candidate_rows
 from ._image_kernels import image_geometry
+from ._rebuild_policy import geometry_check_required
 from ._state_checks import scan_state, reduce_status
 from ._lammps_rebuild import corner_motion, single_image_cell, displacement_expired
 
@@ -25,7 +26,8 @@ class VerletCudaNeighborList:
     ``every/delay/check`` control scheduled rebuilds. ``safety_check=True`` also
     checks otherwise ineligible steps and overrides delays before interactions
     can be missed. False explicitly selects unchecked LAMMPS-like intervals.
-    Without explicit ``step``, the schedule counts neighbor queries.
+    Without explicit ``step``, the schedule counts neighbor queries. Multi-bead
+    force calls check each geometry against the build reference before reuse.
 
     Default ``cell_policy='lammps'`` subtracts box-corner motion from skin, then
     checks atom motion in the image chosen at rebuild. Small/mixed-PBC cells
@@ -159,10 +161,11 @@ class VerletCudaNeighborList:
             return "zero_skin"
         age = step - self._build_step
         eligible = age >= self.delay and age % self.every == 0
-        if eligible and not self.check:
-            return "scheduled"
-        if not eligible and not self.safety_check:
-            return None
+        if not geometry_check_required.get():
+            if eligible and not self.check:
+                return "scheduled"
+            if not eligible and not self.safety_check:
+                return None
         if changed_box and self.cell_policy == "lammps":
             # The elementary corner rule bounds shifts from one periodic cell.
             # Preserve the proven affine bound for small/multiple-image cells.

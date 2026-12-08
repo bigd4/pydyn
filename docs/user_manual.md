@@ -802,6 +802,75 @@ For an x/y-controlled slab, omitting the z target, setting it to a constant,
 or supplying a z ramp gives the same trajectory and extended enthalpy. If a
 controlled stress or the piston temperature varies with time, the method returns `None`.
 
+## Fixed-cell path-integral MD
+
+Use `PIMDNVE` for Hamiltonian ring-polymer dynamics or `PIMDNVT` for PILE-L
+temperature control. Both use the ordinary `Simulation` driver. The example
+initializes eight beads at 300 K in a periodic copper cell and samples the
+centroid-virial kinetic energy and bead-averaged potential energy in eV.
+
+```python
+import cupy as cp
+from ase.build import bulk
+from pydyn import (
+    EMTForceModel, FORCES, ForceEvaluator, POTENTIAL_ENERGY,
+    RingPolymerExtension, SimulationContext, State, VIRIAL,
+)
+from pydyn.dynamics import BeadForceEvaluator, PIMDNVT, RingPolymerInitializer, Simulation
+
+state = State().from_atoms(bulk("Cu", cubic=True))
+state.register_extension(RingPolymerExtension(P=8))
+forces = BeadForceEvaluator(
+    ForceEvaluator.from_model(EMTForceModel()), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+)
+ensemble = PIMDNVT(forces, tau=0.1, seed=27, kind="cayley")
+sim = Simulation(
+    state, SimulationContext(target_temp=300.0), dt=0.00025,
+    initializer=[RingPolymerInitializer(rng=cp.random.default_rng(26))],
+    ensemble=ensemble,
+)
+sim.run(4)
+values = ensemble.get_estimators(state, sim.conditions)
+print(values["K_cv"], values["PE"])
+```
+
+For NVE, construct `PIMDNVE(forces, kind="cayley")` and retain the target
+temperature. It sets the ring spring frequencies. The default `kind="exact"`
+uses harmonic normal-mode rotations. Cayley uses one full-step rotation for
+the internal modes. At one bead the springs vanish and NVE reduces to velocity
+Verlet. In NVT, `tau` is the centroid damping time in ps. The example seeds
+the initializer and the thermostat independently.
+
+Bead coordinates and momenta have shape `(P, N, 3)`. Store each atom's ring
+in a common unwrapped image. The public `state.r` and `state.p` are bead
+means. The initializer samples internal modes and momenta at the requested
+temperature. Use `Thermal(sim).kinetic_energy` for the physical kinetic
+estimator and `Thermal(sim).centroid_kinetic_energy` for the instantaneous
+energy of the centroid momenta. Check convergence in bead count and timestep
+for the observable of interest. Full estimator output also includes
+`K_prim`, `K_vir`, `V_spring`, `p_prim`, `p_cv` and `stress_cv`.
+Pressure and stress are in GPa and require a positive volume.
+
+With `RemoveCOMMomentum`, both pressure estimators report mechanical pressure
+in the center-of-mass frame. At one bead, `p_cv` equals the classical virial
+pressure computed from that frame's momenta and forces. The primitive estimator
+`p_prim` subtracts one `kB*T/V` for the whole system at any bead count, where
+`T` is the target temperature. The two estimators agree in the canonical
+average and can fluctuate differently from frame to frame. For a finite,
+translationally invariant periodic system, add `kB*T/V` to this average to
+obtain the equation-of-state pressure including free center-of-mass translation.
+
+The scalar route evaluates the physical potential on each bead. Eligible
+providers may evaluate independent bead graphs in a batch. Each bead checks
+its own geometry against the neighbor candidates, including when the usual
+safety checks run less often or are disabled. For non-spin HotPP TorchScript, set `bead_batch_size` on
+`MiaoForceModel` (default 1). Batching requires a full directed list and an
+atomic-number export that accepts independent graphs. The optional
+`bead_batch_max_edges` caps the directed edges per forward.
+
+Atomic trajectory frames
+contain the centroid. Complete PIMD trajectory restart is pending.
+
 ## Magnetic Monte Carlo
 
 PyDyn provides a standalone Metropolis Monte Carlo driver and an updater that

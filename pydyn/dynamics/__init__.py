@@ -11,6 +11,16 @@ _LAZY_EXPORTS.update({
     "VelocityInitializer": ".initializer",
     "MaxwellBoltzmannDistribution": ".initializer",
     "TSPINMaxwellBoltzmannDistribution": ".initializer",
+    "RingPolymerInitializer": ".pimd",
+    "BeadForceEvaluator": ".pimd",
+    "PIMDBase": ".pimd",
+    "PIMDNVE": ".pimd",
+    "PIMDNVT": ".pimd",
+    "BeadKickOp": ".pimd",
+    "CentroidDriftOp": ".pimd",
+    "ModePropagationOp": ".pimd",
+    "PILELangevinOp": ".pimd",
+    "ESTIMATOR_KEYS": ".pimd",
 })
 
 __all__ = list(_LAZY_EXPORTS)
