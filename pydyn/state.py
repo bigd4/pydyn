@@ -817,6 +817,7 @@ class MTTKBarostatExtension(Extension):
         reference_target_stress: Optional[cp.ndarray] = None,
         reference_hydrostatic_pressure: Optional[float] = None,
         reference_deviatoric_sigma: Optional[cp.ndarray] = None,
+        couple: Optional[str] = None,
     ) -> None:
         """Initialize MTTK barostat extension.
         初始化 MTTK 恒压器扩展。
@@ -836,6 +837,7 @@ class MTTKBarostatExtension(Extension):
         self.components = tuple(components)
         self.component_taus = tuple(float(value) for value in component_taus)
         self.pressure_dof = int(pressure_dof)
+        self.couple = couple
         self.reference_box = reference_box
         self.reference_volume = reference_volume
         self.reference_target_stress = reference_target_stress
@@ -848,7 +850,16 @@ class MTTKBarostatExtension(Extension):
 
     def load_state_dict(self, payload, state, conditions):
         """Validate configured layout before replacing dynamic variables."""
-        _load_extension_state(self, payload, ('components', 'component_taus', 'pressure_dof'))
+        legacy = isinstance(payload, dict) and payload.get("couple") is None
+        if legacy:
+            # Older NPT frames did not record which normals were coupled.
+            # Accept their existing layout, retaining that uncertainty on reuse.
+            payload = dict(payload, couple=self.couple)
+        _load_extension_state(
+            self, payload, ('components', 'component_taus', 'pressure_dof', 'couple')
+        )
+        if legacy:
+            self.couple = None
 
     def copy(self) -> "MTTKBarostatExtension":
         """Create a copy of this extension.
@@ -866,6 +877,7 @@ class MTTKBarostatExtension(Extension):
             components=self.components,
             component_taus=self.component_taus,
             pressure_dof=self.pressure_dof,
+            couple=self.couple,
             reference_box=(
                 self.reference_box.copy()
                 if self.reference_box is not None
@@ -889,6 +901,14 @@ class MTTKBarostatExtension(Extension):
             ),
         )
         return new
+
+    def bind_static_external_work(self, work):
+        """Replace only the external-work reference at a pressure-stage boundary."""
+        self.reference_box = work.reference_box if work is not None else None
+        self.reference_volume = work.reference_volume if work is not None else None
+        self.reference_target_stress = work.target_stress if work is not None else None
+        self.reference_hydrostatic_pressure = work.hydrostatic_pressure if work is not None else None
+        self.reference_deviatoric_sigma = work.deviatoric_sigma if work is not None else None
 
     def static_external_work(self):
         """Return static external-work data, or None for scheduled targets."""
@@ -921,6 +941,7 @@ class MTTKBarostatExtension(Extension):
             self.components == other.components
             and self.component_taus == other.component_taus
             and self.pressure_dof == other.pressure_dof
+            and self.couple == other.couple
             and self._optional_allclose(self.reference_box, other.reference_box)
             and self._optional_allclose(
                 self.reference_volume,

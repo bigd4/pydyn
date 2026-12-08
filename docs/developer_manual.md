@@ -209,7 +209,7 @@ adding costs. The native complete-step timing uses a different probe setup.
 
 6. **Sampling output bookkeeping avoids repeated host transfers.** For same-device plain CUDA tensors, contiguous FP64 outputs of at most 131072 elements are packed into at most 1 MiB of temporary storage and checked with one finite reduction. Larger or heterogeneous outputs retain individual reductions with batched scalar-flag readback. Failed packed checks recheck original tensors to locate the first invalid field. Required output shapes/dtypes/devices are still checked, CPU/mixed-device/subclass tensors retain serial validation, and the first failing field is reported in dictionary order. No validity is cached: both speculative evaluation and commit recheck mutable outputs. The adapter reuses its fixed virial permutation only on the same device and CUDA stream; converted virials still own their reordered storage. Histories, clones, transaction order and checkpoint content are unchanged. `tools/_sampling_outputs_reference.py` retains serial checks and per-call index creation for regression and complete-step benchmarks.
 
-7. **Normal-only NPT flow prepares axis coefficients directly.** Supported built-in configurations with contiguous FP64 operands compute three exponential/exprel pairs from box momentum and mass in one small kernel. A second kernel applies box, position or momentum evolution without constructing a rate matrix, velocity array or scaled-force array. Momentum retains the ordered normal-rate sum and the `active_count * N` MTK denominator, including inactive axes; source division/unit conversion precedes multiplication by timestep and exprel. Coefficients are fresh on every call, never reused across geometry/state updates. Shear/custom configurations, overridden rate builders and unsupported layouts retain the matrix/spectral paths. `tools/_npt_coefficients_reference.py` restores matrix preparation for paired trajectory and benchmark checks.
+7. **Normal-only NPT flow prepares axis coefficients directly.** Supported built-in configurations with contiguous FP64 operands compute three exponential/exprel pairs from box momentum and mass in one small kernel. A second kernel applies box, position or momentum evolution without constructing a rate matrix, velocity array or scaled-force array. The momentum kernel sums the normal rates in component order, divides by `active_count * N`, and adds this MTK correction only on the controlled normals. Source division/unit conversion precedes multiplication by timestep and exprel. Coefficients are fresh on every call, never reused across geometry/state updates. Shear/custom configurations, overridden rate builders and unsupported layouts retain the matrix/spectral paths. `tools/_npt_coefficients_reference.py` restores matrix preparation for paired trajectory and benchmark checks.
 
 8. **Exact geometry comparison reduces to a status flag.** Checked contiguous FP64 force-cache and sampling snapshots use a parallel block comparison and a per-call status scalar, avoiding a full boolean mask followed by a separate reduction. Floating equality remains numeric: NaN never matches and signed zeros match. Same-dtype integer species retain all bits; PBC, parameter, extension, dtype, shape and device checks stay at their existing boundaries. Unsupported storage retains generic comparison, and every call initializes its own flag on the current stream. `tools/_geometry_reduction_reference.py` retains the former mask reductions for paired validation.
 
@@ -271,6 +271,17 @@ Small interrupted validation runs are not throughput or statistical-ensemble tes
   metadata to reject incompatible reuse.
 - Examples are part of the API surface. Add or update an example when a feature
   introduces a new workflow.
+
+### Validation boundaries
+
+Validate inputs where a workflow first accepts them or allows them to change,
+before the operation writes dependent state. In a pressure-controlled run,
+changing the target from 1 to 5 GPa between two `run()` calls represents a
+new loading stage. Omitting a controlled axis when replacing the whole target
+is a foreseeable input error at that boundary. If two coupled pressure schedules can diverge
+during a run, compare their resolved values at the affected step. Reuse a prior
+check while its assumptions hold. Rechecking in each operator or synchronizing
+the GPU with the host needs a concrete failure it prevents.
 
 ## Package Map
 
@@ -755,11 +766,66 @@ rules when changing NPT behavior:
   piston setup and at each public `run` or direct `step` entry, including
   prepared execution and copied pistons. A batched run needs one entry check.
   Custom components that write the cell must preserve this condition.
-- Active components must have matching target stress entries.
+- `SimulationContext.update_target_stress` uses the supplied unit for the
+  listed components and preserves each omitted component's schedule, conversion
+  factor and time origin. Direct assignment replaces the entire specification.
+  Before using a new specification, check that every active component has a
+  target. Reject an incomplete replacement before publishing conditions, writing
+  simulation state or capturing a resident pressure drive.
 - A component requiring an axis also requires that axis to be periodic.
-- Coupled normal components must use identical schedules.
-- Static target stress can report a conserved energy; scheduled target stress
-  returns `None` for conserved energy.
+- Reject incompatible built-in pressure schedules on coupled normal components
+  at initialization, even if their initial values agree. Before the first state
+  write in each step, compare the coupled targets in the resolved conditions.
+  Reuse those values without calling the schedules
+  again. A mismatch raises `ValueError` before hooks or operators advance the state.
+- A custom `BarostatConfig` overriding `validate_specification(self, context, *, defer_custom=False)`
+  should forward `defer_custom` by keyword to the base method. Classical NPT and NPH
+  pass `True` because the driver checks coupled target values at each step. For schedule
+  declarations, use `context.target_stress` on a `SimulationContext` and
+  `context.target_stress_spec` on a `ResolvedSimulationContext` when supplied.
+- Classical `MTTKNPT` and `MTTKNPH` use the same `pressure_dof` in the piston
+  chain feedback and its extended-energy term. Each coupled normal group,
+  uncoupled active normal, and active shear contributes one. With three
+  active normals and `couple="xy"`, the first chain variable targets
+  `2 * K_piston = 2 * kB * T`. Both x and y contribute to `K_piston`.
+- In classical NPT and NPH the piston’s MTK kinetic correction sums the
+  kinetic virial on active normal axes. Apply the matching particle momentum
+  correction to those same axes. With only x and y active, its coefficient is
+  `(rate_x + rate_y) / (2 * N)` on x and y and zero on z, including for
+  `couple="xy"`. Apply physical forces on all axes. The native affine and
+  resident device extensions (`_native_npt`, `_native_device`) declare this
+  rule through `active_axis_mtk`. Older builds fall back for partial-axis
+  control. Rebuild the corresponding extension to enable that native path.
+- When a new classical NPT driver receives a copied NPH state, validate the
+  piston's active components, damping times, coupling and mode count before
+  initializers, hooks or ensemble extensions write to the state. The same
+  mode count can describe different groups (e.g. `xy` and `xz`). Reuse the
+  compatible piston and its chain.
+  Recheck an existing piston's binding at public `run()` and `step()` entry.
+  For older states lacking a coupling tag, the stored metadata must uniquely
+  identify the coupling under the writer's original counting rule.
+- A copied piston must match the receiving operator's `pchain` before any
+  initializer writes. The chain masses `R`, positions `xi`, and momenta
+  `p_xi` each have shape `(pchain + 1,)`. The final entry is a dummy with
+  unit mass and zero position and momentum. Matching chains retain their
+  accumulated positions and momenta when switching ensembles.
+- The piston selects reference-cell external work when all schedules on
+  `BarostatConfig.components` are static. A time-dependent target on an active component
+  selects the instantaneous-stress drive and makes the static conserved energy
+  unavailable. Inactive schedules remain visible in the resolved context.
+  With no component-level information, use the resolved context's global static flag.
+- In a running NPT or NPH trajectory, apply a change in controlled pressure at
+  the next integration boundary. When a new static target takes effect, use the
+  current cell and all active stress components to rebuild the hydrostatic and
+  deviatoric reference work once. Keep the particles, piston and thermostat chains
+  continuous. Entering an active stress ramp switches to the instantaneous drive.
+  A new driver adopting a copied piston checks the saved static binding before
+  initialization writes. Compare static energy drift within a single stage.
+- Use the same componentwise comparison for a static target in a running driver
+  and on adoption of a copied piston. Compare each finite target in eV/Å³ to
+  the corresponding bound value. A distance of at most two adjacent FP64
+  intervals (2 ULPs) retains the original external-work reference. The tolerance
+  scales with the local spacing of representable values.
 - Slab pressure is still a 3D stress normalized by full cell volume.
 
 Examples and checks:
@@ -767,6 +833,36 @@ Examples and checks:
 - [npt-emt-3d-hydro](../examples/dynamics/npt-emt-3d-hydro/README.md)
 - [npt-hotpp-2d-nonhydro-graphite](../examples/dynamics/npt-hotpp-2d-nonhydro-graphite/README.md)
 - [`tests/test_npt_emt.py`](../tests/test_npt_emt.py)
+
+### Classical NPH
+
+`MTTKNPH` reuses the classical NPT piston chain, box kick and affine flows. Its
+symmetric step brackets the particle kicks and cell drift with piston and chain
+half-steps. It creates the `mttk_barostat` extension and omits the particle
+thermostat.
+
+For static targets the diagnostic sums potential and particle kinetic energy,
+piston kinetic energy, the piston chain's kinetic and coordinate terms, and the
+shared reference-cell external work. Under hydrostatic pressure the last term
+is `P_ext * (V - V_ref)`. Deviatoric stress also contributes reference-cell
+strain work. Compare changes from the initial value across engines that choose
+different energy zeros.
+
+The piston operator declares `mttk_barostat` in `required_extensions`.
+`Simulation` therefore checks for a finite positive cell determinant at first
+initialization and once per public `run()` or direct `step()` call. Before
+initialization writes, NPH validates controlled-axis periodicity and any copied
+piston's layout and binding. Initialization can create a missing piston. Each
+subsequent integration step, including each step inside `run(n)`, requires the
+piston and checks controlled-axis periodicity before the first step hook or
+operator can write state.
+The periodic subspace is the span of the cell rows selected by `state.pbc`.
+Each laboratory Cartesian axis of an active normal or shear component must lie
+in that subspace. Reordering the cell rows and their PBC flags preserves it.
+Fresh piston masses require a finite, positive reference temperature.
+
+The [classical NPH trajectory tests](../tests/test_classical_nph.py) exercise these
+checks through the public driver and refine the timestep at fixed physical time.
 
 ## Plugin Registry
 
@@ -810,14 +906,21 @@ local README.
 
 ## Testing Matrix
 
-Run targeted tests while developing, then the full suite:
+During development and MR review, select tests for the behavior changed in
+each round and record the results in the MR. For example:
 
 ```bash
 python -m pytest tests/test_forces.py -q
 python -m pytest tests/test_ensembles.py -q
 python -m pytest tests/test_examples.py -q
-python -m pytest -q
 ```
+
+Once planned work and review fixes are complete, run `python -m pytest tests/ -q`
+once on the code ready to merge. Record the tested commit, results, skips and
+environment blockers in the MR. Reuse a completed passing run for the same code and
+tests. If either changes, run affected tests during development and the full
+suite on the new merge candidate. For documentation-only edits, check the
+content and diff.
 
 Use [TESTING.md](../TESTING.md) for the current test-suite organization.
 
@@ -843,9 +946,16 @@ Before handing off a change:
   state fields.
 - State extensions implement `copy()` and meaningful configuration comparison.
 - Examples and docs link to the new workflow.
-- Targeted tests and full `python -m pytest -q` have been run in a CUDA/CuPy
-  environment.
+- For code changes, the MR records targeted results during review and the
+  full-suite result for the final code in a CUDA/CuPy environment before merge.
 
+When classifying an edge case as a merge blocker, describe the simulation or
+extension workflow or the explicit API guarantee, how to reproduce the failure,
+and its consequence. Weigh both how the state arises and the impact on results.
+For example, deliberately installing a piston bound to 1 GPa in an already
+initialized 5 GPa driver is insufficient on its own to block a change. If a
+supported restore or transfer can produce that mismatch, assess it at the
+boundary that accepts the piston.
 
 ## Sampling integration and source synchronization
 
@@ -1161,11 +1271,11 @@ Declare original implementation identities, state requirements, effects and requ
 
 ### 7. Validate correctness and performance separately
 
-Run affected tests during development and the full suite once before delivery. Real GPU tests belong on allocated compute nodes with compatible extensions and parent/child access to the job's GPU.
+Use the [testing matrix](#testing-matrix) for development, review and pre-merge validation.
+Run real GPU tests on allocated compute nodes with compatible extensions and parent/child access to the job's GPU.
 
 ```bash
 python -m pytest tests/gpu_checks/sampling/test_operator_registry.py     --confcutdir=tests/gpu_checks/sampling -q
-python -m pytest tests/ -q
 ```
 
 Cover identical-initial-state reference trajectories, coefficients, preparation side effects, registration/structure invalidation, array replacement, geometry notifications, opaque lookahead barriers and failure without replay. Use profiling/call counts to establish that native segments do not secretly invoke Python `apply()`. Retain tolerances and check force/virial definitions and ownership where relevant.

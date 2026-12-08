@@ -62,6 +62,7 @@ void bind_chains(py::module_&);
 void bind_capture_blas(py::module_&);
 void bind_device_graph(py::module_&);
 PYBIND11_MODULE(_native_npt,m) {
+    m.attr("active_axis_mtk") = true;
     bind_chains(m);
     bind_capture_blas(m);
     bind_device_graph(m);

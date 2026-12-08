@@ -272,9 +272,12 @@ class ExecutionPlan:
         if fused is None:
             self.fallbacks.append('NPT fusion unavailable for this sequence/configuration/hooks/storage')
 
-    def validate(self):
+    def validate_structure(self):
         if signature(self.sim) != self.expected:
             raise RuntimeError('Prepared simulation structure/layout changed; call prepare() again')
+
+    def validate(self):
+        self.validate_structure()
         if self.resident_state is not None:
             if self.sim.state is not self.resident_state.state:
                 raise RuntimeError("Prepared state object changed; call prepare() again")

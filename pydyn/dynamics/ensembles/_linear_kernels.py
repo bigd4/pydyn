@@ -45,7 +45,7 @@ extern "C" __global__ void coefficients(const double* p, const double* w,
     if (axis >= 3) return;
     int index = axis == 0 ? ax : (axis == 1 ? ay : az);
     double rate = index < 0 ? 0.0 : p[index] / w[index];
-    if (mode == 2) {
+    if (mode == 2 && index >= 0) {
         double correction = 0.0;
         for (int k=0; k<count; ++k) correction += p[k] / w[k];
         correction /= (double)(count * n);

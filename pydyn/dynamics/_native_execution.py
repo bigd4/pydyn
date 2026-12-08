@@ -22,6 +22,8 @@ def prepare_native(sim, config):
     module=load_native()
     if module is None or sim.state.N > (2**31-1)//3:
         return None
+    if len(config.active_normal_components) < 3 and not getattr(module, 'active_axis_mtk', False):
+        return None
     axes=[config.components.index(a) if a in config.components else -1 for a in ('x','y','z')]
     executor=module.Executor(sim.state.N,axes,sim.dt,Constants.e_to_mv2)
     # Warm the kernels/allocator only on unrelated arrays, without force calls.

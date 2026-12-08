@@ -15,7 +15,7 @@ extern "C" __global__ void fused_coefficients(const double* p, const double* w,
     double correction=0.0;
     for(int k=0;k<count;++k) correction+=p[k]/w[k];
     correction/=(double)(count*n);
-    double z=-(rate+correction)*dtp;
+    double z=index<0?0.0:-(rate+correction)*dtp;
     out[axis]=exp(z);
     out[3+axis]=fabs(z)<1e-12?1.0+z/2.0+z*z/6.0:expm1(z)/z;
     z=rate*dtr;

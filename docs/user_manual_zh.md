@@ -522,6 +522,7 @@ HotPP 模型文件必须来自可信来源：优化加载器通过
 - `VelocityVerlet`：类似 NVE 的原子动力学。
 - `NVTNoseHoover`：使用 Nose-Hoover 链恒温器的原子 NVT。
 - `MTTKNPT`：对选定晶胞分量进行 LAMMPS 风格的分方向 NPT。
+- `MTTKNPH`：经典 MTK 控压，活塞由 Nosé–Hoover 链调温，粒子温度自由演化。
 - `SpinLLG`：通过 LLG 进行自旋动力学模拟。
 
 `Simulation` 驱动器负责初始化、步进、时间、步数和观察器通知：
@@ -584,14 +585,55 @@ driver.run(max_steps=2000, fmax=0.01)
 初始化、公开 `run()` 或直接调用 `step()` 遇到这种晶胞时均抛出 `ValueError`，
 沿用已有活塞续算时也会检查。
 
-NPT 使用 LAMMPS 风格的分量名称：
+NPT 的应力分量采用实验室笛卡尔坐标系，名称沿用 LAMMPS 的写法。
 
 - 法向分量：`x`、`y`、`z`
 - 剪切分量：`xy`、`xz`、`yz`
 - 耦合模式：`none`、`xy`、`xz`、`yz`、`xyz`
 
-未列出的分量保持固定。这对 2D 薄层很重要：让真空方向保持非活跃，
-以免真空发生塌缩。
+经典 `MTTKNPT` 和 `MTTKNPH` 的活塞热浴按独立的晶胞运动计数。仅启用 `x`、`y`、`z`
+三个法向分量时，`couple="xy"` 有**两个**活塞自由度。x、y 两个方向共用一个相对伸缩速率，
+z 可以独立伸缩。对相同的三个轴，`couple="none"` 有三个自由度，`couple="xyz"` 有一个。
+每启用一个剪切分量，再增加一个自由度。作为对照，LAMMPS 22 Jul 2025 Update 4 的活塞热浴
+在上述三维 `couple xy` 配置下计为三个自由度。[LAMMPS 实现](https://github.com/lammps/lammps/blob/stable_22Jul2025_update4/src/fix_nh.cpp#L1857-L1876)
+
+`couple="xy"` 要求每一步的 x、y 目标压力相同，两轴测得的瞬时压力可以不同。
+如果自定义调度在运行中首次给出不同的目标压力，PyDyn 会在推进该步前抛出
+`ValueError`。时钟、粒子和活塞都停在上一个已完成的时间步。
+要给 x、y 设定独立的目标压力，请使用 `couple="none"`。
+
+在 NPT 或 NPH 的两步之间，可调用 `update_target_stress` 修改指定分量。
+例如，薄膜的 x、y 独立控压，目标分别为 1 GPa 和 −0.5 GPa。
+下面的设置使 x 在接下来的 0.1 ps 内从 1 GPa 线性升至 5 GPa。
+
+```python
+from pydyn import LinearRamp
+
+ramp = LinearRamp(1.0, 5.0, sim.time, sim.time + 0.1)
+sim.context.update_target_stress({"x": ramp}, unit="GPa")
+```
+
+更新从下一步起生效，y 的目标仍为 −0.5 GPa。如果 y 原先也有斜坡，它会按原来的模拟时钟继续。
+`unit` 仅用于本次传入的分量。若设置了 `couple="xy"`，可传入
+`{"x": ramp, "y": ramp}` 让两条耦合轴一起加载。
+
+赋值 `sim.context.target_stress = TargetStress({"x": 1.0, "y": 1.0}, unit="GPa")`
+会替换整组目标，此时应写全所有受控分量。若有缺失，程序会在下一步改写状态前抛出
+`ValueError`。新的静压以该步开始时的晶胞为参考。
+粒子动量、活塞动量和热浴链都从当前状态继续演化。仅更改未控 z 分量的目标时，原控压阶段延续。
+换压时若释放了原有执行计划，模拟会自动用普通步进继续。若设置目标后立即调用
+`sim.prepare(backend="device")`，会先用当前晶胞绑定新外压，再准备设备执行，时钟仍停在步与步之间。
+
+仅把 0.3 GPa 改写为 3000 bar 会沿用原有外功参考。用等价压力新建驱动，也可以接续复制的 `State`。
+NPT 和 NPH 都按受控分量比较静压。换算成 eV/Å³ 后，从已保存值最多走两个浮点间隔即可到达的新值
+视为相同，相邻两个双精度数之间为一个间隔。超过容差时，运行中的驱动开始新的控压阶段，
+新建驱动则在写入状态副本前抛出 `ValueError`。
+
+三维薄膜只沿 x、y 控压时，晶胞高度固定。经典 NPT 和 NPH 的活塞都只对 x、y 动量
+施加 MTK 修正。原子可以在原子间作用力下沿 z 运动，NPT 的粒子恒温器也会调节 z 动量。
+在相同的薄膜设置下，LAMMPS 22 Jul 2025 Update 4 的 `fix npt` 和 `fix nph` 使用
+`mtk yes` 时，活塞会修正三个方向的速度，因此两种引擎的面外速度可有不同的演化。
+[LAMMPS 速度更新](https://github.com/lammps/lammps/blob/stable_22Jul2025_update4/src/fix_nh.cpp#L1938-L1962)
 
 静水压 3D NPT：
 
@@ -632,8 +674,56 @@ ensemble = MTTKNPT(
 - [npt-emt-3d-hydro](../examples/dynamics/npt-emt-3d-hydro/README.md)
 - [npt-hotpp-2d-nonhydro-graphite](../examples/dynamics/npt-hotpp-2d-nonhydro-graphite/README.md)
 
-对于薄层体系，报告的压力仍按完整的 3D 晶胞体积归一化，其中包括固定的
-真空厚度。
+对于薄层体系，报告的压力仍按包含真空区域的完整三维晶胞体积归一化。
+
+## 经典 NPH
+
+`MTTKNPH` 施加外应力，粒子温度自由演化。下例沿用 `state` 中的初始动量，
+对三向周期的右手晶胞施加 +1 GPa。NPH 使用 `state` 中保存的晶胞。若 ASE 输入是
+左手胞，可在 `State.from_atoms` 中指定 `right_handed=True`。单独约化会保留手性。
+300 K 参考温度用于确定活塞质量和热浴链质量，
+粒子可以从静止开始。
+
+```python
+from pydyn import SimulationContext, TargetStress
+from pydyn.dynamics import BarostatConfig, MTTKNPH, Simulation
+
+context = SimulationContext(
+    target_temp=300.0,
+    target_stress=TargetStress.constant(dict.fromkeys("xyz", 1.0), unit="GPa"),
+)
+ensemble = MTTKNPH(BarostatConfig.iso(p_tau=1.0), force_evaluator)
+sim = Simulation(state, context, dt=0.0005, initializer=[], ensemble=ensemble)
+sim.run(1)
+enthalpy_eV = ensemble.get_conserved_energy(sim.state, sim.conditions)
+```
+
+对于在实验室 `xy` 平面内周期的薄膜，使用
+`BarostatConfig(("x", "y"), "xy", p_tau=1.0)`，并指定相同的 `x` 和 `y` 目标压力。
+PBC 标志按晶胞行排列。晶格行依次沿 `x, y, z` 时，PBC 为 `(True, True, False)`。
+同一晶胞按 `y, z, x` 排列时，PBC 为 `(True, False, True)`。两种表示使用相同的
+压力设置。两个面内方向按相同比例伸缩，沿薄膜法向测量的晶胞高度保持固定。
+
+新活塞需要有限且严格为正的参考温度。活塞保存静态外功所用的参考晶胞和目标应力。
+使用相同控压设置从 NPH 切换到经典 NPT 时，将 `sim.state.copy()` 传给新的 `Simulation`，
+NPT 会沿用副本中的活塞及其热浴链。若将 `couple="xy"` 改为 `couple="xz"`，即使三轴控压下
+两者都有两个自由度，驱动仍会在写入状态副本前抛出 `ValueError`。
+如果旧版 NPT 在这种部分耦合配置下按三个模式推进，也须新建活塞。
+新驱动原样接续复制的活塞时，会核对受控压力使用静态目标还是时间调度；
+对于静态目标，还会核对各受控分量的数值。若与已保存的绑定不符，
+会在初始化写入副本前抛出 `ValueError`。若要使用新活塞，复制状态，在副本上执行
+`state_copy.remove_extension("mttk_barostat")`，再创建新模拟。
+NPH 可以在初始化时创建活塞。如果在已初始化的模拟中移除活塞，
+下一步会在步前钩子或算子更新粒子和晶胞之前报错。
+
+默认 NPT 和 NPH 的活塞 Nosé–Hoover 链均为三节。从 NPT 复制状态切换到 NPH 时，
+链长匹配即可沿用已演化的链。若来源 NPT 使用二节或四节链，默认 NPH 会在初始化
+写入状态前抛出 `ValueError`。
+
+所有受控分量的目标应力和活塞温度均为静态时，`get_conserved_energy` 返回以 eV 计的扩展焓，
+外功从参考晶胞起算。比较焓漂移时，分别以各静压阶段的初始焓为基准。
+对仅控制 x、y 的薄膜，省略 z 目标、给 z 常数或给 z 斜坡，轨迹和
+扩展焓均相同。受控分量的应力或活塞温度随调度改变时，此方法返回 `None`。
 
 ## 磁性 Monte Carlo
 

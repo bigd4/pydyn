@@ -1,11 +1,28 @@
 """Static external-work helpers for MTTK barostats."""
 
 from dataclasses import dataclass
+import math
 from typing import Mapping, Sequence
 
 import cupy as cp
 
-from .barostat import COMPONENT_INDICES, NORMAL_COMPONENTS
+from .barostat import (
+    COMPONENT_INDICES, NORMAL_COMPONENTS, active_stress_is_static, validate_target_components,
+)
+
+
+_PRESSURE_TOLERANCE_ULPS = 2
+
+
+def _same_pressure(bound, requested):
+    """Allow at most two binary64 rounding steps in the internal pressure unit."""
+    if not (math.isfinite(bound) and math.isfinite(requested)):
+        return False
+    if bound == requested:
+        return True
+    for _ in range(_PRESSURE_TOLERANCE_ULPS):
+        bound = math.nextafter(bound, requested)
+    return bound == requested
 
 
 @dataclass
@@ -17,6 +34,34 @@ class StaticExternalWork:
     target_stress: cp.ndarray
     hydrostatic_pressure: float
     deviatoric_sigma: cp.ndarray
+
+
+def static_pressure_target(context, components):
+    """Identify a constant loading stage by its controlled components in internal units."""
+    if not active_stress_is_static(context, components):
+        return None
+    validate_target_components(context.target_stress, components)
+    return tuple(context.target_stress[name] for name in components)
+
+
+def matches_pressure_binding(piston, target, components):
+    """Compare the controlled pressures against the original external-work target."""
+    reference = piston.reference_target_stress
+    if target is None or reference is None:
+        return target is reference
+    bound = cp.asnumpy(reference)
+    return all(_same_pressure(bound[COMPONENT_INDICES[name]], value)
+               for name, value in zip(components, target))
+
+
+def validate_pressure_binding(piston, context, components):
+    """A previously evolved piston must agree with the stage it is continuing."""
+    target = static_pressure_target(context, components)
+    reference = piston.reference_target_stress
+    if (target is None) != (reference is None):
+        raise ValueError("MTK target schedule differs from the bound external work")
+    if not matches_pressure_binding(piston, target, components):
+        raise ValueError("Incompatible static target stress: pressure differs from the bound reference target")
 
 
 def build_target_stress_tensor(

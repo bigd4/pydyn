@@ -565,6 +565,7 @@ An ensemble advances a `State` by one time step. Common choices:
 - `VelocityVerlet`: NVE-like atomic dynamics.
 - `NVTNoseHoover`: atomic NVT with a Nose-Hoover chain thermostat.
 - `MTTKNPT`: LAMMPS-style directional NPT with selected cell components.
+- `MTTKNPH`: classical MTK pressure control with a Nosé–Hoover chain on the piston and freely evolving particle temperature.
 - `SpinLLG`: spin dynamics through LLG.
 
 The `Simulation` driver owns initialization, stepping, time, step count, and
@@ -634,14 +635,69 @@ a determinant of −512 Å³ and a physical volume of 512 Å³. Initialization,
 public `run()` and direct `step()` raise `ValueError` for this cell,
 including when resuming with an existing piston.
 
-NPT uses LAMMPS-style component names:
+NPT uses LAMMPS-style component names for stress in the laboratory Cartesian frame.
 
 - normal components: `x`, `y`, `z`
 - shear components: `xy`, `xz`, `yz`
 - coupling modes: `none`, `xy`, `xz`, `yz`, `xyz`
 
-Unlisted components remain fixed. This is important for 2D slabs: leave the
-vacuum direction inactive so it cannot collapse.
+In classical `MTTKNPT` and `MTTKNPH`, the piston thermostat counts independent
+cell motions. With only `x`, `y`, and `z` active, `couple="xy"` gives **two**
+piston degrees of freedom. The x and y lengths share one fractional rate of
+change and z has its own. For the same axes, `couple="none"` gives three and
+`couple="xyz"` gives one. Each active shear adds one. For comparison, the
+LAMMPS 22 Jul 2025 Update 4 piston thermostat counts three for this 3D
+`couple xy` case. [LAMMPS implementation](https://github.com/lammps/lammps/blob/stable_22Jul2025_update4/src/fix_nh.cpp#L1857-L1876)
+
+With `couple="xy"`, give x and y the same target pressure at every step.
+Their instantaneous measured pressures can differ. If custom schedules first
+give different targets during a run, PyDyn raises `ValueError` before advancing
+that step. The clock, particles and piston stay at the last completed step.
+Use `couple="none"` for independent x and y targets.
+
+For NPT or NPH, call `update_target_stress` between steps to change selected
+components. Suppose a slab has independent targets of 1 GPa on x and −0.5 GPa
+on y. This update ramps x to 5 GPa over the next 0.1 ps.
+
+```python
+from pydyn import LinearRamp
+
+ramp = LinearRamp(1.0, 5.0, sim.time, sim.time + 0.1)
+sim.context.update_target_stress({"x": ramp}, unit="GPa")
+```
+
+The update takes effect on the next step. The y target stays at −0.5 GPa.
+If y already has a ramp, it continues on the original simulation clock.
+`unit` applies only to the supplied components. With `couple="xy"`, pass
+`{"x": ramp, "y": ramp}` to ramp the coupled axes together.
+
+Assigning `sim.context.target_stress = TargetStress({"x": 1.0, "y": 1.0}, unit="GPa")`
+replaces the entire target. Include every controlled component when replacing
+it. A missing target raises `ValueError` before the next step changes state.
+A new constant target uses the cell at the start of that step as its reference.
+Particle and piston momenta and thermostat chains continue from their current values. A change
+confined to the uncontrolled z target leaves the pressure stage intact.
+When a prepared plan is released at a pressure change, integration continues
+with ordinary stepping. Calling `sim.prepare(backend="device")` immediately
+after setting the target binds the new load to the current cell before
+preparing device execution. The simulation clock stays at the step boundary.
+
+Changing only the unit, for example from 0.3 GPa to 3000 bar, keeps the
+original external-work reference. A new driver can also continue a copied
+`State` using the equivalent pressure. After conversion to eV/Å³, each
+controlled target can differ from its saved value by up to two steps between
+adjacent double-precision numbers. Both NPT and NPH use this tolerance.
+A larger difference starts a new stage in a running driver and raises
+`ValueError` before a new driver writes to the copied state.
+
+For a three-dimensional slab with pressure control only on x and y, the cell
+height stays fixed. Both classical NPT and NPH apply the barostat's MTK
+momentum correction only to x and y. Atoms can move along z under interatomic
+forces, and in NPT the particle thermostat also acts on their z momenta.
+LAMMPS 22 Jul 2025 Update 4 (`fix npt` and `fix nph`, `mtk yes`) applies
+its barostat correction to all three velocity components in this slab setup.
+Expect the out-of-plane velocities to evolve differently across the two engines.
+[LAMMPS velocity update](https://github.com/lammps/lammps/blob/stable_22Jul2025_update4/src/fix_nh.cpp#L1938-L1962)
 
 Hydrostatic 3D NPT:
 
@@ -683,7 +739,68 @@ Examples:
 - [npt-hotpp-2d-nonhydro-graphite](../examples/dynamics/npt-hotpp-2d-nonhydro-graphite/README.md)
 
 For slab systems, reported pressure is still normalized by the full 3D cell
-volume, including the fixed vacuum thickness.
+volume, including the vacuum region.
+
+## Classical NPH
+
+Use `MTTKNPH` to apply an external stress while the particle temperature evolves
+freely. This example starts from the momenta in `state` and applies +1 GPa to a
+right-handed, fully periodic cell. The 300 K reference sets the piston and chain
+masses. Particles may start at rest. NPH uses the cell stored in `state`.
+To import a left-handed cell from ASE for this simulation, pass
+`right_handed=True` to `State.from_atoms`. Cell reduction alone preserves handedness.
+
+```python
+from pydyn import SimulationContext, TargetStress
+from pydyn.dynamics import BarostatConfig, MTTKNPH, Simulation
+
+context = SimulationContext(
+    target_temp=300.0,
+    target_stress=TargetStress.constant(dict.fromkeys("xyz", 1.0), unit="GPa"),
+)
+ensemble = MTTKNPH(BarostatConfig.iso(p_tau=1.0), force_evaluator)
+sim = Simulation(state, context, dt=0.0005, initializer=[], ensemble=ensemble)
+sim.run(1)
+enthalpy_eV = ensemble.get_conserved_energy(sim.state, sim.conditions)
+```
+
+For a slab periodic in the laboratory `xy` plane, use
+`BarostatConfig(("x", "y"), "xy", p_tau=1.0)` with identical `x` and `y`
+targets. PBC flags follow the cell rows. Rows pointing along `x, y, z`
+with PBC `(True, True, False)` and the same rows ordered `y, z, x` with
+PBC `(True, False, True)` therefore use the same pressure settings. The
+two in-plane lengths scale by the same fraction and the cell height
+measured perpendicular to the slab stays fixed.
+
+A new piston needs a finite, positive reference temperature. It retains the
+reference cell and target stress for static external work. To switch from NPH
+to classical NPT with the same pressure settings, pass `sim.state.copy()` to
+the new `Simulation`. NPT reuses the copied piston and its chain. A change
+from `couple="xy"` to `couple="xz"` raises `ValueError` before the driver writes
+to the copied state, even though both groups give two modes under three-axis
+control. Older NPT pistons that used three modes for this partially coupled
+case also need a fresh piston. A new driver resuming a copied piston checks
+whether the controlled pressure is static or scheduled. For a static target,
+it also checks the pressure values against the saved reference. A mismatch
+raises `ValueError` before initialization writes to the copy.
+To start with a fresh piston, copy the state, call
+`state_copy.remove_extension("mttk_barostat")`, and construct a new simulation.
+NPH can create a piston during initialization. If the piston is removed from
+an initialized simulation, the next step
+raises an error before step hooks or operators update the particles or cell.
+
+The default NPT and NPH pistons both have three physical Nosé–Hoover chain
+links. Switching from NPT to NPH with a copied state preserves the evolved
+chain when its length matches. If the source NPT used a two- or four-link
+piston chain, the default NPH raises `ValueError` before initialization writes.
+
+For static stress on the controlled components and static piston temperature,
+`get_conserved_energy` reports the extended enthalpy in eV, with external work
+measured from the reference cell. Compare enthalpy drift within each static
+stage, using that stage's initial enthalpy.
+For an x/y-controlled slab, omitting the z target, setting it to a constant,
+or supplying a z ramp gives the same trajectory and extended enthalpy. If a
+controlled stress or the piston temperature varies with time, the method returns `None`.
 
 ## Magnetic Monte Carlo
 
