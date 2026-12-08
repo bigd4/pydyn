@@ -725,6 +725,63 @@ NPH 可以在初始化时创建活塞。如果在已初始化的模拟中移除�
 对仅控制 x、y 的薄膜，省略 z 目标、给 z 常数或给 z 斜坡，轨迹和
 扩展焓均相同。受控分量的应力或活塞温度随调度改变时，此方法返回 `None`。
 
+## 固定晶胞路径积分分子动力学
+
+`PIMDNVE` 用于环聚合物哈密顿动力学，`PIMDNVT` 用 PILE-L 控温。两者都通过
+`Simulation` 运行。下面在周期性铜晶胞中以 300 K 初始化八个珠子，读出质心维里动能
+和逐珠平均势能，单位均为 eV。
+
+```python
+import cupy as cp
+from ase.build import bulk
+from pydyn import (
+    EMTForceModel, FORCES, ForceEvaluator, POTENTIAL_ENERGY,
+    RingPolymerExtension, SimulationContext, State, VIRIAL,
+)
+from pydyn.dynamics import BeadForceEvaluator, PIMDNVT, RingPolymerInitializer, Simulation
+
+state = State().from_atoms(bulk("Cu", cubic=True))
+state.register_extension(RingPolymerExtension(P=8))
+forces = BeadForceEvaluator(
+    ForceEvaluator.from_model(EMTForceModel()), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+)
+ensemble = PIMDNVT(forces, tau=0.1, seed=27, kind="cayley")
+sim = Simulation(
+    state, SimulationContext(target_temp=300.0), dt=0.00025,
+    initializer=[RingPolymerInitializer(rng=cp.random.default_rng(26))],
+    ensemble=ensemble,
+)
+sim.run(4)
+values = ensemble.get_estimators(state, sim.conditions)
+print(values["K_cv"], values["PE"])
+```
+
+运行 NVE 时改用 `PIMDNVE(forces, kind="cayley")`，保留目标温度以确定环上弹簧的频率。
+默认的 `kind="exact"` 对简正模做解析谐振传播。Cayley 对内部模做一次整步旋转。
+只有一个珠子时弹簧消失，NVE 退化为速度 Verlet。NVT 的 `tau` 是质心阻尼时间，
+单位为 ps。示例分别设置了初始化和热浴的随机种子。
+
+珠坐标和动量的形状均为 `(P, N, 3)`。同一原子的各珠应处于共同的展开周期像中。
+`state.r` 和 `state.p` 是珠坐标和动量的算术平均。初始化器根据给定温度抽取内部模和动量。
+`Thermal(sim).kinetic_energy` 给出物理动能估计量，`Thermal(sim).centroid_kinetic_energy`
+给出质心动量的瞬时动能。请针对所关心的观测量检查珠数和步长收敛。
+完整的估计量还包括 `K_prim`、`K_vir`、`V_spring`、`p_prim`、`p_cv` 和
+`stress_cv`。压力与应力的单位均为 GPa，要求晶胞体积为正。
+
+启用 `RemoveCOMMomentum` 时，两种压力估计量均给出质心系的机械压力。单珠时，
+`p_cv` 逐帧等于用该帧动量和力计算的经典维里压力。原始估计量 `p_prim` 从全体系的
+压力中扣除一份 `kB*T/V`，与珠数无关，其中 `T` 为目标温度。两种估计量的正则平均
+相同，逐帧涨落可以不同。对于平移不变的有限周期体系，若要求包含质心自由平移的
+状态方程压力，应在该平均值上加回 `kB*T/V`。
+
+标量路径在每个珠子上求物理势，支持批量求值的模型可以合并多个独立的珠图。即使常规
+邻居安全检查关闭或间隔较长，每个珠子仍会按自身几何检查候选邻居表。非自旋 HotPP TorchScript 模型可通过
+`MiaoForceModel` 的 `bead_batch_size` 选择每批珠数（默认 1），使用完整的有向邻居表和
+可接收多个独立图的原子序数模型。`bead_batch_max_edges` 可限制每次前向传播的有向边数。
+
+原子轨迹帧记录
+质心。完整的 PIMD 轨迹续跑留待后续支持。
+
 ## 磁性 Monte Carlo
 
 PyDyn 提供独立的 Metropolis Monte Carlo driver，以及可嵌入 `Simulation` 的

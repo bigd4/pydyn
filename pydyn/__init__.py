@@ -16,6 +16,7 @@ __version__ = "0.1.0"
 _LAZY_EXPORTS = {
     # Core classes
     "State": ".state",
+    "RingPolymerExtension": ".state",
     "transform_cell_basis": "._cell_basis",
     "CanonicalSpinExtension": ".state",
     "TSPINNHThermostatExtension": ".state",

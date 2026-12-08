@@ -864,6 +864,39 @@ Fresh piston masses require a finite, positive reference temperature.
 The [classical NPH trajectory tests](../tests/test_classical_nph.py) exercise these
 checks through the public driver and refine the timestep at fixed physical time.
 
+## Fixed-cell ring-polymer dynamics
+
+`RingPolymerExtension` owns unwrapped bead coordinates and momenta. Operators
+publish their bead means to the shared state. A centroid constraint shifts
+all bead momenta by the same amount, preserving the internal modes. The real
+orthonormal transform has centroid mode `sqrt(P) * mean(beads)`. Physical
+bead masses imply a mode temperature of `P*T` and a centroid temperature of
+`T`. Physical forces kick every bead with their full magnitude. Observable
+potential energy averages the bead values, while the ring Hamiltonian sums
+them. The primitive estimator subtracts spring energy divided by `P` from
+`3*N*P*kB*T/2`. The centroid-virial estimator uses
+`3*N*kB*T/2 - sum((r_b - r_c) * F_b)/(2*P)`.
+
+`RemoveCOMMomentum` projects the total momentum of the centroid mode once
+for the whole system. With this constraint, the ideal term in `p_prim` is
+`(N*P - 1)*kB*T/V`. Without it, the ideal term is `N*P*kB*T/V`. The spring
+and force virial terms retain their usual bead normalization. Build `stress_cv`
+from the actual centroid momenta and take its trace divided by three for
+`p_cv`. At one bead this recovers the instantaneous classical mechanical pressure.
+
+Keep the complete Cayley rotation between the physical half kicks. Composing
+two half-step Cayley rotations changes the mode phase and the stability of
+the force splitting. PILE-L thermostats internal modes with mode-dependent
+friction and the centroid with the configured damping time.
+
+A shared Verlet list last built for one bead must check displacement and cell
+validity for the next bead on both the scalar and batch paths. Own provider
+results and per-bead graph inputs before the provider can reuse buffers.
+
+Run `python -m tests.gpu_checks.pimd_fixed_cell` to compare a single Cu–Ag
+bead with velocity Verlet and sample both physical kinetic estimators for
+eight beads against the finite-bead harmonic result.
+
 ## Plugin Registry
 
 The plugin registry in [`pydyn/plugins.py`](../pydyn/plugins.py) is useful when

@@ -285,3 +285,66 @@ _EXECUTION_ORIGINALS = {name: getattr(ForceEvaluator, name) for name in
     ('compute', 'compute_fresh', '_compute', 'planned_requests', 'invalidate',
      'validate_properties', 'begin_batch', 'end_batch', '_evaluate_model',
      '_compute_method', '_validate_results', 'providers', '_notify_batch')}
+
+_FRESH_ROUTING_METHODS = tuple(
+    (name, vars(ForceEvaluator)[name])
+    for name in ('compute', 'compute_fresh', '_compute', 'validate_properties',
+                 '_evaluate_model', '_compute_method', '_validate_results')
+)
+_REGISTRY_ROUTING_METHODS = tuple(
+    (name, vars(ForceRegistry)[name])
+    for name in ('model_for', 'group_by_model', 'validate_properties',
+                 '_declared_properties')
+)
+
+
+def _uses_original_methods(obj, methods):
+    cls = type(obj)
+    attributes = vars(obj)
+    definitions = vars(cls)
+    return cls.__getattribute__ is object.__getattribute__ and all(
+        name not in attributes and definitions.get(name) is original
+        for name, original in methods
+    )
+
+
+def _checked_force_registry(evaluator: Any) -> Optional[ForceRegistry]:
+    """Identify built-in fresh routing before bypassing scalar dispatch."""
+    if type(evaluator) is not ForceEvaluator or not _uses_original_methods(
+        evaluator, _FRESH_ROUTING_METHODS
+    ):
+        return None
+    registry = evaluator.registry
+    if (type(registry) is not ForceRegistry or type(registry._providers) is not dict
+            or not _uses_original_methods(registry, _REGISTRY_ROUTING_METHODS)):
+        return None
+    return registry
+
+
+def _force_routes_match(evaluator, registry, properties, routes):
+    """Confirm the saved property routes after querying provider metadata."""
+    if _checked_force_registry(evaluator) is not registry or len(routes) != len(properties):
+        return False
+    try:
+        return all(registry.model_for(prop) is model for prop, model in zip(properties, routes))
+    except KeyError:
+        return False
+
+
+def _batch_force_method(registry, properties, routes, bead_count):
+    """Resolve the opt-in callable for the requested, homogeneous routes."""
+    if not routes:
+        return None
+    provider = routes[0]
+    if any(model is not provider for model in routes):
+        return None
+    method = getattr(provider, 'compute_batch', None)
+    if not callable(method):
+        return None
+    declared = registry._declared_properties(provider)
+    if declared is None or not declared.issuperset(properties):
+        return None
+    supports = getattr(provider, 'supports_bead_batch', None)
+    if supports is not None and (not callable(supports) or not supports(bead_count, properties)):
+        return None
+    return method

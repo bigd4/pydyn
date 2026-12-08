@@ -39,6 +39,14 @@ from pydyn.constants import Constants
 
 
 @pytest.fixture
+def numpy_state(monkeypatch):
+    """Back State allocation with NumPy for deterministic normal-mode tests."""
+    import numpy as np
+
+    monkeypatch.setattr("pydyn.state.cp", np)
+
+
+@pytest.fixture
 def mock_state():
     """Create a simple mock State object with 3 atoms.
     创建一个包含 3 个原子的简单模拟 State 对象。

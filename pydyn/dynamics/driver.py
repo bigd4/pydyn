@@ -263,6 +263,10 @@ class Simulation:
 
         for constraint in conditions.constraints:
             constraint.apply(self.state, conditions)
+        if conditions.constraints:
+            reconcile = getattr(self.ensemble, "reconcile_after_constraints", None)
+            if reconcile is not None:
+                reconcile(self.state, conditions)
 
         self.invalidate_caches()
         for updater in self.updaters:

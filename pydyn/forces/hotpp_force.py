@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import operator
 from pathlib import Path
 
 import cupy as cp
+import numpy as np
 import torch
 
 from .ml import TorchMLForceModel
@@ -18,6 +20,10 @@ from .properties import (
 
 
 class MiaoForceModel(TorchMLForceModel):
+    """Ordinary HotPP TorchScript adapter with optional multi-graph bead inference."""
+
+    _bead_batch_size = 1
+    _bead_batch_max_edges = None
 
     def neighbor_request(self):
         from pydyn.neighbors import NeighborRequest
@@ -37,12 +43,25 @@ class MiaoForceModel(TorchMLForceModel):
         neighbor_list,
         model_file: str = "model.pt",
         spin: bool = False,
+        *,
+        bead_batch_size: int = 1,
+        bead_batch_max_edges: int | None = None,
         **kwargs,
     ) -> None:
         super().__init__()
+        self._bead_batch_size = self._positive_limit(bead_batch_size, "bead_batch_size")
+        if bead_batch_max_edges is not None:
+            self._bead_batch_max_edges = self._positive_limit(bead_batch_max_edges, "bead_batch_max_edges")
+            if self.bead_batch_size == 1:
+                raise ValueError("bead_batch_max_edges requires bead_batch_size > 1")
+        if self.bead_batch_size > 1 and spin:
+            raise ValueError("HotPP bead batching requires a non-spin model")
         if getattr(neighbor_list, "list_type", "full") != "full":
             raise ValueError("HotPP requires a full directed neighbor list")
         self.model = self.load_torchscript_model(model_file)
+        if self.bead_batch_size > 1:
+            from ._hotpp_batch import check_hotpp_species_indexing
+            check_hotpp_species_indexing(self.model)
         self.cutoff = float(self.model.cutoff.detach().cpu().numpy())
         self.spin = spin
         self.neighbor_list = neighbor_list
@@ -51,6 +70,53 @@ class MiaoForceModel(TorchMLForceModel):
             self.implemented_properties.extend(
                 [SPIN_TORQUES, MAGNETIC_FORCES, MAGNETIC_ENERGY]
             )
+
+    @staticmethod
+    def _positive_limit(value, name):
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"{name} must be a positive integer")
+        try:
+            value = operator.index(value)
+        except TypeError as exc:
+            raise ValueError(f"{name} must be a positive integer") from exc
+        if value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+        return value
+
+    @property
+    def bead_batch_size(self):
+        """Maximum number of independent beads per model forward."""
+        return self._bead_batch_size
+
+    @property
+    def bead_batch_max_edges(self):
+        """Optional maximum number of directed image edges per model forward."""
+        return self._bead_batch_max_edges
+
+    def _check_bead_edge_count(self, count, bead_index):
+        limit = self.bead_batch_max_edges
+        if limit is not None and count > limit:
+            label = "graph" if bead_index is None else f"bead {bead_index}"
+            raise ValueError(f"HotPP {label} has {count} edges, exceeding bead_batch_max_edges={limit}")
+
+    def supports_bead_batch(self, bead_count, properties):
+        """Select the native multi-graph path only for the ordinary non-spin adapter."""
+        if getattr(self.compute_batch, "__func__", None) is not _MIAO_BATCH_METHOD:
+            # An explicitly supplied batch implementation owns its own capability.
+            return True
+        return (bead_count > 1 and self.bead_batch_size > 1 and not self.spin
+                and type(self) is MiaoForceModel
+                and all(prop in (POTENTIAL_ENERGY, FORCES, VIRIAL) for prop in properties)
+                and getattr(self, "compute_fresh", None) is None
+                and all(getattr(getattr(self, name), "__func__", None) is original
+                        for name, original in _MIAO_SCALAR_METHODS.items()))
+
+    def compute_batch(self, states, context, *, properties):
+        """Return fresh, input-ordered energy, forces and virial for ring-polymer beads."""
+        if not states or self.bead_batch_size == 1 or self.spin:
+            raise ValueError("HotPP compute_batch requires an enabled non-spin adapter and at least one bead")
+        from ._hotpp_batch import evaluate_beads
+        return evaluate_beads(self, states, properties)
 
     def map_properties(self, properties):
         model_properties = super().map_properties(properties)
@@ -69,12 +135,17 @@ class MiaoForceModel(TorchMLForceModel):
         return GEOMETRY_FIELDS | ({"spin.spins"} if self.spin else set())
 
     def cache_parameter_key(self):
-        return (self.spin, self.cutoff, id(self.model), neighbor_parameter_key(self.neighbor_list))
+        key = (self.spin, self.cutoff, id(self.model), neighbor_parameter_key(self.neighbor_list))
+        if self.bead_batch_size > 1:
+            key += (self.bead_batch_size, self.bead_batch_max_edges)
+        return key
 
     def build_input(self, state, context, properties):
         if getattr(self.neighbor_list, "list_type", "full") != "full":
             raise ValueError("HotPP requires a full directed neighbor list")
         idx_i, idx_j, offset = self.neighbor_list.find_neighbor(state)
+        if self.bead_batch_max_edges is not None:
+            self._check_bead_edge_count(idx_i.size, getattr(state, "bead_index", None))
         data = {
             "atomic_number": self.cupy_to_torch(state.atomic_number),
             "idx_i": self.cupy_to_torch(idx_i),
@@ -123,6 +194,12 @@ class MiaoForceModel(TorchMLForceModel):
             self.results[MAGNETIC_FORCES] = self.torch_to_result_array(
                 outputs["magnetic_forces_p"]
             )
+
+
+_MIAO_BATCH_METHOD = MiaoForceModel.compute_batch
+_MIAO_SCALAR_METHODS = {name: getattr(MiaoForceModel, name) for name in
+                        ("compute", "begin_compute", "need_compute", "resolve_properties",
+                         "build_input", "update_results")}
 
 
 class OptimizedMiaoForceModel(TorchMLForceModel):
