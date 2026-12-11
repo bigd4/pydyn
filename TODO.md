@@ -1,7 +1,23 @@
 # TODO
 
+## PIMD centroid umbrella sampling
+
+- [ ] Revisit PBC handling when revising the coordination bias. With a fixed
+  box and `State(..., pbc=None)`, ASE EMT uses open boundaries while the
+  coordination bias infers periodic axes from the cell. This can add a
+  spurious coordination force across an open face. Define how the physical
+  and bias paths resolve omitted flags consistently. Verify omitted flags,
+  explicit open boundaries and mixed PBC through `Simulation.run()`, including
+  the CV, bias force and completed-step COLVAR output.
+
 ## Checkpoint format and migration
 
+- [ ] Add fixed-cell PIMD umbrella restart. Capture unwrapped bead coordinates,
+  bead momenta, PILE-L random-stream state, the simulation clock and the last
+  evaluated window observation. Verify the physical potential identity and the
+  CV, neighbor and restraint settings on restore. Validate COLVAR cadence and
+  append boundaries against an uninterrupted run. Centroid frames and COLVAR
+  rows alone cannot recover the ring or the random streams.
 - [ ] Define how component checkpoint files identify their format version and
   which earlier versions the reader supports. Validate compatibility before
   replacing any live component state.

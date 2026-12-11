@@ -905,6 +905,36 @@ Run `python -m tests.gpu_checks.pimd_fixed_cell` to compare a single Cu–Ag
 bead with velocity Verlet and sample both physical kinetic estimators for
 eight beads against the finite-bead harmonic result.
 
+### Centroid umbrella force and observation contracts
+
+`CentroidBiasBeadEvaluator` delegates the physical request and invalidation to
+`BeadForceEvaluator`. It gives the static bias evaluator the mean of the
+unwrapped `(P, N, 3)` coordinates, the cell, optional pair indices and `pbc`.
+The bias returns `energy` in eV, an optional scalar `cv`, Cartesian `forces`
+in eV/Å and `virial` in eV for the requested properties. Use FP64 arrays on
+the bead backend for forces and virial. A pair callback receives the same
+centroid geometry and periodic flags. `centroid_pairs` emits both directions
+once for each distinct atom pair within the cutoff. The coordination path
+selects and subtracts periodic images in FP64 before converting the short
+displacements to the CV's optional internal precision.
+
+The wrapper evaluates one bias per nonempty bead request. For `H_bias = P*V`,
+the chain rule gives each bead `-grad(V)`. The merged packet owns the force,
+virial and energy arrays and retains an independent `physical_energy` array.
+`get_ring_polymer_hamiltonian` sums the total bead energies and `PE` averages
+the physical bead energies. Stress uses the merged virial with the existing
+centroid kinetic term and pressure normalization.
+
+`ColvarLogger` runs at a completed-step callback. `last_evaluation` matches
+the live bead coordinates, cell and PBC against owned snapshots before reading
+the scalars from the final kick. It issues no force request. Driver cache
+invalidation clears the observation and reaches the physical evaluator.
+The PIMD MTK pressure ensemble checks its evaluator and operator routes at
+entry and rejects this wrapper. The centroid module has no Torch dependency.
+Run the coordination tests with
+`python -m pytest tests/gpu_checks/colvars --confcutdir=tests/gpu_checks/colvars -q`
+to use real Torch outside the shared mocks.
+
 ## Variable-cell ring-polymer dynamics
 
 `PIMDMTKNPT` and `PIMDMTKNPH` use the physical bead forces in their momentum kicks. Apply

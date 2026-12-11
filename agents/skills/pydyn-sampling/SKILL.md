@@ -16,6 +16,15 @@ Never import a sibling working tree or install the generic upstream `base` packa
 to make a native simulation work. Import `pydyn.bias.base` for CVs/algorithms
 and `pydyn.bias` for the runtime/engine bridge.
 
+For fixed-cell PIMD umbrella sampling, use `CentroidBiasBeadEvaluator` with
+`PIMDNVT` and follow the single-window example under
+`examples/dynamics/pimd-coordination-umbrella`. Register `ColvarLogger` with
+`Simulation.attach` at the required cadence. Keep the window parameters fixed
+and start fresh trajectories from configurations. Its COLVAR uses ps and kJ/mol.
+Run the real-Torch checks with
+`python -m pytest tests/gpu_checks/colvars --confcutdir=tests/gpu_checks/colvars -q`.
+For the pyGAS force-provider bridge, follow the workflow below.
+
 Record atom order, CV formula and reduction, units, cutoff, PBC, capacities,
 deposition pace, ensemble and timestep. Do not infer production parameters from
 `examples/nep_sampling.py` or the two-atom engineering tests.
