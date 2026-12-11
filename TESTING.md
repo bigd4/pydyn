@@ -27,12 +27,14 @@ tests/
 ## Running Tests
 
 During development and MR review, run the tests covering the current change.
-When all planned work and review fixes are complete, run the full suite on
-the final code and record the tested commit, results, skips and blockers in
-the MR. A completed passing run can be reused for the same code and tests.
+Use the [developer testing matrix](docs/developer_manual.md#testing-matrix) to
+select merge tests. Small changes need a public entry-point check and the closest
+existing regression. For changes confined to one subsystem, exercise its affected
+workflows. Run the full suite on the final merge candidate when shared behavior
+changes across subsystems or the affected callers cannot be reliably identified.
 Documentation-only updates need a content and diff check.
 
-### Run all tests before merge
+### Run the full suite for broad or uncertain impact
 
 ```bash
 python -m pytest tests/ -q
@@ -262,7 +264,7 @@ Key areas covered:
 
 ## Test Results
 
-Run the pre-merge suite on a working CuPy/CUDA environment:
+The full suite requires a working CuPy/CUDA environment.
 
 ```bash
 python -m pytest tests/ -q
