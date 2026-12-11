@@ -899,10 +899,10 @@ eight beads against the finite-bead harmonic result.
 
 ## Variable-cell ring-polymer dynamics
 
-`PIMDMTKNPT` uses the physical bead forces in its momentum kicks. Apply the affine cell and
-momentum flow to each atom's centroid, then publish the bead means. The internal modes
-retain the fixed-cell propagator, including a single full-duration Cayley rotation between
-force half kicks.
+`PIMDMTKNPT` and `PIMDMTKNPH` use the physical bead forces in their momentum kicks. Apply
+the affine cell and momentum flow to each atom's centroid, then publish the bead means.
+The internal modes retain the fixed-cell propagator, including a single full-duration
+Cayley rotation between force half kicks.
 
 The compression-positive stress multiplied by volume is `K_c + (W_sum - G_sum)/P`. Here
 `K_c` is the centroid kinetic virial, `W_sum` is the sum of bead virials, and `G_sum = Σ
@@ -925,6 +925,25 @@ write. Ordinary and spin classical NPT both need this check. Use the shared MTK
 determinant, periodic-subspace, component coupling and external-work validation.
 Regressions exercise the first pressure-driven cell change, the multi-bead stress and
 piston drive, and adoption of copied pistons.
+
+`PIMDMTKNPH` uses the same operator sequence with the two PILE-L half steps omitted.
+The first and last half steps still integrate the Nosé–Hoover piston chain.
+With static resolved temperature and static controlled stress, report
+`H_RP/P + K_piston + E_chain + W_ext` in eV. `H_RP` sums the bead kinetic and
+physical potential energies plus the ring spring energy. `K_piston` is
+`sum(box_p**2 / W) / 2`. The chain adds `sum(p_xi**2 / R) / 2` and
+`kB*T * (pressure_dof * xi[0] + sum(xi[1:]))`. The final dummy contributes zero.
+`W_ext` uses the same reference-cell potential as the pressure drive.
+Use the classical NPH test of schedule metadata. A scheduled temperature or
+scheduled controlled component suppresses the diagnostic. Schedules on other
+components leave the static work and the diagnostic available.
+
+The NPH regression tests compare each first-step strain with its own piston mass in
+the one-bead and classical drivers. The four-bead test computes the spring energy from
+cyclic bead differences and the external work from the observed deformation. It compares
+the four energy terms and the total, and checks both maximum error and the difference
+between the second-half and first-half means over the same physical duration at two
+timesteps.
 
 For an equilibrium check, run `python -m tests.gpu_checks.pimd_volume_reference --help`.
 The same volume-dependent harmonic well has a closed-form single-bead volume law and a

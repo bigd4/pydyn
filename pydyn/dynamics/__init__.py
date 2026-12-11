@@ -16,6 +16,7 @@ _LAZY_EXPORTS.update({
     "PIMDBase": ".pimd",
     "PIMDNVE": ".pimd",
     "PIMDNVT": ".pimd",
+    "PIMDMTKNPH": ".pimd",
     "PIMDMTKNPT": ".pimd",
     "BeadKickOp": ".pimd",
     "CentroidDriftOp": ".pimd",
