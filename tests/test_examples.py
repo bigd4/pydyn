@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -51,6 +52,56 @@ def test_example_help(script):
 def test_examples_use_run_py_as_primary_entrypoint():
     """Formal examples should use run.py instead of go.py."""
     assert not list((ROOT / "examples").glob("**/go.py"))
+
+
+@pytest.mark.parametrize("ensemble", ["nve", "nvt", "npt", "nph"])
+def test_pimd_ensembles_cli_smoke(ensemble):
+    """Run the documented Cu/EMT command with four beads for eight steps."""
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "examples/dynamics/pimd-ensembles/run.py",
+            "--ensemble", ensemble,
+            "--steps", "8",
+        ],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    print(completed.stdout, end="")
+    assert f"ensemble={ensemble} atoms=4 beads=4 " in completed.stdout
+    lines = completed.stdout.splitlines()
+    rows = [
+        dict(field.split("=", 1) for field in line.split())
+        for line in lines if line.startswith("step=")
+    ]
+    assert [int(row["step"]) for row in rows] == [0, 8]
+    assert float(rows[-1]["time_ps"]) == pytest.approx(0.002)
+    mode_fields = {
+        "nve": {"H_RP_eV"},
+        "nvt": set(),
+        "npt": {"volume_A3", "pressure_GPa"},
+        "nph": {"volume_A3", "pressure_GPa", "H_ext_eV"},
+    }
+    required_fields = {"time_ps", "PE_eV", "K_cv_eV"} | mode_fields[ensemble]
+    for row in rows:
+        assert required_fields <= row.keys()
+        assert np.isfinite([float(value) for value in row.values()]).all()
+
+    boxes = np.array([
+        json.loads(line.removeprefix("box_A=")) for line in lines if line.startswith("box_A=")
+    ])
+    assert boxes.shape == (2, 3, 3)
+    assert np.isfinite(boxes).all()
+    if ensemble in ("npt", "nph"):
+        assert all(float(row["volume_A3"]) > 0 for row in rows)
+        assert not np.array_equal(boxes[0], boxes[1])
+    else:
+        np.testing.assert_array_equal(boxes[0], boxes[1])
 
 
 def test_tspin_nvt_vse2_real_model_smoke():

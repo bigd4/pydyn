@@ -36,6 +36,8 @@ Auxiliary scripts keep purpose-specific names such as `convert.py`.
 - [dynamics/npt-emt-3d-hydro](dynamics/npt-emt-3d-hydro/README.md):
   lightweight EMT directional NPT examples, defaulting to 3D hydrostatic
   pressure.
+- Four-bead Cu/EMT PIMD in NVE, NVT, isotropic MTK NPT and isotropic MTK NPH.
+  [dynamics/pimd-ensembles](dynamics/pimd-ensembles/README.md)
 - [dynamics/npt-hotpp-2d-nonhydro-graphite](dynamics/npt-hotpp-2d-nonhydro-graphite/README.md):
   HOTPP graphite slab under nonhydrostatic in-plane pressure with the vacuum
   direction fixed.
