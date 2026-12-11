@@ -871,6 +871,65 @@ atomic-number export that accepts independent graphs. The optional
 Atomic trajectory frames
 contain the centroid. Complete PIMD trajectory restart is pending.
 
+## Variable-cell path-integral MD
+
+`PIMDMTKNPT` uses PILE-L for the beads and an MTK piston with a Nosé–Hoover chain for the
+cell. Supply bead forces, potential energies and virials. This four-bead copper example
+applies 1 GPa hydrostatic compression. Both damping times and the timestep are in ps.
+
+```python
+import cupy as cp
+from ase.build import bulk
+from pydyn import (
+    EMTForceModel, FORCES, ForceEvaluator, POTENTIAL_ENERGY, RingPolymerExtension,
+    SimulationContext, State, TargetStress, VIRIAL,
+)
+from pydyn.dynamics import (
+    BarostatConfig, BeadForceEvaluator, PIMDMTKNPT, RingPolymerInitializer, Simulation,
+)
+
+state = State().from_atoms(bulk("Cu", cubic=True))
+state.register_extension(RingPolymerExtension(P=4))
+forces = BeadForceEvaluator(
+    ForceEvaluator.from_model(EMTForceModel()), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+)
+pressure = TargetStress.constant({"x": 1.0, "y": 1.0, "z": 1.0}, unit="GPa")
+ensemble = PIMDMTKNPT(forces, BarostatConfig.iso(p_tau=1.0),
+                      tau_t=0.1, seed=27, kind="cayley")
+sim = Simulation(
+    state, SimulationContext(target_temp=300.0, target_stress=pressure), dt=0.00025,
+    initializer=[RingPolymerInitializer(rng=cp.random.default_rng(26))],
+    ensemble=ensemble,
+)
+sim.run(4)
+print(ensemble.get_pressure(state, sim.conditions), float(state.volume))  # GPa, Å³
+```
+
+Pressure is positive in compression. The piston uses the centroid-virial stress.
+`get_pressure` returns one third of its trace in GPa. The cell deforms the centroid of each
+atom's ring. Internal modes evolve under the physical forces, ring springs and PILE-L.
+`get_conserved_energy` returns `None` because the heat exchanged with PILE-L is untracked.
+
+For an xy-periodic slab use `BarostatConfig(("x", "y"), couple="xy", p_tau=1.0)` with equal
+x and y targets. To also impose in-plane shear, include `"xy"` in the components and the
+target stress. Slab pressures use the full three-dimensional volume, including vacuum. The
+cell must be right-handed and its periodic vectors must span every controlled Cartesian
+axis. Use unconstrained particle momenta for this ensemble.
+
+Each component has inertia `P * N * kB * T_ref * p_tau**2`, with `P` beads, `N` atoms and
+the physical reference temperature in K. A populated ring supplies `T_ref` when set.
+Otherwise the piston uses the initial bath reference. Changing the bath target during a run
+preserves this inertia. When switching between classical and ring-polymer pressure control
+on an in-memory `State.copy()`, remove the old `mttk_barostat` extension from the copy to
+initialize a fresh piston.
+
+When registering only `RingPolymerExtension(P=4)`, include a `RingPolymerInitializer` in
+`sim.initializer`. If initialization reports missing bead arrays in a simulation without trajectory
+hooks, append the initializer and call `sim.initialize()` again on the same simulation. A state with populated bead
+coordinates and momenta can start directly. To resample a copy while keeping its piston,
+use the bound reference temperature. The initializer uses its explicit `target_temp`
+when supplied and otherwise takes the current bath target.
+
 ## Magnetic Monte Carlo
 
 PyDyn provides a standalone Metropolis Monte Carlo driver and an updater that

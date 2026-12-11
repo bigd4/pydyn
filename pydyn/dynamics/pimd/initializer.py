@@ -123,6 +123,14 @@ class RingPolymerInitializer(VelocityInitializer):
         if target_temp is None:
             raise ValueError("target_temp must be finite and strictly positive")
         target_temp = _validate_positive_real(target_temp, "target_temp")
+        # Sampling publishes target_temp as ring.T_ref, including on a copied frame.
+        piston = state.get_extension("mttk_barostat")
+        binding = getattr(piston, "ring_inertia", None)
+        if binding is not None and target_temp != binding[2]:
+            raise ValueError(
+                f"RingPolymerInitializer sampling temperature {target_temp} K differs "
+                f"from the bound PIMD piston reference temperature {binding[2]} K"
+            )
 
         # Public fields can be mutated after construction, so re-check the
         # physical metadata here as well: an accepted-but-ignored mass scaling

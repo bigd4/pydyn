@@ -50,11 +50,11 @@ def validate_target_components(targets, components):
 
 
 def validate_mtk_cell(box):
-    """Classical MTK external work is defined for a right-handed cell."""
+    """MTK external work is defined for a right-handed cell."""
     determinant = float(cp.linalg.det(cp.asarray(box, dtype=float)))
     if not math.isfinite(determinant) or determinant <= 0:
         raise ValueError(
-            "Classical MTK pressure control requires a finite, right-handed cell "
+            "MTK pressure control requires a finite, right-handed cell "
             "with det(box) > 0"
         )
 

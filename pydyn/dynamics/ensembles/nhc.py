@@ -53,6 +53,7 @@ class MTTKNPTBarostatOp(Operator):
     planning_mode = "read_then_write"
     required_extensions = ("mttk_barostat",)
     modifies = ("mttk_barostat",)
+    ring_piston = False
 
     def __init__(self, config, pchain=3, ploop=1):
         self.config = config
@@ -84,9 +85,11 @@ class MTTKNPTBarostatOp(Operator):
 
         self.config.validate(state, context)
         reference_temp = getattr(context, "reference_target_temp", None)
-        kT = Constants.kB * (context.target_temp if reference_temp is None else reference_temp)
+        if reference_temp is None:
+            reference_temp = context.target_temp
+        kT = Constants.kB * reference_temp
         component_taus = cp.asarray(self.config.component_taus, dtype=float)
-        W = (state.N + 1) * kT * component_taus**2
+        W, ring_inertia = self._piston_mass(state, reference_temp, component_taus)
         box_p = cp.zeros(len(self.config.components))
         R = cp.zeros(self.pchain + 1)  # barostat chain masses
         chain_tau = float(cp.min(component_taus))
@@ -112,9 +115,15 @@ class MTTKNPTBarostatOp(Operator):
             component_taus=self.config.component_taus,
             pressure_dof=self.pressure_dof,
             couple=self.config.couple,
+            ring_inertia=ring_inertia,
         )
         barostat.bind_static_external_work(work)
         state.register_extension(barostat)
+
+    def _piston_mass(self, state, reference_temp, component_taus):
+        """Return the classical piston masses and their (non-ring) binding."""
+        kT = Constants.kB * reference_temp
+        return (state.N + 1) * kT * component_taus**2, None
 
     @property
     def pressure_dof(self):
@@ -128,6 +137,8 @@ class MTTKNPTBarostatOp(Operator):
 
     def _check_piston_metadata(self, piston):
         """Check coupling and chain dimensions without reading device values."""
+        if (piston.ring_inertia is not None) != self.ring_piston:
+            raise ValueError("Classical and PIMD piston masses are incompatible; start with a fresh piston")
         if piston.couple is not None and piston.couple != self.config.couple:
             raise ValueError("Existing barostat extension has a different coupling")
         if (piston.components != self.config.components

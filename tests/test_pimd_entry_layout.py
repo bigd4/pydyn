@@ -1,11 +1,16 @@
 """Ring-polymer layout and mass checks at live state boundaries."""
 from types import SimpleNamespace
 
+import cupy as cp
 import numpy as np
 import pytest
 
-from tests.test_pimd_ops import N_ATOMS, _make_system
+from pydyn.dynamics import BarostatConfig, RingPolymerInitializer
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+from pydyn.state import RingPolymerExtension
+from tests.test_classical_nph import gas_state
+from tests.test_pimd_ops import N_ATOMS, _make_system
+from tests.test_pimd_piston_binding import add_ring, make_sim
 from tests.test_pimd_thermal_observables import DT_PS, _pimd_driver
 
 
@@ -116,3 +121,58 @@ def test_component_companion_refuses_incomplete_pimd_restart(numpy_state):
     sim.initialize()
     with pytest.raises(NotImplementedError, match="PIMD restart"):
         collect_component_state(sim)
+
+
+@pytest.mark.skipif(not cp.is_available(), reason="requires a CUDA device")
+@pytest.mark.parametrize("retry", [False, True], ids=["configured", "repair-on-same-simulation"])
+def test_mtk_initializes_p_only_ring_before_binding_piston(retry):
+    state = gas_state()
+    state.register_extension(RingPolymerExtension(P=4))
+    initializer = RingPolymerInitializer(rng=cp.random.default_rng(11))
+    sim = make_sim("ring", BarostatConfig.iso(.5), state, initializers=[] if retry else [initializer])
+    if retry:
+        with pytest.raises(ValueError, match="bead arrays are not populated"):
+            sim.initialize()
+        assert not state.has_extension("mttk_barostat")
+        assert sim.step_count == 0 and sim.time == 0
+        sim.initializer.append(initializer)
+
+    sim.initialize()
+    assert state.ring_polymer.bead_r.shape == state.ring_polymer.bead_p.shape == (4, state.N, 3)
+    assert state.has_extension("mttk_barostat")
+    sim.run(1)
+    assert sim.step_count == 1
+
+
+@pytest.mark.skipif(not cp.is_available(), reason="requires a CUDA device")
+def test_mtk_refuses_prefilled_beads_for_a_different_atom_count():
+    state = gas_state()
+    assert state.N == 4
+    state.register_extension(RingPolymerExtension(
+        bead_r=cp.zeros((4, 1, 3)), bead_p=cp.zeros((4, 1, 3)),
+    ))
+    sim = make_sim("ring", BarostatConfig.iso(.5), state)
+
+    with pytest.raises(ValueError, match=r"bead_r has shape .*expected \(4, 4, 3\)"):
+        sim.initialize()
+    assert not state.has_extension("mttk_barostat")
+    assert sim.step_count == 0
+
+
+@pytest.mark.skipif(not cp.is_available(), reason="requires a CUDA device")
+def test_mtk_accepts_prefilled_beads_without_resampling():
+    state = gas_state()
+    add_ring(state, reference=300.)
+    ring = state.ring_polymer
+    offsets = cp.array([-0.3, -0.1, 0.1, 0.3])[:, None, None]
+    ring.bead_r += offsets
+    ring.bead_p -= offsets
+    ring.sync_from_beads(state)
+    expected_r, expected_p = ring.bead_r.copy(), ring.bead_p.copy()
+    sim = make_sim("ring", BarostatConfig.iso(.5), state)
+
+    sim.initialize()
+    cp.testing.assert_array_equal(ring.bead_r, expected_r)
+    cp.testing.assert_array_equal(ring.bead_p, expected_p)
+    sim.step()
+    assert sim.step_count == 1

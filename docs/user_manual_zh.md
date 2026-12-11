@@ -782,6 +782,46 @@ print(values["K_cv"], values["PE"])
 原子轨迹帧记录
 质心。完整的 PIMD 轨迹续跑留待后续支持。
 
+## 变胞路径积分分子动力学
+
+`PIMDMTKNPT` 用 PILE-L 给珠子控温，用带 Nosé–Hoover 链的 MTK 活塞控制晶胞。逐珠求力器须提供力、势能和维里。下例对四珠铜晶胞施加 1 GPa 静水压力。两个阻尼时间和积分步长的单位均为 ps。
+
+```python
+import cupy as cp
+from ase.build import bulk
+from pydyn import (
+    EMTForceModel, FORCES, ForceEvaluator, POTENTIAL_ENERGY, RingPolymerExtension,
+    SimulationContext, State, TargetStress, VIRIAL,
+)
+from pydyn.dynamics import (
+    BarostatConfig, BeadForceEvaluator, PIMDMTKNPT, RingPolymerInitializer, Simulation,
+)
+
+state = State().from_atoms(bulk("Cu", cubic=True))
+state.register_extension(RingPolymerExtension(P=4))
+forces = BeadForceEvaluator(
+    ForceEvaluator.from_model(EMTForceModel()), (FORCES, POTENTIAL_ENERGY, VIRIAL)
+)
+pressure = TargetStress.constant({"x": 1.0, "y": 1.0, "z": 1.0}, unit="GPa")
+ensemble = PIMDMTKNPT(forces, BarostatConfig.iso(p_tau=1.0),
+                      tau_t=0.1, seed=27, kind="cayley")
+sim = Simulation(
+    state, SimulationContext(target_temp=300.0, target_stress=pressure), dt=0.00025,
+    initializer=[RingPolymerInitializer(rng=cp.random.default_rng(26))],
+    ensemble=ensemble,
+)
+sim.run(4)
+print(ensemble.get_pressure(state, sim.conditions), float(state.volume))  # GPa, Å³
+```
+
+压力以压缩为正。活塞使用质心维里应力，`get_pressure` 返回该张量的迹除以三，单位为 GPa。晶胞形变作用于各原子环的质心，内部模按物理力、环上弹簧和 PILE-L 演化。由于未记录 PILE-L 的交换热量，`get_conserved_energy` 返回 `None`。
+
+对 xy 平面周期的薄膜，可用 `BarostatConfig(("x", "y"), couple="xy", p_tau=1.0)`，并为 x、y 设置相等的目标压力。如需施加面内剪切，在受控分量和目标应力中都加入 `"xy"`。薄膜应力用包含真空层的三维总体积归一化。晶胞必须为右手系，周期晶格矢量须张成所有受控的笛卡尔轴。此系综要求粒子动量无约束。
+
+每个受控分量的惯量为 `P * N * kB * T_ref * p_tau**2`，其中 `P` 为珠数，`N` 为原子数，`T_ref` 为物理参考温度（K）。已初始化的环给出 `T_ref` 时使用该值，否则取热浴的初始参考温度。运行中更改热浴目标温度会保留该惯量。在内存中的 `State.copy()` 上切换经典与环聚合物控压时，应从副本移除已有的 `mttk_barostat` 扩展，以初始化新的活塞。
+
+只注册 `RingPolymerExtension(P=4)` 时，请在 `sim.initializer` 中加入 `RingPolymerInitializer`。对于未注册轨迹钩子的模拟，如果 `sim.initialize()` 提示缺少珠数组，可以补上初始化器，在同一个模拟对象上再次调用 `sim.initialize()`。珠坐标和珠动量已填好的状态可以直接启动。在副本上保留活塞并重新采样时，采样温度须与活塞绑定的参考温度相同。初始化器优先使用显式设置的 `target_temp`，省略时取当前热浴目标温度。
+
 ## 磁性 Monte Carlo
 
 PyDyn 提供独立的 Metropolis Monte Carlo driver，以及可嵌入 `Simulation` 的
