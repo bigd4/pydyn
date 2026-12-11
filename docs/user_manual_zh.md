@@ -728,11 +728,10 @@ NPH 可以在初始化时创建活塞。如果在已初始化的模拟中移除�
 ## 固定晶胞路径积分分子动力学
 
 `PIMDNVE` 用于环聚合物哈密顿动力学，`PIMDNVT` 用 PILE-L 控温。两者都通过
-`Simulation` 运行。下面在周期性铜晶胞中以 300 K 初始化八个珠子，读出质心维里动能
-和逐珠平均势能，单位均为 eV。
+`Simulation` 运行。下面仅传入一个根种子，在周期性铜晶胞中以 300 K 初始化四个珠子，
+并读出质心维里动能和逐珠平均势能，单位均为 eV。
 
 ```python
-import cupy as cp
 from ase.build import bulk
 from pydyn import (
     EMTForceModel, FORCES, ForceEvaluator, POTENTIAL_ENERGY,
@@ -741,15 +740,15 @@ from pydyn import (
 from pydyn.dynamics import BeadForceEvaluator, PIMDNVT, RingPolymerInitializer, Simulation
 
 state = State().from_atoms(bulk("Cu", cubic=True))
-state.register_extension(RingPolymerExtension(P=8))
+state.register_extension(RingPolymerExtension(P=4))
 forces = BeadForceEvaluator(
     ForceEvaluator.from_model(EMTForceModel()), (FORCES, POTENTIAL_ENERGY, VIRIAL)
 )
-ensemble = PIMDNVT(forces, tau=0.1, seed=27, kind="cayley")
+ensemble = PIMDNVT(forces, tau=0.1, kind="cayley")
 sim = Simulation(
     state, SimulationContext(target_temp=300.0), dt=0.00025,
-    initializer=[RingPolymerInitializer(rng=cp.random.default_rng(26))],
-    ensemble=ensemble,
+    initializer=[RingPolymerInitializer()],
+    ensemble=ensemble, trajectory_seed=2026,
 )
 sim.run(4)
 values = ensemble.get_estimators(state, sim.conditions)
@@ -759,7 +758,12 @@ print(values["K_cv"], values["PE"])
 运行 NVE 时改用 `PIMDNVE(forces, kind="cayley")`，保留目标温度以确定环上弹簧的频率。
 默认的 `kind="exact"` 对简正模做解析谐振传播。Cayley 对内部模做一次整步旋转。
 只有一个珠子时弹簧消失，NVE 退化为速度 Verlet。NVT 的 `tau` 是质心阻尼时间，
-单位为 ps。示例分别设置了初始化和热浴的随机种子。
+单位为 ps。
+
+可选的非负整数 `trajectory_seed` 为环聚合物初始化和实际启用的 PILE-L 热浴分别派生随机流。
+要复现轨迹，用相同的输入、根种子和数组后端重新构建各组件。初始化器显式传入的 `rng`，
+或热浴显式传入的 `seed` 或 `rng`，优先于该组件的派生种子。省略根种子时沿用组件的默认行为，
+未显式配置随机源的组件从数组后端的全局随机源抽样。
 
 珠坐标和动量的形状均为 `(P, N, 3)`。同一原子的各珠应处于共同的展开周期像中。
 `state.r` 和 `state.p` 是珠坐标和动量的算术平均。初始化器根据给定温度抽取内部模和动量。
@@ -787,7 +791,6 @@ print(values["K_cv"], values["PE"])
 `PIMDMTKNPT` 用 PILE-L 给珠子控温，用带 Nosé–Hoover 链的 MTK 活塞控制晶胞。逐珠求力器须提供力、势能和维里。下例对四珠铜晶胞施加 1 GPa 静水压力。两个阻尼时间和积分步长的单位均为 ps。
 
 ```python
-import cupy as cp
 from ase.build import bulk
 from pydyn import (
     EMTForceModel, FORCES, ForceEvaluator, POTENTIAL_ENERGY, RingPolymerExtension,
@@ -804,11 +807,11 @@ forces = BeadForceEvaluator(
 )
 pressure = TargetStress.constant({"x": 1.0, "y": 1.0, "z": 1.0}, unit="GPa")
 ensemble = PIMDMTKNPT(forces, BarostatConfig.iso(p_tau=1.0),
-                      tau_t=0.1, seed=27, kind="cayley")
+                      tau_t=0.1, kind="cayley")
 sim = Simulation(
     state, SimulationContext(target_temp=300.0, target_stress=pressure), dt=0.00025,
-    initializer=[RingPolymerInitializer(rng=cp.random.default_rng(26))],
-    ensemble=ensemble,
+    initializer=[RingPolymerInitializer()],
+    ensemble=ensemble, trajectory_seed=2026,
 )
 sim.run(4)
 print(ensemble.get_pressure(state, sim.conditions), float(state.volume))  # GPa, Å³
@@ -827,6 +830,7 @@ print(ensemble.get_pressure(state, sim.conditions), float(state.volume))  # GPa,
 `PIMDMTKNPH` 沿用 MTK 晶胞传播和 Nosé–Hoover 活塞链，珠动量在没有 PILE-L 的情况下演化。
 目标温度决定环上弹簧的频率和活塞热浴。可选默认的 `kind="exact"` 或 `kind="cayley"`。
 沿用上文四珠铜算例从初始状态到定义 `pressure` 的部分，即可启动下例的 NPH 模拟。
+在 NVE 和 MTK NPH 中，根种子只用于环聚合物初始化。
 
 ```python
 from pydyn.dynamics import PIMDMTKNPH
@@ -834,8 +838,8 @@ from pydyn.dynamics import PIMDMTKNPH
 ensemble = PIMDMTKNPH(forces, BarostatConfig.iso(p_tau=1.0), kind="cayley")
 sim = Simulation(
     state, SimulationContext(target_temp=300.0, target_stress=pressure), dt=0.00025,
-    initializer=[RingPolymerInitializer(rng=cp.random.default_rng(26))],
-    ensemble=ensemble,
+    initializer=[RingPolymerInitializer()],
+    ensemble=ensemble, trajectory_seed=2026,
 )
 sim.run(4)
 print(ensemble.get_conserved_energy(sim.state, sim.conditions))  # eV

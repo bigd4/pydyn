@@ -183,6 +183,10 @@
 - Enforce per-bead neighbor validity on scalar and batch routes even with
   scheduled safety checks disabled. Keep distinct periodic image edges and
   own each bead's results/graph buffers before a provider can reuse them.
+- Derive separate trajectory-seeded streams for built-in ring initializers and
+  PILE-L operators. Bind PILE-L from the actual operator sequence before the
+  first integration, once per operator identity. Preserve explicit component
+  seeds and random sources and the default path when the root seed is omitted.
 - In PIMD MTK NPT and NPH, bind each piston inertia to `P*N*kB*T_ref*tau_i**2`
   after validating the populated bead layout against P and State.N. Preserve
   that binding on in-memory copies and bath target changes. Check the resolved
