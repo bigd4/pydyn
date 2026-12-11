@@ -8,7 +8,9 @@ from ..ensembles.barostat import (
     BarostatConfig, COMPONENT_AXES, COMPONENT_INDICES, NORMAL_COMPONENTS,
     _COMPILER_METHODS, active_stress_is_static,
 )
-from ..ensembles.barostat_work import external_work_gradient_tensor, validate_pressure_binding
+from ..ensembles.barostat_work import (
+    external_work_energy, external_work_gradient_tensor, validate_pressure_binding,
+)
 from ..ensembles.base import Operator
 from ..ensembles.npt import _MTTKPressureEnsemble
 from .ensembles import PIMDBase, _free_ring_steps
@@ -17,7 +19,7 @@ from .operators import PILELangevinOp, _extension
 from .piston import PIMDMTKBarostatOp
 from .ringpolymer import _array_module
 
-__all__ = ["PIMDMTKNPT"]
+__all__ = ["PIMDMTKNPH", "PIMDMTKNPT"]
 
 
 @dataclass(frozen=True, eq=False, init=False)
@@ -174,14 +176,8 @@ class _MTKBoxMomentumOp(Operator):
         piston.box_p += dt * xp.stack([coupled[name] for name in components])
 
 
-class PIMDMTKNPT(PIMDBase, _MTTKPressureEnsemble):
-    """MTK constant-pressure PIMD with PILE-L and a Nosé–Hoover piston chain.
-
-    The bead evaluator supplies forces, potential energies and virials. A
-    built-in BarostatConfig selects normal and shear strains on periodic axes.
-    Only the centroids follow the cell deformation. The piston masses are
-    W_i = P N k_B T_ref tau_i² in eV ps².
-    """
+class _PIMDMTKPressureEnsemble(PIMDBase, _MTTKPressureEnsemble):
+    """Shared MTK pressure integration and piston binding for ring polymers."""
 
     @property
     def config(self):
@@ -190,24 +186,26 @@ class PIMDMTKNPT(PIMDBase, _MTTKPressureEnsemble):
 
     barostat = config  # The shared pressure-stage protocol uses this name.
 
-    def __init__(self, force_evaluator, barostat, *, tau_t=0.1, seed=None, kind="exact"):
+    def __init__(self, force_evaluator, barostat):
         super().__init__(force_evaluator)
         if FORCES not in force_evaluator.properties or VIRIAL not in force_evaluator.properties:
             raise ValueError("PIMD-MTK pressure control requires bead forces and virials")
         self._config = _PIMDBarostatConfig(barostat)
         self.barostat_op = PIMDMTKBarostatOp(self.config)
         self.box_momentum = _MTKBoxMomentumOp(force_evaluator, self.config)
-        self.thermostat = PILELangevinOp(tau=tau_t, seed=seed)
-        kick = _MTKBeadKickOp(force_evaluator, self.config)
+
+    def _build_op_list(self, kind, thermostat=None):
+        particle_bath = [] if thermostat is None else [(thermostat, 0.5)]
+        kick = _MTKBeadKickOp(self.force_evaluator, self.config)
         affine = _MTKCentroidCellOp(self.config)
-        self.op_list = [
+        return [
             (self.barostat_op, 0.5),
             (self.box_momentum, 0.5),
-            (self.thermostat, 0.5),
+            *particle_bath,
             (kick, 0.5),
             *_free_ring_steps(kind, affine, affine),
             (kick, 0.5),
-            (self.thermostat, 0.5),
+            *particle_bath,
             (self.box_momentum, 0.5),
             (self.barostat_op, 0.5),
         ]
@@ -246,6 +244,58 @@ class PIMDMTKNPT(PIMDBase, _MTTKPressureEnsemble):
         validate_pressure_binding(piston, context if previous is None else previous,
                                   self.config.components)
 
+
+class PIMDMTKNPT(_PIMDMTKPressureEnsemble):
+    """MTK constant-pressure PIMD with PILE-L and a Nosé–Hoover piston chain.
+
+    The bead evaluator supplies forces, potential energies and virials. A
+    built-in BarostatConfig selects normal and shear strains on periodic axes.
+    Only the centroids follow the cell deformation. The piston masses are
+    W_i = P N k_B T_ref tau_i² in eV ps².
+    """
+
+    def __init__(self, force_evaluator, barostat, *, tau_t=0.1, seed=None, kind="exact"):
+        super().__init__(force_evaluator, barostat)
+        self.thermostat = PILELangevinOp(tau=tau_t, seed=seed)
+        self.op_list = self._build_op_list(kind, self.thermostat)
+
     def get_conserved_energy(self, state, context):
         """PILE exchanges heat without tracking accumulated bath energy."""
         return None
+
+
+class PIMDMTKNPH(_PIMDMTKPressureEnsemble):
+    """MTK pressure control with a Nosé–Hoover piston chain and freely evolving beads.
+
+    Supply forces, potential energies and virials through a bead evaluator.
+    The target temperature sets the ring spring frequencies and piston bath.
+    Select the free-ring propagator with kind="exact" or kind="cayley".
+    """
+
+    def __init__(self, force_evaluator, barostat, *, kind="exact"):
+        super().__init__(force_evaluator, barostat)
+        self.op_list = self._build_op_list(kind)
+
+    def get_conserved_energy(self, state, context):
+        """Return the extended enthalpy in eV for static temperature and controlled stress."""
+        if (not context.target_temp_is_static
+                or not active_stress_is_static(context, self.barostat.components)):
+            return None
+        self.check_step_entry(state, context)
+        return float(sum(self._enthalpy_terms(state, context)))
+
+    def _enthalpy_terms(self, state, context):
+        """Return ring, piston kinetic, chain and reference-work terms in eV."""
+        ring = _extension(state)
+        piston = state.get_extension("mttk_barostat", required=True)
+        kT = Constants.kB * context.target_temp
+        xp = _array_module(piston.box_p)
+        ring_energy = self.get_ring_polymer_hamiltonian(state, context) / ring.P
+        piston_kinetic = xp.sum(piston.box_p**2 / piston.W) / 2
+        chain_energy = (
+            xp.sum(piston.p_xi**2 / piston.R) / 2
+            + piston.pressure_dof * kT * piston.xi[0]
+            + kT * xp.sum(piston.xi[1:])
+        )
+        external_work = external_work_energy(piston.static_external_work(), state.box)
+        return ring_energy, piston_kinetic, chain_energy, external_work

@@ -822,6 +822,30 @@ print(ensemble.get_pressure(state, sim.conditions), float(state.volume))  # GPa,
 
 只注册 `RingPolymerExtension(P=4)` 时，请在 `sim.initializer` 中加入 `RingPolymerInitializer`。对于未注册轨迹钩子的模拟，如果 `sim.initialize()` 提示缺少珠数组，可以补上初始化器，在同一个模拟对象上再次调用 `sim.initialize()`。珠坐标和珠动量已填好的状态可以直接启动。在副本上保留活塞并重新采样时，采样温度须与活塞绑定的参考温度相同。初始化器优先使用显式设置的 `target_temp`，省略时取当前热浴目标温度。
 
+### 等焓控压
+
+`PIMDMTKNPH` 沿用 MTK 晶胞传播和 Nosé–Hoover 活塞链，珠动量在没有 PILE-L 的情况下演化。
+目标温度决定环上弹簧的频率和活塞热浴。可选默认的 `kind="exact"` 或 `kind="cayley"`。
+沿用上文四珠铜算例从初始状态到定义 `pressure` 的部分，即可启动下例的 NPH 模拟。
+
+```python
+from pydyn.dynamics import PIMDMTKNPH
+
+ensemble = PIMDMTKNPH(forces, BarostatConfig.iso(p_tau=1.0), kind="cayley")
+sim = Simulation(
+    state, SimulationContext(target_temp=300.0, target_stress=pressure), dt=0.00025,
+    initializer=[RingPolymerInitializer(rng=cp.random.default_rng(26))],
+    ensemble=ensemble,
+)
+sim.run(4)
+print(ensemble.get_conserved_energy(sim.state, sim.conditions))  # eV
+```
+
+目标温度和受控应力恒定时，扩展焓等于环聚合物哈密顿量除以珠数，再加活塞动能、活塞链能量和
+相对于参考晶胞的外功。目标温度或任一受控轴的应力随时间变化时，`get_conserved_energy`
+返回 `None`。只有未受控轴的目标随时间变化时，仍可读取扩展焓。BZP 控压、质心偏置和完整的
+PIMD 轨迹续跑留待后续支持。
+
 ## 磁性 Monte Carlo
 
 PyDyn 提供独立的 Metropolis Monte Carlo driver，以及可嵌入 `Simulation` 的

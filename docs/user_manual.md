@@ -930,6 +930,35 @@ coordinates and momenta can start directly. To resample a copy while keeping its
 use the bound reference temperature. The initializer uses its explicit `target_temp`
 when supplied and otherwise takes the current bath target.
 
+### Isenthalpic pressure control
+
+`PIMDMTKNPH` keeps the same MTK cell flow and Nosé–Hoover piston chain while the
+bead momenta evolve without PILE-L. The target temperature sets the ring spring
+frequencies and the piston bath. Both `kind="exact"` (the default) and `kind="cayley"`
+are available. Use the initial copper setup above through the definition of `pressure`
+to start an NPH run.
+
+```python
+from pydyn.dynamics import PIMDMTKNPH
+
+ensemble = PIMDMTKNPH(forces, BarostatConfig.iso(p_tau=1.0), kind="cayley")
+sim = Simulation(
+    state, SimulationContext(target_temp=300.0, target_stress=pressure), dt=0.00025,
+    initializer=[RingPolymerInitializer(rng=cp.random.default_rng(26))],
+    ensemble=ensemble,
+)
+sim.run(4)
+print(ensemble.get_conserved_energy(sim.state, sim.conditions))  # eV
+```
+
+For static temperature and controlled stress, the extended enthalpy is the
+ring-polymer Hamiltonian divided by the bead count, plus piston kinetic energy,
+piston chain energy and external work relative to the reference cell. A time-dependent
+temperature or controlled stress target makes `get_conserved_energy` return `None`.
+A schedule on an uncontrolled axis leaves the extended enthalpy
+available. BZP pressure control, centroid bias and complete PIMD trajectory restart
+are deferred.
+
 ## Magnetic Monte Carlo
 
 PyDyn provides a standalone Metropolis Monte Carlo driver and an updater that

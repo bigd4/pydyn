@@ -183,7 +183,7 @@
 - Enforce per-bead neighbor validity on scalar and batch routes even with
   scheduled safety checks disabled. Keep distinct periodic image edges and
   own each bead's results/graph buffers before a provider can reuse them.
-- In PIMD MTK NPT, bind each piston inertia to `P*N*kB*T_ref*tau_i**2`
+- In PIMD MTK NPT and NPH, bind each piston inertia to `P*N*kB*T_ref*tau_i**2`
   after validating the populated bead layout against P and State.N. Preserve
   that binding on in-memory copies and bath target changes. Check the resolved
   bead sampling temperature against a bound piston before drawing noise.
@@ -193,6 +193,10 @@
   correction on active normals and the shared external-work gradient or
   scheduled target. Couple affine flow only to the centroids. Use the shared
   MTK handedness and periodic-subspace checks for normal and shear components.
+- PIMD MTK NPH retains the Nosé–Hoover piston chain and omits PILE-L particle
+  thermostating. Report `H_RP/P` plus the piston kinetic energy, piston chain
+  energy and reference-cell work for a static temperature and static controlled
+  stress components. Schedules on inactive components leave that work binding intact.
 
 ## Dynamics package boundaries
 

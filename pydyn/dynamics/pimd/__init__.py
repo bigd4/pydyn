@@ -14,6 +14,7 @@ _LAZY_EXPORTS = {
     "PIMDBase": ".ensembles",
     "PIMDNVE": ".ensembles",
     "PIMDNVT": ".ensembles",
+    "PIMDMTKNPH": ".mtk",
     "PIMDMTKNPT": ".mtk",
     "CentroidDriftOp": ".operators",
     "BeadKickOp": ".operators",
