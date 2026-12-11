@@ -80,7 +80,11 @@
 - Keep reproducible tests under `tests/` for public behavior, scientific definitions, and meaningful regressions.
 - During development and MR review, batch related edits and run only the tests covering the affected behavior. Record the results in the MR and reuse passing results until relevant changes or new evidence warrant a rerun.
 - The isolated real-Torch sampling subprocess includes native spin checks; allow up to 3600 seconds for it to finish before treating a timeout as an infrastructure failure.
-- Once planned work and review fixes are complete and a code MR is ready to merge, run `python -m pytest tests/ -q` once on the final code. Record the tested commit, results, skips and environment blockers in the MR. Label incomplete runs as such. Reuse a completed passing run for the same code and tests. If either changes, run the affected tests during development and the full suite on the new merge candidate.
+- Choose merge tests by the workflows whose behavior can change, including existing callers with a new feature disabled. Line and file counts do not determine scope.
+  - **Small, isolated change.** When an opt-in feature or local fix has identifiable callers and preserves surrounding contracts, run its public entry-point tests and the closest existing regression. Skip the full suite.
+  - **Subsystem change.** When shared behavior changes within one identifiable subsystem, run the affected subsystem tests, covering existing and new workflows. Skip the full suite.
+  - **Broad or uncertain impact.** When shared behavior can change across subsystems or the affected callers cannot be reliably identified, run `python -m pytest tests/ -q` once on the final merge candidate. Shared force-cache invalidation and unit conversions used by multiple drivers are examples.
+- Reassess scope after review fixes. Record the affected workflows, tested commit, commands, results, skips and environment blockers in the MR. Label incomplete runs as such. Reuse passing results while the relevant code and tests are unchanged.
 - For documentation-only changes, check the content and diff. Documentation-only commits can reuse the previous code revision's full-suite result with its tested commit identified.
 
 ## Merge requests
