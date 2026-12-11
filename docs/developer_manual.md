@@ -897,6 +897,41 @@ Run `python -m tests.gpu_checks.pimd_fixed_cell` to compare a single Cu–Ag
 bead with velocity Verlet and sample both physical kinetic estimators for
 eight beads against the finite-bead harmonic result.
 
+## Variable-cell ring-polymer dynamics
+
+`PIMDMTKNPT` uses the physical bead forces in its momentum kicks. Apply the affine cell and
+momentum flow to each atom's centroid, then publish the bead means. The internal modes
+retain the fixed-cell propagator, including a single full-duration Cayley rotation between
+force half kicks.
+
+The compression-positive stress multiplied by volume is `K_c + (W_sum - G_sum)/P`. Here
+`K_c` is the centroid kinetic virial, `W_sum` is the sum of bead virials, and `G_sum = Σ
+(r_b - r_c) ⊗ F_b` sums over beads and atoms. Use the same numerator in the estimator and
+in the piston drive. Subtract the external-work gradient for static active targets, or the
+instantaneous target times the volume for scheduled ones. Add `sum(K_c[a,a] for a in A) /
+(len(A) * N)` to each active normal component for a nonempty set of normal axes `A`, then
+average the coupled drives. Each controlled shear uses the symmetric off-diagonal stress.
+At one bead the displacement term vanishes.
+
+Create each piston mass as `W_i = P * N * kB * T_ref * tau_i**2` (eV ps²) after bead
+initialization. Before creating or adopting the piston, validate both bead arrays against
+`(P, State.N, 3)`. A bead count alone is sufficient until the initializers have run. When
+resampling a ring with a bound piston, compare the resolved sampling temperature with the
+piston reference before drawing noise or writing the sampling result. Use the ring’s `T_ref` when set and the initial physical bath reference
+otherwise. The piston chain masses use the initial bath reference in both cases. Preserve
+the reference inertia when the bath target changes. Include piston identity when copying a
+state and check it at the public driver entry before a velocity or bead initializer can
+write. Ordinary and spin classical NPT both need this check. Use the shared MTK
+determinant, periodic-subspace, component coupling and external-work validation.
+Regressions exercise the first pressure-driven cell change, the multi-bead stress and
+piston drive, and adoption of copied pistons.
+
+For an equilibrium check, run `python -m tests.gpu_checks.pimd_volume_reference --help`.
+The same volume-dependent harmonic well has a closed-form single-bead volume law and a
+four-bead reference obtained by integrating out all Cartesian normal modes. Use
+`python -m tests.gpu_checks.pimd_volume_analysis --help` to compare independent
+trajectories and estimate block errors for both the mean and standard deviation of volume.
+
 ## Plugin Registry
 
 The plugin registry in [`pydyn/plugins.py`](../pydyn/plugins.py) is useful when

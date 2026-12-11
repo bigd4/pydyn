@@ -819,6 +819,7 @@ class MTTKBarostatExtension(Extension):
         reference_hydrostatic_pressure: Optional[float] = None,
         reference_deviatoric_sigma: Optional[cp.ndarray] = None,
         couple: Optional[str] = None,
+        ring_inertia: Optional[tuple[int, int, float]] = None,
     ) -> None:
         """Initialize MTTK barostat extension.
         初始化 MTTK 恒压器扩展。
@@ -839,6 +840,8 @@ class MTTKBarostatExtension(Extension):
         self.component_taus = tuple(float(value) for value in component_taus)
         self.pressure_dof = int(pressure_dof)
         self.couple = couple
+        # (beads, atoms, reference kelvin) for a ring-polymer piston.
+        self.ring_inertia = ring_inertia
         self.reference_box = reference_box
         self.reference_volume = reference_volume
         self.reference_target_stress = reference_target_stress
@@ -856,8 +859,11 @@ class MTTKBarostatExtension(Extension):
             # Older NPT frames did not record which normals were coupled.
             # Accept their existing layout, retaining that uncertainty on reuse.
             payload = dict(payload, couple=self.couple)
+        if isinstance(payload, dict) and "ring_inertia" not in payload:
+            # Previous classical checkpoint writers had only the classical mass law.
+            payload = dict(payload, ring_inertia=None)
         _load_extension_state(
-            self, payload, ('components', 'component_taus', 'pressure_dof', 'couple')
+            self, payload, ('components', 'component_taus', 'pressure_dof', 'couple', 'ring_inertia')
         )
         if legacy:
             self.couple = None
@@ -879,6 +885,7 @@ class MTTKBarostatExtension(Extension):
             component_taus=self.component_taus,
             pressure_dof=self.pressure_dof,
             couple=self.couple,
+            ring_inertia=self.ring_inertia,
             reference_box=(
                 self.reference_box.copy()
                 if self.reference_box is not None
@@ -943,6 +950,7 @@ class MTTKBarostatExtension(Extension):
             and self.component_taus == other.component_taus
             and self.pressure_dof == other.pressure_dof
             and self.couple == other.couple
+            and self.ring_inertia == other.ring_inertia
             and self._optional_allclose(self.reference_box, other.reference_box)
             and self._optional_allclose(
                 self.reference_volume,

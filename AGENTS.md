@@ -171,7 +171,7 @@
 - Result invalidation must not replace independent neighbor-list safety checks. Optimized integrators must own saved forces and receive external state-mutation notifications.
 - Property planning may expand requests only within explicitly declared read-before-write operators and provider input lifetimes; preserve operation order, time coefficients, and opaque predictor evaluations.
 
-## Fixed-cell PIMD
+## Path-integral molecular dynamics
 
 - Treat unwrapped bead arrays as primary. Publish their means to State after
   propagation and preserve internal modes when applying centroid constraints.
@@ -183,6 +183,16 @@
 - Enforce per-bead neighbor validity on scalar and batch routes even with
   scheduled safety checks disabled. Keep distinct periodic image edges and
   own each bead's results/graph buffers before a provider can reuse them.
+- In PIMD MTK NPT, bind each piston inertia to `P*N*kB*T_ref*tau_i**2`
+  after validating the populated bead layout against P and State.N. Preserve
+  that binding on in-memory copies and bath target changes. Check the resolved
+  bead sampling temperature against a bound piston before drawing noise.
+  Reject a piston from the other mass convention before any initializer can
+  change particle, spin or bead momenta.
+- Drive the cell with the public centroid-virial stress numerator, the MTK
+  correction on active normals and the shared external-work gradient or
+  scheduled target. Couple affine flow only to the centroids. Use the shared
+  MTK handedness and periodic-subspace checks for normal and shear components.
 
 ## Dynamics package boundaries
 
