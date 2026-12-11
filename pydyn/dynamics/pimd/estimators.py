@@ -239,13 +239,18 @@ def _estimate_observables(
         ) / volume
         p_prim = float(pressure) * conversion
 
-    return {
+    physical_energy = getattr(packet, "physical_energy", packet.energy)
+    result = {
         "K_prim": kinetic_primitive(P, temperature, n_atoms, springs),
         "K_vir": _kinetic_from_reference(P, temperature, n_atoms, bead_virial),
         "K_cv": kinetic_cv(P, temperature, n_atoms, centroid_virial),
         "V_spring": float(springs),
-        "PE": float(packet.energy.sum()) / P,
+        "PE": float(physical_energy.sum()) / P,
         "stress_cv": stress_gpa,
         "p_prim": p_prim,
         "p_cv": _pressure_from_stress(stress_gpa, xp),
     }
+    if getattr(packet, "bias_energy", None) is not None:
+        result["U_bias"] = packet.bias_energy
+        result["CV"] = packet.cv
+    return result

@@ -878,6 +878,41 @@ atomic-number export that accepts independent graphs. The optional
 Atomic trajectory frames
 contain the centroid. Complete PIMD trajectory restart is pending.
 
+### Fixed-cell centroid umbrella sampling
+
+Wrap a physical `BeadForceEvaluator` in `CentroidBiasBeadEvaluator` and give
+it to `PIMDNVT`. The wrapper averages each atom's continuous bead positions,
+then evaluates a static harmonic window on that geometry. For center `target`
+and strength `kappa`, the effective bias is `U_bias = V = 0.5*kappa*(CV-target)**2`.
+The ring Hamiltonian gains `P*V`, and all beads receive the same Cartesian bias
+force `-grad(V)`. The generic wrapper and Cartesian `HarmonicUmbrella` can run
+without Torch. `MolecularCount` and `CoordinationRestraint` use eager Torch on CPU.
+
+The example's `MolecularCount` uses a directed neighbor list rebuilt at the
+current centroid and applies the minimum image along the periodic cell axes.
+Each atom's coordination `n_i` is the sum of its neighbors' cubic switch
+weights. The switch goes from 1 to 0 between `d0` and `dmax`, both in Å.
+The CV is `sum_i w(n_i)`, where the Gaussian-smoothed interval weight is
+`w(n) = 0.5*(erf((n-lower)/(sqrt(2)*width)) - erf((n-upper)/(sqrt(2)*width)))`
+with `lower=0.8`, `upper=1.2` and `width=0.2*(upper-lower)` by default.
+The CV and `target` are dimensionless counts and `kappa` is in eV/count².
+`normalize=True` reports the mean weight per atom and changes the scale of the window.
+
+Register `ColvarLogger` via `sim.attach`. The interval counts completed steps.
+`PE` is the mean physical bead potential in eV. `U_bias` and `CV` are separate
+fields in `ensemble.get_estimators(state, sim.conditions)` when the physical
+evaluator supplies energies and virials. Use `biased.last_evaluation(sim.state)`
+to read those scalars from the evaluated frame without requesting forces, as
+the logger does. The PLUMED-style COLVAR fields are `time` in ps, `cnb` in
+count units and `umb.bias` in kJ/mol. PyDyn uses eV internally.
+
+Run the [single-window H₂ example](../examples/dynamics/pimd-coordination-umbrella/README.md)
+to set the center, strength and reporting interval. Use `--kappa` in eV/count²
+or `--sigma` in count units to derive `kappa = kB*T/sigma**2`.
+`PIMDMTKNPT` and `PIMDMTKNPH` reject the centroid umbrella before propagation.
+Start a fresh simulation and COLVAR file for each window. BZP, variable-cell
+umbrellas, dynamic biasing, multi-window analysis and restart are deferred.
+
 ## Variable-cell path-integral MD
 
 `PIMDMTKNPT` uses PILE-L for the beads and an MTK piston with a Nosé–Hoover chain for the
@@ -963,8 +998,7 @@ ring-polymer Hamiltonian divided by the bead count, plus piston kinetic energy,
 piston chain energy and external work relative to the reference cell. A time-dependent
 temperature or controlled stress target makes `get_conserved_energy` return `None`.
 A schedule on an uncontrolled axis leaves the extended enthalpy
-available. BZP pressure control, centroid bias and complete PIMD trajectory restart
-are deferred.
+available. BZP pressure control and complete PIMD trajectory restart are deferred.
 
 ## Magnetic Monte Carlo
 

@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass
 
+from ...bias.centroid import CentroidBiasBeadEvaluator
 from ...constants import Constants
+from ...forces.ownership import component_evaluators
 from ...forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from ..ensembles.barostat import (
     BarostatConfig, COMPONENT_AXES, COMPONENT_INDICES, NORMAL_COMPONENTS,
@@ -221,6 +223,11 @@ class _PIMDMTKPressureEnsemble(PIMDBase, _MTTKPressureEnsemble):
         self.force_evaluator.validate_properties((FORCES, POTENTIAL_ENERGY, VIRIAL))
 
     def _check_pressure_frame(self, state, context):
+        if any(isinstance(evaluator, CentroidBiasBeadEvaluator)
+               for owner in (self, *(op for op, _ in self.op_list))
+               for evaluator in component_evaluators(owner)):
+            raise ValueError(f"Centroid umbrella sampling requires a fixed cell. "
+                             f"{type(self).__name__} changes the cell. Use PIMDNVT.")
         super().check_initial_entry(state, context)
         operators = (PIMDMTKBarostatOp, _MTKCentroidCellOp, _MTKBeadKickOp, _MTKBoxMomentumOp)
         if any(op.config is not self.config for op, _ in self.op_list if isinstance(op, operators)):

@@ -724,6 +724,26 @@ NVE 和 MTK NPH 仅使用初始化随机流。
 运行 `python -m tests.gpu_checks.pimd_fixed_cell`，可比较单珠 Cu–Ag 系统与速度 Verlet
 轨迹，并将八珠谐振子采样得到的两种动能估计量与有限珠数解析值对照。
 
+### 质心伞形求力和观测约定
+
+`CentroidBiasBeadEvaluator` 将物理求力请求和缓存失效转交给 `BeadForceEvaluator`。它将展开的
+`(P, N, 3)` 珠坐标取均值，连同晶胞、可选邻居对和 `pbc` 传给静态偏置求值器。偏置返回
+以 eV 为单位的 `energy`、可选标量 `cv`，并按请求提供以 eV/Å 为单位的笛卡尔 `forces` 与
+以 eV 为单位的 `virial`。力和维里用与珠坐标同后端的 FP64 数组。邻居回调接收同一份质心几何和
+周期标志。`centroid_pairs` 对截断内的每对不同原子，各输出一次正向和反向边。配位路径以 FP64
+选择并扣除周期像，然后才按 CV 配置将短位移转换为内部精度。
+
+包装层对每次非空逐珠求值请求计算一次偏置。`H_bias = P*V` 经链式法则给每个珠子施加 `-grad(V)`。
+合并后的力包持有独立的力、维里和能量数组，并保存独立的 `physical_energy` 数组。
+`get_ring_polymer_hamiltonian` 对珠总势能求和，`PE` 对珠物理势能取平均。应力使用合并维里，
+沿用已有的质心动能项和压力归一化。
+
+`ColvarLogger` 在已完成步的回调中运行。`last_evaluation` 将当前珠坐标、晶胞和 PBC 与独立快照核对，
+再读取最后一次半步力更新所用的标量，无需求力。驱动器的缓存失效会清除观测并传递给物理求值器。
+PIMD MTK 控压系综在入口检查系综和算子的求力路由，并拒绝该包装层。质心模块无需 Torch。
+使用 `python -m pytest tests/gpu_checks/colvars --confcutdir=tests/gpu_checks/colvars -q`
+在共享 mock 之外用真实 Torch 运行配位测试。
+
 ## 变胞环聚合物动力学
 
 `PIMDMTKNPT` 和 `PIMDMTKNPH` 均按物理力更新各珠动量。晶胞仿射形变和相应的动量演化作用于各原子环的质心，随后把珠平均值写回共享状态。内部模沿用固定晶胞传播子，两次半步力更新之间执行一次完整步长的 Cayley 旋转。

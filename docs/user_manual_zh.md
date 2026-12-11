@@ -786,6 +786,33 @@ print(values["K_cv"], values["PE"])
 原子轨迹帧记录
 质心。完整的 PIMD 轨迹续跑留待后续支持。
 
+### 固定盒质心伞形采样
+
+用 `CentroidBiasBeadEvaluator` 包装物理 `BeadForceEvaluator`，再将其传给 `PIMDNVT`。
+包装层对每个原子的连续珠坐标取平均，在该质心构型上求值一个静态谐和窗口。窗口中心为 `target`，
+强度为 `kappa`，有效偏置能为 `U_bias = V = 0.5*kappa*(CV-target)**2`。环哈密顿量增加
+`P*V`，每个珠子都受到同一个笛卡尔偏置力 `-grad(V)`。通用包装层和笛卡尔 `HarmonicUmbrella`
+无需 Torch 即可运行。`MolecularCount` 与 `CoordinationRestraint` 在 CPU 上用 eager Torch 求值。
+
+示例中的 `MolecularCount` 按当前质心重建有向邻居表，沿晶胞的周期轴选取最近像。每个原子的
+配位数 `n_i` 是其邻居的三次开关权重之和。开关在 `d0` 到 `dmax` 之间从 1 降到 0，两个距离的单位均为 Å。
+CV 为 `sum_i w(n_i)`，其中高斯平滑区间权重为
+`w(n) = 0.5*(erf((n-lower)/(sqrt(2)*width)) - erf((n-upper)/(sqrt(2)*width)))`，
+默认 `lower=0.8`、`upper=1.2`、`width=0.2*(upper-lower)`。
+CV 和 `target` 均为无量纲计数，`kappa` 以 eV/计数² 表示。
+`normalize=True` 输出每个原子的平均权重，此时窗口参数的尺度也会改变。
+
+通过 `sim.attach` 注册 `ColvarLogger`，间隔按已完成的步数计。`PE` 是逐珠物理势能的平均值，单位为 eV。
+当物理求值器提供势能和维里时，`ensemble.get_estimators(state, sim.conditions)` 单独返回
+`U_bias` 和 `CV`。可像日志记录器一样，用 `biased.last_evaluation(sim.state)` 直接读取同一已求值帧的
+标量，无需求力。PLUMED 风格 COLVAR 中，`time` 用 ps，`cnb` 为无量纲计数，`umb.bias` 用 kJ/mol。
+PyDyn 内部能量用 eV。
+
+运行[单窗口 H₂ 示例](../examples/dynamics/pimd-coordination-umbrella/README.md)设置窗口中心、强度和记录间隔。
+用 `--kappa` 输入 eV/计数²，或用 `--sigma` 输入计数宽度并按 `kappa = kB*T/sigma**2` 换算。
+`PIMDMTKNPT` 和 `PIMDMTKNPH` 会在推进前拒绝质心伞形偏置。每个窗口使用新建的模拟和 COLVAR 文件。
+BZP、变胞伞形、动态偏置、多窗口分析和轨迹续跑留待后续支持。
+
 ## 变胞路径积分分子动力学
 
 `PIMDMTKNPT` 用 PILE-L 给珠子控温，用带 Nosé–Hoover 链的 MTK 活塞控制晶胞。逐珠求力器须提供力、势能和维里。下例对四珠铜晶胞施加 1 GPa 静水压力。两个阻尼时间和积分步长的单位均为 ps。
@@ -847,7 +874,7 @@ print(ensemble.get_conserved_energy(sim.state, sim.conditions))  # eV
 
 目标温度和受控应力恒定时，扩展焓等于环聚合物哈密顿量除以珠数，再加活塞动能、活塞链能量和
 相对于参考晶胞的外功。目标温度或任一受控轴的应力随时间变化时，`get_conserved_energy`
-返回 `None`。只有未受控轴的目标随时间变化时，仍可读取扩展焓。BZP 控压、质心偏置和完整的
+返回 `None`。只有未受控轴的目标随时间变化时，仍可读取扩展焓。BZP 控压和完整的
 PIMD 轨迹续跑留待后续支持。
 
 ## 磁性 Monte Carlo

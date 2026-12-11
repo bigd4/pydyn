@@ -265,6 +265,10 @@ class BeadForcePacket:
         forces: ``(P, N, 3)`` in eV/Angstrom, or ``None``.
             / ``(P, N, 3)``，单位 eV/Å，或 ``None``。
         energy: ``(P,)`` total potential energies used by the integrator, in eV.
+        physical_energy: ``(P,)`` physical potential energies in eV. For an
+            unbiased packet this aliases ``energy``.
+        bias_energy: Effective centroid bias energy in eV, or ``None``.
+        cv: Scalar collective variable of a biased packet, when available.
         virial: ``(P, 3, 3)`` virials in eV, or ``None``.
             / ``(P, 3, 3)`` 维里，单位 eV，或 ``None``。
         available: Property names present in this packet.
@@ -273,7 +277,8 @@ class BeadForcePacket:
         N: Number of atoms. / 原子数。
     """
 
-    __slots__ = ("forces", "energy", "virial", "available", "P", "N")
+    __slots__ = ("forces", "energy", "physical_energy", "bias_energy", "cv",
+                 "virial", "available", "P", "N")
 
     def __init__(
         self,
@@ -283,9 +288,16 @@ class BeadForcePacket:
         available: FrozenSet[str],
         P: int,
         N: int,
+        *,
+        physical_energy: Optional[Any] = None,
+        bias_energy: Optional[float] = None,
+        cv: Optional[float] = None,
     ) -> None:
         self.forces = forces
         self.energy = energy
+        self.physical_energy = energy if physical_energy is None else physical_energy
+        self.bias_energy = bias_energy
+        self.cv = cv
         self.virial = virial
         self.available = frozenset(available)
         self.P = int(P)

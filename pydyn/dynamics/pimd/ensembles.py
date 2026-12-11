@@ -420,8 +420,10 @@ class PIMDBase(Ensemble):
 
         Returns:
             A dict with keys ``K_prim``, ``K_vir``, ``K_cv``, ``V_spring``,
-            ``PE``, ``stress_cv``, ``p_prim``, ``p_cv``. Pressure and
-            stress are ``None`` without a finite positive cell volume.
+            ``PE``, ``stress_cv``, ``p_prim``, ``p_cv``. ``PE`` is the mean
+            physical potential. Centroid-biased packets also report ``U_bias``
+            and ``CV``. Pressure and stress are ``None`` without a finite
+            positive cell volume.
         """
         extension = _extension(state)
         P = int(extension.P)

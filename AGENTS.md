@@ -187,6 +187,13 @@
 - Enforce per-bead neighbor validity on scalar and batch routes even with
   scheduled safety checks disabled. Keep distinct periodic image edges and
   own each bead's results/graph buffers before a provider can reuse them.
+- Fixed-cell centroid umbrella adds `P*V` to the ring and `-grad(V)` to each
+  bead. Own the merged packet and preserve the physical bead evaluator's routes
+  and cache. Build coordination pairs on the current centroid and retain FP64
+  through minimum-image selection and subtraction. Read `PE`, `U_bias` and
+  `CV` from the evaluated frame for logging, with exact coordinate/cell/PBC
+  checks and no force request. Reject centroid bias in PIMD MTK pressure runs
+  before initialization or propagation. Keep the generic bias layer Torch-free.
 - Derive separate trajectory-seeded streams for built-in ring initializers and
   PILE-L operators. Bind PILE-L from the actual operator sequence before the
   first integration, once per operator identity. Preserve explicit component
