@@ -889,6 +889,14 @@ two half-step Cayley rotations changes the mode phase and the stability of
 the force splitting. PILE-L thermostats internal modes with mode-dependent
 friction and the centroid with the configured damping time.
 
+`Simulation(trajectory_seed=...)` derives seeds by component role and order
+within each role. A built-in ring initializer without an explicit `rng` uses
+a trajectory-local copy and creates a generator on the state's array backend.
+Immediately before the first integration, bind any unconfigured built-in
+PILE-L operators in the actual `op_list`. Repeated slots for the same operator
+advance one stream. Each PILE draw uses the existing seed, stream ID and draw
+index. NVE and MTK NPH use the initialization stream alone.
+
 A shared Verlet list last built for one bead must check displacement and cell
 validity for the next bead on both the scalar and batch paths. Own provider
 results and per-bead graph inputs before the provider can reuse buffers.

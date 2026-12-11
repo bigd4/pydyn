@@ -806,11 +806,11 @@ controlled stress or the piston temperature varies with time, the method returns
 
 Use `PIMDNVE` for Hamiltonian ring-polymer dynamics or `PIMDNVT` for PILE-L
 temperature control. Both use the ordinary `Simulation` driver. The example
-initializes eight beads at 300 K in a periodic copper cell and samples the
-centroid-virial kinetic energy and bead-averaged potential energy in eV.
+initializes four beads at 300 K in a periodic copper cell with a single root
+seed. It reports the centroid-virial kinetic energy and bead-averaged potential
+energy in eV.
 
 ```python
-import cupy as cp
 from ase.build import bulk
 from pydyn import (
     EMTForceModel, FORCES, ForceEvaluator, POTENTIAL_ENERGY,
@@ -819,15 +819,15 @@ from pydyn import (
 from pydyn.dynamics import BeadForceEvaluator, PIMDNVT, RingPolymerInitializer, Simulation
 
 state = State().from_atoms(bulk("Cu", cubic=True))
-state.register_extension(RingPolymerExtension(P=8))
+state.register_extension(RingPolymerExtension(P=4))
 forces = BeadForceEvaluator(
     ForceEvaluator.from_model(EMTForceModel()), (FORCES, POTENTIAL_ENERGY, VIRIAL)
 )
-ensemble = PIMDNVT(forces, tau=0.1, seed=27, kind="cayley")
+ensemble = PIMDNVT(forces, tau=0.1, kind="cayley")
 sim = Simulation(
     state, SimulationContext(target_temp=300.0), dt=0.00025,
-    initializer=[RingPolymerInitializer(rng=cp.random.default_rng(26))],
-    ensemble=ensemble,
+    initializer=[RingPolymerInitializer()],
+    ensemble=ensemble, trajectory_seed=2026,
 )
 sim.run(4)
 values = ensemble.get_estimators(state, sim.conditions)
@@ -838,8 +838,15 @@ For NVE, construct `PIMDNVE(forces, kind="cayley")` and retain the target
 temperature. It sets the ring spring frequencies. The default `kind="exact"`
 uses harmonic normal-mode rotations. Cayley uses one full-step rotation for
 the internal modes. At one bead the springs vanish and NVE reduces to velocity
-Verlet. In NVT, `tau` is the centroid damping time in ps. The example seeds
-the initializer and the thermostat independently.
+Verlet. In NVT, `tau` is the centroid damping time in ps.
+
+The optional nonnegative integer `trajectory_seed` supplies separate random
+streams for ring-polymer initialization and active PILE-L thermostats. To
+repeat a trajectory, build fresh simulation components with the same inputs,
+root seed and array backend. An explicit initializer `rng` or thermostat
+`seed` or `rng` takes precedence for that component. Omitting the root seed
+uses the component defaults, which draw from the array backend's global random
+source unless configured explicitly.
 
 Bead coordinates and momenta have shape `(P, N, 3)`. Store each atom's ring
 in a common unwrapped image. The public `state.r` and `state.p` are bead
@@ -878,7 +885,6 @@ cell. Supply bead forces, potential energies and virials. This four-bead copper 
 applies 1 GPa hydrostatic compression. Both damping times and the timestep are in ps.
 
 ```python
-import cupy as cp
 from ase.build import bulk
 from pydyn import (
     EMTForceModel, FORCES, ForceEvaluator, POTENTIAL_ENERGY, RingPolymerExtension,
@@ -895,11 +901,11 @@ forces = BeadForceEvaluator(
 )
 pressure = TargetStress.constant({"x": 1.0, "y": 1.0, "z": 1.0}, unit="GPa")
 ensemble = PIMDMTKNPT(forces, BarostatConfig.iso(p_tau=1.0),
-                      tau_t=0.1, seed=27, kind="cayley")
+                      tau_t=0.1, kind="cayley")
 sim = Simulation(
     state, SimulationContext(target_temp=300.0, target_stress=pressure), dt=0.00025,
-    initializer=[RingPolymerInitializer(rng=cp.random.default_rng(26))],
-    ensemble=ensemble,
+    initializer=[RingPolymerInitializer()],
+    ensemble=ensemble, trajectory_seed=2026,
 )
 sim.run(4)
 print(ensemble.get_pressure(state, sim.conditions), float(state.volume))  # GPa, Å³
@@ -937,6 +943,7 @@ bead momenta evolve without PILE-L. The target temperature sets the ring spring
 frequencies and the piston bath. Both `kind="exact"` (the default) and `kind="cayley"`
 are available. Use the initial copper setup above through the definition of `pressure`
 to start an NPH run.
+In NVE and MTK NPH, the root seed controls ring-polymer initialization alone.
 
 ```python
 from pydyn.dynamics import PIMDMTKNPH
@@ -944,8 +951,8 @@ from pydyn.dynamics import PIMDMTKNPH
 ensemble = PIMDMTKNPH(forces, BarostatConfig.iso(p_tau=1.0), kind="cayley")
 sim = Simulation(
     state, SimulationContext(target_temp=300.0, target_stress=pressure), dt=0.00025,
-    initializer=[RingPolymerInitializer(rng=cp.random.default_rng(26))],
-    ensemble=ensemble,
+    initializer=[RingPolymerInitializer()],
+    ensemble=ensemble, trajectory_seed=2026,
 )
 sim.run(4)
 print(ensemble.get_conserved_energy(sim.state, sim.conditions))  # eV

@@ -1,5 +1,6 @@
 """Fixed-cell NVE and PILE-L NVT ensembles for ring polymers."""
 
+from hashlib import sha256
 import math
 from typing import Any, Dict, Optional
 
@@ -38,6 +39,17 @@ __all__ = ["PIMDBase", "PIMDNVE", "PIMDNVT"]
 # 在导入时捕获，使之后的类级 monkeypatch 可被发现：支持声明针对的是内建操作，而只查
 # ``type(x) is RemoveCOMMomentum`` 在 ``RemoveCOMMomentum.apply`` 被替换时仍然放行。
 _ORIGINAL_REMOVE_COM_APPLY = RemoveCOMMomentum.apply
+
+
+def _trajectory_entropy(seed: int) -> bytes:
+    return sha256(seed.to_bytes((seed.bit_length() + 7) // 8, "little")).digest()
+
+
+def _component_seed(entropy: bytes, role: str, index: int) -> int:
+    # Keep the role and index distinct when the backend combines integer seed
+    # words with the PILE stream ID and draw index.
+    domain = f"pydyn.pimd.trajectory_seed.v1/{role}/{index:x}/".encode("ascii")
+    return int.from_bytes(domain + entropy + b"\x01", "little")
 
 
 def _free_ring_steps(kind, first_drift, second_drift):
@@ -113,6 +125,37 @@ class PIMDBase(Ensemble):
                 f"properties=(FORCES, POTENTIAL_ENERGY[, VIRIAL]), got {available}"
             )
         self.force_evaluator = force_evaluator
+
+    def _trajectory_initializers(self, initializers, root_seed):
+        """Give each unconfigured ring initializer a trajectory-local generator."""
+        from .initializer import RingPolymerInitializer
+
+        entropy = _trajectory_entropy(root_seed)
+        bound = {}
+        for initializer in initializers:
+            if type(initializer) is RingPolymerInitializer:
+                key = id(initializer)
+                if key not in bound:
+                    local = initializer
+                    if initializer.rng is None:
+                        seed = _component_seed(entropy, "initializer", len(bound))
+                        local = initializer._with_trajectory_seed(seed)
+                    bound[key] = local
+                initializer = bound[key]
+            yield initializer
+
+    def _bind_trajectory_noise(self, root_seed):
+        """Bind PILE streams to the operator sequence used for the first step."""
+        operators = {
+            id(op): op for op, _ in self.op_list if type(op) is PILELangevinOp
+        }.values()
+        if any(getattr(op, "_trajectory_seed_bound", False) for op in operators):
+            raise ValueError("A trajectory-seeded PIMD operator belongs to one Simulation")
+        entropy = _trajectory_entropy(root_seed)
+        for index, op in enumerate(operators):
+            if op.seed is None and op.rng is None:
+                op.seed = _component_seed(entropy, "pile", index)
+                op._trajectory_seed_bound = True
 
     def _require_consistent_entry(self, state: Any) -> None:
         """Refuse to integrate if state and beads already disagree.
