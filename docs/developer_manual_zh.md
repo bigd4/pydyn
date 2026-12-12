@@ -448,6 +448,13 @@ class MyEnsemble(Ensemble):
 `Simulation.initialize()` 会验证 `ensemble.required_properties` 和
 `ensemble.required_extensions`，因此元数据并非仅用于文档说明。
 
+## 从 ASE 导入原子动量
+
+`State.from_atoms()` 将 ASE 原子动量乘以 `1000 * ase.units.fs`，得到
+amu·Å/ps。`CheckpointFrame.to_atoms()` 导出时除以同一因子。
+显式指定 `momentum_units="pydyn"` 可保留已用 PyDyn 单位表示的动量数值。
+两种模式下，ASE 结构没有动量数组时均导入零动量。
+
 ## 外部结构导入时的晶格基
 
 `pydyn.transform_cell_basis` 接受 3×3 行向量晶胞，以及标量或长度为 3 的 PBC 标志（布尔值或整数 0/1），按 `(new_box, U)` 返回 `float64` 晶胞和 `int64` 换基矩阵。两个数组均独立拥有存储，使用输入晶胞的数组后端和设备。两个选项均关闭时返回原基和单位矩阵。数组调用方可将所选基传入 State 构造函数。`State.from_atoms` 在晶胞传到设备前，共用同一实现对 ASE 输入换基。它默认返回状态，指定 `return_transform=True` 时也返回主机上的 NumPy 换基矩阵。复制、检查点恢复和传播均使用保存的晶胞。
@@ -998,7 +1005,7 @@ PyDyn 全量套件通过子进程调用前者。先初始化 workspace，再运�
 
 Canonical spin 的活动掩码和活动自由度被冻结，修改后须重新准备；自旋坐标、动量以及受检查的正有限惯量仍是运行时输入。活动行保留原升序，非活动行不变，每个恒温链子步重新执行原动能归约。SIB 保留原分量公式、一次 `cupy.random.randn(N, 3)`，两次磁力求值复用同一份噪声；预测态采用独立 `State.copy()`，不替换成另一种归一化公式。捕获的前因子、噪声及预测缓冲区始终由执行器持有。保存的裸常驻数组是实时视图，保留历史必须复制。
 
-图和指令位置不进入 checkpoint。既有普通 sampling checkpoint 可跨执行模式恢复，模型身份检查不变。本轮不新增自旋采样协议或通用随机自旋 checkpoint 格式。SIB 分段对照使用相同初始 CuPy 随机状态，不宣称任意随机轨迹的逐位续算。功能覆盖和吞吐分开验收：五组完整步配对必须全部改善，且中位数差大于两路径组间标准差的较大者，才确认加速。`tools/benchmark_native_execution.py` 支持 `--ensemble nve|nhc|berendsen|npt`；`tools/benchmark_layered_spin.py` 在明确标注的小夹具上报告真实磁力模型求值与 Python 交接次数。
+图和指令位置不进入 checkpoint。既有普通 sampling checkpoint 可跨执行模式恢复，模型身份检查不变。内置 SIB 的完整驱动器检查点保存算子持有的噪声流。常驻计划的 SIB 分段对照使用相同初始 CuPy 随机状态。功能覆盖和吞吐分开验收：五组完整步配对必须全部改善，且中位数差大于两路径组间标准差的较大者，才确认加速。`tools/benchmark_native_execution.py` 支持 `--ensemble nve|nhc|berendsen|npt`；`tools/benchmark_layered_spin.py` 在明确标注的小夹具上报告真实磁力模型求值与 Python 交接次数。
 
 自旋测速明确区分夹具：`benchmark_layered_spin --fixture bulk32` 使用 32 位点验证体系，`--fixture pair` 使用双位点体系，限制 Heisenberg 参考提供者昂贵的逐轴去重比较开销。每组两条路径的夹具和参数完全相同，小夹具结果不能外推大体系吞吐。Canonical spin 的跨模式状态恢复使用独立持有的 `State.copy()` 快照验证，不新增磁盘 checkpoint 格式。
 
@@ -1239,12 +1246,83 @@ StatefulComponent 是成对方法的可选协议。`pydyn.checkpoint` 保存稳�
 核对布局与时钟，部分加载失败须重新恢复。payload 不含进程身份、指针或执行
 计划。CheckpointWriter 的可选伴随状态先发布不可变文件，再原子发布清单，
 使用 `allow_pickle=False` 并校验原子帧和组件状态哈希。该伴随状态补充原子帧；
-完整偏置 MD 仍由现有配置化 pair loader 恢复，它现已收集所有组件并核对组合路由/权重。
+已有成对偏置 MD 格式仍由原配置化 pair loader 恢复，该入口核对组件和组合路由/权重。
 
 旧 registry 兼容适配器在普通/fresh 请求前刷新当前属性能力与输入依赖；路由变化或新增依赖须通过精确缓存键/字段比较使组合包失效，prepared 路由仍然冻结。
 
 物理 provider 覆写基础缓存策略时，旧兼容适配器不再声明外层精确缓存，由 provider 自行决定重算。Resident MD 不内联 `on_error`；覆写回调在已检查的失败边界执行，其方法身份仍纳入 prepared 签名。
 
+
+### 完整驱动器检查点格式
+
+[English](developer_manual.md#complete-driver-checkpoint-format)
+
+`Simulation`、`MonteCarlo` 和 `Minimization` 通过
+`pydyn._driver_checkpoint.CheckpointDriver` 共享完整检查点入口。NPZ 格式保存
+带类型的 JSON 记录、单位、驱动器种类、全局完成步或 sweep 计数、科学配置、
+完整的核心 State 数组及各驱动器的进度状态。读取使用 `allow_pickle=False`。
+外部模型路径和可执行类由调用方配置的对象决定。输出配置和目标运行长度
+独立于科学配置签名。
+
+标量温度和 FIRE 的实数控制参数按精确数值匹配，支持等值的 Python 和 NumPy 标量。
+数组仍校验 dtype，整型控制参数和布尔标志仍校验类型。
+
+回调状态使用相同的配对导出和载入协议。校验有状态回调的相对注册顺序与调用间隔，
+共享对象只恢复一次。恢复后，驱动器在打开每个输出写入器前为其预留分段，
+包括经观察器列表添加或由 `attach()` 包装的写入器。写入器关闭后再打开时沿用同一分段。
+FIRE 先初始化观察器再加载其状态，
+首次运行时沿用已初始化的观察器。普通函数可以使用外部输出目的地；若函数持有影响积分的隐藏历史，
+应由支持检查点的组件管理该历史。
+
+发布时在目标目录写入临时文件，关闭后用 `os.replace` 替换目标文件。
+周期保存发生在生命周期回调和观察器执行后的完整边界，使用全局计数，
+跨恢复和连续多次 `run()` 生效。MD 驱动器将周期运行切分至下一保存步，
+使 native 和 prepared 执行可以发布同一个边界。恢复先校验格式、单位、
+驱动器种类、科学配置和核心布局，再写入状态。MD 适配器核对时钟、算子系数及
+组件注册位置和共享关系，独立构造缺少的内置链模板，并就地恢复已注册对象。
+一旦开始写入状态，后续失败将锁定驱动器，须用新配置的实例重新尝试。
+
+力模型签名描述配置和属性路由。内置提供者使用精确类的方法，自定义提供者
+显式实现 `checkpoint_identity()`，返回字符串键、标量、列表和实数或布尔
+NumPy 数组组成的可移植数据。自定义提供者须标识决定力的配置，子类须自行
+声明身份。组合记录有序的组件名和权重。NEP 和 HotPP 的文件加载适配器
+对实际载入的字节计算哈希。DPA4C 使用适配器的产物哈希与执行身份。内存传入
+的 eager 模块声明前向配置，参数和
+buffer 分别按形状、数据类型及内容哈希标识。力缓存、近邻容量和后端求值次数
+属于临时状态。需要保存运行状态的适配器提供成对的
+`state_dict(state, conditions)` 和
+`load_state_dict(payload, state, conditions)`，其中包括下一次使用会影响科学
+结果的已提交偏置及 bead 估计器力包。
+遍历科学配置时，记录通过注册表和组合模型访问的各个物理力模型。共享模型的历史
+只存一份，加载前校验其路由槽位。兼任偏置 hook 的模型沿用组件状态。携带额外
+物理模型历史的文件使用 v2，使旧版读取器能明确拒绝；v1 已能完整表示的轨迹仍使用 v1。
+
+内置驱动器的进度包括 MD 时间、扩展和组件历史、PIMD 和 SIB 噪声流、
+MC 采样尝试流和计数，以及 FIRE 的速度、混合系数和正功计数。恢复 CUDA
+随机流要求 CuPy 版本和随机数发生器布局相同。PILE 也支持内置种子流和
+受支持的 NumPy 随机数发生器。自定义随机组件须为所持有的随机流提供可移植状态。新实例从检查点恢复时
+跳过启动初始化。prepared plan、native graph 指针和运行时句柄由常规执行
+接口重新建立。科学状态成功恢复后才预留观察器分段。内置文件写入器和
+pyGAS 日志目录使用排他的同级路径预留。自定义观察器或 hook 可通过
+`start_output_segment()` 接入。
+
+#### 扩展检查点支持
+
+`pydyn.checkpoint.read_checkpoint_frame()` 从 v1 或 v2 驱动器检查点中仅读取公共
+原子帧和步数。分析路径只依赖 NumPy，转换为 ASE 对象时再导入 ASE。采用相同核心
+`State` 的新系综可直接使用这个接口提取原子帧。
+
+在 `Simulation` 下精确续跑时，沿用 MD 适配器和现有算子的保存协议。新增的自定义
+系综或算子用 `checkpoint_config()` 声明科学参数。无历史的组件声明
+`checkpoint_stateless = True`。持有历史的组件（包括持有随机流的组件）实现
+`state_dict(state, conditions)` 和 `load_state_dict(payload, state, conditions)`。
+在新建的驱动器上预先注册所需的状态扩展。若扩展通常在初始化时创建，也可以在适配器中
+补上恢复时准备扩展布局的逻辑。
+
+步进方式不同的新驱动器可以复用 `CheckpointDriver` 和 NPZ 格式。由
+`_checkpoint_adapter()` 提供 `configuration`、`collect` 和 `restore`，分别
+描述配置、收集进度和恢复进度。在回调和延迟力检查均成功完成的步边界发布检查点。
+用新进程恢复，再将第一个续跑步与连续运行对照。
 
 ### GaN 偏置的外部对齐与计时边界
 
@@ -1274,8 +1352,9 @@ PLUMED 距离图都须等于完整 MIC 截断图。偏置能量使用同帧 PLUM
 精确缓存包含几何、自旋方向、名义磁矩/倒数和全部键/法向/D/mask 参数；公开入口
 先验证再查缓存，失败清空结果。法向为极矢量，自旋/D/磁场为轴矢量，覆盖反射。
 
-`EagerSOCMiaoForceModel` 独立复制并冻结模型，每次在 fresh 原始磁矩叶张量上开启
-梯度，包括调用方处于 no_grad/inference 模式时。禁止复用含 mi/si/几何派生量的
+`EagerSOCMiaoForceModel` 持有冻结的模型。调用方传入的模块会深拷贝，
+可信的 `model_file` 则从同一份字节缓冲区加载并计算检查点身份哈希。
+每次均在 fresh 原始磁矩叶张量上开启梯度，包括调用方处于 no_grad/inference 模式时。禁止复用含 mi/si/几何派生量的
 字典或已消费计算图。保留原模型的内部特征定义，读取完整 `magnetic_forces_p`，
 复制为独立 FP64 输出，再乘固定名义磁矩一次形成 SPIN_TORQUES。禁用结果缓存。
 近邻保留自身几何安全检查，未知提供者须声明 full/cutoff 并通过完整数据验证。

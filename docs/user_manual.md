@@ -372,6 +372,13 @@ atoms = read("structure.xyz")
 state = State().from_atoms(atoms)
 ```
 
+`State.from_atoms()` converts atomic momenta from ASE units to amu·Å/ps by
+default (`momentum_units="ase"`). If the ASE structure has no momenta, the
+imported momenta are zero. Remove any manual ASE-to-PyDyn scaling applied
+after import. If an older script already stores PyDyn momentum values in the
+ASE object, use `State().from_atoms(atoms, momentum_units="pydyn")` to copy
+those values directly.
+
 `state.volume` is `abs(det(state.box))` in Angstrom³, returned as a
 zero-dimensional CuPy array (or `0.0` when no box is set). Individual neighbor
 backends may still require a right-handed, nonsingular cell.
@@ -472,9 +479,12 @@ when the structure's normal changes. In-place normal/parameter changes invalidat
 reference results. For O(3), geometry/normals are polar and spins/D/fields axial.
 
 `EagerSOCMiaoForceModel(neighbors, loaded_model, cutoff=3.0)` accepts an already
-loaded eager HOTPP SOC model. It owns a frozen CUDA FP32 copy and keeps the
-input moment differentiable. Supply the original cutoff if the eager module
-has no cutoff metadata, and a full directed neighbor provider covering it.
+loaded eager HOTPP SOC model and makes an independent copy. For a trusted
+eager model saved with `torch.save(model, path)`, use
+`EagerSOCMiaoForceModel(neighbors, model_file=path, cutoff=3.0)`. Both paths
+freeze the owned CUDA FP32 model and keep the input moment differentiable.
+Supply the original cutoff if the module has no cutoff metadata, and a full
+directed neighbor provider covering it.
 The adapter keeps edges strictly inside the model cutoff, including distinct
 periodic images within that range.
 Every request builds fresh owned inputs and a fresh graph; HOTPP's original
@@ -599,11 +609,13 @@ Using the reduced DOF before that projection would lower the mean temperature.
 per-step momentum scale is bounded to `[0.9, 1.1]`, including strong cooling
 steps; this bound is applied before taking the square root.
 
-Atomic initialization and LLG thermal noise use CuPy's global random stream.
-Set `cp.random.seed(seed)` on the simulation device before initialization to
-replay a run under the same software/device and random-draw order. Interleaving
-other random draws changes that trajectory; independent per-simulation streams
-are not currently provided.
+To replay a fresh stochastic run, set `cp.random.seed(seed)` on the simulation
+device before initialization and keep the same software and draw order at startup.
+Atomic momentum initialization uses CuPy's global stream. Each SIB operator
+draws its first noise sample and a seed from that stream, then draws subsequent
+LLG noise from its own generator. A complete checkpoint restores this generator.
+The same seed can give different trajectories in versions that used the global
+stream for every noise sample.
 
 ### Minimization
 
@@ -844,9 +856,10 @@ The optional nonnegative integer `trajectory_seed` supplies separate random
 streams for ring-polymer initialization and active PILE-L thermostats. To
 repeat a trajectory, build fresh simulation components with the same inputs,
 root seed and array backend. An explicit initializer `rng` or thermostat
-`seed` or `rng` takes precedence for that component. Omitting the root seed
-uses the component defaults, which draw from the array backend's global random
-source unless configured explicitly.
+`seed` or `rng` takes precedence for that component. With default settings on
+CUDA, the initializer draws from CuPy's global stream and each PILE-L operator
+draws its generator's seed from that stream. The operator owns the subsequent
+draws, so trajectories can differ from older global-stream runs with the same seed.
 
 Bead coordinates and momenta have shape `(P, N, 3)`. Store each atom's ring
 in a common unwrapped image. The public `state.r` and `state.p` are bead
@@ -875,8 +888,8 @@ safety checks run less often or are disabled. For non-spin HotPP TorchScript, se
 atomic-number export that accepts independent graphs. The optional
 `bead_batch_max_edges` caps the directed edges per forward.
 
-Atomic trajectory frames
-contain the centroid. Complete PIMD trajectory restart is pending.
+Atomic trajectory frames contain the centroid. To continue with all beads, use the
+[complete checkpoint](#save-and-resume-a-complete-run).
 
 ### Fixed-cell centroid umbrella sampling
 
@@ -911,7 +924,8 @@ to set the center, strength and reporting interval. Use `--kappa` in eV/count²
 or `--sigma` in count units to derive `kappa = kB*T/sigma**2`.
 `PIMDMTKNPT` and `PIMDMTKNPH` reject the centroid umbrella before propagation.
 Start a fresh simulation and COLVAR file for each window. BZP, variable-cell
-umbrellas, dynamic biasing, multi-window analysis and restart are deferred.
+umbrellas, dynamic biasing and multi-window analysis are deferred. Continue a
+supported fixed-cell umbrella with the [complete checkpoint](#save-and-resume-a-complete-run).
 
 ## Variable-cell path-integral MD
 
@@ -998,7 +1012,8 @@ ring-polymer Hamiltonian divided by the bead count, plus piston kinetic energy,
 piston chain energy and external work relative to the reference cell. A time-dependent
 temperature or controlled stress target makes `get_conserved_energy` return `None`.
 A schedule on an uncontrolled axis leaves the extended enthalpy
-available. BZP pressure control and complete PIMD trajectory restart are deferred.
+available. BZP pressure control is deferred. For PIMD NPT/NPH continuation, use
+the [complete checkpoint](#save-and-resume-a-complete-run).
 
 ## Magnetic Monte Carlo
 
@@ -1056,8 +1071,9 @@ sampler.load_state_dict(saved_sampler, restored_state, resolved_conditions)
 
 Loading verifies the version, move names, normalized weights, move
 configuration, counters, and restored state's current energy before the chain
-continues. This is an in-memory serialization API; PyDyn does not yet define a
-unified on-disk MC checkpoint format.
+continues. These methods export and load sampler state in memory. To save a
+complete supported MC run to disk, use the driver's
+[complete checkpoint](#save-and-resume-a-complete-run).
 
 When the sampler is embedded in a `Simulation`, MD steps between MC updates
 leave the sampler's cached energy stale, so a plain `sampler.state_dict()`
@@ -1245,8 +1261,9 @@ Optimized Verlet, spin, embedded MC, stochastic restart, multiple walkers and
 native FFS/path stopping are not part of this adapter; monitor construction/export
 and GPUMD FFS/path workflows remain available in the bundled upstream tools.
 
-Use `save_checkpoint(sim, bias, path, physical_id=...)` and `load_checkpoint` from
-`pydyn.bias`. Identify the actual physical potential/parameters, preferably by
+For new runs, use the [complete checkpoint](#save-and-resume-a-complete-run). The
+paired format uses `save_checkpoint(sim, bias, path, physical_id=...)` and
+`load_checkpoint` from `pydyn.bias`. Identify the actual physical potential/parameters, preferably by
 SHA256. Restore fresh objects with `initializer=[]` and the same settings. Checkpoints
 pair MD state, thermostat/barostat state, committed history and current force packet.
 Use a fresh log directory per restart. `GASCVlog.txt` keeps bias/CV/mean-force columns;
@@ -1334,9 +1351,9 @@ The preparation report distinguishes complete resident execution from paths with
 
 `TSPINNVE`, `TSPINNVT`, `SpinLLG`, `SpinNVTNoseHoover` and normal-only `SpinMTTKNPT` can use `prepare(backend="device")` with native numerical nodes and explicit Python provider/RNG boundaries. The report says `hybrid`, identifies each operator and lists boundary reasons; the normal driver still performs completed-step callbacks in their original order. This mode does not extend pyGAS to spin sampling.
 
-Freeze the active spin mask/DOF while a plan is installed. Numeric spins, momenta and valid inertias may change at public boundaries; layout, operator/configuration or extension-object changes require preparation again. SIB preserves its two magnetic requests, one shared noise draw and independent predictor. Plans are not checkpoints, and no general stochastic-spin restart format is introduced. Treat this as explicit experimental execution: native node coverage alone does not establish faster full steps.
+Freeze the active spin mask/DOF while a plan is installed. Numeric spins, momenta and valid inertias may change at public boundaries; layout, operator/configuration or extension-object changes require preparation again. SIB preserves its two magnetic requests, one shared noise draw and independent predictor. Prepare the plan again after restoring a [complete checkpoint](#save-and-resume-a-complete-run). Treat this as explicit experimental execution: native node coverage alone does not establish faster full steps.
 
-Spin timing fixtures are explicit: `benchmark_layered_spin --fixture bulk32` uses the 32-site validation system; `--fixture pair` uses a two-site system to bound the reference Heisenberg provider’s expensive axis-unique comparisons. Each paired run uses the same fixture and parameters. Neither tiny-fixture result establishes large-system throughput. Canonical-spin cross-mode state restoration is tested with independently owned `State.copy()` snapshots; it does not add a new disk checkpoint format.
+Spin timing fixtures are explicit: `benchmark_layered_spin --fixture bulk32` uses the 32-site validation system; `--fixture pair` uses a two-site system to bound the reference Heisenberg provider’s expensive axis-unique comparisons. Each paired run uses the same fixture and parameters. Neither tiny-fixture result establishes large-system throughput. The canonical-spin cross-mode plan comparison uses independently owned `State.copy()` snapshots.
 
 ### Custom operator registration and local Python boundaries
 
@@ -1489,11 +1506,160 @@ matching core state and clock have been restored. It checks component classes,
 slot aliases and clock before any load; a partial component-load failure locks
 the trajectory. No classes or prepared plans are created from a checkpoint.
 
-For supported biased MD, continue using `pydyn.bias.save_checkpoint` and
+The specialized paired biased-MD format uses `pydyn.bias.save_checkpoint` and
 `load_checkpoint` with fresh configured objects, `initializer=[]`, and the
 physical-potential identity. Their complete MD generation now includes the
 common component payload and force routing/weights, supports independent bias
 histories, and keeps reading the former single-bias checkpoint format.
+
+## Save and resume a complete run
+
+[中文](user_manual_zh.md#保存与续跑完整任务)
+
+A supported driver saves its completed state to one `.npz` file. Create a fresh
+driver with the same scientific configuration, then call
+`driver.restore_checkpoint(path)` before initialization, preparation or execution.
+Keep the normal initializers in the constructor. Restore uses the saved state and
+skips the startup initializers. Omit the restore call for a fresh run.
+
+```python
+driver.checkpoint_every(4, "outputs/latest.npz")
+driver.restore_checkpoint("outputs/latest.npz")
+driver.run(12 - driver.step_count)
+driver.save_checkpoint("outputs/latest.npz")
+```
+
+For MD and MC, `run(n)` advances by another `n` steps or sweeps. Subtract the restored `step_count`
+when the requested target is a total. `checkpoint_every(interval, path)` saves
+at multiples of the global completed-step count. After restoring step 6 at
+interval 4, the next automatic save is at step 8. `save_checkpoint(path)`
+also saves at a completed boundary between scheduled saves. Every save replaces
+the previous file atomically after writing a complete new snapshot.
+
+The fresh driver must match the saved timestep, scientific configuration,
+system layout, and force provider identities, including force routes and
+composition weights. Reuse the same model contents. Changing a file's directory
+or name is allowed when its contents match. You can change the total target and
+the output directory. A mismatch raises an error during restore. If a component
+fails after restore begins applying state, create a fresh driver for another
+attempt.
+
+For PIMD continued after a bath temperature change, configure the current bath
+on the fresh driver. The default ring initializer keeps the original sampling
+temperature stored in the checkpoint. An explicitly configured ring reference
+temperature must match the saved value.
+
+Restored built-in text and trajectory outputs begin a new segment. For example,
+`thermo.tsv` and `trajectory.xyz` continue in `thermo.part001.tsv` and
+`trajectory.part001.xyz`. Existing segments are kept and subsequent restores
+choose the next available part. Observer cadence continues from the restored
+global step. A new segment starts with the next scheduled output. You can add a
+table log or trajectory writer to `driver.observers` before or after
+`restore_checkpoint()`. The writer keeps the same segment across subsequent
+`step()` and `run()` calls.
+
+The [copper NVE example](../examples/dynamics/unified-checkpoint/run.py) uses ASE
+EMT with Maxwell–Boltzmann initialization, a table log and a trajectory writer.
+Run these commands from the repository root.
+
+```bash
+PYTHONPATH=. python examples/dynamics/unified-checkpoint/run.py --total-steps 6 --output-dir outputs/resume-cu
+PYTHONPATH=. python examples/dynamics/unified-checkpoint/run.py --total-steps 12 --restart outputs/resume-cu/latest.npz --output-dir outputs/resume-cu
+```
+
+### Read a structure and velocities for analysis
+
+You can read the atomic frame from a v1 or v2 driver checkpoint on a CPU with
+NumPy. The reader opens the file read-only and needs neither a driver nor the
+original force model.
+
+```python
+from pydyn.checkpoint import read_checkpoint_frame
+
+frame = read_checkpoint_frame("outputs/latest.npz")
+positions = frame.positions      # Å
+velocities = frame.velocities    # Å/ps, or None
+atoms = frame.to_atoms()         # optional ASE conversion
+```
+
+`frame.step` is the saved step, sweep or iteration. The frame exposes
+`atomic_numbers`, `masses` (amu), `cell` (Å), `pbc` and `momenta` (amu·Å/ps)
+alongside the positions. Velocities are the saved atomic momenta divided by each
+atom's mass. Missing momenta or masses give `None`. Saved zero momenta give zero
+velocities when masses are present. `to_atoms()` requires saved positions and
+atomic numbers and builds an independent ASE structure. When both momenta and
+masses are available it includes momenta in ASE units.
+
+For PIMD the atomic frame gives the centroid positions and momenta. A FIRE
+frame reports atomic momenta from `State`. FIRE keeps its virtual optimization
+velocity separately. Use `restore_checkpoint()` to continue with bead,
+optimizer or other trajectory history.
+
+`TrajectoryWriter` writes successive structures for visualization. Its output path and
+interval are independent of `driver.checkpoint_every(interval, path)`. To share
+one saved structure as extended XYZ, use ASE to write the extracted frame.
+
+```python
+from ase.io import write
+
+write("frame.extxyz", frame.to_atoms())
+```
+
+To use this file as the initial structure for a new PyDyn calculation, call
+`State().from_atoms(ase.io.read("frame.extxyz"))`. The default ASE conversion
+recovers the saved velocities to the precision of the text file.
+
+### Supported configurations
+
+| Driver | Complete checkpoint support |
+| --- | --- |
+| `Simulation` | Classical NVE (Verlet and optimized Verlet), Berendsen and Nosé–Hoover NVT, MTK NPT/NPH, and built-in SpinLLG, spin NVT/NPT, and TSPIN NVE/NVT. |
+| `Simulation` with PIMD | PIMD NVE/NVT and MTK NPT/NPH, including the ring-polymer state and built-in PILE noise. Fixed-cell centroid umbrella uses the supported harmonic or coordination configuration. Set up the fresh ring-polymer extension with the same bead count. |
+| `Simulation` with pyGAS or embedded MC | Supported native pyGAS in classical NVE/NVT/MTK NPT keeps its committed history and force packet. Embedded MC uses the built-in Metropolis sampler and restartable move configuration. |
+| `MonteCarlo` | `MetropolisSampler` with `ForceEvaluatorEnergy`, the built-in canonical target and attempt random stream, and `CartesianSpinMove` or `SpinRotationMove`. The progress count is measured in sweeps. |
+| `Minimization` | FIRE with matching atomic, cell, spin or composite DOF layouts. Registered State extensions need portable state methods. A call to `run(max_steps, fmax=...)` can stop earlier at convergence. |
+
+Use the same CuPy version when restoring a saved CUDA random stream. PILE
+supports its built-in seeded stream and supported NumPy or CuPy generators.
+For example, `PIMDNVT(forces, rng=np.random.default_rng(42))` draws noise
+on the host and applies it on the bead device. Recreate the same generator
+type when restoring.
+Arbitrary custom PILE RNGs are unsupported. For a fixed-cell centroid umbrella,
+supported configurations include `HarmonicUmbrella` and `CoordinationRestraint`
+with `MolecularCount`, the built-in switch and a configured `centroid_pairs`.
+
+The built-in force identities cover EMT, UFM, NEP, HotPP, DPA4C, classical spin models
+and their linear combinations. For optimized eager HotPP and eager SOC files,
+configure `model_file=` so the adapter hashes the artifact it loads. In-memory eager
+HotPP/SOC modules need `checkpoint_identity()` for their forward configuration.
+PyDyn also hashes their parameter and buffer contents. A custom provider
+without an identity raises an error naming that provider. If a custom force
+model retains history used by its next evaluation, implement
+`state_dict(state, conditions)` and `load_state_dict(payload, state, conditions)`
+on the model. This includes models inside a `ForceEvaluator` or a linear
+combination. A file that lacks the required model history is rejected. External
+model files and other application inputs must still be supplied when constructing
+the fresh driver. After restoring prepared MD, call `prepare()` again.
+
+For built-in table logs, trajectory files and COLVAR, the suffix is inserted
+before the extension. For pyGAS, the configured log directory receives the
+suffix and the normal filenames inside it stay the same. Custom callbacks
+manage their own files unless they provide `start_output_segment()`.
+
+A callback object whose history affects the next step must implement
+`state_dict(state, conditions)` and `load_state_dict(payload, state, conditions)`.
+The driver checks the relative order, shared registrations and intervals of
+these stateful callbacks. You can add or remove output-only recorders.
+FIRE initializes observers before loading their saved histories.
+A custom stateless callable object can declare `checkpoint_stateless = True`.
+When a plain function or a stateless callable updates the trajectory, register
+it again with the same interval and order. Its continuing scientific state
+must live in the driver or a checkpointed component. Output-only histories
+may start again in the new segment.
+
+An atomic trajectory frame and its optional component companion use their
+existing APIs. The older paired pyGAS checkpoint also remains available for
+existing runs using that format.
 
 ## Absolute free energy by thermodynamic integration
 

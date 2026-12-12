@@ -114,13 +114,18 @@ def test_driver_projects_only_the_centroid_on_initialization_and_step(prepared, 
     np.testing.assert_array_equal(sim.state.box, box)
 
 
-def test_component_companion_refuses_incomplete_pimd_restart(numpy_state):
+def test_component_companion_owns_ring_phase_space(numpy_state):
     from pydyn.checkpoint import collect_component_state
 
     sim = _pimd_driver((FORCES, POTENTIAL_ENERGY))
     sim.initialize()
-    with pytest.raises(NotImplementedError, match="PIMD restart"):
-        collect_component_state(sim)
+    saved = collect_component_state(sim)
+    (ring,) = [payload for descriptor, payload in zip(saved["layout"], saved["payloads"])
+               if ["extension", "ring_polymer"] in descriptor["slots"]]
+    for name in ("bead_r", "bead_p", "nm_factor"):
+        live = getattr(sim.state.ring_polymer, name)
+        np.testing.assert_array_equal(ring[name], live)
+        assert not np.shares_memory(ring[name], live)
 
 
 @pytest.mark.skipif(not cp.is_available(), reason="requires a CUDA device")

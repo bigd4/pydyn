@@ -67,7 +67,7 @@ def test_mixed_pbc_backends_do_not_choose_the_output_backend(cp):
 
 
 def test_numpy_and_cupy_match_ase_when_building_a_state(cp):
-    from ase import Atoms
+    from ase import Atoms, units
     from pydyn import State
 
     atoms = Atoms("Si", cell=SLAB, pbc=PBC, positions=[[10., -2., 3.]],
@@ -86,7 +86,8 @@ def test_numpy_and_cupy_match_ase_when_building_a_state(cp):
         assert isinstance(box, cp.ndarray) and isinstance(u, cp.ndarray)
         assert box.device.id == u.device.id == source_box.device.id
         assert box.dtype == cp.float64 and u.dtype == cp.int64
-        state = State(r=cp.asarray(atoms.positions), p=cp.asarray(atoms.get_momenta()),
+        momenta = cp.asarray(atoms.get_momenta() * (1000.0 * units.fs))
+        state = State(r=cp.asarray(atoms.positions), p=momenta,
                       m=cp.asarray(atoms.get_masses()), box=box, pbc=pbc,
                       atomic_number=cp.asarray(atoms.numbers))
         np.testing.assert_array_equal(host_u, expected_u)

@@ -378,6 +378,12 @@ atoms = read("structure.xyz")
 state = State().from_atoms(atoms)
 ```
 
+`State.from_atoms()` 默认按 ASE 单位读取原子动量并转换为 amu·Å/ps
+（`momentum_units="ase"`）。ASE 结构没有动量时，导入后的原子动量为零。
+原先在导入后手动将 ASE 动量换算为 PyDyn 单位的脚本，请移除这一步。
+若旧脚本已将 PyDyn 单位的动量数值写入 ASE 对象，可用
+`State().from_atoms(atoms, momentum_units="pydyn")` 原样读入。
+
 `state.volume` 为 `abs(det(state.box))`，单位为 Angstrom³，返回零维 CuPy
 数组（未设置盒时为 `0.0`）。具体邻居表后端仍可能要求右手、非奇异晶胞。
 
@@ -446,9 +452,11 @@ D_ij=D0*(单位法向 × rhat_ij)。每条镜像键只出现一次；反向时�
 O(3) 变换中坐标/法向为极矢量，自旋/D/磁场为轴矢量。
 
 `EagerSOCMiaoForceModel(neighbors, loaded_model, cutoff=3.0)` 接收已加载
-state_dict 的 eager HOTPP SOC 模型，独立复制为 CUDA FP32 并冻结参数，保留输入
-磁矩梯度。eager 模块缺少 cutoff 元数据时显式传原始输入 cutoff，近邻须为覆盖它的
-完整有向列表。适配器仅保留严格位于模型截断内的边，并保留范围内的不同周期镜像。
+state_dict 的 eager HOTPP SOC 模型并独立复制。对于使用 `torch.save(model, path)`
+保存的可信 eager 模型，可用
+`EagerSOCMiaoForceModel(neighbors, model_file=path, cutoff=3.0)`。
+两个入口均冻结自有的 CUDA FP32 模型，保留输入磁矩梯度。模块缺少 cutoff
+元数据时显式传原始输入 cutoff，近邻须为覆盖它的完整有向列表。适配器仅保留严格位于模型截断内的边，并保留范围内的不同周期镜像。
 每次请求使用新的输入字典和计算图，保持原模型的特征定义。
 它请求 `magnetic_forces`，即完整 F_m=-∂E/∂m；不使用 HOTPP 的方向导数输出。
 
@@ -553,9 +561,10 @@ sim.finalize()
 `NVTBerendsen` 要求有限且为正的 `t_tau` 和目标温度。每步动量缩放限制在
 `[0.9, 1.1]` 内；在开平方前限制缩放因子的平方，使强降温步也不会因负根号产生 NaN。
 
-原子动量初始化和 LLG 热噪声使用 CuPy 全局随机流。在模拟设备上于初始化前调用
-`cp.random.seed(seed)`，可在相同软件、设备及随机抽样顺序下重放轨迹。穿插其他
-随机抽样会改变轨迹；目前不提供逐模拟独立随机流。
+若要重放一条新轨迹，请在模拟设备上于初始化前调用 `cp.random.seed(seed)`，
+并使用相同软件及启动抽样顺序。原子动量初始化使用 CuPy 全局随机流。每个 SIB
+算子从全局流抽取第一份噪声和一个种子，随后用自己的生成器抽取 LLG 热噪声。
+完整检查点会恢复该生成器。在所有噪声均取自全局流的旧版本中，同一种子可能产生不同轨迹。
 
 ### 最小化
 
@@ -762,8 +771,9 @@ print(values["K_cv"], values["PE"])
 
 可选的非负整数 `trajectory_seed` 为环聚合物初始化和实际启用的 PILE-L 热浴分别派生随机流。
 要复现轨迹，用相同的输入、根种子和数组后端重新构建各组件。初始化器显式传入的 `rng`，
-或热浴显式传入的 `seed` 或 `rng`，优先于该组件的派生种子。省略根种子时沿用组件的默认行为，
-未显式配置随机源的组件从数组后端的全局随机源抽样。
+或热浴显式传入的 `seed` 或 `rng`，优先于该组件的派生种子。在 CUDA 默认配置下，
+初始化器从 CuPy 全局流抽样，每个 PILE-L 算子从该流抽取自己生成器的种子，
+之后由该生成器抽样。使用相同种子时，轨迹可能与逐次使用全局流的旧版本不同。
 
 珠坐标和动量的形状均为 `(P, N, 3)`。同一原子的各珠应处于共同的展开周期像中。
 `state.r` 和 `state.p` 是珠坐标和动量的算术平均。初始化器根据给定温度抽取内部模和动量。
@@ -784,7 +794,7 @@ print(values["K_cv"], values["PE"])
 可接收多个独立图的原子序数模型。`bead_batch_max_edges` 可限制每次前向传播的有向边数。
 
 原子轨迹帧记录
-质心。完整的 PIMD 轨迹续跑留待后续支持。
+质心。续跑完整珠状态请使用[完整检查点](#保存与续跑完整任务)。
 
 ### 固定盒质心伞形采样
 
@@ -811,7 +821,8 @@ PyDyn 内部能量用 eV。
 运行[单窗口 H₂ 示例](../examples/dynamics/pimd-coordination-umbrella/README.md)设置窗口中心、强度和记录间隔。
 用 `--kappa` 输入 eV/计数²，或用 `--sigma` 输入计数宽度并按 `kappa = kB*T/sigma**2` 换算。
 `PIMDMTKNPT` 和 `PIMDMTKNPH` 会在推进前拒绝质心伞形偏置。每个窗口使用新建的模拟和 COLVAR 文件。
-BZP、变胞伞形、动态偏置、多窗口分析和轨迹续跑留待后续支持。
+BZP、变胞伞形、动态偏置和多窗口分析留待后续支持。受支持的固定盒伞形采样
+可用[完整检查点](#保存与续跑完整任务)续跑。
 
 ## 变胞路径积分分子动力学
 
@@ -874,8 +885,8 @@ print(ensemble.get_conserved_energy(sim.state, sim.conditions))  # eV
 
 目标温度和受控应力恒定时，扩展焓等于环聚合物哈密顿量除以珠数，再加活塞动能、活塞链能量和
 相对于参考晶胞的外功。目标温度或任一受控轴的应力随时间变化时，`get_conserved_energy`
-返回 `None`。只有未受控轴的目标随时间变化时，仍可读取扩展焓。BZP 控压和完整的
-PIMD 轨迹续跑留待后续支持。
+返回 `None`。只有未受控轴的目标随时间变化时，仍可读取扩展焓。BZP 控压留待后续支持。
+PIMD NPT/NPH 续跑请使用[完整检查点](#保存与续跑完整任务)。
 
 ## 磁性 Monte Carlo
 
@@ -930,8 +941,8 @@ sampler.load_state_dict(saved_sampler, restored_state, resolved_conditions)
 ```
 
 加载时会核对版本、move 名称、归一化权重、move 配置、计数器，以及恢复状态的
-当前能量，然后才允许继续运行。这是内存序列化 API；PyDyn 尚未定义统一的
-磁盘 MC checkpoint 格式。
+当前能量，然后才允许继续运行。这两个方法在内存中导出和载入采样器状态。
+要将受支持的 MC 任务完整保存到磁盘，请使用驱动器的[完整检查点](#保存与续跑完整任务)。
 
 当 sampler 嵌入 `Simulation` 时，两次 MC 更新之间的 MD 步会让 sampler 的
 能量缓存过期，直接 `sampler.state_dict()` 得到的快照可能无法通过恢复时的
@@ -1100,8 +1111,8 @@ MTTK NPT。MetaD/WTMetaD 必须显式给出 deposit_interval；OPES 的 pace 等
 本适配层不支持 optimized Verlet、spin、嵌入 MC、随机重启、多 walker 或原生 FFS/path 停止；
 上游的 monitor 构造/导出及 GPUMD FFS/path 工作流仍由内置工具提供。
 
-使用 `pydyn.bias` 的 `save_checkpoint(sim, bias, path, physical_id=...)` 与
-`load_checkpoint`。physical_id 应标识实际势和参数，推荐 SHA256。用全新对象、
+新任务使用[完整检查点](#保存与续跑完整任务)。成对格式使用 `pydyn.bias` 的
+`save_checkpoint(sim, bias, path, physical_id=...)` 和 `load_checkpoint`。physical_id 应标识实际势和参数，推荐 SHA256。用全新对象、
 `initializer=[]` 和相同配置恢复。检查点配对保存 MD、恒温/恒压扩展、已提交历史与当前力包。
 每个 restart segment 使用新日志目录。`GASCVlog.txt` 保留 bias/CV/mean-force 列，
 对应完整步号位于 `GASCVsteps.txt`；单独高斯日志不是完整重启。
@@ -1199,9 +1210,9 @@ sim.run(100)
 
 `TSPINNVE`、`TSPINNVT`、`SpinLLG`、`SpinNVTNoseHoover` 及法向 `SpinMTTKNPT` 可使用 `prepare(backend="device")`，通过原生数值节点执行，并在提供者／RNG 处明确交回 Python。报告标记为 `hybrid`，逐算子列出节点和交接原因；整步完成后的回调仍由原驱动按原顺序执行。本模式不扩展 pyGAS 的自旋采样支持域。
 
-计划有效期间活动自旋掩码／自由度须固定。自旋数值、动量和有效惯量可在公开边界修改；布局、算子／配置或扩展对象变化须重新准备。SIB 保留两次磁力请求、一次共享噪声及独立预测态。执行计划不是 checkpoint，本轮未引入通用随机自旋续算格式。该模式仍显式、实验性启用；原生节点覆盖不等于完整步加速。
+计划有效期间活动自旋掩码／自由度须固定。自旋数值、动量和有效惯量可在公开边界修改；布局、算子／配置或扩展对象变化须重新准备。SIB 保留两次磁力请求、一次共享噪声及独立预测态。从[完整检查点](#保存与续跑完整任务)恢复后重新准备执行计划。该模式仍显式、实验性启用；原生节点覆盖不等于完整步加速。
 
-自旋测速明确区分夹具：`benchmark_layered_spin --fixture bulk32` 使用 32 位点验证体系，`--fixture pair` 使用双位点体系，限制 Heisenberg 参考提供者昂贵的逐轴去重比较开销。每组两条路径的夹具和参数完全相同，小夹具结果不能外推大体系吞吐。Canonical spin 的跨模式状态恢复使用独立持有的 `State.copy()` 快照验证，不新增磁盘 checkpoint 格式。
+自旋测速明确区分夹具：`benchmark_layered_spin --fixture bulk32` 使用 32 位点验证体系，`--fixture pair` 使用双位点体系，限制 Heisenberg 参考提供者昂贵的逐轴去重比较开销。每组两条路径的夹具和参数完全相同，小夹具结果不能外推大体系吞吐。Canonical spin 的跨模式执行计划对照使用独立持有的 `State.copy()` 快照。
 
 ### 注册自定义算子与局部 Python 交接
 
@@ -1302,10 +1313,132 @@ NEP，且二者权重均为一。更多组件、其他权重及沉积模型走�
 注册位置/共享关系和时钟；部分组件加载失败后锁定轨迹，不继续传播。
 checkpoint 不实例化任意类，也不保存 prepared plan。
 
-受支持的偏置 MD 继续使用 `pydyn.bias.save_checkpoint/load_checkpoint`，
+偏置 MD 的专用成对格式使用 `pydyn.bias.save_checkpoint/load_checkpoint`，
 在新的配置对象、`initializer=[]` 和同一物理势标识下恢复完整 MD 状态。
 该入口现已收集共同组件状态，核对力路由及权重，支持多个独立偏置历史，
 并保留读取旧单偏置格式的能力。
+
+## 保存与续跑完整任务
+
+[English](user_manual.md#save-and-resume-a-complete-run)
+
+受支持的驱动器将已完成步的状态保存到一个 `.npz` 文件。用相同的科学配置
+新建驱动器，在初始化、prepare 或执行之前调用 `driver.restore_checkpoint(path)`。
+构造时可以保留原有 initializer。恢复直接使用已保存的状态，跳过启动初始化器。新任务省略恢复调用。
+
+```python
+driver.checkpoint_every(4, "outputs/latest.npz")
+driver.restore_checkpoint("outputs/latest.npz")
+driver.run(12 - driver.step_count)
+driver.save_checkpoint("outputs/latest.npz")
+```
+
+对于 MD 和 MC，`run(n)` 继续执行 `n` 步或 sweep。目标是总步数时，减去恢复后的 `step_count`。
+`checkpoint_every(interval, path)` 在全局已完成步数达到间隔的整数倍时保存。
+例如，恢复第 6 步且间隔为 4 时，下次自动保存发生在第 8 步。
+也可以在两个周期保存点之间的完整步边界调用 `save_checkpoint(path)`。
+每次保存先完整写入新快照，再原子替换之前的文件。
+
+新驱动器的时间步长、科学配置、系统布局和力模型身份须与检查点相匹配，
+包括力路由和组合权重。模型内容须相同，目录和文件名可以不同。
+可以调整目标总步数和输出目录。配置失配会在恢复时抛出错误。
+如果开始写入驱动器状态后某个组件加载失败，须用新驱动器再尝试。
+
+PIMD 调整浴温后续跑时，在新驱动器上配置当前浴温。默认环初始化器会沿用检查点中
+保存的原始采样温度。显式配置的环参考温度须与保存值一致。
+
+续跑后的内置文本和轨迹输出从新分段开始。例如 `thermo.tsv` 和
+`trajectory.xyz` 分别续写到 `thermo.part001.tsv` 和
+`trajectory.part001.xyz`。已有分段保留，后续恢复选取下一个可用分段编号。
+观察器继续使用恢复后的全局步数，新分段从下次满足输出间隔的步开始记录。
+可以在 `restore_checkpoint()` 之前或之后将表格日志或轨迹写入器加入
+`driver.observers`。后续多次调用 `step()` 或 `run()` 时，同一写入器继续使用该分段。
+
+[铜 NVE 示例](../examples/dynamics/unified-checkpoint/run.py) 使用 ASE EMT、
+Maxwell–Boltzmann 初始化器、表格日志和轨迹写入器。请在仓库根目录运行以下命令。
+
+```bash
+PYTHONPATH=. python examples/dynamics/unified-checkpoint/run.py --total-steps 6 --output-dir outputs/resume-cu
+PYTHONPATH=. python examples/dynamics/unified-checkpoint/run.py --total-steps 12 --restart outputs/resume-cu/latest.npz --output-dir outputs/resume-cu
+```
+
+### 读取结构和速度做分析
+
+用 NumPy 即可在 CPU 上读取 v1 或 v2 驱动器检查点中的原子帧。读取器以只读模式
+打开文件，无需构造驱动器或加载原来的势模型。
+
+```python
+from pydyn.checkpoint import read_checkpoint_frame
+
+frame = read_checkpoint_frame("outputs/latest.npz")
+positions = frame.positions      # Å
+velocities = frame.velocities    # Å/ps，或 None
+atoms = frame.to_atoms()         # 可选，转换为 ASE 结构
+```
+
+`frame.step` 是保存时的 MD 步数、MC sweep 数或优化迭代数。除坐标外，帧还提供
+`atomic_numbers`、`masses`（amu）、`cell`（Å）、`pbc` 和 `momenta`（amu·Å/ps）。
+速度由每个原子的动量除以其质量得到。动量或质量缺失时，`velocities` 为 `None`。
+质量已保存且动量为零时则返回零速度。`to_atoms()` 需要保存点含有坐标和原子序数，
+据此构建独立的 ASE 结构。动量和质量齐全时，结构中也包含已转换为 ASE 单位的动量。
+
+PIMD 的原子帧给出质心坐标和动量。FIRE 的原子帧给出 `State` 中的原子动量，
+优化器的虚拟速度单独保存。要带着珠子、优化器或其他轨迹历史继续运行，请使用
+`restore_checkpoint()`。
+
+`TrajectoryWriter` 将各步采样的结构写成供可视化的轨迹，其输出路径和间隔与
+`driver.checkpoint_every(interval, path)` 独立。要分享某个保存点的结构，可以用
+ASE 将这一帧导出为扩展 XYZ 文件。
+
+```python
+from ase.io import write
+
+write("frame.extxyz", frame.to_atoms())
+```
+
+用这个文件开始新的 PyDyn 计算时，调用 `State().from_atoms(ase.io.read("frame.extxyz"))`
+即可。默认的 ASE 单位换算会在文本精度内还原保存的原子速度。
+
+### 支持的配置
+
+| 驱动器 | 完整检查点支持范围 |
+| --- | --- |
+| `Simulation` | 经典 NVE（Verlet 和 optimized Verlet）、Berendsen 与 Nosé–Hoover NVT、MTK NPT/NPH，以及内置 SpinLLG、spin NVT/NPT 和 TSPIN NVE/NVT。 |
+| PIMD 的 `Simulation` | PIMD NVE/NVT 及 MTK NPT/NPH，保存环聚合物状态和内置 PILE 噪声。固定盒质心伞形采样支持内置谐势或配位配置。新建驱动器时配置珠数相同的环聚合物扩展。 |
+| pyGAS 或嵌入 MC 的 `Simulation` | 受支持的经典 NVE/NVT/MTK NPT 原生 pyGAS 保存已提交历史和力包。嵌入 MC 使用内置 Metropolis 采样器与支持续跑的 move 配置。 |
+| `MonteCarlo` | `MetropolisSampler` 搭配 `ForceEvaluatorEnergy`、内置正则目标和 attempt 随机流，以及 `CartesianSpinMove` 或 `SpinRotationMove`。进度按 sweep 计数。 |
+| `Minimization` | FIRE 支持原子、晶胞、自旋或组合自由度，恢复时 DOF 布局须匹配。注册的 State 扩展须提供可移植状态方法。`run(max_steps, fmax=...)` 可能在收敛时提前结束。 |
+
+恢复已保存的 CUDA 随机流时须使用相同版本的 CuPy。PILE 支持内置种子流和
+受支持的 NumPy 或 CuPy 随机数发生器。例如，`PIMDNVT(forces, rng=np.random.default_rng(42))`
+在主机上抽样，再在珠子所在的设备上施加噪声。恢复时须配置相同类型的生成器。
+任意自定义 PILE RNG 不受支持。
+固定盒质心伞形采样支持 `HarmonicUmbrella`，以及搭配 `MolecularCount`、
+内置切换函数和已配置 `centroid_pairs` 的 `CoordinationRestraint`。
+
+内置力模型身份覆盖 EMT、UFM、NEP、HotPP、DPA4C、经典自旋模型及其线性组合。
+读取 optimized eager HotPP 或 eager SOC 文件时，用 `model_file=` 配置，
+适配器会对实际加载的文件计算哈希。内存传入的 eager HotPP/SOC 模块须通过
+`checkpoint_identity()` 提供前向配置，PyDyn 同时计算参数和 buffer 的内容哈希。
+自定义力模型缺少身份时会报错并指出模型名称。若模型的后续求值依赖历史，
+请在模型上实现 `state_dict(state, conditions)` 和 `load_state_dict(payload, state, conditions)`。
+这也适用于 `ForceEvaluator` 或线性组合内的模型。若文件缺少所需模型历史，恢复会报错。
+构造新驱动器时仍须提供外部势文件和其他应用输入。
+恢复 prepared MD 后请再次调用 `prepare()`。
+
+对于内置表格日志、轨迹和 COLVAR，分段后缀加在文件扩展名之前。
+pyGAS 的分段后缀加在配置的日志目录名上，目录内沿用原有文件名。
+自定义回调自行管理输出文件，也可以实现 `start_output_segment()` 接入分段。
+
+若回调对象的历史会影响下一步，应实现 `state_dict(state, conditions)` 和
+`load_state_dict(payload, state, conditions)`。驱动会校验这些有状态回调的相对顺序、
+共享注册关系和调用间隔。纯输出记录器可增删。FIRE 先初始化观察器，再载入已保存的历史。
+自定义无状态可调用对象可声明 `checkpoint_stateless = True`。普通函数或无状态对象
+若会修改轨迹，恢复时请按原有间隔和顺序重新注册，并将需续跑的科学状态放入驱动
+或可保存的组件。纯输出历史可在新分段重新开始。
+
+原子轨迹帧和可选组件伴随状态继续使用原有接口。原有成对 pyGAS 检查点
+接口仍可用于已采用该格式的任务。
 
 ## 用热力学积分求绝对自由能
 

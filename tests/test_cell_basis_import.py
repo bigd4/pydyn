@@ -2,7 +2,7 @@
 import cupy as cp
 import numpy as np
 import pytest
-from ase import Atoms
+from ase import Atoms, units
 from ase.io import read
 
 from pydyn import SimulationContext, State
@@ -32,7 +32,7 @@ def import_basis(atoms, **options):
     np.testing.assert_allclose(box, transform @ source.cell, atol=1e-12)
     np.testing.assert_array_equal(state.pbc, source.pbc)
     np.testing.assert_array_equal(cp.asnumpy(state.r), source.positions)
-    np.testing.assert_array_equal(cp.asnumpy(state.p), source.get_momenta())
+    np.testing.assert_array_equal(cp.asnumpy(state.p), source.get_momenta() * (1000.0 * units.fs))
     np.testing.assert_array_equal(atoms.cell, source.cell)
     np.testing.assert_array_equal(atoms.pbc, source.pbc)
     for name in source.arrays:

@@ -40,6 +40,7 @@ import numpy as np
 from ase import Atoms
 
 from ...forces.cache import copy_key, exact_equal
+from ...forces.checkpoint import evaluator_identity
 from ...forces.evaluator import (
     _batch_force_method,
     _force_routes_match,
@@ -425,6 +426,17 @@ class BeadForceEvaluator:
         self._packet: Optional[BeadForcePacket] = None
         self._geometry: Optional[Tuple[Any, ...]] = None
         self.evaluations = 0
+
+    def checkpoint_identity(self):
+        extra_key = None
+        if self._extra_key is not None:
+            describe = getattr(self._extra_key, "checkpoint_identity", None)
+            if not callable(describe):
+                raise TypeError("BeadForceEvaluator extra_key requires checkpoint_identity()")
+            extra_key = describe()
+        return {"inner": evaluator_identity(self._evaluator),
+                "properties": list(self.properties), "check_finite": self.check_finite,
+                "extra_key": extra_key}
 
     def validate_properties(self, properties: Optional[Sequence[str]] = None) -> None:
         """Ask the wrapped evaluator to confirm it provides every property.

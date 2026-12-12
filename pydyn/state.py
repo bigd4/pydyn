@@ -6,12 +6,13 @@ atomic positions, momenta, masses, and auxiliary properties like spins
 and thermostat/barostat variables.
 """
 
+from contextlib import nullcontext
 import math
 from typing import Optional, Dict, Any, Literal, Union, overload
 import cupy as cp
 import numpy as np
 from .constants import Constants
-from ase import Atoms
+from ase import Atoms, units
 
 
 class State:
@@ -211,26 +212,31 @@ class State:
     @overload
     def from_atoms(
         self, atoms: Atoms, *, reduce_cell: bool = False, right_handed: bool = False,
-        return_transform: Literal[False] = False,
+        return_transform: Literal[False] = False, momentum_units: Literal["ase", "pydyn"] = "ase",
     ) -> "State": ...
 
     @overload
     def from_atoms(
         self, atoms: Atoms, *, reduce_cell: bool = False, right_handed: bool = False,
-        return_transform: Literal[True],
+        return_transform: Literal[True], momentum_units: Literal["ase", "pydyn"] = "ase",
     ) -> tuple["State", np.ndarray]: ...
 
     @overload
     def from_atoms(
         self, atoms: Atoms, *, reduce_cell: bool = False, right_handed: bool = False,
-        return_transform: bool,
+        return_transform: bool, momentum_units: Literal["ase", "pydyn"] = "ase",
     ) -> Union["State", tuple["State", np.ndarray]]: ...
 
     def from_atoms(
         self, atoms: Atoms, *, reduce_cell: bool = False, right_handed: bool = False,
-        return_transform: bool = False,
+        return_transform: bool = False, momentum_units: Literal["ase", "pydyn"] = "ase",
     ) -> Union["State", tuple["State", np.ndarray]]:
         """Import an ASE structure, preserving Cartesian positions and momenta.
+
+        By default, convert ASE momenta to amu·Å/ps. Pass `momentum_units="pydyn"`
+        for inputs whose momenta already contain PyDyn values in amu·Å/ps.
+        默认将 ASE 动量换算为 amu·Å/ps。输入已使用 PyDyn 单位时，指定
+        `momentum_units="pydyn"` 直接读取数值。
 
         By default the input cell is copied as supplied. `reduce_cell` selects
         Niggli reduction for three periodic vectors or in-plane Gauss reduction
@@ -241,6 +247,8 @@ class State:
         integer matrix satisfying H_new = U @ H_input for row cell vectors.
         仅在显式导入时换基；分数坐标和周期映像均按 s_input = s_new @ U 映射。
         """
+        if momentum_units not in ("ase", "pydyn"):
+            raise ValueError("momentum_units must be 'ase' or 'pydyn'")
         cell = atoms.get_cell()
         pbc = atoms.get_pbc()
         if reduce_cell or right_handed or return_transform:
@@ -250,9 +258,12 @@ class State:
                 cell, pbc, reduce_cell=reduce_cell, right_handed=right_handed,
             )
 
+        momenta = atoms.get_momenta()
+        if momentum_units == "ase":
+            momenta = momenta * (1000.0 * units.fs)
         self.N = len(atoms)
         self.r = cp.array(atoms.get_positions())
-        self.p = cp.array(atoms.get_momenta())
+        self.p = cp.array(momenta)
         self.m = cp.array(atoms.get_masses())
         self.box = cp.array(cell)
         self.atomic_number = cp.array(atoms.get_atomic_numbers())
@@ -509,6 +520,12 @@ class SpinExtension(Extension):
         """
         return cp.allclose(self.spins, other.spins, atol=1e-7)
 
+    def state_dict(self, state, conditions):
+        return _extension_state_dict(self)
+
+    def load_state_dict(self, payload, state, conditions):
+        _load_extension_state(self, payload, ())
+
     def copy(self) -> "SpinExtension":
         """Create a copy of this extension.
         创建此扩展的副本。
@@ -754,6 +771,12 @@ class CanonicalSpinExtension(Extension):
         atoms.info["spin_momenta"] = cp.asnumpy(self.momenta)
         atoms.info["spin_inertias"] = cp.asnumpy(self.inertias)
         atoms.info["spin_active_mask"] = cp.asnumpy(self.active_mask)
+
+    def state_dict(self, state, conditions):
+        return _extension_state_dict(self)
+
+    def load_state_dict(self, payload, state, conditions):
+        _load_extension_state(self, payload, ('inertias', 'active_mask', '_spin_dof'))
 
     def copy(self) -> "CanonicalSpinExtension":
         """Return an independent canonical spin phase-space copy."""
@@ -1127,6 +1150,12 @@ class TSPINNHThermostatExtension(Extension):
             None if reference_target_temp is None else float(reference_target_temp)
         )
         self.spin_dof = None if spin_dof is None else int(spin_dof)
+
+    def state_dict(self, state, conditions):
+        return _extension_state_dict(self)
+
+    def load_state_dict(self, payload, state, conditions):
+        _load_extension_state(self, payload, ('t_tau', 'tchain', 'reference_target_temp', 'spin_dof'))
 
     def copy(self) -> "TSPINNHThermostatExtension":
         """Return an independent copy of chain state and configuration."""
@@ -1517,11 +1546,24 @@ class RingPolymerExtension(Extension):
     # Extension protocol
     # ------------------------------------------------------------------
     def state_dict(self, state, conditions):
-        """A component companion cannot resume a ring-polymer trajectory."""
-        raise NotImplementedError("PIMD restart is not supported")
+        """Own the bead arrays and their physical metadata."""
+        return _extension_state_dict(self)
 
     def load_state_dict(self, payload, state, conditions):
-        raise NotImplementedError("PIMD restart is not supported")
+        from copy import copy
+
+        staged = copy(self)
+        if staged.T_ref is None:
+            staged.T_ref = payload.get("T_ref")
+        if staged.bead_r is None and state.r is not None:
+            xp = np if isinstance(state.r, np.ndarray) else cp
+            staged.bead_r = xp.broadcast_to(state.r, (staged.P, *state.r.shape))
+        if staged.bead_p is None and state.p is not None:
+            xp = np if isinstance(state.p, np.ndarray) else cp
+            staged.bead_p = xp.broadcast_to(state.p, (staged.P, *state.p.shape))
+        _load_extension_state(staged, payload, ("P", "T_ref", "nm_factor", "coupling"))
+        staged.validate_physical_parameters()
+        vars(self).update(vars(staged))
 
     def copy(self) -> "RingPolymerExtension":
         """Create a copy of this extension.
@@ -1589,21 +1631,29 @@ def _extension_state_dict(extension):
 
 def _load_extension_state(extension, payload, configuration):
     from .checkpoint import copy_payload
+    from ._driver_checkpoint import require_match
     if not isinstance(payload, dict) or set(payload) != set(vars(extension)):
         raise ValueError("Extension checkpoint fields differ")
     owned = copy_payload(payload)
+    for name in configuration:
+        try:
+            require_match(owned[name], copy_payload(getattr(extension, name)), f"extension.{name}")
+        except ValueError as error:
+            raise ValueError(f"Extension checkpoint configuration differs: {name}") from error
     for name, current in vars(extension).items():
         incoming = owned[name]
-        if name in configuration and incoming != current:
-            raise ValueError(f"Extension checkpoint configuration differs: {name}")
-        if isinstance(current, cp.ndarray):
-            candidate = cp.asarray(incoming)
-            if candidate.shape != current.shape or candidate.dtype != current.dtype:
+        if isinstance(current, (cp.ndarray, np.ndarray)):
+            if not isinstance(incoming, np.ndarray) or (
+                    incoming.shape != current.shape or incoming.dtype != current.dtype):
                 raise ValueError(f"Extension checkpoint array layout differs: {name}")
-            if not bool(cp.isfinite(candidate).all()) or (name in ("Q", "W")
-                    and not bool((candidate > 0).all())):
-                raise ValueError(f"Invalid extension checkpoint values: {name}")
-            owned[name] = candidate.copy()
+            xp = np if isinstance(current, np.ndarray) else cp
+            device = nullcontext() if xp is np else current.device
+            with device:
+                candidate = xp.asarray(incoming)
+                if not bool(xp.isfinite(candidate).all()) or (name in ("Q", "W")
+                        and not bool((candidate > 0).all())):
+                    raise ValueError(f"Invalid extension checkpoint values: {name}")
+                owned[name] = candidate
         elif (current is None) != (incoming is None):
             raise ValueError(f"Extension checkpoint optional field differs: {name}")
     vars(extension).update(owned)

@@ -11,7 +11,7 @@ from ..constants import Constants
 from ..dynamics.pimd.ringpolymer import _array_module
 from .base.colvar import CoordNum
 from .base.neighbor import PCVectorLB
-from .centroid import _periodic_axes, _to_host
+from .centroid import _checkpoint_identity, _periodic_axes, _to_host
 
 
 def _cell_and_axes(cell, pbc):
@@ -96,6 +96,24 @@ class MolecularCount(torch.nn.Module):
         self.coord = CoordNum(n_atoms, bond_switch, internal_dtype=internal_dtype)
         self.bead = GaussianBead(lower, upper, smear)
 
+    def checkpoint_identity(self):
+        from .base.switch import LessThanCubic
+
+        switch = self.coord.switch
+        if type(switch) is LessThanCubic:
+            switch_identity = {"type": "LessThanCubic", "d0": switch.d0, "dmax": switch.dmax}
+        else:
+            switch_identity = _checkpoint_identity(switch)
+        return {
+            "n_atoms": self.n_atoms, "normalize": self.normalize,
+            "lower": self.bead.lower, "upper": self.bead.upper, "scale": self.bead._scale,
+            "vector_dtype": (str(self.vectors.internal_dtype)
+                             if self.vectors.use_internal_dtype else None),
+            "coordination_dtype": (str(self.coord.internal_dtype)
+                                   if self.coord.use_internal_dtype else None),
+            "switch": switch_identity,
+        }
+
     def forward(self, pos, cell, side_array, *, pbc=None):
         if pos.shape != (self.n_atoms, 3):
             raise ValueError(f"MolecularCount expects positions of shape ({self.n_atoms}, 3)")
@@ -147,6 +165,10 @@ class CoordinationRestraint:
     @property
     def kappa(self):
         return self._kappa
+
+    def checkpoint_identity(self):
+        return {"target": self.target, "kappa": self.kappa,
+                "cv": _checkpoint_identity(self._cv)}
 
     def evaluate(self, positions, cell=None, side_array=None, *, pbc=None):
         coordinates = _to_host(positions)

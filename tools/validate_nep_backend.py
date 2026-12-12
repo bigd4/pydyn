@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import cupy as cp
 import numpy as np
+from ase import units
 from ase.build import bulk
 from ase.io import read, write
 
@@ -103,7 +104,7 @@ def main():
     atoms.positions += rng.normal(0, 0.01, atoms.positions.shape)
     velocities = rng.normal(size=atoms.positions.shape) * np.sqrt(
         Constants.kB*300/(atoms.get_masses()[:,None]*Constants.mv2_to_e))
-    atoms.set_velocities(velocities)
+    atoms.set_velocities(velocities / (1000.0 * units.fs))
     run = args.output / "trajectory"
     run.mkdir(exist_ok=True)
     native_atoms = atoms.copy(); native_atoms.arrays["vel"] = velocities/1000
@@ -128,12 +129,11 @@ def main():
     for rep in (5, 10, 20):
         atoms = bulk("GaN", "zincblende", a=4.5, cubic=True).repeat(rep)
         atoms.positions += rng.normal(0, 0.01, atoms.positions.shape)
-        # State.from_atoms currently copies momenta numerically; construct them
-        # explicitly in PyDyn's amu*Angstrom/ps convention.
+        # Draw velocities in Angstrom/ps for both engines.
         velocities = rng.normal(size=atoms.positions.shape) * np.sqrt(
             Constants.kB * 300 / (atoms.get_masses()[:,None] * Constants.mv2_to_e))
         velocities -= (velocities*atoms.get_masses()[:,None]).sum(axis=0)/atoms.get_masses().sum()
-        atoms.set_velocities(velocities)
+        atoms.set_velocities(velocities / (1000.0 * units.fs))
         for repeat in range(args.repeats):
             state = state_of(atoms)
             model = NEPForceModel(args.model, library=args.library, fixed_cell=True)

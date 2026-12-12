@@ -526,6 +526,14 @@ class MyEnsemble(Ensemble):
 `Simulation.initialize()` validates `ensemble.required_properties` and
 `ensemble.required_extensions`, so metadata is not just documentation.
 
+## Atomic momenta on ASE import
+
+`State.from_atoms()` multiplies ASE atomic momenta by `1000 * ase.units.fs`
+to obtain amu·Å/ps. `CheckpointFrame.to_atoms()` divides by the same factor
+on export. The explicit `momentum_units="pydyn"` input option preserves
+values already expressed in PyDyn units. Both import modes give zero momenta
+for an ASE structure without a momenta array.
+
 ## Cell basis on structure import
 
 `pydyn.transform_cell_basis` takes a 3×3 row-vector box and scalar or length-three
@@ -1251,7 +1259,7 @@ All 14 concrete built-in/explicit operators have native numerical nodes. A numer
 
 Canonical spin masks and active DOF are frozen; changing them requires preparation again. Spins, momenta and checked positive finite inertias remain runtime inputs. Active rows retain their original ascending order, inactive rows remain unchanged, and every thermostat substep recomputes the original kinetic reduction. SIB retains the existing component formula, one `cupy.random.randn(N, 3)` call and the same noise for both field evaluations. Its predictor uses an independent `State.copy()`; no normalization formula is substituted. Captured prefactors, noise and predictor buffers remain owned throughout graph replay. A saved raw resident array is a live view; copy it to retain history.
 
-Graphs and cursor positions are never checkpoint payloads. Existing ordinary sampling checkpoints work across execution modes with unchanged model identity. This work does not add a spin sampling protocol or a general stochastic-spin checkpoint format. SIB segmented comparisons use the same initial CuPy random state; arbitrary random-trajectory bitwise restart is not claimed. Functional coverage and throughput are separate results: five paired full-step measurements must all improve, with a median difference larger than either route’s between-process standard deviation, before reporting a confirmed speedup. `tools/benchmark_native_execution.py` supports `--ensemble nve|nhc|berendsen|npt`; `tools/benchmark_layered_spin.py` reports actual magnetic-provider evaluations and Python handoff counts on a small, explicitly labeled fixture.
+Graphs and cursor positions are never checkpoint payloads. Existing ordinary sampling checkpoints work across execution modes with unchanged model identity. Complete driver checkpoints for built-in SIB store the noise stream owned by the operator. SIB comparisons for resident plans use the same initial CuPy random state. Functional coverage and throughput are separate results: five paired full-step measurements must all improve, with a median difference larger than either route’s between-process standard deviation, before reporting a confirmed speedup. `tools/benchmark_native_execution.py` supports `--ensemble nve|nhc|berendsen|npt`; `tools/benchmark_layered_spin.py` reports actual magnetic-provider evaluations and Python handoff counts on a small, explicitly labeled fixture.
 
 Spin timing fixtures are explicit: `benchmark_layered_spin --fixture bulk32` uses the 32-site validation system; `--fixture pair` uses a two-site system to bound the reference Heisenberg provider’s expensive axis-unique comparisons. Each paired run uses the same fixture and parameters. Neither tiny-fixture result establishes large-system throughput. Canonical-spin cross-mode state restoration is tested with independently owned `State.copy()` snapshots; it does not add a new disk checkpoint format.
 
@@ -1499,14 +1507,106 @@ layout and clock are checked before dispatching any loader; partial failure
 requires fresh restoration. No process IDs, CUDA pointers or execution plans
 enter payloads. CheckpointWriter's opt-in companion publishes immutable files
 before an atomic manifest, uses `allow_pickle=False`, and verifies both frame
-and state hashes. Its companion supplements an atomic frame; complete biased
-MD restart continues to use the existing configured-ensemble pair loader,
-which now collects all components and validates composition routing/weights.
+and state hashes. Its companion supplements an atomic frame. The established
+biased-MD pair loader continues to support its own format and validates all
+components and composition routing/weights.
 
 The legacy registry adapter refreshes current property capabilities and input dependencies before each ordinary/fresh request. Route changes and newly declared dependencies must invalidate the composed packet through its exact key/field comparison; prepared routes remain frozen.
 
 The legacy adapter disables its outer exact-cache claim when a physical provider overrides the base cache policy; the provider still owns its own recomputation behavior. Resident MD does not inline `on_error`: overrides execute at the checked failure boundary, while their identity remains frozen in the prepared signature.
 
+
+### Complete driver checkpoint format
+
+Callback state uses the same paired export/import contract. Validate the ordered
+relative registration order and cadence of stateful callbacks and load each
+object once. Restored drivers reserve a segment for each distinct output writer
+before opening it, including writers added through the observer list or wrapped
+by `attach()`. Closing and reopening a writer reuses its segment. FIRE initializes
+observers before restoring their state and reuses them on the first run. Plain functions
+may use external output sinks. A function with hidden integration history needs
+a checkpointable component to own that history.
+
+[中文](developer_manual_zh.md#完整驱动器检查点格式)
+
+`Simulation`, `MonteCarlo` and `Minimization` share the complete checkpoint
+entry points through `pydyn._driver_checkpoint.CheckpointDriver`. The NPZ schema
+contains typed JSON metadata, units, the driver kind, global completed-step or
+sweep count, the scientific configuration, complete core State arrays and
+driver-specific progress. Deserialize with `allow_pickle=False`. Paths to model
+weights and executable classes are resolved only by the caller's configured
+objects. Output configuration and requested run length are independent of the
+scientific signature.
+
+Compare scalar temperatures and real-valued FIRE controls by exact numerical
+value across Python and NumPy scalar representations. Arrays retain their dtype
+and integral controls and Boolean flags retain their types.
+
+Checkpoint publication writes a temporary file in the destination directory,
+closes it and replaces the destination with `os.replace`. Scheduled saves run
+at complete boundaries after lifecycle callbacks and observer dispatch. They
+use the global counter, including after restoration and across successive
+`run()` calls. The MD driver bounds scheduled runs at the next save step so
+native and prepared execution can publish the same boundary. Restore validates
+schema, units, driver kind, scientific configuration and core layout before
+applying state. The MD adapter validates the clock, operator coefficients and
+component slots/aliases, builds missing built-in chain templates independently
+and restores the registered objects in place. Once mutation begins, failure
+locks the driver and a new configured instance is required.
+
+Force signatures describe configuration and property routes. Exact built-in
+provider methods or explicit `checkpoint_identity()` methods supply portable data
+with string keys, scalars, lists and numeric or Boolean NumPy arrays. Custom
+providers must identify their force-defining configuration. Subclasses declare
+their own identity. Compositions include ordered component names and weights.
+On-disk NEP and HotPP adapters hash the bytes consumed by their loader.
+DPA4C uses the adapter’s artifact hash and execution identity. In-memory eager
+modules declare forward configuration and identify each
+parameter and buffer by shape, dtype and content hash. Force caches, neighbor capacity and
+backend evaluation counters stay transient. Explicit live-state adapters supply
+paired `state_dict(state, conditions)` and
+`load_state_dict(payload, state, conditions)` where needed, including committed
+bias and bead estimator packets whose next use has scientific consequences.
+During the configuration traversal, capture the physical providers reached
+through registries and composite models. Store shared provider history once
+and check its route slots before loading. Models registered as bias hooks keep
+their existing component payload. Files with additional physical-model history
+use v2 so older readers reject them. Runs whose state is fully represented by
+v1 continue to use v1.
+
+Built-in driver progress includes the MD time, extension and component histories,
+PIMD and SIB noise streams, MC sampler attempt stream and counters, and FIRE
+velocity, mixing and positive-power history. Saved CUDA generator states require
+the same CuPy version and generator layout. PILE also supports the built-in
+seeded stream and supported NumPy generators. Custom stochastic components
+must provide portable state for the random streams they own. Fresh restoration
+skips startup initialization. Prepared plans, native graph pointers and runtime
+handles are recreated through the normal execution API. Observer segment names
+are reserved only after successful science-state restoration. Built-in file
+writers and pyGAS log directories use exclusive sibling reservations. A custom
+observer or hook can supply `start_output_segment()` to participate.
+
+#### Extending checkpoint support
+
+`pydyn.checkpoint.read_checkpoint_frame()` reads only the shared atomic frame
+and step from a v1 or v2 driver checkpoint. Keep this analysis path NumPy-only,
+with ASE imported on conversion. New ensembles using the same core `State`
+automatically expose their atomic frame through this reader.
+
+For exact continuation under `Simulation`, reuse the MD adapter and existing
+operator contracts. A new custom ensemble or operator declares its scientific
+parameters with `checkpoint_config()`. Components with no history declare
+`checkpoint_stateless = True`. Components owning history, including random
+streams, implement `state_dict(state, conditions)` and
+`load_state_dict(payload, state, conditions)`. Register required state
+extensions on the fresh driver, or extend the adapter's restore-time layout
+preparation if the driver normally creates them during initialization.
+
+A new driver with its own step semantics can reuse `CheckpointDriver` and the
+NPZ format. Its `_checkpoint_adapter()` supplies `configuration`, `collect`
+and `restore` for the driver's settings and progress. Publish checkpoints at
+successful, complete steps after callbacks and pending force checks. Compare
+the first continued step with a continuous run in a fresh-process restart test.
 
 ### External GaN bias checks and timing scope
 
@@ -1544,9 +1644,10 @@ vector, nominal moment/inverse and all owned bond/normal/D/mask parameters. Publ
 calls validate before cache lookup; failed calls clear the packet. Polar normals
 and axial spins/D/fields preserve O(3), including reflections.
 
-`EagerSOCMiaoForceModel` owns a deep frozen model copy, but enables autograd on a
-fresh leaf raw-moment tensor for every call, even under caller no_grad/inference
-mode. Never reuse dictionaries containing HOTPP's derived mi/si/geometry features
+`EagerSOCMiaoForceModel` owns a frozen model. It deep-copies a caller-provided
+module or loads a trusted `model_file` from the same byte buffer it hashes for
+checkpoint identity. It enables autograd on a fresh leaf raw-moment tensor for
+every call, even under caller no_grad/inference mode. Never reuse dictionaries containing HOTPP's derived mi/si/geometry features
 or consumed graphs. Preserve the original model's internal feature definitions.
 Use full raw `magnetic_forces_p`, publish owned FP64 output arrays, and multiply
 by the fixed nominal moment exactly once for SPIN_TORQUES. Unknown neighbor

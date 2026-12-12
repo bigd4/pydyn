@@ -2,6 +2,7 @@
 
 import math
 from collections.abc import Mapping
+from functools import partial
 
 import numpy as np
 
@@ -25,6 +26,9 @@ class HarmonicUmbrella:
         self._center = np.array(_to_host(center), dtype=np.float64, copy=True)
         if not np.isfinite(self._center).all():
             raise ValueError("the umbrella center must be finite")
+
+    def checkpoint_identity(self):
+        return {"k": self._k, "center": self._center.copy()}
 
     def evaluate(self, positions, cell=None, side_array=None, *, pbc=None):
         xp = _array_module(positions)
@@ -63,6 +67,32 @@ def _scalar(value, name, reference, check_finite):
     return result
 
 
+def _checkpoint_identity(component):
+    from .._driver_checkpoint import typename
+
+    declared = ("checkpoint_identity" in vars(type(component))
+                or "checkpoint_identity" in getattr(component, "__dict__", {}))
+    if declared:
+        describe = getattr(component, "checkpoint_identity")
+        if callable(describe):
+            return {"type": typename(component), "parameters": describe()}
+    raise TypeError(f"{typename(component)} requires checkpoint_identity()")
+
+
+def _pairs_identity(provider):
+    if provider is None:
+        return None
+    if type(provider) is partial and getattr(provider.func, "__module__", None) == (
+        __package__ + ".colvars"
+    ):
+        from .colvars import centroid_pairs
+
+        if provider.func is centroid_pairs and not provider.args and set(provider.keywords) == {"cutoff"}:
+            return {"type": f"{__package__}.colvars.centroid_pairs",
+                    "cutoff": provider.keywords["cutoff"]}
+    return _checkpoint_identity(provider)
+
+
 class CentroidBiasBeadEvaluator:
     """Add one static bias to a physical bead evaluator.
 
@@ -85,6 +115,33 @@ class CentroidBiasBeadEvaluator:
         self._bias = bias
         self._pairs_provider = pairs_provider
         self._last = None
+
+    def checkpoint_identity(self):
+        from ..forces.checkpoint import evaluator_identity
+
+        return {
+            "physical": evaluator_identity(self._evaluator),
+            "bias": _checkpoint_identity(self._bias),
+            "pairs": _pairs_identity(self._pairs_provider),
+        }
+
+    def state_dict(self, state, conditions):
+        """Copy the evaluated observables at the completed geometrical frame."""
+        return {"observables": self.last_evaluation(state)}
+
+    def load_state_dict(self, payload, state, conditions):
+        """Rebind saved observables after the owning ring polymer is restored."""
+        values = payload["observables"]
+        if set(values) != {"PE", "U_bias", "CV"} or values["U_bias"] is None:
+            raise ValueError("Invalid centroid umbrella checkpoint observables")
+        if any(value is not None and (type(value) is not float or not math.isfinite(value))
+               for value in values.values()):
+            raise ValueError("Invalid centroid umbrella checkpoint scalar")
+        ring = state.get_extension("ring_polymer", required=True)
+        self._last = (
+            state, ring.bead_r.copy(), copy_key(state.box), _periodic_axes(state.pbc),
+            values["PE"], values["U_bias"], values["CV"],
+        )
 
     @property
     def properties(self):

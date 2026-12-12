@@ -17,6 +17,11 @@ class ColvarLogger:
         self.evaluator = evaluator
         self._started = False
 
+    def start_output_segment(self):
+        from pydyn.observers import reserve_segment
+        self.path = reserve_segment(self.path)
+        self._started = False
+
     def __call__(self, simulation):
         if simulation.ensemble.force_evaluator is not self.evaluator:
             raise ValueError("COLVAR must read the ensemble's centroid bias evaluator")
