@@ -21,6 +21,7 @@ from threading import current_thread
 from typing import Any, Optional, Tuple
 
 import cupy as cp
+import numpy as np
 
 from ...constants import Constants
 from ...forces.properties import FORCES
@@ -360,8 +361,75 @@ class PILELangevinOp(Operator):
         self.tau = float(tau)
         self.rng = rng
         self.seed = None if seed is None else int(seed)
+        self._explicit_seed = self.seed
+        self._default_rng = None
         self.draws = 0
         self.stream_id = int(stream_id)
+
+    def checkpoint_config(self):
+        rng = self.rng
+        if rng is None or self._explicit_seed is not None:
+            identity = None
+        elif rng is np.random or type(rng) is np.random.RandomState:
+            identity = "numpy.RandomState"
+        elif type(rng) is np.random.Generator:
+            identity = "numpy." + type(rng.bit_generator).__name__
+        elif type(rng) is cp.random.Generator:
+            identity = type(rng.bit_generator).__name__
+        else:
+            raise TypeError("PILE RNG needs a supported checkpoint state interface")
+        return {"tau": self.tau, "pilescale": self.pilescale, "seed": self._explicit_seed,
+                "rng": identity, "stream_id": self.stream_id}
+
+    def state_dict(self, state, conditions):
+        rng = self.rng
+        from .._random_checkpoint import cuda_generator_state
+
+        random_state = None
+        if self.seed is None:
+            if rng is np.random or (rng is None and isinstance(state.r, np.ndarray)):
+                random_state = np.random.get_state()
+            elif type(rng) is np.random.RandomState:
+                random_state = rng.get_state()
+            elif type(rng) is np.random.Generator:
+                random_state = rng.bit_generator.state
+            elif type(rng) is cp.random.Generator:
+                random_state = cuda_generator_state(rng)
+            elif self._default_rng is not None:
+                random_state = cuda_generator_state(self._default_rng)
+        return {"seed": self.seed, "bound": getattr(self, "_trajectory_seed_bound", False),
+                "draws": self.draws, "rng": random_state}
+
+    def load_state_dict(self, payload, state, conditions):
+        seed, bound, draws = payload["seed"], payload["bound"], payload["draws"]
+        if (set(payload) != {"seed", "bound", "draws", "rng"} or type(draws) is not int or draws < 0 or type(bound) is not bool
+                or (seed is not None and (type(seed) is not int or seed < 0))
+                or (not bound and seed != self._explicit_seed)
+                or (bound and (seed is None or self.rng is not None or self._explicit_seed is not None))):
+            raise ValueError("Invalid PILE noise checkpoint")
+        rng = self.rng
+        random_state = payload["rng"]
+        if random_state is not None:
+            if rng is np.random or (rng is None and isinstance(state.r, np.ndarray)):
+                np.random.set_state(random_state)
+            elif type(rng) is np.random.RandomState:
+                rng.set_state(random_state)
+            elif type(rng) is np.random.Generator:
+                rng.bit_generator.state = random_state
+            elif type(rng) is cp.random.Generator or rng is None:
+                from .._random_checkpoint import load_cuda_generator_state
+
+                with state.r.device:
+                    if rng is None:
+                        rng = cp.random.default_rng(0)
+                        load_cuda_generator_state(rng, random_state)
+                        self._default_rng = rng
+                    else:
+                        load_cuda_generator_state(rng, random_state)
+            else:
+                raise ValueError("Invalid PILE checkpoint RNG configuration")
+        self.seed, self._trajectory_seed_bound = seed, bound
+        self.draws = draws
 
     def damping_rates(self, P: int, temperature: float, xp: Any) -> Any:
         """Return ``gamma_k`` for every mode, in ``1/ps``.
@@ -402,10 +470,12 @@ class PILELangevinOp(Operator):
         modes_p = bead_to_mode(extension.bead_p, mode_matrix)
         # The seed, stream and draw index reconstruct noise on the same RNG backend.
         if self.seed is not None:
-            rng = xp.random.default_rng(
-                (int(self.seed), int(self.stream_id), int(self.draws))
-            )
+            rng = xp.random.default_rng((self.seed, self.stream_id, self.draws))
             self.draws += 1
+        elif self.rng is None and xp is cp:
+            if self._default_rng is None:
+                self._default_rng = cp.random.default_rng(int(cp.random.randint(2**31)))
+            rng = self._default_rng
         else:
             rng = self.rng if self.rng is not None else xp.random
         sigma = xp.sqrt(
@@ -414,7 +484,11 @@ class PILELangevinOp(Operator):
             * effective_temp
             * Constants.e_to_mv2
         )
-        noise = rng.standard_normal((P, int(state.m.shape[0]), 3)) * sigma
+        samples = rng.standard_normal((P, int(state.m.shape[0]), 3))
+        if xp is cp and isinstance(samples, np.ndarray):
+            with extension.bead_p.device:
+                samples = cp.asarray(samples)
+        noise = samples * sigma
         modes_p = (
             c1.reshape(-1, 1, 1) * modes_p + c2.reshape(-1, 1, 1) * noise
         )

@@ -121,7 +121,7 @@ def _clone(values, device=None):
 class BiasRuntime:
     """One independent trajectory; model/backend changes require explicit reload."""
 
-    def __init__(self, artifact, config: SamplingConfig, *, device="cuda", log_dir=None):
+    def __init__(self, artifact, config: SamplingConfig, *, device="cuda", log_dir=None, _defer_log_check=False):
         self.config = config
         self.runner = (_InMemoryRunner(artifact, device) if isinstance(artifact, torch.nn.Module)
                        else ArtifactRunner(artifact, device=device))
@@ -137,10 +137,9 @@ class BiasRuntime:
         self.current: dict[str, torch.Tensor] = {}
         self.model_calls = 0
         self.log_dir = Path(log_dir) if log_dir is not None else None
-        if self.log_dir is not None:
-            for name in ("GASCVlog.txt", "GASCVsteps.txt", "GASGaussian.txt", "OPES_COLVAR", "OPES_KERNELS"):
-                if (self.log_dir / name).exists():
-                    raise FileExistsError("Use a fresh log directory for each run/restart segment")
+        self._log_check_pending = _defer_log_check
+        if not _defer_log_check:
+            self.check_log_directory()
         manifest = self.runner.manifest
         if manifest:
             scientific = manifest.get("scientific", {})
@@ -309,6 +308,8 @@ class BiasRuntime:
             raise ValueError("stale, duplicate, or foreign sampling evaluation")
         if evaluation.step != self.last_step + 1:
             raise ValueError("sampling steps must be committed exactly once, consecutively")
+        if self._log_check_pending:
+            self.check_log_directory()
         values = evaluation.values
         self._validate_values(values)
         if self.config.mode == "opes":
@@ -351,6 +352,13 @@ class BiasRuntime:
         self.state, self.current = state, current
         self.last_step, self.revision = last_step, revision
         self._owner = object()  # Invalidate outstanding evaluations, including pre-restore ones.
+
+    def check_log_directory(self):
+        if self.log_dir is not None:
+            for name in ("GASCVlog.txt", "GASCVsteps.txt", "GASGaussian.txt", "OPES_COLVAR", "OPES_KERNELS"):
+                if (self.log_dir / name).exists():
+                    raise FileExistsError("Use a fresh log directory for each run/restart segment")
+        self._log_check_pending = False
 
     def _append(self, name, row, fields=None):
         if self.log_dir is None:

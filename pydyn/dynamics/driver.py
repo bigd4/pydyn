@@ -10,6 +10,7 @@ import inspect
 from numbers import Integral
 import time
 
+from .._driver_checkpoint import CheckpointDriver
 from ..forces.cache import normalize_fields
 from ..forces.ownership import component_evaluators, distinct_evaluators
 
@@ -18,6 +19,7 @@ from ..observers import (
     due_observers,
     finalize_observers,
     initialize_observers,
+    notify_observer,
     notify_observers,
 )
 from ..protocols import (
@@ -28,7 +30,7 @@ from ..protocols import (
 )
 
 
-class Simulation:
+class Simulation(CheckpointDriver):
     """Main simulation driver for molecular dynamics.
     分子动力学模拟的主驱动程序。
 
@@ -116,6 +118,11 @@ class Simulation:
         self._prepared_run_depth = 0
         self._step_from_run = False
 
+    @staticmethod
+    def _checkpoint_adapter():
+        from . import checkpoint
+        return checkpoint
+
     def attach(self, callback: ObserverCallable, interval: int = 1) -> CallbackObserver:
         """Register ``callback(sim)`` after every N completed steps.
 
@@ -129,7 +136,7 @@ class Simulation:
         """
         observer = CallbackObserver(callback, interval=interval)
         if self._initialized:
-            observer.initialize()
+            initialize_observers((observer,), self._output_segments)
         self.observers.append(observer)
         return observer
 
@@ -174,6 +181,7 @@ class Simulation:
         if check_entry is not None:
             check_entry(self.state, conditions)
         self.conditions = conditions
+        self._conditions_clock = (self.step_count, self.time)
         return conditions
 
     def _mtk_operators(self):
@@ -214,6 +222,7 @@ class Simulation:
 
     def initialize(self) -> None:
         """Initialize state, extensions, hooks and observers once."""
+        self._checkpoint_started = True
         if self._failed:
             raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
         try:
@@ -332,6 +341,7 @@ class Simulation:
         ``optimize=False`` clears the plan while retaining the current state.
         Structural edits require another prepare(); numerical arrays stay live.
         """
+        self._checkpoint_started = True
         if backend not in ("auto", "device"):
             raise ValueError("backend must be auto or device")
         start = time.perf_counter()
@@ -401,6 +411,7 @@ class Simulation:
 
     def step(self) -> None:
         """Advance one full timestep, then commit hooks before observation."""
+        self._checkpoint_started = True
         # Only the run loop's own call shares its entry check.
         from_run = self._step_from_run
         self._step_from_run = False
@@ -410,6 +421,7 @@ class Simulation:
             self._validate_mtk_entry()
         if self._execution_plan is not None and not self._prepared_run_depth:
             self._execution_plan.validate()
+        self._checkpoint_busy = True
         try:
             native = getattr(self._execution_plan, "resident_execution", None)
             if native is not None:
@@ -417,8 +429,14 @@ class Simulation:
             else:
                 self._step()
         except BaseException as error:
+            self._checkpoint_ready = False
             self._hook_error(error)
             raise
+        finally:
+            self._checkpoint_busy = False
+        self._checkpoint_ready = True
+        if not from_run:
+            self._checkpoint_after_step()
 
     def _step(self) -> None:
         """Advance the simulation by one timestep.
@@ -467,7 +485,7 @@ class Simulation:
             notify_observers(self.observers, self)
         else:
             for observer in due_observers(self.observers, self.step_count):
-                observer(self)
+                notify_observer(observer, self)
                 self._execution_plan.validate()
 
     def force_evaluators(self):
@@ -499,6 +517,20 @@ class Simulation:
         """
         if self._failed:
             raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
+        self._checkpoint_started = True
+        if self._checkpoint_interval is None or nsteps <= 0:
+            self._run(nsteps)
+            return
+        # Flush provider batch checks at each publication boundary, including
+        # when a resident plan executes several steps per native submission.
+        remaining = nsteps
+        while remaining:
+            count = min(remaining, self._checkpoint_interval - self.step_count % self._checkpoint_interval)
+            self._run(count)
+            self._checkpoint_after_step()
+            remaining -= count
+
+    def _run(self, nsteps):
         # A fresh positive-length run checks once, at initialization.
         if self._initialized or nsteps <= 0:
             self._validate_mtk_entry()
@@ -516,10 +548,16 @@ class Simulation:
                 native = getattr(self._execution_plan, "resident_execution", None)
                 if native is not None:
                     try:
+                        self._checkpoint_busy = True
                         native.run(nsteps)
+                        if nsteps > 0:
+                            self._checkpoint_ready = True
                     except BaseException as error:
+                        self._checkpoint_ready = False
                         self._hook_error(error)
                         raise
+                    finally:
+                        self._checkpoint_busy = False
                 else:
                     for _ in range(nsteps):
                         self._step_from_run = True
@@ -534,6 +572,9 @@ class Simulation:
             else:
                 if end_run is not None:
                     end_run()
+        except BaseException:
+            self._checkpoint_ready = False
+            raise
         finally:
             self._step_from_run = False
             self._prepared_run_depth -= 1
@@ -550,6 +591,6 @@ class Simulation:
                 finalize = getattr(updater, "finalize", None)
                 if finalize is not None:
                     finalize()
-            finalize_observers(self.observers)
+            finalize_observers(self.observers, self._output_segments)
         finally:
             self._call_hooks("on_finalize", self)

@@ -41,7 +41,7 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
         super().__init__()
         if torch.device(device).type != "cuda" or not torch.cuda.is_available():
             raise RuntimeError("The PyDyn bridge requires real CuPy/PyTorch CUDA")
-        self.runtime = BiasRuntime(artifact, config, device=device, log_dir=log_dir)
+        self.runtime = BiasRuntime(artifact, config, device=device, log_dir=log_dir, _defer_log_check=True)
         self.neighbor_list = neighbor_list
         if type(debug_neighbor_checks) is not bool:
             raise TypeError('debug_neighbor_checks must be bool')
@@ -60,6 +60,11 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
         self._failed = False
         self._packet_step = -1
         self._owned_evaluators = ()
+
+    def start_output_segment(self):
+        if self.runtime.log_dir is not None:
+            from pydyn.observers import reserve_segment
+            self.runtime.log_dir = reserve_segment(self.runtime.log_dir, directory=True)
 
     def validate(self, sim=None):
         if sim is None:
@@ -93,9 +98,29 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
         if self._sim is not None and self._sim is not sim:
             raise ValueError("A pyGAS runtime cannot be shared between simulations")
 
+    def checkpoint_evaluators(self):
+        """The configured integration operators already describe these routes."""
+        return ()
+
     def force_evaluators(self):
         """Evaluators actually bound to this trajectory's bias lifecycle."""
         return self._owned_evaluators
+
+    def checkpoint_identity(self):
+        """Describe the actual bias artifact, configuration and neighbor route."""
+        from dataclasses import asdict
+
+        from pydyn.forces.checkpoint import neighbor_identity
+
+        return {
+            "sampling": asdict(self.runtime.config),
+            "artifact_and_configuration": self.runtime.fingerprint,
+            "neighbor_protocol": self.runtime.neighbor_protocol,
+            "neighbors": neighbor_identity(self.neighbor_list),
+        }
+
+    def checkpoint_config(self):
+        return self.checkpoint_identity()
 
     def state_dict(self, state, conditions):
         """Snapshot a committed old-history packet without evaluating or depositing."""
@@ -369,6 +394,11 @@ class _RoutedForceModel(ForceModel):
                     else frozenset().union(*fields))
         self.geometry_only = all(getattr(model, "geometry_only", False) for model in self._providers)
 
+    def checkpoint_identity(self):
+        from pydyn.forces.checkpoint import evaluator_identity
+
+        return {"physical_evaluator": evaluator_identity(self.evaluator)}
+
     def cache_parameter_key(self):
         return tuple((prop, id(self.evaluator.registry.model_for(prop)),
                       self.evaluator.registry.model_for(prop).cache_parameter_key())
@@ -413,6 +443,12 @@ class BiasedForceEvaluator(ForceEvaluator):
         self.base = base_evaluator
         self.bias = bias
         self._providers = physical._providers
+
+    def checkpoint_identity(self):
+        from pydyn.forces.checkpoint import evaluator_identity
+
+        # Describe the live composite and explicit routes through the base API.
+        return evaluator_identity(ForceEvaluator(self.registry))
 
     def _compute(self, state, context, properties, *, fresh):
         model = self.registry.default_model
