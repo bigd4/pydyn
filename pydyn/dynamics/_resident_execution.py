@@ -243,7 +243,7 @@ class ResidentExecution:
             from ._hotpp_resident import add_kernels, select_bridge, select_cell_cache, select_displacement
             self.tensors.update(self.hotpp.tensors)
             self.hotpp.bridge, self.hotpp.bridge_reason = select_bridge(
-                module, self.physical, self.binding.cv_size)
+                module, self.physical, self.binding.cv_size, self.hotpp.tensors)
             self.hotpp.cell_cache, self.hotpp.cell_cache_reason = select_cell_cache(
                 module, self.physical, self.hotpp.bridge)
             self.hotpp.cell_cache_abi = getattr(module, "hotpp_cell_cache_abi", None)
@@ -252,6 +252,11 @@ class ResidentExecution:
             self.hotpp.displacement_abi = getattr(module, "hotpp_displacement_abi", None)
             add_kernels(self.kernel_owners, self.hotpp.bridge, self.hotpp.cell_cache,
                         self.hotpp.displacement, geometry64=self.hotpp.geometry64)
+            self.hotpp.motion = (config is not None and self.hotpp.displacement
+                                  and service.skin > 0 and getattr(module, "hotpp_motion_abi", None) == 1)
+            if self.hotpp.motion:
+                from ._hotpp_motion import motion_kernel
+                self.kernel_owners["hotpp_motion"] = motion_kernel()
             kernels.update({k: v.kernel.ptr for k, v in self.kernel_owners.items() if k.startswith("hotpp_")})
         self.neighbors = module.NativeNeighbors(self.tensors['r'],self.tensors['h'],service.cutoff,service.skin,
             *self.binding.neighbor_parameters(service),kernels)
@@ -542,8 +547,18 @@ class ResidentExecution:
             self.sim.invalidate_caches()
             self.binding.publish(self)
         else:
+            from .resident_api import ResidentBinding
+            packet = None
+            if (type(self.binding) is ResidentBinding and self.hotpp is not None
+                    and self.physical.publish_fresh_cache):
+                from ._hotpp_resident import boundary_packet
+                # Snapshot before invalidation callbacks. Never republish
+                # a borrowed replay buffer or a composed force as physical.
+                packet = boundary_packet(self.physical, self.sim.state, self.arrays)
             self.binding.publish(self)
             self.sim.invalidate_caches()
+            if packet is not None:
+                self.physical.state, self.physical.results = packet
 
     @property
     def committed_step(self):

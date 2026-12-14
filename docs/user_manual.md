@@ -139,15 +139,42 @@ The native backend rejects `radial_table=True` and `fuse_radial=True`.
 Add `--resident` to require the native integration loop.
 The native backend needs a CUDA toolkit with nvcc and a supported frozen
 short-range MiaoNet. Compensation defaults to off for all providers.
-For a resident native_cuda run without a bias, `native_bridge=True` selects
-grouped validation and input/output copies when the extension supports them.
+For unbiased resident Flash (including fused and auto resolving to Flash)
+and Native CUDA, `native_bridge=True` selects grouped validation and I/O
+when the extension and graph layout support it. This PyDyn bridge does not
+load HotPP's Native CUDA library when using Flash.
 Inspect `hotpp_native_bridge` and `hotpp_native_bridge_reason` in the prepare
 report. Pass `native_bridge=False` to use the original replay interface.
 Where available, this bridge also reuses validated cell metadata when all
 nine cell values are unchanged. Inspect `hotpp_cell_cache` and
 `hotpp_cell_cache_reason` or pass `native_cell_cache=False` to disable only
 this optimization. Atomic positions and physical edges are checked on each
-geometry update.
+geometry update. In variable-cell runs with positive skin, `hotpp_motion`
+reports whether the combined cell and motion readback is enabled. Set
+`native_displacement=False` to use separate checks.
+
+To profile resident NPT by system size, run in the active installation
+
+```bash
+python tools/benchmark_hotpp_resident.py --model model.pt --structure POSCAR \
+  --backend flash --inline-radial --compensated --temperature 5000 --pressure-gpa 100 \
+  --dt-fs 0.1 --output flash.json
+```
+
+Replace the illustrative targets and choose a separate JSON file per structure
+and backend. Hold the model, interpolation, compensation, skin and capacity
+fixed when comparing `--no-bridge` or `--no-displacement`. The continuous
+`windows` exclude startup and file I/O. The separate `synchronized_diagnostic`
+adds waits between stages, so use it for attribution only. Inspect the import
+paths, library hashes and neighbor rebuild counts when comparing systems.
+
+For frequent thermodynamic logging, set `publish_fresh_cache=True` on an
+unbiased `OptimizedMiaoForceModel`. At each resident chunk boundary the
+provider retains an independent physical result and input snapshot. Ordinary
+reads with matching geometry and parameters avoid another graph capture.
+Coordinate or cell edits still trigger evaluation. Leave it off (the default)
+to avoid extra boundary copies when no diagnostics are needed.
+
 Keep the same backend spelling, interpolation and precision on restore.
 Use `--checkpoint-every 1000` and resume with
 `--resume previous/latest.npz --outdir new-run` and matching model options.

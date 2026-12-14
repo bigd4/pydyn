@@ -446,6 +446,13 @@
   Only omit the count readback if the current candidate count proves the
   bound. Group checks within their existing boundaries only. Keep optional
   native I/O independent of biased execution and restart identity.
+  Share PyDyn packing and grouped checks with compatible Flash layouts
+  without importing HotPP Native CUDA. Variable-cell packets own the tested
+  box and reduce FP64 winding-corrected motion against the rebuild geometry.
+  Use this maximum only for the single-image corner rule. Keep the affine
+  fallback and invalidate the device inverse whenever cell metadata changes.
+  Publish optional fresh HotPP results only from the plain physical binding
+  with owned copies and an exact input snapshot at the completed boundary.
   Reuse validated cell metadata only on a complete FP64 device comparison.
   Keep the most recent validated cell separate from the Verlet build reference.
   Copy results into owned FP64 buffers. Never serialize CUDA graph handles.

@@ -1835,7 +1835,8 @@ wheels outside the checkout to verify both backends without private weights.
 The native neighbor service computes current FP64 integer-image distances,
 compacts strict-cutoff edges in candidate order, and normally reads back their count.
 The optional `hotpp_native_bridge_abi = 1` groups output and state checks on
-plain native_cuda runs. It still verifies finite values, positive masses and
+unbiased Flash and Native CUDA runs with contiguous FP64 energy and FP32
+force and optional virial buffers. It still verifies finite values, positive masses and
 exact geometry at the original boundaries. When the current candidate count
 fits the graph, each 0/1 mask entry contributes at most one edge, so the pack
 kernel can read the prefix total on device. Otherwise read and check the total
@@ -1846,8 +1847,15 @@ The independent `hotpp_cell_cache_abi = 1` tracks `hotpp_cell_hits` and
 `hotpp_cell_refreshes`. Each force update checks all positions and cell entries
 for finiteness and compares all nine FP64 cell entries with an owned copy of
 the last host-validated box. Only a complete match reuses the host cell,
-inverse, heights and device inverse. Any change runs the original determinant,
-conditioning and inverse checks. Always evaluate Verlet expiry with respect
+inverse and heights. Upload the device inverse lazily on rebuild or selection.
+With `hotpp_motion_abi = 1`, pressure plans can read the tested cell, finite and
+change flags and maximum winding-corrected displacement squared in one packet.
+Only the single-image corner-motion policy consumes the maximum. Small cells
+and affine policies keep the original deformation and reduction. The packet
+uses the same FP64 operation order and disabled FMA as the displacement kernel.
+Bounded positive row dominance certifies handedness and conditioning. Otherwise
+use the original determinant and condition checks. Inversion stays unchanged.
+Count actual packets with `hotpp_motion_packets`. Always evaluate Verlet expiry with respect
 to the last neighbor rebuild, which can predate the cached box.
 Every unused edge is a legal self-loop beyond the cutoff. Reject overflow before
 writing graph inputs. A failed chunk requires fresh restoration. The loop copies
@@ -1856,6 +1864,11 @@ adding the optional bias. Numeric validation and neighbor status still require
 host reads. Report actual `hotpp_replays` separately from integrator graph counts.
 Only model content and inference choices participate in restart identity.
 A replacement plan may reserve more directed edges.
+
+Only the built-in physical binding can publish a HotPP fresh cache. Snapshot
+the committed geometry and copy physical arrays on the caller stream before
+invalidation, then install the owned packet after invalidation. Registered
+and embedded bias adapters retain their own publication contracts.
 
 Run `python -m pytest tests/gpu_checks/hotpp_resident.py --confcutdir=tests/gpu_checks -q`
 in a CUDA environment with the matching HotPP source, standalone pyGAS and

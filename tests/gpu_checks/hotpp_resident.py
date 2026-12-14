@@ -98,7 +98,8 @@ def prepare(sim):
 def test_replay(weights, backend):
     sim, physical = make(weights, backend)
     native = prepare(sim)
-    assert not native.hotpp.bridge
+    if backend == "fast":
+        assert not native.hotpp.bridge
     if backend == "auto":
         assert physical.runtime.backend == "flash"
     sim.run(4)
@@ -460,6 +461,117 @@ def test_native_cuda_geometry_precision(native_weights, bridge):
     assert edge.sum().item() == 1
     torch.testing.assert_close(inputs["offset"][edge][0], -torch.from_dlpack(sim.state.box)[0].to(dtype),
                                rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", ["flash", "native_cuda"])
+def test_committed_hotpp_log_packet(native_weights, backend):
+    sim, provider = make(native_weights, backend, npt=True, publish_fresh_cache=True)
+    plan = prepare(sim)
+    sim.run(2)
+    calls = provider.evaluation_count
+    evaluator = sim.ensemble.force_evaluator
+    assert np.isfinite(sim.ensemble.get_pressure(sim.state, sim.conditions))
+    assert np.isfinite(sim.ensemble.get_conserved_energy(sim.state, sim.conditions))
+    results = evaluator.compute(sim.state, sim.conditions, PROPERTIES)
+    assert provider.runtime.captures == 0 and provider.evaluation_count == calls
+    for name, field in ((POTENTIAL_ENERGY, "energy"), (FORCES, "physical_force"),
+                        (VIRIAL, "physical_virial")):
+        cp.testing.assert_array_equal(results[name], plan.arrays[field])
+        assert results[name].data.ptr != plan.arrays[field].data.ptr
+    force = results[FORCES]
+    saved = force.copy()
+    sim.run(2)
+    cp.testing.assert_array_equal(force, saved)
+    assert provider.runtime.captures == 0
+    sim.state.r[1, 0] += 0.01
+    assert not provider.cache_matches(sim.state, sim.conditions)
+    evaluator.compute(sim.state, sim.conditions, PROPERTIES)
+    assert provider.runtime.captures == 1
+    sim.run(1)
+    assert provider.cache_matches(sim.state, sim.conditions)
+    sim.state.box[0, 0] += 0.01
+    assert not provider.cache_matches(sim.state, sim.conditions)
+    sim.invalidate_caches()
+    assert not provider.results and provider.state is None
+    sim.finalize()
+
+
+def test_flash_bridge_contract():
+    from types import SimpleNamespace
+    from pydyn.dynamics._hotpp_resident import select_bridge
+
+    module = SimpleNamespace(hotpp_native_bridge_abi=1,
+                             ResidentProgram=SimpleNamespace(enable_hotpp_native_bridge=True))
+    provider = SimpleNamespace(runtime=SimpleNamespace(backend="flash"), native_bridge=True)
+    packet = {"hp_energy": torch.empty(1, dtype=torch.float64),
+              "hp_forces": torch.empty((4, 3)), "hp_virial": torch.empty((1, 3, 3))}
+    assert select_bridge(module, provider, 0, packet)[0]
+    assert not select_bridge(module, provider, 1, packet)[0]
+    assert not select_bridge(module, provider, 0, dict(packet, hp_energy=torch.empty(1)))[0]
+    assert not select_bridge(module, provider, 0, dict(packet, hp_virial=packet["hp_virial"].mT))[0]
+
+
+@pytest.mark.parametrize("backend", ["flash", "native_cuda"])
+def test_hotpp_motion_matches_original_checks(native_weights, backend):
+    from pydyn.dynamics import _native_device
+    if getattr(_native_device, "hotpp_motion_abi", None) != 1:
+        pytest.skip("requires the variable-cell motion extension")
+    sims = [make(native_weights, backend, npt=True, native_displacement=enabled,
+                 radial_table="inline")[0] for enabled in (True, False)]
+    plans = []
+    for index, sim in enumerate(sims):
+        # Nonzero initial winding must enter the displacement comparison.
+        sim.state.r[0] += 3 * sim.state.box[0]
+        report = sim.prepare(backend="device")
+        assert report["hotpp_native_bridge"] and report["hotpp_motion"] == (index == 0)
+        plans.append(sim._execution_plan.resident_execution)
+    initial = cp.asnumpy(sims[0].state.r)
+    box = cp.asnumpy(sims[0].state.box)
+    for k in range(7):
+        # Cross the single-image threshold and then return to a larger cell.
+        cell = box.copy()
+        cell[0, 1] += k * .003
+        if k in (3, 4):
+            cell[2, 2] = 10.1
+        for sim, plan in zip(sims, plans):
+            positions = initial.copy()
+            positions[0] += 3 * (cell[0] - box[0])
+            positions[2, 0] += (0., .02, .2, 0., .03, .04, .06)[k]
+            sim.state.r[:] = cp.asarray(positions)
+            sim.state.box[:] = cp.asarray(cell)
+            plan.refresh_at_current_step()
+        fast, reference = plans
+        assert fast.neighbors.rebuild_count == reference.neighbors.rebuild_count
+        for key in ("idx_i", "idx_j", "offset", "coordinate"):
+            assert torch.equal(fast.hotpp.replay.inputs[key], reference.hotpp.replay.inputs[key])
+        for key in ("energy", "physical_force", "physical_virial"):
+            cp.testing.assert_allclose(fast.arrays[key], reference.arrays[key], rtol=0, atol=1e-5)
+    assert fast.program.hotpp_motion_packets >= 6 and reference.program.hotpp_motion_packets == 0
+    assert fast.neighbors.rebuild_count > 1
+    for sim in sims:
+        sim.run(3)
+        sim.finalize()
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("r", np.nan, "Geometry must be finite"), ("box", np.inf, "Geometry must be finite"),
+    ("box", -1., "right-handed"), ("box", 1.e-14, "well-conditioned"),
+])
+def test_flash_motion_fails_before_replay(native_weights, field, value, reason):
+    from pydyn.dynamics import _native_device
+    if getattr(_native_device, "hotpp_motion_abi", None) != 1:
+        pytest.skip("requires the variable-cell motion extension")
+    sim, _ = make(native_weights, "flash", npt=True)
+    plan = prepare(sim)
+    sim.run(1)
+    assert plan.program.hotpp_motion_packets
+    before = plan.program.hotpp_replays
+    getattr(sim.state, field).reshape(-1)[-1] = value
+    with pytest.raises((RuntimeError, ValueError), match=reason):
+        plan.program.refresh(sim.step_count, sim.time)
+    assert plan.program.hotpp_replays == before
+    with pytest.raises(RuntimeError, match="fresh restoration"):
+        plan.program.run(1, sim.step_count, sim.time)
 
 
 def test_native_cuda_bridge_candidate_bound(native_weights):

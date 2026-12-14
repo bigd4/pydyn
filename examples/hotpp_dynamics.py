@@ -55,6 +55,7 @@ def main():
         backend=args.backend, radial_table="inline" if args.inline_radial else False,
         compensated=args.compensated,
         compile_model=not args.no_compile, resident_edge_capacity=args.edge_capacity,
+        publish_fresh_cache=args.resident,
     )
     if args.resident:
         SharedNeighborList.bind({"physical": provider}, skin=args.skin)

@@ -103,12 +103,36 @@ HotPP Native CUDA 是可选后端。默认仍为 `fast`，PyDyn 使用固定输�
 选择该后端。需要插值时另加 `--inline-radial` 或设置 `radial_table="inline"`。
 该后端不接受 `radial_table=True` 和 `fuse_radial=True`。
 另加 `--resident` 要求使用原生常驻积分循环。
-不带偏置的 native_cuda 常驻执行默认启用 `native_bridge=True`。扩展支持时会合并
+不带偏置的 Flash（含 fused 和选中 Flash 的 auto）及 Native CUDA 常驻执行默认启用
+`native_bridge=True`。这是 PyDyn 的数据传输优化，使用 Flash 时无需加载 HotPP 的
+Native CUDA 库。扩展和图缓冲区布局支持时会合并
 输入输出复制和校验，准备报告的 `hotpp_native_bridge` 与 `hotpp_native_bridge_reason`
 会注明实际选择和原因。设置 `native_bridge=False` 可使用原有的图重放接口。
 当扩展支持且九个晶胞分量均未改变时，默认复用已验证的晶胞信息。准备报告的
 `hotpp_cell_cache` 和 `hotpp_cell_cache_reason` 记录选择和原因。可用
 `native_cell_cache=False` 单独关闭此优化。每次更新几何仍检查坐标和物理边。
+正 skin 的变胞模拟中，`hotpp_motion=True` 表示支持合并回读晶胞和位移检查信息。
+用 `native_displacement=False` 可单独回到分开的检查路径。
+
+按体系规模比较常驻 NPT 完整步耗时和各模块诊断时，在已激活的安装环境运行
+
+```bash
+python tools/benchmark_hotpp_resident.py --model model.pt --structure POSCAR \
+  --backend flash --inline-radial --compensated --temperature 5000 --pressure-gpa 100 \
+  --dt-fs 0.1 --output flash.json
+```
+
+温压仅为示例。替换结构或后端时分别保存 JSON。对照 `--no-bridge` 或
+`--no-displacement` 时保持模型、插值、补偿、skin 和边容量相同。
+`windows` 是连续运行的同步墙钟计时，不含准备和文件输出。随后单独测量的
+`synchronized_diagnostic` 会在模块间额外同步，用于定位开销，不可相加推算吞吐。
+在不同架构间比较时检查 JSON 中的包路径、扩展指纹和重建次数。
+
+频繁记录热力学量时，可给无偏置的 `OptimizedMiaoForceModel` 设置
+`publish_fresh_cache=True`。每次常驻执行段结束时，PyDyn 为普通读取保留一份独立的
+物理结果和输入快照。几何与参数匹配时无需另建诊断图，改变坐标或晶胞后仍重新计算。
+这会增加每段末尾的复制成本，无需读取结果时可保持默认关闭。
+
 续跑时保持后端名称、插值和精度选项与存档时一致。
 用 `--checkpoint-every 1000` 定期存档，续跑加 `--resume previous/latest.npz --outdir new-run`，
 保持模型选项相同，步数表示新增步数。请使用新的输出目录。

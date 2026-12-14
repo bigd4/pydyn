@@ -19,10 +19,18 @@ class NativeNeighbors {
     // This is the most recently validated cell, not the cell of the last
     // Verlet rebuild. They can differ for many consecutive force calls.
     struct CellCache {
-        Tensor host, device, inverse, device_inverse, height;
+        Tensor host, device, inverse, height;
         double magnitude=0.;
     } hotpp_cell;
     uint64_t cell_hits=0,cell_refreshes=0,displacement_hits=0,displacement_uncertain=0;
+    uint64_t motion_packets=0;
+    struct MotionPacket {
+        Tensor host, device;
+        double maximum2=0.;
+        bool reuse=false;
+    };
+    MotionPacket read_motion();
+    void require_inverse();
     int64_t n,capacity;
     double cutoff,skin,sampling,roundoff=1.;
     int maximum=1,cell_policy=0;
@@ -78,6 +86,7 @@ public:
     }
     uint64_t hotpp_cell_hits() const {return cell_hits;}
     uint64_t hotpp_cell_refreshes() const {return cell_refreshes;}
+    uint64_t hotpp_motion_packets() const {return motion_packets;}
     bool stage_hotpp(Tensor i, Tensor j, Tensor offsets, double cutoff2, Tensor coordinates={});
 
     // Optional native_cuda bridge. Only the C++ resident loop has access to

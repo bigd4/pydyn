@@ -274,7 +274,9 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
             raise TypeError("native_displacement must be a bool")
         # Only a resident execution choice. Scientific checkpoint identity is
         # unchanged if the optional native I/O kernels are unavailable.
-        self.native_bridge = native_bridge and backend == "native_cuda"
+        # This is PyDyn's packing/validation bridge. Flash never imports the
+        # separate HotPP native_cuda backend to use it.
+        self.native_bridge = native_bridge and backend in ("native_cuda", "flash", "fused", "auto")
         self.native_cell_cache = self.native_bridge and native_cell_cache
         self.native_displacement = self.native_cell_cache and native_displacement
         if type(compensated) is not bool:

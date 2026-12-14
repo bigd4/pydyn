@@ -4,11 +4,59 @@
 #include <torch/csrc/utils/pybind.h>
 namespace py=pybind11;
 
+namespace {
+// Sufficient condition for a finite, right-handed, well-conditioned cell.
+// Positive row dominance keeps the determinant positive along the path from
+// the diagonal to this matrix. For the largest component of any vector x,
+// |(Hx)_i| >= gap * ||x||_inf, so cond_2(H) <= 3 * norm_inf(H) / gap.
+// Keep generous margins for rounding and exponent range. All other cells
+// take the original determinant and SVD checks. The inverse is unchanged.
+bool certified_cell(const double* h) {
+    double norm=0.,gap=std::numeric_limits<double>::infinity();
+    for(int i=0;i<3;++i) {
+        const double* row=h+3*i;
+        const double off=std::abs(row[(i+1)%3])+std::abs(row[(i+2)%3]);
+        norm=std::max(norm,row[i]+off);
+        gap=std::min(gap,row[i]-off);
+    }
+    return gap>1.e-8 && norm<1.e8 && gap>1.e-5*norm;
+}
+}
+
+NativeNeighbors::MotionPacket NativeNeighbors::read_motion() {
+    auto packet=torch::zeros({12},h.options());
+    // An affine policy (including small/multiple-image cells) must evaluate
+    // the original deformation after validating this box on the host.
+    const bool corners=cell_policy==0 && reference_single_image;
+    launch("hotpp_motion",unsigned((std::max<int64_t>(n,9)+127)/128),128,0,n,
+           r.data_ptr(),h.data_ptr(),hotpp_cell.device.data_ptr(),ref_r.data_ptr(),
+           ref_h.data_ptr(),corners?ref_wind.data_ptr():nullptr,packet.data_ptr());
+    auto result=packet.cpu();
+    const double* data=result.data_ptr<double>();
+    if(data[9])throw std::invalid_argument("Geometry must be finite");
+    ++motion_packets;
+    return {result.narrow(0,0,9).view({3,3}),packet.narrow(0,0,9).view({3,3}),
+            data[11],data[10]==0.};
+}
+
+// Unbiased HotPP only consumes a device inverse on neighbor rebuilds. Sampling
+// must always see the current one, including after a change of cell.
+void NativeNeighbors::require_inverse() {
+    if(!inv.defined())inv=hotpp_cell.inverse.contiguous().to(r.device());
+}
+
 void NativeNeighbors::prepare(bool check_sampling_cell, Tensor hotpp_status, bool cache_cell,
                               bool fuse_displacement) {
     bool reuse=false,checked_displacement=false,exceeded=false;
+    MotionPacket motion;
     if(cache_cell) {
         TORCH_CHECK(!check_sampling_cell && hotpp_status.defined(), "Expected unbiased HotPP native bridge");
+    }
+    if(cache_cell && fuse_displacement && ref_r.defined() && hotpp_cell.device.defined()
+       && skin>0. && kernels.count("hotpp_motion") && kernels.at("hotpp_motion")) {
+        motion=read_motion();
+        reuse=motion.reuse;
+    } else if(cache_cell) {
         hotpp_status.zero_();
         const auto& last=hotpp_cell.device;
         // A hit for the last validated cell alone cannot certify the Verlet
@@ -57,28 +105,35 @@ void NativeNeighbors::prepare(bool check_sampling_cell, Tensor hotpp_status, boo
     if(reuse) {
         box=hotpp_cell.host;
         inverse=hotpp_cell.inverse;
-        inv=hotpp_cell.device_inverse;
         height=hotpp_cell.height;
         ++cell_hits;
     } else {
-        box=h.cpu();
-        const auto det=torch::linalg_det(box).item<double>();
-        if(!std::isfinite(det) || det<=0 || torch::linalg_cond(box).item<double>()>1.e12)
-            throw std::invalid_argument("Cell must be finite, right-handed and well-conditioned");
+        box=motion.host.defined()?motion.host:h.cpu();
+        auto contiguous_box=box.contiguous();auto hp=contiguous_box.data_ptr<double>();
+        double det=0.;
+        if(!motion.host.defined() || !certified_cell(hp)) {
+            det=torch::linalg_det(box).item<double>();
+            if(!std::isfinite(det) || det<=0 || torch::linalg_cond(box).item<double>()>1.e12)
+                throw std::invalid_argument("Cell must be finite, right-handed and well-conditioned");
+        }
         inverse=torch::linalg_inv(box);
         height=heights(inverse);
-        auto contiguous_box=box.contiguous();auto hp=contiguous_box.data_ptr<double>();
         if(check_sampling_cell)for(int a=0;a<3;++a){int b=(a+1)%3,c=(a+2)%3;
             double x=hp[3*b+1]*hp[3*c+2]-hp[3*b+2]*hp[3*c+1];
             double y=hp[3*b+2]*hp[3*c]-hp[3*b]*hp[3*c+2];
             double z=hp[3*b]*hp[3*c+1]-hp[3*b+1]*hp[3*c];
             if(det/std::sqrt((x*x+y*y)+z*z)<=2*sampling)throw std::invalid_argument("Cell heights must be > 2 * neighbor_rc");
         }
-        inv=inverse.contiguous().to(r.device());
         if(cache_cell) {
-            // Copy from the validated CPU snapshot, not the caller's mutable h.
-            hotpp_cell=CellCache{box,box.to(r.device()),inverse,inv,height,absmax(box)};
+            auto device=motion.device.defined()?motion.device:box.to(r.device());
+            hotpp_cell=CellCache{box,device,inverse,height,absmax(box)};
+            inv=Tensor{};
             ++cell_refreshes;
+        } else {
+            // A direct checked prepare() may interleave with resident calls.
+            // Never reuse cached metadata with a different device inverse.
+            hotpp_cell=CellCache{};
+            inv=inverse.contiguous().to(r.device());
         }
     }
     // Always evaluate displacement and deformation against the build state.
@@ -92,11 +147,15 @@ void NativeNeighbors::prepare(bool check_sampling_cell, Tensor hotpp_status, boo
         if(changed && cell_policy==2)expired=true;
         else if(changed && cell_policy==0 && reference_single_image && (height>2*(cutoff+skin+guard)).all().item<bool>()) {
             double remaining=skin-corner_motion(ref_box,box);
-            auto flags=ints({});flags.zero_();
             double threshold=std::max(0.,(remaining-guard)/2.);threshold*=threshold;
-            launch("displacement",(n+127)/128,128,0,r.data_ptr(),ref_r.data_ptr(),ref_wind.data_ptr(),
-                h.data_ptr(),ref_h.data_ptr(),threshold,n,flags.data_ptr());
-            expired=remaining<=guard || flags.item<int>()!=0;
+            if(motion.host.defined()) {
+                expired=remaining<=guard || motion.maximum2>=threshold;
+            } else {
+                auto flags=ints({});flags.zero_();
+                launch("displacement",(n+127)/128,128,0,r.data_ptr(),ref_r.data_ptr(),ref_wind.data_ptr(),
+                    h.data_ptr(),ref_h.data_ptr(),threshold,n,flags.data_ptr());
+                expired=remaining<=guard || flags.item<int>()!=0;
+            }
         } else {
             double stretch=1.;auto reference=ref_r;
             if(changed) {
@@ -118,6 +177,7 @@ void NativeNeighbors::prepare(bool check_sampling_cell, Tensor hotpp_status, boo
 }
 
 void NativeNeighbors::rebuild(const Tensor& box,const Tensor& inverse,const Tensor& cached_height) {
+    require_inverse();
     roundoff=std::max({absmax(r),absmax(box),cutoff+skin,1.});
     double radius=std::nextafter(cutoff+skin+64*std::numeric_limits<double>::epsilon()*roundoff,
                                 std::numeric_limits<double>::infinity());
@@ -203,6 +263,7 @@ bool NativeNeighbors::stage_hotpp(Tensor i, Tensor j, Tensor offsets, double cut
 
 void NativeNeighbors::select() {
     if(!rows.defined())throw std::runtime_error("Prepare neighbors before selecting pairs");
+    require_inverse();
     int64_t edges=dst.numel();auto selected=ints({(edges+31)/32+n});auto buffer=torch::zeros({n+2},r.options().dtype(torch::kInt64));
     auto output_rows=buffer.slice(0,0,n+1);
     launch("select",(n*32+127)/128,128,0,int(n),edges,rows.data_ptr(),src.data_ptr(),dst.data_ptr(),images.data_ptr(),r.data_ptr(),h.data_ptr(),inv.data_ptr(),sampling*sampling,capacity,selected.data_ptr(),output_rows.data_ptr(),buffer.data_ptr());

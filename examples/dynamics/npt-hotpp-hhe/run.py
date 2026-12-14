@@ -120,6 +120,7 @@ def build(args):
         radial_table="inline" if args.inline_radial else False,
         runtime_properties=(POTENTIAL_ENERGY, FORCES, VIRIAL),
         resident_edge_capacity=args.edge_capacity,
+        publish_fresh_cache=True,
     )
     SharedNeighborList.bind({"physical": physical}, skin=args.skin)
     evaluator = ForceEvaluator.from_model(physical)

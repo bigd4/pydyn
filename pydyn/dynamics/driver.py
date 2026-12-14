@@ -358,6 +358,7 @@ class Simulation(CheckpointDriver):
                 "python_boundaries": [],
                 "readback_boundaries": [],
                 "hotpp_native_bridge": False,
+                "hotpp_motion": False,
                 "hotpp_native_bridge_reason": "no resident HotPP graph",
                 "hotpp_cell_cache_abi": None,
                 "hotpp_cell_cache": False,
@@ -394,10 +395,13 @@ class Simulation(CheckpointDriver):
             ]
             if hotpp and hotpp.bridge:
                 readback_boundaries[1] = "HotPP grouped status and active edge count when candidates exceed capacity"
-                native_fragments.append("HotPP native_cuda I/O bridge")
+                native_fragments.append(f"HotPP {native.physical.runtime.backend} I/O bridge")
                 if hotpp.cell_cache:
                     native_fragments.append("HotPP validated cell reuse")
-                    if hotpp.displacement:
+                    if hotpp.motion:
+                        native_fragments.append("HotPP cell and displacement packet")
+                        readback_boundaries.append("HotPP current cell and motion status")
+                    elif hotpp.displacement:
                         native_fragments.append("HotPP fixed-cell Verlet check")
             if plan.resident_execution.binding.cv_size:
                 readback_boundaries.extend(["dynamic sampling pair count", "sampling output and commit validation"])
@@ -415,6 +419,7 @@ class Simulation(CheckpointDriver):
             "backend": plan.backend,
             "resident_edge_capacity": native.hotpp.capacity if has_native_loop and native.hotpp else None,
             "hotpp_native_bridge": bool(has_native_loop and native.hotpp and native.hotpp.bridge),
+            "hotpp_motion": bool(has_native_loop and native.hotpp and native.hotpp.motion),
             "hotpp_native_bridge_reason": (native.hotpp.bridge_reason if has_native_loop and native.hotpp
                                            else "no resident HotPP graph"),
             "hotpp_cell_cache_abi": native.hotpp.cell_cache_abi if has_native_loop and native.hotpp else None,

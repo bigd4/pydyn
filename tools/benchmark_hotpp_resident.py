@@ -1,0 +1,154 @@
+"""Measure complete HotPP NPT steps, then diagnose individual resident stages."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+from statistics import median
+from time import perf_counter
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def build(args):
+    import cupy as cp
+    import torch
+    from ase.io import read
+    from pydyn.constraints import RemoveCOMMomentum
+    from pydyn.context import SimulationContext, TargetStress
+    from pydyn.dynamics import BarostatConfig, MTTKNPT, MaxwellBoltzmannDistribution, Simulation
+    from pydyn.forces import ForceEvaluator, OptimizedMiaoForceModel
+    from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+    from pydyn.neighbors import SharedNeighborList
+    from pydyn.state import State
+
+    torch.set_num_threads(1)
+    torch.set_float32_matmul_precision("highest")
+    torch.manual_seed(args.seed)
+    cp.random.seed(args.seed)
+    state = State().from_atoms(read(args.structure))
+    model = OptimizedMiaoForceModel(
+        None, model_file=args.model, backend=args.backend, compensated=args.compensated,
+        radial_table="inline" if args.inline_radial else False,
+        runtime_properties=(POTENTIAL_ENERGY, FORCES, VIRIAL),
+        resident_edge_capacity=args.edge_capacity, native_bridge=not args.no_bridge,
+        native_displacement=not args.no_displacement,
+    )
+    SharedNeighborList.bind({"physical": model}, skin=args.skin)
+    context = SimulationContext(
+        target_temp=args.temperature, constraints=[RemoveCOMMomentum()],
+        target_stress=TargetStress.constant(dict.fromkeys("xyz", args.pressure_gpa), unit="GPa"),
+    )
+    ensemble = MTTKNPT(.1, BarostatConfig.iso(1.), ForceEvaluator.from_model(model))
+    return Simulation(state, context, args.dt_fs / 1000.,
+                      [MaxwellBoltzmannDistribution(args.temperature)], ensemble)
+
+
+def counters(plan):
+    p = plan.program
+    return dict(replays=p.hotpp_replays, calls=p.force_calls, rebuilds=plan.neighbors.rebuild_count,
+                edge_reads=p.hotpp_count_readbacks, cell_hits=p.hotpp_cell_hits,
+                cell_refreshes=p.hotpp_cell_refreshes, motion_packets=getattr(p, "hotpp_motion_packets", 0))
+
+
+def measure(sim, plan, steps):
+    import cupy as cp
+    import torch
+
+    before = counters(plan)
+    start = sim.step_count
+    torch.cuda.synchronize()
+    t = perf_counter()
+    sim.run(steps)
+    torch.cuda.synchronize()
+    ms = (perf_counter() - t) * 1000 / steps
+    counts = {key: value - before[key] for key, value in counters(plan).items()}
+    if not (start + steps == sim.step_count == plan.program.committed_step
+            and counts["replays"] == counts["calls"] == steps):
+        raise RuntimeError(f"Unexpected force or step counts: {counts}")
+    if not bool(cp.isfinite(sim.state.r).all() & cp.isfinite(sim.state.p).all()
+                & (cp.linalg.det(sim.state.box) > 0)):
+        raise RuntimeError("Invalid final state")
+    return dict(ms_per_step=ms, start=start, steps=steps, **counts)
+
+
+def profile(sim, args):
+    import cupy as cp
+    import hotpp
+    import pydyn
+    import torch
+    from pydyn.dynamics import _native_device, _native_npt
+
+    root = Path(pydyn.__file__).resolve().parent
+    if args.package_root and args.package_root.resolve() != root:
+        raise RuntimeError(f"Expected {args.package_root}, imported {root}")
+    modules = [Path(m.__file__).resolve() for m in (_native_device, _native_npt)]
+    if not all(path.is_relative_to(root) for path in modules):
+        raise RuntimeError("Mixed PyDyn installations")
+    report = sim.prepare(backend="device")
+    if (report["execution_type"] != "resident"
+            or f"HotPP {args.backend} CUDA Graph" not in report["native_fragments"]):
+        raise RuntimeError(f"Unexpected execution route: {report}")
+    plan = sim._execution_plan.resident_execution
+    if args.backend == "native_cuda":
+        modules.append(Path(plan.hotpp.replay.graph._lib._name))
+    sim.run(args.warmup)
+    windows = [measure(sim, plan, args.steps) for _ in range(args.windows)]
+    ms = median(w["ms_per_step"] for w in windows)
+    # Each diagnostic stage adds synchronization. Keep it outside throughput timing.
+    plan.program.diagnostics(True)
+    try:
+        diagnostic = measure(sim, plan, args.probe_steps)
+        stages = plan.program.diagnostic_times()
+        diagnostic["ms_per_step_by_stage"] = {
+            k: sum(v) / args.probe_steps for k, v in stages.items()
+        }
+    finally:
+        plan.program.diagnostics(False)
+    return dict(atoms=sim.state.N, backend=args.backend, options=vars(args),
+                gpu=torch.cuda.get_device_name(), torch=torch.__version__, cupy=cp.__version__,
+                pydyn=root, hotpp=hotpp.__file__, model_sha256=digest(args.model),
+                structure_sha256=digest(args.structure), libraries={str(p): digest(p) for p in modules},
+                fragments=report["native_fragments"], capacity=report["resident_edge_capacity"],
+                windows=windows, median_ms=ms, ns_per_day=args.dt_fs * 86.4 / ms,
+                synchronized_diagnostic=diagnostic)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, required=True, help="trusted eager HotPP model")
+    parser.add_argument("--structure", type=Path, required=True)
+    parser.add_argument("--package-root", type=Path, help="expected imported pydyn package directory")
+    parser.add_argument("--backend", choices=("flash", "native_cuda"), required=True)
+    parser.add_argument("--temperature", type=float, required=True)
+    parser.add_argument("--pressure-gpa", type=float, required=True)
+    parser.add_argument("--dt-fs", type=float, default=.1)
+    parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--skin", type=float, default=.5)
+    parser.add_argument("--edge-capacity", type=int)
+    parser.add_argument("--inline-radial", action="store_true")
+    parser.add_argument("--compensated", action="store_true")
+    parser.add_argument("--no-bridge", action="store_true")
+    parser.add_argument("--no-displacement", action="store_true")
+    parser.add_argument("--warmup", type=int, default=40)
+    parser.add_argument("--steps", type=int, default=100)
+    parser.add_argument("--windows", type=int, default=6)
+    parser.add_argument("--probe-steps", type=int, default=32)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if min(args.steps, args.windows, args.probe_steps, args.warmup) < 1:
+        parser.error("All step and window counts must be positive")
+    sim = build(args)
+    try:
+        result = profile(sim, args)
+        args.output.write_text(json.dumps(result, default=str, indent=2) + "\n", encoding="utf-8")
+        print(f"{args.backend} {sim.state.N} atoms  {result['median_ms']:.4f} ms/step  "
+              f"{result['ns_per_day']:.4f} ns/day")
+    finally:
+        sim.finalize()
+
+
+if __name__ == "__main__":
+    main()

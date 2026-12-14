@@ -15,6 +15,17 @@ def is_hotpp(provider):
     return module is not None and type(provider) is getattr(module, "OptimizedMiaoForceModel", None)
 
 
+def boundary_packet(provider, state, arrays):
+    """Own a checked physical result at the same geometry as the committed step."""
+    from ..forces.cache import InputSnapshot
+    from ..forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+
+    fields = {POTENTIAL_ENERGY: "energy", FORCES: "physical_force", VIRIAL: "physical_virial"}
+    snapshot = InputSnapshot(state, None, provider.cache_state_fields, provider.cache_context_fields,
+                             provider.cache_parameter_key())
+    return snapshot, {key: arrays[fields[key]].copy() for key in provider.runtime_properties}
+
+
 def _original(instance, methods):
     return all(getattr_static(instance, name, None) is method for name, method in methods.items())
 
@@ -84,6 +95,7 @@ def signature(provider):
             getattr(rt, "backend", "fast"), getattr(rt, "radial_table", False),
             getattr(rt, "compensated", False), id(getattr(rt, "native", None)),
             provider.native_bridge, provider.native_cell_cache, provider.native_displacement,
+            provider.publish_fresh_cache,
             tuple((id(t), t.data_ptr(), t._version) for m in (provider.model, rt.model)
                   for t in (*m.parameters(), *m.buffers())))
 
@@ -199,9 +211,10 @@ class HotPPGraph:
             self.replay.validate()
 
 
-def select_bridge(module, provider, cv_size):
-    if getattr(provider.runtime, "backend", "fast") != "native_cuda":
-        return False, "requires native_cuda"
+def select_bridge(module, provider, cv_size, tensors=None):
+    backend = getattr(provider.runtime, "backend", "fast")
+    if backend not in ("native_cuda", "flash", "fused"):
+        return False, "requires a Flash or Native CUDA graph"
     if not provider.native_bridge:
         return False, "disabled by native_bridge=False"
     if cv_size:
@@ -209,12 +222,25 @@ def select_bridge(module, provider, cv_size):
     if (getattr(module, "hotpp_native_bridge_abi", None) != 1
             or not hasattr(getattr(module, "ResidentProgram", None), "enable_hotpp_native_bridge")):
         return False, "native I/O extension unavailable, using HotPP replay ABI 1"
-    return True, "native_cuda device packing and grouped status checks"
+    if backend != "native_cuda":
+        # NativeReplay already validates its ABI. Torch captures may return
+        # other dtypes or strided tensors, which need the original copy path.
+        import torch
+        if tensors is None:
+            return False, "missing Flash graph buffers"
+        for key, dtype in (("hp_energy", torch.float64), ("hp_forces", torch.float32),
+                           ("hp_virial", torch.float32)):
+            if key == "hp_virial" and key not in tensors:
+                continue
+            value = tensors.get(key)
+            if value is None or value.dtype != dtype or not value.is_contiguous():
+                return False, f"unsupported Flash I/O layout for {key}"
+    return True, f"{backend} device packing and grouped status checks"
 
 
 def select_cell_cache(module, provider, bridge):
     if not bridge:
-        return False, "requires active native_cuda I/O bridge"
+        return False, "requires active HotPP I/O bridge"
     if not provider.native_cell_cache:
         return False, "disabled by native_cell_cache=False"
     if (getattr(module, "hotpp_cell_cache_abi", None) != 1
