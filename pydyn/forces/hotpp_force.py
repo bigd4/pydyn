@@ -1,44 +1,173 @@
+from __future__ import annotations
+
+import hashlib
+from io import BytesIO
+import operator
+from pathlib import Path
+
+import cupy as cp
 import numpy as np
 import torch
-from .base import ForceModel
-import cupy as cp
-import torch.utils.dlpack as torch_dlpack
+
+from .ml import TorchMLForceModel
+from .checkpoint import eager_model_fingerprint, neighbor_identity
+from .cache import GEOMETRY_FIELDS, InputSnapshot, neighbor_parameter_key
+from .properties import (
+    FORCES,
+    MAGNETIC_ENERGY,
+    MAGNETIC_FORCES,
+    POTENTIAL_ENERGY,
+    SPIN_TORQUES,
+    VIRIAL,
+)
 
 
-def cp_to_torch(x):
-    return torch_dlpack.from_dlpack(cp.from_dlpack(x))
+class MiaoForceModel(TorchMLForceModel):
+    """Ordinary HotPP TorchScript adapter with optional multi-graph bead inference."""
 
+    _bead_batch_size = 1
+    _bead_batch_max_edges = None
 
-def torch_to_cp(x):
-    return cp.from_dlpack(torch_dlpack.to_dlpack(x))
+    def neighbor_request(self):
+        from pydyn.neighbors import NeighborRequest
+        return NeighborRequest(self.cutoff, "full")
 
-
-class MiaoForceModel(ForceModel):
+    property_map = {
+        POTENTIAL_ENERGY: "energy",
+        FORCES: FORCES,
+        VIRIAL: VIRIAL,
+        SPIN_TORQUES: SPIN_TORQUES,
+        MAGNETIC_FORCES: "magnetic_forces",
+        MAGNETIC_ENERGY: "energy",
+    }
 
     def __init__(
         self,
         neighbor_list,
         model_file: str = "model.pt",
         spin: bool = False,
+        *,
+        bead_batch_size: int = 1,
+        bead_batch_max_edges: int | None = None,
         **kwargs,
     ) -> None:
         super().__init__()
-        self.model = torch.jit.load(model_file).cuda()
+        self._bead_batch_size = self._positive_limit(bead_batch_size, "bead_batch_size")
+        if bead_batch_max_edges is not None:
+            self._bead_batch_max_edges = self._positive_limit(bead_batch_max_edges, "bead_batch_max_edges")
+            if self.bead_batch_size == 1:
+                raise ValueError("bead_batch_max_edges requires bead_batch_size > 1")
+        if self.bead_batch_size > 1 and spin:
+            raise ValueError("HotPP bead batching requires a non-spin model")
+        if getattr(neighbor_list, "list_type", "full") != "full":
+            raise ValueError("HotPP requires a full directed neighbor list")
+        if type(self).load_torchscript_model is TorchMLForceModel.load_torchscript_model:
+            artifact = Path(model_file).read_bytes()
+            self._checkpoint_model_sha256 = hashlib.sha256(artifact).hexdigest()
+            self.model = self.load_torchscript_model(BytesIO(artifact))
+        else:
+            self.model = self.load_torchscript_model(model_file)
+        if self.bead_batch_size > 1:
+            from ._hotpp_batch import check_hotpp_species_indexing
+            check_hotpp_species_indexing(self.model)
         self.cutoff = float(self.model.cutoff.detach().cpu().numpy())
         self.spin = spin
         self.neighbor_list = neighbor_list
+        self.implemented_properties = [POTENTIAL_ENERGY, FORCES, VIRIAL]
+        if self.spin:
+            self.implemented_properties.extend(
+                [SPIN_TORQUES, MAGNETIC_FORCES, MAGNETIC_ENERGY]
+            )
 
-    def compute(self, state, context, properties=["energy", "forces", "virial"]):
-        if not self.need_compute(state, context, properties):
-            return
+    def checkpoint_identity(self):
+        return {"artifact_sha256": self._checkpoint_model_sha256, "spin": self.spin,
+                "cutoff": self.cutoff, "bead_batch_size": self.bead_batch_size,
+                "bead_batch_max_edges": self.bead_batch_max_edges,
+                "neighbors": neighbor_identity(self.neighbor_list)}
+
+    @staticmethod
+    def _positive_limit(value, name):
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"{name} must be a positive integer")
+        try:
+            value = operator.index(value)
+        except TypeError as exc:
+            raise ValueError(f"{name} must be a positive integer") from exc
+        if value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+        return value
+
+    @property
+    def bead_batch_size(self):
+        """Maximum number of independent beads per model forward."""
+        return self._bead_batch_size
+
+    @property
+    def bead_batch_max_edges(self):
+        """Optional maximum number of directed image edges per model forward."""
+        return self._bead_batch_max_edges
+
+    def _check_bead_edge_count(self, count, bead_index):
+        limit = self.bead_batch_max_edges
+        if limit is not None and count > limit:
+            label = "graph" if bead_index is None else f"bead {bead_index}"
+            raise ValueError(f"HotPP {label} has {count} edges, exceeding bead_batch_max_edges={limit}")
+
+    def supports_bead_batch(self, bead_count, properties):
+        """Select the native multi-graph path only for the ordinary non-spin adapter."""
+        if getattr(self.compute_batch, "__func__", None) is not _MIAO_BATCH_METHOD:
+            # An explicitly supplied batch implementation owns its own capability.
+            return True
+        return (bead_count > 1 and self.bead_batch_size > 1 and not self.spin
+                and type(self) is MiaoForceModel
+                and all(prop in (POTENTIAL_ENERGY, FORCES, VIRIAL) for prop in properties)
+                and getattr(self, "compute_fresh", None) is None
+                and all(getattr(getattr(self, name), "__func__", None) is original
+                        for name, original in _MIAO_SCALAR_METHODS.items()))
+
+    def compute_batch(self, states, context, *, properties):
+        """Return fresh, input-ordered energy, forces and virial for ring-polymer beads."""
+        if not states or self.bead_batch_size == 1 or self.spin:
+            raise ValueError("HotPP compute_batch requires an enabled non-spin adapter and at least one bead")
+        from ._hotpp_batch import evaluate_beads
+        return evaluate_beads(self, states, properties)
+
+    def map_properties(self, properties):
+        model_properties = super().map_properties(properties)
+        if any(
+            prop in properties
+            for prop in (FORCES, VIRIAL, SPIN_TORQUES, MAGNETIC_FORCES)
+        ):
+            if "energy" not in model_properties:
+                model_properties.insert(0, "energy")
+        return model_properties
+
+    cache_context_fields = frozenset()
+
+    @property
+    def cache_state_fields(self):
+        return GEOMETRY_FIELDS | ({"spin.spins"} if self.spin else set())
+
+    def cache_parameter_key(self):
+        key = (self.spin, self.cutoff, id(self.model), neighbor_parameter_key(self.neighbor_list))
+        if self.bead_batch_size > 1:
+            key += (self.bead_batch_size, self.bead_batch_max_edges)
+        return key
+
+    def build_input(self, state, context, properties):
+        if getattr(self.neighbor_list, "list_type", "full") != "full":
+            raise ValueError("HotPP requires a full directed neighbor list")
         idx_i, idx_j, offset = self.neighbor_list.find_neighbor(state)
+        if self.bead_batch_max_edges is not None:
+            self._check_bead_edge_count(idx_i.size, getattr(state, "bead_index", None))
         data = {
-            "atomic_number": cp_to_torch(state.atomic_number),
-            "idx_i": cp_to_torch(idx_i),
-            "idx_j": cp_to_torch(idx_j),
-            "coordinate": cp_to_torch(state.r).to(torch.float32),
+            "atomic_number": self.cupy_to_torch(state.atomic_number),
+            "idx_i": self.cupy_to_torch(idx_i),
+            "idx_j": self.cupy_to_torch(idx_j),
+            "coordinate": self.cupy_to_model_tensor(state.r),
             "n_atoms": torch.tensor([state.N], dtype=torch.long, device="cuda"),
-            "offset": cp_to_torch(offset).to(torch.float32),
+            "offset": self.cupy_to_model_tensor(offset),
+            "cell": self.cupy_to_model_tensor(state.box).view(1, 3, 3),
             "scaling": torch.eye(3, dtype=torch.float32, device="cuda").view(1, 3, 3),
             "batch": torch.zeros(state.N, dtype=torch.long, device="cuda"),
             "volume": torch.tensor(
@@ -46,21 +175,263 @@ class MiaoForceModel(ForceModel):
             ),
         }
         if self.spin:
-            data["spin"] = cp_to_torch(state.spin.spins).to(torch.float32)
+            spin = state.get_extension("spin", required=True)
+            data["spin"] = self.cupy_to_model_tensor(spin.spins)
+        return data
 
-        data = self.model(data, properties, create_graph=False)
-        if "energy" in properties:
-            self.results["potential_energy"] = torch_to_cp(data["energy_p"][0]).astype(
-                cp.float64
-            )
-        if "forces" in properties:
-            self.results["forces"] = torch_to_cp(data["forces_p"]).astype(cp.float64)
-        if "virial" in properties:
-            # stress = torch_to_cp(data["stress_p"][0]).astype(cp.float64)
+    def run_model(self, inputs, model_properties):
+        if self.spin:
+            # Directional and geometry derivatives can specialize shared spin
+            # features without the radial gradient needed by magnetic_forces.
+            # Use one unoptimized execution path for a spin model's requests.
+            with torch.jit.optimized_execution(False):
+                return self.model(inputs, model_properties, create_graph=False)
+        return self.model(inputs, model_properties, create_graph=False)
+
+    def update_results(self, outputs, properties, state, context):
+        if "energy_p" in outputs:
+            energy = self.torch_to_result_array(outputs["energy_p"][0])
+            self.results[POTENTIAL_ENERGY] = energy
+            if self.spin:
+                self.results[MAGNETIC_ENERGY] = energy
+        if FORCES in properties:
+            self.results[FORCES] = self.torch_to_result_array(outputs["forces_p"])
+        if VIRIAL in properties:
+            # stress = self.torch_to_result_array(outputs["stress_p"][0])
             # self.results["virial"] = -state.volume * stress
-            self.results["virial"] = torch_to_cp(data["virial_p"][0]).astype(cp.float64)
-
-        if "spin_torques" in properties:
-            self.results["spin_torques"] = torch_to_cp(data["spin_torques_p"]).astype(
-                cp.float64
+            self.results[VIRIAL] = self.torch_to_result_array(outputs["virial_p"][0])
+        if SPIN_TORQUES in properties:
+            self.results[SPIN_TORQUES] = self.torch_to_result_array(
+                outputs["spin_torques_p"]
             )
+        if MAGNETIC_FORCES in properties:
+            self.results[MAGNETIC_FORCES] = self.torch_to_result_array(
+                outputs["magnetic_forces_p"]
+            )
+
+
+_MIAO_BATCH_METHOD = MiaoForceModel.compute_batch
+_MIAO_SCALAR_METHODS = {name: getattr(MiaoForceModel, name) for name in
+                        ("compute", "begin_compute", "need_compute", "resolve_properties",
+                         "build_input", "update_results")}
+
+
+class OptimizedMiaoForceModel(TorchMLForceModel):
+    """PyDyn adapter for HotPP's opt-in compiled CUDA Graph runtime.
+
+    The model must be an eager, frozen ordinary MiaoNet (or a trusted file
+    produced by ``torch.save(model)``), not the legacy frozen TorchScript
+    archive. Runtime properties are fixed at construction because CUDA Graph
+    capture cannot change output/gradient structure between MD steps.
+    """
+
+    def neighbor_request(self):
+        from pydyn.neighbors import NeighborRequest
+        return NeighborRequest(self.cutoff, "full")
+
+    property_map = MiaoForceModel.property_map
+    geometry_only = True
+    cache_state_fields = GEOMETRY_FIELDS
+    cache_context_fields = frozenset()
+    publish_fresh_cache = False
+
+    def __init__(
+        self,
+        neighbor_list,
+        model=None,
+        *,
+        model_file=None,
+        runtime_properties=(POTENTIAL_ENERGY, FORCES),
+        compile_model=True,
+        flatten=True,
+        capacity_multiple=256,
+        capacity_factor=1.2,
+        fuse_radial=False,
+        publish_fresh_cache=False,
+    ) -> None:
+        super().__init__()
+        if (model is None) == (model_file is None):
+            raise ValueError("Provide exactly one of model or model_file")
+        if getattr(neighbor_list, "list_type", "full") != "full":
+            raise ValueError("HotPP requires a full directed neighbor list")
+        self._checkpoint_model_sha256 = None
+        if model_file is not None:
+            artifact = Path(model_file).read_bytes()
+            self._checkpoint_model_sha256 = hashlib.sha256(artifact).hexdigest()
+            model = torch.load(BytesIO(artifact), map_location="cuda", weights_only=False)
+        if isinstance(model, torch.jit.ScriptModule):
+            raise TypeError(
+                "OptimizedMiaoForceModel needs an eager HotPP model; use "
+                "MiaoForceModel for a frozen TorchScript model.pt"
+            )
+        model = model.cuda().eval().requires_grad_(False)
+        model_properties = [self.property_map.get(p, p) for p in runtime_properties]
+        allowed = {POTENTIAL_ENERGY, FORCES, VIRIAL}
+        if not runtime_properties or set(runtime_properties) - allowed:
+            raise ValueError(
+                "runtime_properties must be a nonempty subset of "
+                "potential_energy, forces and virial"
+            )
+        if len(set(runtime_properties)) != len(runtime_properties):
+            raise ValueError("runtime_properties must not contain duplicates")
+        if any(p in runtime_properties for p in (FORCES, VIRIAL)):
+            if POTENTIAL_ENERGY not in runtime_properties:
+                runtime_properties = (POTENTIAL_ENERGY, *runtime_properties)
+                model_properties = ["energy", *model_properties]
+
+        from hotpp.inference import PreparedInference
+
+        self.publish_fresh_cache = bool(publish_fresh_cache)
+        self.runtime_properties = tuple(runtime_properties)
+        self.implemented_properties = list(self.runtime_properties)
+        self.neighbor_list = neighbor_list
+        self.cutoff = float(model.cutoff)
+        neighbor_cutoff = getattr(
+            neighbor_list, "cutoff", getattr(neighbor_list, "rc", None)
+        )
+        if neighbor_cutoff is not None and abs(float(neighbor_cutoff) - self.cutoff) > 1e-7:
+            raise ValueError(
+                f"Neighbor physical cutoff {neighbor_cutoff} differs from model cutoff {self.cutoff}"
+            )
+        self.runtime = PreparedInference(
+            model,
+            compile_model=compile_model,
+            flatten=flatten,
+            properties=model_properties,
+            capacity_multiple=capacity_multiple,
+            capacity_factor=capacity_factor,
+            static_input_keys=("atomic_number", "n_atoms", "batch", "scaling"),
+            staged_inputs=True,
+            **({"fuse_radial": True} if fuse_radial else {}),
+        )
+        self.model = model
+        self.state = None
+        self._static_inputs = None
+        self._static_numbers = None
+        self.evaluation_count = 0
+        self._checkpoint_inference_options = {
+            "compile_model": bool(compile_model), "flatten": bool(flatten),
+            "capacity_multiple": capacity_multiple, "capacity_factor": capacity_factor,
+            "fuse_radial": bool(fuse_radial),
+        }
+        self.physical_id = (
+            "hotpp:optimized-v1:"
+            f"properties={','.join(model_properties)}:"
+            f"compile={bool(compile_model)}:flatten={bool(flatten)}:"
+            f"radial={bool(fuse_radial)}"
+        )
+
+    def checkpoint_identity(self):
+        weights = (eager_model_fingerprint(self.model) if self._checkpoint_model_sha256 is None
+                   else {"artifact_sha256": self._checkpoint_model_sha256})
+        return {"weights": weights, "cutoff": self.cutoff,
+                "runtime_properties": self.runtime_properties,
+                "neighbors": neighbor_identity(self.neighbor_list),
+                **self._checkpoint_inference_options}
+
+    def _validate_state(self, state):
+        if state.N < 1 or state.r.shape != (state.N, 3) or state.box.shape != (3, 3):
+            raise ValueError("Expected nonempty (N,3) positions and row-vector (3,3) cell")
+        current_device = torch.cuda.current_device()
+        for value in (state.r, state.box, state.atomic_number):
+            if not isinstance(value, cp.ndarray) or value.device.id != current_device:
+                raise ValueError("PyDyn state and HotPP model must share one CUDA device")
+        if state.atomic_number.shape != (state.N,):
+            raise ValueError("Atomic numbers must have shape (N,)")
+        if state.r.dtype != cp.float64 or state.box.dtype != cp.float64:
+            raise ValueError("Optimized HotPP requires PyDyn FP64 geometry storage")
+        if state.atomic_number.dtype.kind not in "iu":
+            raise ValueError("Atomic numbers must have an integer dtype")
+        invalid = (~cp.isfinite(state.r).all()) | (~cp.isfinite(state.box).all())
+        if bool(invalid):
+            raise ValueError("Geometry must be finite")
+
+    def need_compute(self, state, context, properties):
+        self._validate_properties(properties)
+        return not (self.cache_matches(state, context)
+                    and all(p in self.results for p in properties))
+
+    def cache_parameter_key(self):
+        return (id(self.model), id(self.runtime), self.cutoff,
+                neighbor_parameter_key(self.neighbor_list), self.runtime_properties)
+
+    def _validate_properties(self, properties):
+        if set(properties) - set(self.runtime_properties):
+            raise ValueError(
+                "Requested properties were not captured; construct a provider with "
+                f"runtime_properties including {properties}"
+            )
+
+    def _build_static_inputs(self, state):
+        return {
+            "atomic_number": self.cupy_to_torch(
+                state.atomic_number, dtype=torch.int64
+            ),
+            "n_atoms": torch.tensor([state.N], dtype=torch.long, device="cuda"),
+            "batch": torch.zeros(state.N, dtype=torch.long, device="cuda"),
+            "scaling": torch.eye(
+                3, dtype=self.model_dtype, device="cuda"
+            ).view(1, 3, 3),
+        }
+
+    def _build_input(self, state):
+        if getattr(self.neighbor_list, "list_type", "full") != "full":
+            raise ValueError("HotPP requires a full directed neighbor list")
+        types_changed = (
+            self._static_numbers is None
+            or not bool(cp.array_equal(state.atomic_number, self._static_numbers))
+        )
+        if self._static_inputs is None or types_changed:
+            self._static_inputs = self._build_static_inputs(state)
+            self._static_numbers = state.atomic_number.copy()
+            if self.runtime.graph is not None:
+                self.runtime.graph = None
+                self.runtime.key = None
+                self.runtime.capacity = 0
+        idx_i, idx_j, offset = self.neighbor_list.find_neighbor(state)
+        return {
+            **self._static_inputs,
+            # Staged HotPP inputs cast directly into persistent graph buffers;
+            # DLPack views avoid transient int64/float32 allocations here.
+            "idx_i": self.cupy_to_torch(idx_i),
+            "idx_j": self.cupy_to_torch(idx_j),
+            "coordinate": self.cupy_to_torch(state.r),
+            "offset": self.cupy_to_torch(offset),
+        }
+
+    def compute(self, state, context, properties=None):
+        properties = self.resolve_properties(properties)
+        if not self.need_compute(state, context, properties):
+            return
+        self._evaluate(state, publish_snapshot=True)
+
+    def compute_fresh(self, state, context, properties=None):
+        """Evaluate caller-updated geometry, optionally publishing an exact cache.
+
+        With publish_fresh_cache=True, validated runtime outputs also become
+        available to ordinary reads through an exact geometry snapshot.
+        """
+        self._validate_properties(self.resolve_properties(properties))
+        self._evaluate(state, publish_snapshot=self.publish_fresh_cache)
+
+    def _evaluate(self, state, *, publish_snapshot):
+        self.state, self.results = None, {}
+        self._validate_state(state)
+        inputs = self._build_input(state)
+        outputs = self.runtime(inputs)
+        results = {}
+        if POTENTIAL_ENERGY in self.runtime_properties:
+            results[POTENTIAL_ENERGY] = self.torch_to_result_array(
+                outputs["energy_p"][0]
+            )
+        if FORCES in self.runtime_properties:
+            results[FORCES] = self.torch_to_result_array(outputs["forces_p"])
+        if VIRIAL in self.runtime_properties:
+            results[VIRIAL] = self.torch_to_result_array(outputs["virial_p"][0])
+        if publish_snapshot:
+            if any(not bool(cp.isfinite(value).all()) for value in results.values()):
+                raise ValueError("HotPP returned nonfinite outputs")
+            self.state = InputSnapshot(state, None, self.cache_state_fields,
+                                       self.cache_context_fields, self.cache_parameter_key())
+        self.results = results
+        self.evaluation_count += 1

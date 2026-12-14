@@ -6,14 +6,7 @@ and degree-of-freedom accounting.
 """
 
 import pytest
-import numpy as np
-
-try:
-    import cupy as cp
-    HAS_CUPY = True
-except ImportError:
-    cp = np
-    HAS_CUPY = False
+import cupy as cp
 
 from pydyn.constraints import RemoveCOMMomentum
 from pydyn.state import State
@@ -36,7 +29,7 @@ class TestRemoveCOMMomentum:
         """Test that applying constraint zeros the total momentum.
         测试应用约束将总动量归零。
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         # Create a state with non-zero total momentum
         # 创建总动量非零的状态
@@ -62,7 +55,7 @@ class TestRemoveCOMMomentum:
         """Test constraint works with non-uniform masses.
         测试约束适用于非均匀质量。
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         # Create a state with different masses
         # 创建不同质量的状态
@@ -108,14 +101,14 @@ class TestRemoveCOMMomentum:
 
         # Both should be computable (non-NaN)
         # 两者都应该是可计算的（非 NaN）
-        assert not np.isnan(ke_before)
-        assert not np.isnan(ke_after)
+        assert not bool(cp.isnan(ke_before))
+        assert not bool(cp.isnan(ke_after))
 
     def test_zero_momentum_unchanged(self, mock_state):
         """Test that zero momentum state is unchanged by constraint.
         测试零动量状态不被约束改变。
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         state = mock_state
         state_copy = state.copy()
@@ -132,7 +125,7 @@ class TestRemoveCOMMomentum:
         """Test that applying constraint multiple times is idempotent.
         测试多次应用约束是幂等的。
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         state = mock_state_with_momentum
         constraint = RemoveCOMMomentum()
@@ -156,7 +149,7 @@ class TestRemoveCOMMomentum:
         """Test that COM velocity is correctly calculated.
         测试质心速度计算正确。
         """
-        array_module = cp if HAS_CUPY else np
+        array_module = cp
 
         # Create a simple state with known velocities
         # 创建具有已知速度的简单状态

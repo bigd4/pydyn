@@ -5,7 +5,15 @@ project(pydyn_neighbors LANGUAGES CXX CUDA)
 # 1. 自动检测 Python
 # ------------------------------
 find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
-add_subdirectory(../../pybind11 pybind11_binary)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../pybind11/CMakeLists.txt")
+    add_subdirectory(../../pybind11 pybind11_binary)
+else()
+    # Source archives may omit the git submodule. Use the build environment's wheel.
+    execute_process(COMMAND "${Python_EXECUTABLE}" -m pybind11 --cmakedir
+        OUTPUT_VARIABLE pybind11_DIR OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY)
+    find_package(pybind11 CONFIG REQUIRED)
+endif()
 
 # ------------------------------
 # 2. 自动检测 CUDA Toolkit
@@ -79,8 +87,10 @@ target_include_directories(libneighbor PRIVATE
 )
 
 # ------------------------------
-# 6. 放到 neighbors 路径下
+# 6. Let setuptools decide where the extension is emitted
 # ------------------------------
-set_target_properties(libneighbor PROPERTIES
-    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-)
+if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
+    set_target_properties(libneighbor PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
+    )
+endif()

@@ -1,0 +1,291 @@
+"""Real-GPU ordinary NEP trajectories; model and native library are supplied externally."""
+import gc
+import os
+
+import cupy as cp
+import numpy as np
+import pytest
+from ase.build import bulk
+
+from pydyn import State, SimulationContext, TargetStress
+from pydyn.dynamics import Simulation
+from pydyn.dynamics.ensembles import VelocityVerlet, NVTNoseHoover
+from pydyn.forces import ForceEvaluator, NEPForceModel
+from pydyn.neighbors import SharedNeighborList
+from pydyn.schedules import LinearRamp
+
+
+@pytest.fixture
+def make_plain():
+    model = os.getenv("PYDYN_PAIRS_MODEL")
+    library = os.getenv("PYDYN_PAIRS_LIBRARY")
+    if not model or not library:
+        pytest.skip("Set PYDYN_PAIRS_MODEL and PYDYN_PAIRS_LIBRARY")
+    pytest.importorskip("pydyn.dynamics._native_device")
+    atoms = bulk("GaN", "wurtzite", a=3.19, c=5.19) * (5, 5, 3)
+
+    def make(kind):
+        state = State().from_atoms(atoms)
+        state.p = cp.asarray(np.random.default_rng(123).normal(0, 3., (len(atoms), 3)))
+        physical = NEPForceModel(model, library=library, neighbor_backend="pydyn")
+        SharedNeighborList.bind({"nep": physical}, skin=.3)
+        evaluator = ForceEvaluator.from_model(physical)
+        ensemble = VelocityVerlet(evaluator) if kind == "nve" else NVTNoseHoover(.1, evaluator)
+        sim = Simulation(state, SimulationContext(target_temp=300., constraints=[]), .001, [], ensemble)
+        return sim, physical
+
+    yield make
+    gc.collect()
+    cp.cuda.runtime.deviceSynchronize()
+    cp.get_default_memory_pool().free_all_blocks()
+
+
+@pytest.mark.parametrize("kind", ["nve", "nhc"])
+def test_plain_native_matches_unprepared_steps(make_plain, kind):
+    (reference, _), (native, physical) = make_plain(kind), make_plain(kind)
+    reference.initialize()
+    native.initialize()
+    before = native.state.copy()
+    from pydyn.dynamics.compiler.npt import lower_program
+    from pydyn.dynamics._resident_execution import native_support
+    instructions, lowering_reason = lower_program(native)
+    assert instructions is not None, lowering_reason
+    assert native_support(native, instructions) is None
+    report = native.prepare(backend="device")
+    assert report["execution_type"] == "resident", report
+    for name in ("r", "p", "box"):
+        cp.testing.assert_array_equal(getattr(before, name), getattr(native.state, name))
+    native.step = lambda: (_ for _ in ()).throw(AssertionError("Entered Python step"))
+    reference.run(3)
+    native.run(1)
+    native.run(2)
+    for name in ("r", "p", "box"):
+        cp.testing.assert_allclose(getattr(reference.state, name), getattr(native.state, name), rtol=0, atol=1e-10)
+    assert physical.evaluation_count > 0
+
+
+@pytest.mark.parametrize("stale_device", [False, True], ids=["resident", "older-device-binary"])
+def test_resident_npt_inactive_pressure_ramp_keeps_static_work(make_plain, monkeypatch, stale_device):
+    from pydyn.dynamics import _native_device
+    from pydyn.dynamics import BarostatConfig, MTTKNPT
+
+    if stale_device:
+        monkeypatch.delattr(_native_device, "active_axis_mtk", raising=False)
+    reference, _ = make_plain("nve")
+    native, _ = make_plain("nve")
+    active = {"x": 1., "y": -1.}
+    for sim, targets in ((reference, active),
+                         (native, {**active, "z": LinearRamp(0., 1., 0., .01)})):
+        config = BarostatConfig(("x", "y"), p_tau=.1)
+        sim.ensemble = MTTKNPT(.1, config, sim.ensemble.force_evaluator)
+        sim.context.target_stress = TargetStress(targets, unit="GPa")
+    reference.initialize()
+    report = native.prepare(backend="device")
+    if stale_device:
+        assert report["execution_type"] == "hybrid", report
+        assert any("partial-axis MTK" in reason for reason in report["fallbacks"])
+    else:
+        assert report["execution_type"] == "resident", report
+    assert native.state.mttk_barostat.static_external_work() is not None
+
+    reference.run(4)
+    native.run(4)
+    for field in ("r", "p", "box"):
+        cp.testing.assert_allclose(getattr(native.state, field), getattr(reference.state, field),
+                                   rtol=0, atol=1e-10)
+    cp.testing.assert_allclose(native.state.mttk_barostat.box_p, reference.state.mttk_barostat.box_p,
+                               rtol=0, atol=1e-10)
+
+
+@pytest.mark.parametrize("boundary", ["step", "observer", "prepare"])
+def test_resident_npt_pressure_stage_matches_ordinary_steps(make_plain, boundary):
+    from pydyn.dynamics import BarostatConfig, MTTKNPT
+
+    reference, _ = make_plain("nve")
+    native, _ = make_plain("nve")
+    initial = TargetStress.constant({"x": 0., "y": 0.}, unit="GPa")
+    fixed = TargetStress.constant({"x": 1., "y": -.5}, unit="GPa")
+    ramp = TargetStress({"x": LinearRamp(.5, 2., 0., .005), "y": -.5}, unit="GPa")
+
+    def change_target(sim):
+        if sim.step_count == 1:
+            sim.context.target_stress = ramp
+        elif sim.step_count == 2:
+            sim.context.target_stress = fixed
+
+    for sim in (reference, native):
+        sim.ensemble = MTTKNPT(.1, BarostatConfig(("x", "y"), p_tau=.1),
+                               sim.ensemble.force_evaluator)
+        sim.context.target_stress = initial
+        if boundary == "observer":
+            sim.attach(change_target)
+        if boundary == "prepare":
+            sim.run(1)
+            sim.context.target_stress = fixed
+        if sim is native:
+            assert sim.prepare(backend="device")["execution_type"] == "resident"
+        if boundary == "step":
+            sim.step()
+            sim.context.target_stress = fixed
+            sim.step()
+        sim.run(3 if boundary == "observer" else 2)
+
+    assert native.step_count == reference.step_count and native.time == reference.time
+    assert native.conditions.get_target_stress("x", "GPa") == pytest.approx(1.)
+    assert float(native.state.mttk_barostat.reference_target_stress[0, 0]) == native.conditions.target_stress["x"]
+    for field in ("r", "p", "box"):
+        cp.testing.assert_allclose(getattr(native.state, field), getattr(reference.state, field),
+                                   rtol=0, atol=1e-10)
+    for name, fields in (("mttk_barostat", ("box_p", "xi", "p_xi", "reference_box")),
+                         ("nh_thermostat", ("eta", "p_eta"))):
+        for field in fields:
+            cp.testing.assert_allclose(getattr(getattr(native.state, name), field),
+                                       getattr(getattr(reference.state, name), field),
+                                       rtol=0, atol=1e-10)
+
+
+@pytest.mark.parametrize("y_stop", [1., 2.], ids=["equal", "different"])
+def test_resident_npt_checks_live_coupled_ramps_at_prepare(make_plain, y_stop):
+    from pydyn.dynamics import BarostatConfig, MTTKNPT
+
+    sim, _ = make_plain("nve")
+    sim.ensemble = MTTKNPT(.1, BarostatConfig(("x", "y"), couple="xy"),
+                           sim.ensemble.force_evaluator)
+    x_ramp = LinearRamp(0., 1., 0., .01)
+    sim.context.target_stress = TargetStress({"x": x_ramp, "y": x_ramp}, unit="GPa")
+    sim.initialize()
+    sim.context.target_stress = TargetStress(
+        {"x": x_ramp, "y": LinearRamp(0., y_stop, 0., .01)}, unit="GPa"
+    )
+
+    if y_stop != x_ramp.stop:
+        before = sim.state.copy()
+        with pytest.raises(ValueError, match="coupled|Coupled"):
+            sim.prepare(backend="device")
+        assert (sim.step_count, sim.time) == (0, 0.)
+        for field in ("r", "p", "box"):
+            cp.testing.assert_array_equal(getattr(sim.state, field), getattr(before, field))
+        for field in ("box_p", "W", "R", "xi", "p_xi"):
+            cp.testing.assert_array_equal(getattr(sim.state.mttk_barostat, field),
+                                          getattr(before.mttk_barostat, field))
+    else:
+        report = sim.prepare(backend="device")
+        assert report["execution_type"] == "resident", report
+        sim.run(3)
+        assert (sim.step_count, sim.time) == (3, 3 * sim.dt)
+        targets = sim.conditions.target_stress
+        assert targets["x"] == targets["y"] > 0.
+        piston = sim.state.mttk_barostat
+        cp.testing.assert_array_equal(piston.box_p[0], piston.box_p[1])
+
+
+@pytest.mark.parametrize("reprepare", [False, True], ids=["continue", "prepare"])
+def test_resident_npt_partial_and_full_pressure_updates(make_plain, reprepare):
+    from pydyn.dynamics import BarostatConfig, MTTKNPT
+
+    reference, _ = make_plain("nve")
+    native, _ = make_plain("nve")
+    y = LinearRamp(-.5, .5, 0., .01)
+    x = LinearRamp(1., 2., 0., .01)
+    for sim in (reference, native):
+        sim.ensemble = MTTKNPT(.1, BarostatConfig(("x", "y"), p_tau=.1),
+                               sim.ensemble.force_evaluator)
+        sim.context.target_stress = TargetStress({"x": 1., "y": y}, unit="GPa")
+    assert native.prepare(backend="device")["execution_type"] == "resident"
+    reference.run(1)
+    native.run(1)
+    reference.context.target_stress = TargetStress({"x": x, "y": y}, unit="GPa")
+    native.context.update_target_stress({"x": x}, unit="GPa")
+    if reprepare:
+        assert native.prepare(backend="device")["execution_type"] == "resident"
+    reference.run(2)
+    native.run(2)
+    assert native.conditions.target_stress == reference.conditions.target_stress
+    for field in ("r", "p", "box"):
+        cp.testing.assert_allclose(getattr(native.state, field), getattr(reference.state, field),
+                                   rtol=0, atol=1e-10)
+    cp.testing.assert_allclose(native.state.mttk_barostat.box_p, reference.state.mttk_barostat.box_p,
+                               rtol=0, atol=1e-10)
+
+    # Replace the whole target on a resident trajectory, leaving active y unspecified.
+    assert native.prepare(backend="device")["execution_type"] == "resident"
+    clock = native.step_count, native.time
+    accepted = native.conditions
+    before = native.state.copy()
+    native.context.target_stress = TargetStress({"x": x}, unit="GPa")
+    with pytest.raises(ValueError, match="(?i)missing.*y"):
+        if reprepare:
+            native.prepare(backend="device")
+        else:
+            native.run(1)
+    assert (native.step_count, native.time) == clock
+    assert native.conditions is accepted
+    for field in ("r", "p", "box"):
+        cp.testing.assert_array_equal(getattr(native.state, field), getattr(before, field))
+    for name in ("mttk_barostat", "nh_thermostat"):
+        np.testing.assert_equal(getattr(native.state, name).state_dict(native.state, accepted),
+                                getattr(before, name).state_dict(before, accepted))
+
+
+def test_midstep_native_failure_locks_without_advancing_counters(make_plain):
+    from pydyn.dynamics.compiler import PointwiseOp, PointwiseProgram, Store
+    from pydyn.dynamics.compiler.ir import literal
+    sim, _ = make_plain('nve')
+    overflow = PointwiseOp(PointwiseProgram((Store('r', literal(1e308) * literal(1e308)),)))
+    sim.ensemble.op_list.insert(-1, (overflow, 1.))
+    report = sim.prepare(backend='device')
+    assert report['execution_type'] == 'resident', report
+    with pytest.raises(ValueError, match='Geometry must be finite'):
+        sim.run(1)
+    assert sim._failed and sim.step_count == 0 and sim.time == 0.
+    with pytest.raises(RuntimeError, match='fresh checkpoint'):
+        sim.prepare(backend='device')
+
+
+def test_class_evaluator_override_preserves_checked_force_composition(make_plain, monkeypatch):
+    reference, _ = make_plain('nve')
+    compiled, _ = make_plain('nve')
+    original = ForceEvaluator.compute
+    calls = []
+    def doubled(self, *args, **kwargs):
+        values = dict(original(self, *args, **kwargs))
+        if 'forces' in values:
+            values['forces'] = values['forces'] * 2.
+            calls.append(1)
+        return values
+    monkeypatch.setattr(ForceEvaluator, 'compute', doubled)
+    report = compiled.prepare(backend='device')
+    assert report['execution_type'] != 'resident', report
+    reference.run(3)
+    compiled.run(3)
+    assert calls
+    for name in ('r', 'p', 'box'):
+        cp.testing.assert_allclose(getattr(reference.state, name), getattr(compiled.state, name),
+                                   rtol=0, atol=1e-10)
+
+
+@pytest.mark.parametrize('compatibility', [False, True])
+def test_operator_owned_nep_enters_resident(make_plain, compatibility):
+    from pydyn.dynamics.ensembles.base import Ensemble
+    reference, _ = make_plain('nve')
+    sim, _ = make_plain('nve')
+    evaluator = sim.ensemble.op_list[0][0].force_evaluator
+    ensemble = Ensemble()
+    ensemble.op_list = sim.ensemble.op_list
+    sim.ensemble = ensemble
+    if compatibility:
+        # A valid but unused ensemble route must not replace the actual route.
+        ensemble.force_evaluator = reference.ensemble.force_evaluator
+    sim.initialize()
+    before = sim.state.copy()
+    report = sim.prepare(backend='device')
+    assert report['execution_type'] == 'resident', report
+    assert sim._execution_plan.resident_execution.binding.base is evaluator
+    for name in ('r', 'p', 'box'):
+        cp.testing.assert_array_equal(getattr(sim.state, name), getattr(before, name))
+    sim.step = lambda: (_ for _ in ()).throw(AssertionError('Entered Python step'))
+    reference.run(2)
+    sim.run(2)
+    for name in ('r', 'p', 'box'):
+        cp.testing.assert_allclose(getattr(sim.state, name), getattr(reference.state, name),
+                                   rtol=0, atol=1e-10)

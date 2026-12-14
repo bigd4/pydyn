@@ -4,19 +4,20 @@
 Tests verify plugin registration, retrieval, listing, and error handling.
 """
 
-import pytest
+from abc import abstractmethod
 
-try:
-    import cupy as cp
-    HAS_CUPY = True
-except ImportError:
-    import numpy as cp
-    HAS_CUPY = False
+import pytest
+import cupy as cp
 
 from pydyn.plugins import (
-    ForcePlugin, EnsemblePlugin, register_plugin,
-    list_plugins, get_plugin, _force_plugins, _ensemble_plugins
+    ForcePlugin, EnsemblePlugin, clear_plugins, create_ensemble,
+    create_force_model, create_plugin, register_plugin, list_plugins,
+    get_plugin
 )
+from pydyn.context import SimulationContext
+from pydyn.forces.evaluator import ForceEvaluator
+from pydyn.forces.properties import FORCES
+from pydyn.dynamics.driver import Simulation
 
 
 class SimpleForcePlugin(ForcePlugin):
@@ -26,12 +27,21 @@ class SimpleForcePlugin(ForcePlugin):
     name = "simple_force"
     version = "1.0"
     description = "A simple test force plugin"
+    implemented_properties = [FORCES]
+
+    def __init__(self, value=1.0):
+        super().__init__()
+        self.value = value
 
     def compute(self, state, context, properties=None):
         """Dummy compute method.
         虚拟计算方法。
         """
-        pass
+        properties, should_compute = self.begin_compute(state, context, properties)
+        if not should_compute:
+            return
+        if FORCES in properties:
+            self.results[FORCES] = cp.zeros_like(state.r) + self.value
 
 
 class SimpleEnsemblePlugin(EnsemblePlugin):
@@ -55,10 +65,9 @@ def cleanup_plugins():
     清理每个测试后的插件。
     """
     yield
-    # Clear the registries
-    # 清空注册表
-    _force_plugins.clear()
-    _ensemble_plugins.clear()
+    # Clear the registries through the public management API
+    # 通过公共管理 API 清空注册表
+    clear_plugins()
 
 
 class TestPluginRegistration:
@@ -72,8 +81,7 @@ class TestPluginRegistration:
         """
         register_plugin(SimpleForcePlugin, plugin_type="force")
 
-        assert "simple_force" in _force_plugins
-        assert _force_plugins["simple_force"] is SimpleForcePlugin
+        assert get_plugin("simple_force", plugin_type="force") is SimpleForcePlugin
 
     def test_register_ensemble_plugin(self):
         """Test registering an ensemble plugin.
@@ -81,8 +89,7 @@ class TestPluginRegistration:
         """
         register_plugin(SimpleEnsemblePlugin, plugin_type="ensemble")
 
-        assert "simple_ensemble" in _ensemble_plugins
-        assert _ensemble_plugins["simple_ensemble"] is SimpleEnsemblePlugin
+        assert get_plugin("simple_ensemble", plugin_type="ensemble") is SimpleEnsemblePlugin
 
     def test_register_invalid_type_raises(self):
         """Test that invalid plugin_type raises ValueError.
@@ -90,6 +97,36 @@ class TestPluginRegistration:
         """
         with pytest.raises(ValueError, match="Invalid plugin_type"):
             register_plugin(SimpleForcePlugin, plugin_type="invalid")
+
+    def test_register_wrong_force_plugin_type_raises(self):
+        """Test force registry rejects non-ForcePlugin classes."""
+        with pytest.raises(TypeError, match="ForcePlugin"):
+            register_plugin(SimpleEnsemblePlugin, plugin_type="force")
+
+    def test_register_wrong_ensemble_plugin_type_raises(self):
+        """Test ensemble registry rejects non-EnsemblePlugin classes."""
+        with pytest.raises(TypeError, match="EnsemblePlugin"):
+            register_plugin(SimpleForcePlugin, plugin_type="ensemble")
+
+    def test_register_abstract_force_plugin_raises(self):
+        """Test abstract force plugin classes cannot be registered."""
+        class AbstractForcePlugin(ForcePlugin):
+            name = "abstract_force"
+
+        with pytest.raises(TypeError, match="abstract"):
+            register_plugin(AbstractForcePlugin, plugin_type="force")
+
+    def test_register_abstract_ensemble_plugin_raises(self):
+        """Test abstract ensemble plugin classes cannot be registered."""
+        class AbstractEnsemblePlugin(EnsemblePlugin):
+            name = "abstract_ensemble"
+
+            @abstractmethod
+            def configure(self):
+                pass
+
+        with pytest.raises(TypeError, match="abstract"):
+            register_plugin(AbstractEnsemblePlugin, plugin_type="ensemble")
 
     def test_register_without_name_raises(self):
         """Test that plugin without name raises ValueError.
@@ -113,6 +150,23 @@ class TestPluginRegistration:
         with pytest.raises(ValueError, match="already registered"):
             register_plugin(SimpleForcePlugin, plugin_type="force")
 
+    def test_clear_plugins_uses_public_management_api(self):
+        """Test clearing plugins through the public management API.
+        测试通过公共管理 API 清空插件。
+        """
+        register_plugin(SimpleForcePlugin, plugin_type="force")
+        register_plugin(SimpleEnsemblePlugin, plugin_type="ensemble")
+
+        clear_plugins(plugin_type="force")
+
+        plugins = list_plugins()
+        assert plugins["force"] == {}
+        assert "simple_ensemble" in plugins["ensemble"]
+
+        clear_plugins()
+
+        assert list_plugins() == {"force": {}, "ensemble": {}}
+
     def test_register_multiple_plugins(self):
         """Test registering multiple plugins.
         测试注册多个插件。
@@ -134,8 +188,9 @@ class TestPluginRegistration:
         register_plugin(ForcePluginA, plugin_type="force")
         register_plugin(ForcePluginB, plugin_type="force")
 
-        assert "force_a" in _force_plugins
-        assert "force_b" in _force_plugins
+        plugins = list_plugins(plugin_type="force")
+        assert "force_a" in plugins["force"]
+        assert "force_b" in plugins["force"]
 
 
 class TestPluginListing:
@@ -298,6 +353,33 @@ class TestPluginValidation:
         plugin = ValidatedPlugin()
         assert plugin.validate() is True
 
+    def test_create_plugin_rejects_invalid_instance(self):
+        """Test factory calls validate after constructing a plugin."""
+        class RuntimeValidatedPlugin(ForcePlugin):
+            name = "runtime_validated"
+
+            def __init__(self, usable):
+                super().__init__()
+                self.usable = usable
+
+            def validate(self):
+                return self.usable
+
+            def compute(self, state, context, properties=None):
+                pass
+
+        register_plugin(RuntimeValidatedPlugin, plugin_type="force")
+
+        with pytest.raises(ValueError, match="failed validation"):
+            create_force_model("runtime_validated", False)
+
+        assert create_force_model("runtime_validated", True).usable is True
+
+    def test_create_plugin_missing_name_raises(self):
+        """Test factory reports missing registered plugin names."""
+        with pytest.raises(KeyError, match="missing"):
+            create_plugin("missing", plugin_type="force")
+
 
 class TestForcePluginInterface:
     """Test ForcePlugin interface.
@@ -322,6 +404,8 @@ class TestForcePluginInterface:
         assert plugin.name == "simple_force"
         assert plugin.version == "1.0"
         assert isinstance(plugin.description, str)
+        assert hasattr(plugin, "results")
+        assert plugin.results == {}
 
 
 class TestEnsemblePluginInterface:
@@ -329,14 +413,12 @@ class TestEnsemblePluginInterface:
     测试 EnsemblePlugin 接口。
     """
 
-    def test_ensemble_plugin_abstract_step(self):
-        """Test that EnsemblePlugin step is abstract.
-        测试 EnsemblePlugin step 是抽象的。
-        """
-        # Cannot instantiate abstract class with unimplemented abstract method
-        # 无法实例化具有未实现的抽象方法的抽象类
-        with pytest.raises(TypeError, match="abstract"):
-            plugin = EnsemblePlugin()
+    def test_ensemble_plugin_default_op_list(self):
+        """Test that EnsemblePlugin provides the runtime op_list attribute."""
+        plugin = EnsemblePlugin()
+
+        assert plugin.op_list == ()
+        assert plugin.validate() is False
 
     def test_ensemble_plugin_default_methods(self):
         """Test EnsemblePlugin default optional methods.
@@ -401,3 +483,82 @@ class TestPluginWorkflow:
         assert force is SimpleForcePlugin
         assert ensemble is SimpleEnsemblePlugin
         assert force != ensemble
+
+    def test_create_force_model_integrates_with_force_evaluator(self, mock_state):
+        """Test force plugins can be created and used at runtime."""
+        register_plugin(SimpleForcePlugin, plugin_type="force")
+
+        model = create_force_model("simple_force", 0.25)
+        evaluator = ForceEvaluator.from_model(model)
+        results = evaluator.compute(
+            mock_state, SimulationContext(), properties=[FORCES]
+        )
+
+        assert isinstance(model, ForcePlugin)
+        assert bool(cp.allclose(results[FORCES], cp.zeros_like(mock_state.r) + 0.25))
+
+    def test_create_force_model_keeps_positional_args_separate_from_plugin_type(self):
+        """Test positional constructor args do not collide with plugin_type."""
+        register_plugin(SimpleForcePlugin, plugin_type="force")
+
+        model = create_force_model("simple_force", 0.5)
+
+        assert model.value == 0.5
+
+    def test_create_custom_step_ensemble_runs(self, mock_state):
+        """Test custom-step ensemble plugins can be created and stepped."""
+        register_plugin(SimpleEnsemblePlugin, plugin_type="ensemble")
+        ensemble = create_ensemble("simple_ensemble")
+
+        ensemble.step(mock_state, SimulationContext(), dt=0.1)
+
+        assert isinstance(ensemble, EnsemblePlugin)
+        assert ensemble.op_list == ()
+
+    def test_create_operator_splitting_ensemble_reuses_base_step(self, mock_state):
+        """Test op_list-only plugins can reuse Ensemble.step."""
+        class ShiftOp:
+            required_properties = ()
+            required_extensions = ()
+            modifies = ("r",)
+
+            def apply(self, state, context, dt):
+                state.r += dt
+
+        class SplitEnsemblePlugin(EnsemblePlugin):
+            name = "split_ensemble"
+            op_list = ((ShiftOp(), 1.0),)
+
+        register_plugin(SplitEnsemblePlugin, plugin_type="ensemble")
+        ensemble = create_ensemble("split_ensemble")
+        r0 = mock_state.r.copy()
+
+        ensemble.step(mock_state, SimulationContext(), dt=0.2)
+
+        assert bool(cp.allclose(mock_state.r, r0 + 0.2))
+
+    def test_create_ensemble_rejects_noop_default(self):
+        """Test empty op_list with inherited step is rejected at factory time."""
+        class NoOpEnsemblePlugin(EnsemblePlugin):
+            name = "noop_ensemble"
+
+        register_plugin(NoOpEnsemblePlugin, plugin_type="ensemble")
+
+        with pytest.raises(ValueError, match="override step.*op_list"):
+            create_ensemble("noop_ensemble")
+
+    def test_created_ensemble_integrates_with_simulation_initialize(self, mock_state):
+        """Test created ensemble plugins satisfy Simulation initialization."""
+        register_plugin(SimpleEnsemblePlugin, plugin_type="ensemble")
+        ensemble = create_ensemble("simple_ensemble")
+        sim = Simulation(
+            mock_state,
+            SimulationContext(),
+            dt=0.1,
+            initializer=[],
+            ensemble=ensemble,
+        )
+
+        sim.initialize()
+
+        assert sim._initialized is True

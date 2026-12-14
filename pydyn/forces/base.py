@@ -1,8 +1,9 @@
 """Base force model for molecular dynamics simulations.
 分子动力学模拟的基础力模型。
 """
-import cupy as cp
 from typing import List, Optional, Dict, Any
+
+from .cache import InputSnapshot
 
 
 class ForceModel:
@@ -24,6 +25,16 @@ class ForceModel:
     """
 
     implemented_properties: List[str] = []
+    cache_state_fields = None
+    cache_context_fields = None
+
+    def cache_parameter_key(self):
+        """Configuration not stored in State; mutable weights require explicit invalidation."""
+        return ()
+
+    @property
+    def has_exact_cache(self):
+        return self.cache_state_fields is not None and self.cache_context_fields is not None
 
     def __init__(self):
         """Initialize force model.
@@ -31,6 +42,49 @@ class ForceModel:
         """
         self.state = None
         self.results: Dict[str, Any] = {}
+
+    def invalidate_results(self) -> None:
+        """Discard physical results while retaining neighbor/runtime resources."""
+        self.results.clear()
+        self.state = None
+
+    def cache_matches(self, state, context):
+        """Whether the stored inputs are still exact, independent of properties."""
+        return (self.has_exact_cache and isinstance(self.state, InputSnapshot)
+                and self.state.matches(state, context, self.cache_state_fields,
+                                       self.cache_context_fields, self.cache_parameter_key()))
+
+    def resolve_properties(self, properties: Optional[List[str]]) -> List[str]:
+        """Resolve a property request to an ordered list.
+        将 property 请求解析为有序列表。
+
+        Args:
+            properties: Requested properties, or None for implemented_properties.
+                / 请求的 property；None 表示全部 implemented_properties。
+
+        Returns:
+            A copy of the requested property list. / 请求 property 列表的副本。
+        """
+        if properties is None:
+            return list(self.implemented_properties)
+        return list(properties)
+
+    def begin_compute(self, state, context, properties: Optional[List[str]]):
+        """Resolve properties and decide whether compute work is needed.
+        解析 properties 并判断是否需要实际计算。
+
+        Args:
+            state: Current simulation state. / 当前模拟状态。
+            context: Simulation context. / 模拟环境。
+            properties: Requested properties, or None for all implemented ones.
+                / 请求的 properties；None 表示全部已实现 properties。
+
+        Returns:
+            Tuple of (resolved properties, should_compute).
+            / (解析后的 properties, 是否需要计算)。
+        """
+        properties = self.resolve_properties(properties)
+        return properties, self.need_compute(state, context, properties)
 
     def need_compute(self, state, context, properties):
         """Check if computation is needed based on state and cached properties.
@@ -45,13 +99,17 @@ class ForceModel:
             True if computation is needed, False if cached results are valid.
             / 如果需要计算则返回 True，如果缓存结果有效则返回 False。
         """
-        if state.configure_same_as(self.state):
-            for prop in properties:
-                if prop not in self.results:
-                    return True
-            return False
-        self.state = state.copy()
-        self.results = {}
+        if not self.has_exact_cache:
+            self.invalidate_results()
+            return True
+        fields, conditions = self.cache_state_fields, self.cache_context_fields
+        parameters = self.cache_parameter_key()
+        if isinstance(self.state, InputSnapshot) and self.state.matches(
+            state, context, fields, conditions, parameters
+        ):
+            return not all(prop in self.results for prop in properties)
+        self.invalidate_results()
+        self.state = InputSnapshot(state, context, fields, conditions, parameters)
         return True
 
     def compute(self, state, context, properties: List[str] = None):
@@ -107,4 +165,3 @@ class ForceModel:
             List of computed property names. / 计算属性名称列表。
         """
         return list(self.results.keys())
-

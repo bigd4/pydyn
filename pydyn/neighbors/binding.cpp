@@ -13,5 +13,6 @@ PYBIND11_MODULE(libneighbor, m) {
         .def("find_neighbor", &NeighborList::find_neighbor)
         .def("find_cell_list", &NeighborList::find_cell_list)
         .def("convert_ijS", &NeighborList::convert_ijS)
-        .def_readonly("N_neighbor", &NeighborList::N_neighbor);
+        .def_readonly("N_neighbor", &NeighborList::N_neighbor)
+        .def_readonly("required_capacity", &NeighborList::required_capacity);
 }

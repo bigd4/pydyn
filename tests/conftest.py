@@ -1,24 +1,16 @@
 """Shared pytest fixtures for PyDyn tests.
 PyDyn 测试的共享 pytest fixture。
 
-This module provides reusable fixtures for creating mock states, contexts,
-and handling CuPy/NumPy compatibility across tests.
+This module provides reusable CuPy-backed fixtures for creating mock states
+and contexts.
 """
 
 import pytest
 import sys
-import numpy as np
+import cupy as cp
 
-# Try to import cupy; fallback to numpy if unavailable
-try:
-    import cupy as cp
-    HAS_CUPY = True
-except ImportError:
-    # Inject numpy as cupy into sys.modules so pydyn modules can use it
-    # 将 numpy 作为 cupy 注入到 sys.modules 中，以便 pydyn 模块可以使用它
-    sys.modules['cupy'] = np
-    cp = np
-    HAS_CUPY = False
+# These tests require real Torch and are exercised in an isolated subprocess.
+collect_ignore = ["gpu_checks/sampling", "gpu_checks/native", "gpu_checks/spin_fields", "gpu_checks/colvars"]
 
 # Create mock torch and submodules to avoid import errors
 # 创建模拟 torch 和子模块以避免导入错误
@@ -34,6 +26,9 @@ class MockModule:
         return iter([self])
 
 mock_torch = MockModule()
+# SciPy's array dispatch uses issubclass(value_type, torch.Tensor).
+# Keep that attribute a real type even though this suite stubs Torch calls.
+mock_torch.Tensor = type("MockTensor", (), {})
 sys.modules['torch'] = mock_torch
 sys.modules['torch.utils'] = MockModule()
 sys.modules['torch.utils.dlpack'] = MockModule()
@@ -44,13 +39,11 @@ from pydyn.constants import Constants
 
 
 @pytest.fixture
-def use_numpy():
-    """Fixture to skip tests if cupy is required but unavailable.
-    如果需要 cupy 但不可用，则跳过测试的 fixture。
-    """
-    if not HAS_CUPY:
-        pytest.skip("CuPy not available, using NumPy arrays")
-    return HAS_CUPY
+def numpy_state(monkeypatch):
+    """Back State allocation with NumPy for deterministic normal-mode tests."""
+    import numpy as np
+
+    monkeypatch.setattr("pydyn.state.cp", np)
 
 
 @pytest.fixture
@@ -62,8 +55,7 @@ def mock_state():
         State: A state with known positions, momenta, and masses for testing.
             具有已知位置、动量和质量的状态，用于测试。
     """
-    # Use numpy as fallback if cupy unavailable
-    array_module = cp if HAS_CUPY else np
+    array_module = cp
 
     # Create 3 atoms with known initial conditions
     # 创建 3 个原子的已知初始条件
@@ -121,7 +113,6 @@ def mock_context():
     """
     context = SimulationContext(
         target_temp=300.0,
-        target_pressure=None,
         constraints=[]
     )
     return context
@@ -136,7 +127,7 @@ def mock_state_with_momentum(mock_state):
         State: A state with known momenta, useful for KE calculations.
             具有已知动量的状态，对 KE 计算很有用。
     """
-    array_module = cp if HAS_CUPY else np
+    array_module = cp
 
     # Set specific momenta: p_i = [0.01, 0.01, 0.01] in amu*Ang/ps
     # 设置特定的动量：p_i = [0.01, 0.01, 0.01] 在 amu*Ang/ps 中
