@@ -1039,8 +1039,8 @@ local README.
 
 ## Testing Matrix
 
-During development and MR review, select tests for the behavior changed in
-each round and record the results in the MR. For example:
+During development and PR review, select tests for the behavior changed in
+each round and record the results in the PR. For example:
 
 ```bash
 python -m pytest tests/test_forces.py -q
@@ -1061,7 +1061,7 @@ conversion can affect several drivers.
 
 Reassess the scope if a review fix changes which workflows are affected. Record
 those workflows, the tested commit, commands, results, skips and environment
-blockers in the MR. Report incomplete runs explicitly. Reuse passing results
+blockers in the PR. Report incomplete runs explicitly. Reuse passing results
 while the relevant code and tests are unchanged.
 
 Use [TESTING.md](../TESTING.md) for the current test-suite organization.
@@ -1088,7 +1088,7 @@ Before handing off a change:
   state fields.
 - State extensions implement `copy()` and meaningful configuration comparison.
 - Examples and docs link to the new workflow.
-- The MR records the affected workflows and verification results required by the
+- The PR records the affected workflows and verification results required by the
   [Testing Matrix](#testing-matrix).
 
 When classifying an edge case as a merge blocker, describe the simulation or

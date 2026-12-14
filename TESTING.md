@@ -26,7 +26,7 @@ tests/
 
 ## Running Tests
 
-During development and MR review, run the tests covering the current change.
+During development and PR review, run the tests covering the current change.
 Use the [developer testing matrix](docs/developer_manual.md#testing-matrix) to
 select merge tests. Small changes need a public entry-point check and the closest
 existing regression. For changes confined to one subsystem, exercise its affected

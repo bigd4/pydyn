@@ -2,16 +2,20 @@
 
 PyDyn is a GPU-accelerated molecular dynamics simulation framework leveraging CUDA and CuPy for high-performance neighbor search and force calculations.
 
+Development and pull requests are hosted on [GitHub](https://github.com/bigd4/pydyn).
+Earlier merge requests and discussions are available in the
+[GitLab history](https://gitlab.com/bigd4/pydyn/-/merge_requests?scope=all&state=all).
+
 ## Prerequisites
 
-The `sampling` branch bundles pyGAS main for native Python CV/bias definitions,
+PyDyn bundles a pinned pyGAS snapshot for native Python CV/bias definitions,
 NEP biased MD, paired restart, and `.pt`/`.pt2` deployment. Install
 `pip install -e ".[sampling,cuda12]"` in a matching Python 3.10+ CUDA environment.
 Start with [the native sampling example](examples/nep_sampling.py),
 [the user manual](docs/user_manual.md#native-pygas-sampling), or
 the [native sampling agent skill](agents/skills/pydyn-sampling/SKILL.md).
 Use `pydyn-sampling gui` for the bundled CV graph editor. Source updates are pinned
-and verified by `tools/sync_pygas.py`; ordinary `main` is maintained separately.
+and verified by `tools/sync_pygas.py`.
 
 - Python 3.10 or higher
 - CUDA Toolkit 11.0 or later
@@ -36,7 +40,7 @@ exactly one CuPy package for your environment before running PyDyn.
 Clone the repository with its submodules:
 
 ```bash
-git clone --recursive git@gitlab.com:bigd4/pydyn.git
+git clone --recursive https://github.com/bigd4/pydyn.git
 cd pydyn
 ```
 
