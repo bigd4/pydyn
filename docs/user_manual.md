@@ -168,6 +168,15 @@ fixed when comparing `--no-bridge` or `--no-displacement`. The continuous
 adds waits between stages, so use it for attribution only. Inspect the import
 paths, library hashes and neighbor rebuild counts when comparing systems.
 
+Resident HotPP NPT probes the active FP64 kinetic virial calculation on
+independent data during preparation. The report field `hotpp_virial_parts`
+(`virial_parts` in the benchmark JSON) identifies a matching ordered reduction
+with one or five partitions. Unmatched layouts retain cuBLAS. The per-window
+`affine_hits` count records affine neighbor decisions made from displacement
+bounds. Rebuild the PyDyn device extension to enable these checks. For an
+interpolated baseline, pass `--inline-radial` on both runs and keep the same
+Flash compensation setting.
+
 For frequent thermodynamic logging, set `publish_fresh_cache=True` on an
 unbiased `OptimizedMiaoForceModel`. At each resident chunk boundary the
 provider retains an independent physical result and input snapshot. Ordinary

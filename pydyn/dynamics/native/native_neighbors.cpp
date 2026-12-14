@@ -24,7 +24,7 @@ bool certified_cell(const double* h) {
 }
 
 NativeNeighbors::MotionPacket NativeNeighbors::read_motion() {
-    auto packet=torch::zeros({12},h.options());
+    auto packet=torch::zeros({16},h.options());
     // An affine policy (including small/multiple-image cells) must evaluate
     // the original deformation after validating this box on the host.
     const bool corners=cell_policy==0 && reference_single_image;
@@ -35,8 +35,23 @@ NativeNeighbors::MotionPacket NativeNeighbors::read_motion() {
     const double* data=result.data_ptr<double>();
     if(data[9])throw std::invalid_argument("Geometry must be finite");
     ++motion_packets;
-    return {result.narrow(0,0,9).view({3,3}),packet.narrow(0,0,9).view({3,3}),
+    return {result,packet.narrow(0,0,9).view({3,3}),
             data[11],data[10]==0.};
+}
+
+bool NativeNeighbors::MotionPacket::affine_decision(
+        const Tensor& deformation, double threshold, bool& expired) const {
+    auto matrix=deformation.contiguous();
+    const auto d=matrix.data_ptr<double>(),packet=host.data_ptr<double>();
+    for(int i=0;i<9;++i) {
+        if(!std::isfinite(d[i]) || d[i]!=(i%4==0?packet[13+i/4]:0.))return false;
+    }
+    // max(min(sum orders)) and max(max(sum orders)) bound the actual
+    // maximum. Keep Torch's original >= reduction at ambiguous thresholds.
+    if(packet[12]>=threshold)expired=true;
+    else if(maximum2<threshold)expired=false;
+    else return false;
+    return true;
 }
 
 // Unbiased HotPP only consumes a device inverse on neighbor rebuilds. Sampling
@@ -108,7 +123,7 @@ void NativeNeighbors::prepare(bool check_sampling_cell, Tensor hotpp_status, boo
         height=hotpp_cell.height;
         ++cell_hits;
     } else {
-        box=motion.host.defined()?motion.host:h.cpu();
+        box=motion.host.defined()?motion.host.narrow(0,0,9).view({3,3}):h.cpu();
         auto contiguous_box=box.contiguous();auto hp=contiguous_box.data_ptr<double>();
         double det=0.;
         if(!motion.host.defined() || !certified_cell(hp)) {
@@ -157,17 +172,21 @@ void NativeNeighbors::prepare(bool check_sampling_cell, Tensor hotpp_status, boo
                 expired=remaining<=guard || flags.item<int>()!=0;
             }
         } else {
-            double stretch=1.;auto reference=ref_r;
+            double stretch=1.;Tensor deformation;
             if(changed) {
-                auto deformation=torch::linalg_solve(ref_box,box);
+                deformation=torch::linalg_solve(ref_box,box);
                 stretch=torch::linalg_svdvals(deformation).min().item<double>();
-                reference=torch::matmul(ref_r,deformation.contiguous().to(r.device()));
             }
             double remaining=stretch*(cutoff+skin)-cutoff;
+            double threshold=(remaining-basic_guard)/2.;threshold*=threshold;
             if(remaining<=basic_guard)expired=true;
+            else if(changed && motion.host.defined() && !(cell_policy==0 && reference_single_image)
+                    && motion.affine_decision(deformation,threshold,expired)) {
+                ++affine_hits;
+            }
             else {
+                auto reference=changed?torch::matmul(ref_r,deformation.contiguous().to(r.device())):ref_r;
                 auto delta=r-reference;
-                double threshold=(remaining-basic_guard)/2.;threshold*=threshold;
                 expired=((delta*delta).sum(1)>=threshold).any().item<bool>();
             }
         }

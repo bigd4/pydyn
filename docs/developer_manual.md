@@ -1848,15 +1848,28 @@ The independent `hotpp_cell_cache_abi = 1` tracks `hotpp_cell_hits` and
 for finiteness and compares all nine FP64 cell entries with an owned copy of
 the last host-validated box. Only a complete match reuses the host cell,
 inverse and heights. Upload the device inverse lazily on rebuild or selection.
-With `hotpp_motion_abi = 1`, pressure plans can read the tested cell, finite and
+With `hotpp_motion_abi` 1 or 2, pressure plans can read the tested cell, finite and
 change flags and maximum winding-corrected displacement squared in one packet.
-Only the single-image corner-motion policy consumes the maximum. Small cells
-and affine policies keep the original deformation and reduction. The packet
+Only the single-image corner-motion policy consumes the winding-corrected maximum.
+ABI 2 additionally bounds squared displacements for diagonal affine deformation.
+Keep the original solve and singular values. Match the whole solved matrix
+against the three predicted scales and zero off-diagonals exactly. Use bounds
+only when every three-term sum ordering yields the same rebuild decision.
+Otherwise retain the original matrix product and Torch reduction. The packet
 uses the same FP64 operation order and disabled FMA as the displacement kernel.
 Bounded positive row dominance certifies handedness and conditioning. Otherwise
 use the original determinant and condition checks. Inversion stays unchanged.
 Count actual packets with `hotpp_motion_packets`. Always evaluate Verlet expiry with respect
 to the last neighbor rebuild, which can predate the cached box.
+
+For HotPP pressure graphs with 64–9216 rows, probe the installed CaptureBlas
+and CuPy results against ordered FP64 dot products before capture. Accept
+only a unique bitwise match on all scratch probes. A warp computes nine
+independent entries over one contiguous partition. Preserve ordered FMAs
+within partitions and add partials from first to last. Keep the original
+velocity division, unit conversion, pivoted LU, external work and MTK drive.
+Probe results belong to this plan only and are never checkpoint data.
+
 Every unused edge is a legal self-loop beyond the cutoff. Reject overflow before
 writing graph inputs. A failed chunk requires fresh restoration. The loop copies
 the energy, force and required virial into trajectory-owned FP64 storage before

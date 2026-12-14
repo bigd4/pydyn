@@ -12,6 +12,17 @@ __device__ inline void set_flag(double* dst) {
     atomicExch(reinterpret_cast<unsigned long long*>(dst),
                (unsigned long long)__double_as_longlong(1.));
 }
+
+__device__ inline void maximum(double* dst, double value) {
+    // Full warps, including zeroes for inactive atoms. Nonnegative binary64
+    // values have the same order as their unsigned bits.
+    for (int stride = 16; stride; stride >>= 1)
+        value = fmax(value, __shfl_down_sync(0xffffffff, value, stride));
+    if ((threadIdx.x & 31) == 0)
+        atomicMax(reinterpret_cast<unsigned long long*>(dst),
+                  (unsigned long long)__double_as_longlong(value));
+}
+
 extern "C" __global__ void hotpp_motion(
     long long n, const double* r, const double* h, const double* validated,
     const double* ref, const double* ref_h, const long long* winding,
@@ -34,17 +45,31 @@ extern "C" __global__ void hotpp_motion(
             }
         }
     }
-    if (!winding) return;
-    // Full warps, including zeroes for inactive atoms. Squared distances
-    // are nonnegative, so their unsigned binary64 bits have the same order.
-    for (int stride = 16; stride; stride >>= 1)
-        distance2 = fmax(distance2, __shfl_down_sync(0xffffffff, distance2, stride));
-    if ((threadIdx.x & 31) == 0)
-        atomicMax(reinterpret_cast<unsigned long long*>(packet + 11),
-                  (unsigned long long)__double_as_longlong(distance2));
+    if (winding) {
+        maximum(packet + 11, distance2);
+        return;
+    }
+#ifdef AFFINE_BOUNDS
+    // Speculate only the diagonal product. The host verifies all nine
+    // entries of the actual solve before consuming either bound.
+    double square[3] = {};
+    for (int k = 0; k < 3; ++k) {
+        const double scale = h[4*k] * (1. / ref_h[4*k]);
+        if (i == 0) packet[13+k] = scale;
+        if (i < n) {
+            const double delta = r[3*i+k] - ref[3*i+k] * scale;
+            square[k] = delta*delta;
+        }
+    }
+    const double a = square[0], b = square[1], c = square[2];
+    const double x = (a+b)+c, y = (b+c)+a, z = (c+a)+b;
+    maximum(packet + 11, fmax(x, fmax(y,z)));
+    maximum(packet + 12, fmin(x, fmin(y,z)));
+#endif
 }
 """
 
 
-def motion_kernel():
-    return cp.RawKernel(_SOURCE, "hotpp_motion", options=("--fmad=false",))
+def motion_kernel(*, affine=False):
+    options = ("--fmad=false",) + (("-DAFFINE_BOUNDS",) if affine else ())
+    return cp.RawKernel(_SOURCE, "hotpp_motion", options=options)

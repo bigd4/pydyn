@@ -359,6 +359,7 @@ class Simulation(CheckpointDriver):
                 "readback_boundaries": [],
                 "hotpp_native_bridge": False,
                 "hotpp_motion": False,
+                "hotpp_virial_parts": None,
                 "hotpp_native_bridge_reason": "no resident HotPP graph",
                 "hotpp_cell_cache_abi": None,
                 "hotpp_cell_cache": False,
@@ -403,6 +404,8 @@ class Simulation(CheckpointDriver):
                         readback_boundaries.append("HotPP current cell and motion status")
                     elif hotpp.displacement:
                         native_fragments.append("HotPP fixed-cell Verlet check")
+            if hotpp and native.virial_parts is not None:
+                native_fragments.append("Ordered FP64 kinetic virial")
             if plan.resident_execution.binding.cv_size:
                 readback_boundaries.extend(["dynamic sampling pair count", "sampling output and commit validation"])
         else:
@@ -420,6 +423,7 @@ class Simulation(CheckpointDriver):
             "resident_edge_capacity": native.hotpp.capacity if has_native_loop and native.hotpp else None,
             "hotpp_native_bridge": bool(has_native_loop and native.hotpp and native.hotpp.bridge),
             "hotpp_motion": bool(has_native_loop and native.hotpp and native.hotpp.motion),
+            "hotpp_virial_parts": native.virial_parts if has_native_loop and native.hotpp else None,
             "hotpp_native_bridge_reason": (native.hotpp.bridge_reason if has_native_loop and native.hotpp
                                            else "no resident HotPP graph"),
             "hotpp_cell_cache_abi": native.hotpp.cell_cache_abi if has_native_loop and native.hotpp else None,

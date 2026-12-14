@@ -23,11 +23,12 @@ class NativeNeighbors {
         double magnitude=0.;
     } hotpp_cell;
     uint64_t cell_hits=0,cell_refreshes=0,displacement_hits=0,displacement_uncertain=0;
-    uint64_t motion_packets=0;
+    uint64_t motion_packets=0,affine_hits=0;
     struct MotionPacket {
         Tensor host, device;
         double maximum2=0.;
         bool reuse=false;
+        bool affine_decision(const Tensor& deformation, double threshold, bool& expired) const;
     };
     MotionPacket read_motion();
     void require_inverse();
@@ -87,6 +88,7 @@ public:
     uint64_t hotpp_cell_hits() const {return cell_hits;}
     uint64_t hotpp_cell_refreshes() const {return cell_refreshes;}
     uint64_t hotpp_motion_packets() const {return motion_packets;}
+    uint64_t hotpp_affine_hits() const {return affine_hits;}
     bool stage_hotpp(Tensor i, Tensor j, Tensor offsets, double cutoff2, Tensor coordinates={});
 
     // Optional native_cuda bridge. Only the C++ resident loop has access to

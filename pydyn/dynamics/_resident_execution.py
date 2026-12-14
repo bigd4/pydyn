@@ -252,11 +252,12 @@ class ResidentExecution:
             self.hotpp.displacement_abi = getattr(module, "hotpp_displacement_abi", None)
             add_kernels(self.kernel_owners, self.hotpp.bridge, self.hotpp.cell_cache,
                         self.hotpp.displacement, geometry64=self.hotpp.geometry64)
+            motion_abi = getattr(module, "hotpp_motion_abi", None)
             self.hotpp.motion = (config is not None and self.hotpp.displacement
-                                  and service.skin > 0 and getattr(module, "hotpp_motion_abi", None) == 1)
+                                  and service.skin > 0 and motion_abi in (1, 2))
             if self.hotpp.motion:
                 from ._hotpp_motion import motion_kernel
-                self.kernel_owners["hotpp_motion"] = motion_kernel()
+                self.kernel_owners["hotpp_motion"] = motion_kernel(affine=motion_abi == 2)
             kernels.update({k: v.kernel.ptr for k, v in self.kernel_owners.items() if k.startswith("hotpp_")})
         self.neighbors = module.NativeNeighbors(self.tensors['r'],self.tensors['h'],service.cutoff,service.skin,
             *self.binding.neighbor_parameters(service),kernels)
@@ -266,8 +267,12 @@ class ResidentExecution:
         dummy = state.copy()
         dummy_barostat = dummy.get_extension('mttk_barostat')
         zero_virial = cp.zeros((3,3))
+        self.virial_parts = None
         if config is not None:
             self.blas = _native_npt.CaptureBlas()
+            if self.hotpp is not None:
+                from . import _resident_virial
+                self.virial_parts = _resident_virial.select(self.blas, state.N)
             # Reuse fixed BLAS/LU scratch so pointer-array setup is outside capture.
             self.blas_scratch = (cp.empty((3,3)),cp.empty(3,dtype=cp.int32),cp.empty((),dtype=cp.int32))
             lu,piv,info=self.blas_scratch
@@ -282,7 +287,10 @@ class ResidentExecution:
             velocity=s.p/s.m[:,None]
             raw=cp.empty((3,3))
             stream=cp.cuda.get_current_stream().ptr
-            self.blas.kinetic(s.p.data.ptr,velocity.data.ptr,raw.data.ptr,s.N,stream)
+            if self.virial_parts is None:
+                self.blas.kinetic(s.p.data.ptr,velocity.data.ptr,raw.data.ptr,s.N,stream)
+            else:
+                _resident_virial.kinetic(s.p, velocity, raw, self.virial_parts)
             kinetic=raw*Constants.mv2_to_e
             cp.copyto(lu,s.box)
             self.blas.lu(self.lu_addresses.data.ptr,piv.data.ptr,info.data.ptr,stream)

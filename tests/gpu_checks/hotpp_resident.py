@@ -514,7 +514,7 @@ def test_flash_bridge_contract():
 @pytest.mark.parametrize("backend", ["flash", "native_cuda"])
 def test_hotpp_motion_matches_original_checks(native_weights, backend):
     from pydyn.dynamics import _native_device
-    if getattr(_native_device, "hotpp_motion_abi", None) != 1:
+    if getattr(_native_device, "hotpp_motion_abi", None) not in (1, 2):
         pytest.skip("requires the variable-cell motion extension")
     sims = [make(native_weights, backend, npt=True, native_displacement=enabled,
                  radial_table="inline")[0] for enabled in (True, False)]
@@ -553,13 +553,48 @@ def test_hotpp_motion_matches_original_checks(native_weights, backend):
         sim.finalize()
 
 
+@pytest.mark.parametrize("backend", ["flash", "native_cuda"])
+def test_small_cell_affine_packet(native_weights, backend):
+    from pydyn.dynamics import _native_device
+    if getattr(_native_device, "hotpp_motion_abi", None) != 2:
+        pytest.skip("requires the affine motion bounds")
+    sims = [make(native_weights, backend, npt=True, native_displacement=enabled,
+                 radial_table="inline", capacity=256)[0] for enabled in (True, False)]
+    plans = []
+    for sim in sims:
+        sim.state.box[:] = cp.diag(cp.asarray([8., 8., 8.]))
+        sim.state.r[1, 0] = 7.
+        plans.append(prepare(sim))
+    initial = sims[0].state.r.copy()
+    for k, move in enumerate((0., .03, .18, .205, .25)):
+        scale = 1. + k / 1024
+        for sim, plan in zip(sims, plans):
+            sim.state.box[:] = cp.eye(3) * (8. * scale)
+            if k == 4:
+                sim.state.box[0, 1] = .125  # The actual solve must reject diagonal prediction.
+            sim.state.r[:] = initial * scale
+            sim.state.r[0, 1] += move
+            plan.refresh_at_current_step()
+        fast, original = plans
+        assert fast.neighbors.rebuild_count == original.neighbors.rebuild_count
+        assert fast.program.hotpp_affine_hits == min(k, 3)
+        assert original.program.hotpp_affine_hits == 0
+        for key in ("idx_i", "idx_j", "offset", "coordinate"):
+            assert torch.equal(fast.hotpp.replay.inputs[key], original.hotpp.replay.inputs[key])
+        for key in ("energy", "physical_force", "physical_virial"):
+            cp.testing.assert_allclose(fast.arrays[key], original.arrays[key], atol=1.e-5, rtol=0)
+    assert fast.neighbors.rebuild_count > 1
+    for sim in sims:
+        sim.finalize()
+
+
 @pytest.mark.parametrize("field,value,reason", [
     ("r", np.nan, "Geometry must be finite"), ("box", np.inf, "Geometry must be finite"),
     ("box", -1., "right-handed"), ("box", 1.e-14, "well-conditioned"),
 ])
 def test_flash_motion_fails_before_replay(native_weights, field, value, reason):
     from pydyn.dynamics import _native_device
-    if getattr(_native_device, "hotpp_motion_abi", None) != 1:
+    if getattr(_native_device, "hotpp_motion_abi", None) not in (1, 2):
         pytest.skip("requires the variable-cell motion extension")
     sim, _ = make(native_weights, "flash", npt=True)
     plan = prepare(sim)

@@ -291,6 +291,7 @@ public:
     uint64_t hotpp_cell_hits()const{return neighbors->hotpp_cell_hits();}
     uint64_t hotpp_cell_refreshes()const{return neighbors->hotpp_cell_refreshes();}
     uint64_t hotpp_motion_packets()const{return neighbors->hotpp_motion_packets();}
+    uint64_t hotpp_affine_hits()const{return neighbors->hotpp_affine_hits();}
     void configure_plan(const std::vector<std::vector<double>>& code,std::vector<T> times,
                         int reduction,int constraint) {
         if(configured || valid || steps || failed)throw std::runtime_error("Cannot replace an active native operator plan");
@@ -393,7 +394,7 @@ void bind_resident_program(py::module_& m) {
     m.attr("operator_plan_abi")=4;
     m.attr("hotpp_replay_abi")=1;
     m.attr("hotpp_geometry64_abi")=1;
-    m.attr("hotpp_motion_abi")=1;
+    m.attr("hotpp_motion_abi")=2;
     m.attr("hotpp_native_bridge_abi")=1;
     m.attr("hotpp_cell_cache_abi")=1;
     m.attr("hotpp_displacement_abi")=1;
@@ -414,6 +415,7 @@ void bind_resident_program(py::module_& m) {
       .def_property_readonly("hotpp_cell_hits",&ResidentProgram::hotpp_cell_hits)
       .def_property_readonly("hotpp_cell_refreshes",&ResidentProgram::hotpp_cell_refreshes)
       .def_property_readonly("hotpp_motion_packets",&ResidentProgram::hotpp_motion_packets)
+      .def_property_readonly("hotpp_affine_hits",&ResidentProgram::hotpp_affine_hits)
       .def("configure_plan",&ResidentProgram::configure_plan)
       .def_property_readonly("instruction_dispatches",&ResidentProgram::dispatched)
       .def("run",&ResidentProgram::run,py::call_guard<py::gil_scoped_release>())

@@ -50,7 +50,8 @@ def counters(plan):
     p = plan.program
     return dict(replays=p.hotpp_replays, calls=p.force_calls, rebuilds=plan.neighbors.rebuild_count,
                 edge_reads=p.hotpp_count_readbacks, cell_hits=p.hotpp_cell_hits,
-                cell_refreshes=p.hotpp_cell_refreshes, motion_packets=getattr(p, "hotpp_motion_packets", 0))
+                cell_refreshes=p.hotpp_cell_refreshes, motion_packets=getattr(p, "hotpp_motion_packets", 0),
+                affine_hits=getattr(p, "hotpp_affine_hits", 0))
 
 
 def measure(sim, plan, steps):
@@ -108,6 +109,7 @@ def profile(sim, args):
     finally:
         plan.program.diagnostics(False)
     return dict(atoms=sim.state.N, backend=args.backend, options=vars(args),
+                virial_parts=report.get("hotpp_virial_parts"),
                 gpu=torch.cuda.get_device_name(), torch=torch.__version__, cupy=cp.__version__,
                 pydyn=root, hotpp=hotpp.__file__, model_sha256=digest(args.model),
                 structure_sha256=digest(args.structure), libraries={str(p): digest(p) for p in modules},

@@ -128,6 +128,13 @@ python tools/benchmark_hotpp_resident.py --model model.pt --structure POSCAR \
 `synchronized_diagnostic` 会在模块间额外同步，用于定位开销，不可相加推算吞吐。
 在不同架构间比较时检查 JSON 中的包路径、扩展指纹和重建次数。
 
+HotPP 常驻 NPT 在准备时用独立输入检查当前 GPU 上的 FP64 动能维里计算。
+`hotpp_virial_parts`（测速 JSON 的 `virial_parts`）为 1 或 5 表示匹配的有序归约分段数。
+没有匹配时保留 cuBLAS。变胞路径的 `affine_hits` 统计小晶胞等仿射场景中，
+直接从位移界限判定是否重建的次数。启用这一项需要重新编译 PyDyn 设备扩展。
+两项均不改变径向函数设置。测速时用 `--inline-radial` 固定插值基线；
+Flash 若使用补偿矩阵，前后均应加 `--compensated`。
+
 频繁记录热力学量时，可给无偏置的 `OptimizedMiaoForceModel` 设置
 `publish_fresh_cache=True`。每次常驻执行段结束时，PyDyn 为普通读取保留一份独立的
 物理结果和输入快照。几何与参数匹配时无需另建诊断图，改变坐标或晶胞后仍重新计算。

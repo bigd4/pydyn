@@ -451,6 +451,11 @@
   box and reduce FP64 winding-corrected motion against the rebuild geometry.
   Use this maximum only for the single-image corner rule. Keep the affine
   fallback and invalidate the device inverse whenever cell metadata changes.
+  Consume diagonal affine bounds only on an exact match to the original
+  solve and an unambiguous reduction decision. Keep the original singular
+  values and threshold. HotPP pressure graphs may specialize the FP64
+  kinetic virial only after unique bitwise scratch agreement with both
+  CaptureBlas and CuPy for the active row count. Retain BLAS on mismatch.
   Publish optional fresh HotPP results only from the plain physical binding
   with owned copies and an exact input snapshot at the completed boundary.
   Reuse validated cell metadata only on a complete FP64 device comparison.
