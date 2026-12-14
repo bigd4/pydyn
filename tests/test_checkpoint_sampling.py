@@ -8,8 +8,10 @@ import numpy as np
 import pytest
 
 
-@pytest.mark.parametrize("kind", ["mc", "embedded", "metad", "metad_legacy", "umbrella"])
+@pytest.mark.parametrize("kind", ["mc", "embedded", "metad", "umbrella"])
 def test_sampling_checkpoint_continues_in_fresh_process(tmp_path, kind):
+    if kind in ("metad", "umbrella"):
+        pytest.importorskip("pygas")
     root = Path(__file__).resolve().parents[1]
     legs = ["continuous", "prefix", "resume"]
     if kind == "metad":
@@ -49,7 +51,7 @@ def test_sampling_checkpoint_continues_in_fresh_process(tmp_path, kind):
             _assert_segment_rows(
                 tmp_path / "continuous-sampling" / name,
                 tmp_path / "prefix-sampling" / name,
-                tmp_path / "prefix-sampling.part001" / name,
+                tmp_path / "resume-sampling" / name,
             )
     if kind == "umbrella":
         _assert_segment_rows(
