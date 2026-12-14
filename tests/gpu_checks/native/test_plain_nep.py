@@ -227,6 +227,28 @@ def test_resident_npt_partial_and_full_pressure_updates(make_plain, reprepare):
                                 getattr(before, name).state_dict(before, accepted))
 
 
+def test_plain_packet_owns_totals_and_rechecks_displacement(make_plain):
+    sim, _ = make_plain("nve")
+    sim.prepare(backend="device")
+    plan = sim._execution_plan.resident_execution
+    assert plan.program.physical_checks and plan.program.physical_motion
+    assert not plan.program.hotpp_native_bridge
+    plan.refresh_at_current_step()
+    builds = plan.neighbors.rebuild_count
+    current = sim.state.r.copy()
+    for move, rebuilds in ((.01, 0), (.149, 0), (.151, 1), (.16, 1)):
+        sim.state.r[:] = current
+        sim.state.r[0, 0] += move
+        plan.refresh_at_current_step()
+        assert plan.neighbors.rebuild_count == builds + rebuilds
+        for key in ("force", "virial"):
+            physical = plan.arrays["physical_" + key]
+            total = plan.arrays[key]
+            assert total.data.ptr != physical.data.ptr
+            cp.testing.assert_array_equal(total, physical)
+    sim.finalize()
+
+
 def test_midstep_native_failure_locks_without_advancing_counters(make_plain):
     from pydyn.dynamics.compiler import PointwiseOp, PointwiseProgram, Store
     from pydyn.dynamics.compiler.ir import literal

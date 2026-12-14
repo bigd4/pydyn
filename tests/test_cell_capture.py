@@ -8,6 +8,30 @@ from pydyn.neighbors import _cell_list as cells
 from tools._cell_capture_reference import two_pass_build_candidates
 
 
+@pytest.mark.parametrize("count", [31, 32, 33, 97, 98, 130])
+def test_periodic_warp_rows_overflow_and_winding(count):
+    """Compare raw scan order, including a row with 97 or more neighbors."""
+    box = np.diag([7., 7., 7.])
+    r = np.random.default_rng(49).uniform(0., .2, (160, 3))
+    r[:count] += 1.
+    r[count:] += 4.
+    r[1::3] += (2**32 + 7) * box[0]
+    # Two bins along each axis. Multiple stencil positions alias the same
+    # bin, but the edges and their winding corrections must stay distinct.
+    out = compare(r, box, [True]*3, 3.)
+    assert out[3] == max(count, 160-count)-1
+
+
+def test_warp_search_budget_and_stencil():
+    from pydyn.neighbors._warp_search import supported
+    limit = (64*1024*1024)//(96*16)
+    one = np.ones(3, dtype=np.int32)
+    assert supported(limit, one, one, [True]*3)
+    assert not supported(limit+1, one, one, [True]*3)
+    assert not supported(96, one, one+1, [True]*3)
+    assert not supported(96, one, one, [True, False, True])
+
+
 def compare(r,h,pbc,radius):
     with cp.cuda.Stream(non_blocking=True) as stream:
         r=cp.asarray(r);box=cp.asarray(h);pbc=np.array(pbc,dtype=bool)

@@ -268,7 +268,10 @@ def add_kernels(owners, native_bridge=False, cell_cache=False, displacement=Fals
     for name in ("hotpp_count", "hotpp_pack"):
         owners[name] = cp.RawKernel(source, name, options=("--fmad=false",))
     if native_bridge:
-        for name in ("hotpp_native_pack", "hotpp_state", "hotpp_geometry", "hotpp_publish"):
+        from ._resident_checks import check_kernels
+        # Keep the original private kernel keys for existing device extensions.
+        owners.update({"hotpp_" + k: v for k, v in check_kernels().items()})
+        for name in ("hotpp_native_pack", "hotpp_publish"):
             owners[name] = cp.RawKernel(source + _NATIVE, name, options=("--fmad=false",))
         if cell_cache:
             owners["hotpp_cell_geometry"] = cp.RawKernel(_CELL_CHECK, "hotpp_cell_geometry",
@@ -384,23 +387,6 @@ extern "C" __global__ void hotpp_native_pack(I edges, I limit, I n,
         offset[3*e] = pad;
         offset[3*e+1] = offset[3*e+2] = 0.f;
     }
-}
-
-extern "C" __global__ void hotpp_state(I n, const double* p, const double* m, int* flag) {
-    const I k = (I)blockIdx.x*blockDim.x + threadIdx.x;
-    int bits = k < 3*n && !isfinite(p[k]) ? 1 : 0;
-    if (k < n) {
-        if (!isfinite(m[k])) bits |= 2;
-        if (!(m[k] > 0.)) bits |= 4;
-    }
-    if (bits) atomicOr(flag, bits);
-}
-
-extern "C" __global__ void hotpp_geometry(I n, const double* r, const double* h,
-    const double* sr, const double* sh, int* flag) {
-    const I k = (I)blockIdx.x*blockDim.x + threadIdx.x;
-    if ((k < 3*n && (sr ? r[k] != sr[k] : !isfinite(r[k]))) ||
-        (k < 9 && (sh ? h[k] != sh[k] : !isfinite(h[k])))) atomicOr(flag, 1);
 }
 
 // Read all physical outputs and materialize independent FP64 arrays.

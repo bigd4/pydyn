@@ -177,6 +177,8 @@
 
 - Search may capture a bounded prefix per row during the count pass, but the count must include every image edge. Preserve original scan order, FP64 distance arithmetic and signed int64 winding reconstruction. Rows exceeding capture capacity must use the exact fill search without truncation or deduplication. Scratch is per-call/current-stream owned and bounded; small systems and sizes beyond the scratch budget retain two-pass search. Frozen two-pass references belong to tests/benchmarks only.
 
+- The shared warp search requires full periodicity and unit stencil reach in every dimension. Keep all 27 stencil visits even when bin IDs repeat. Preserve center order and the order within each bin. Bound the 96-record scratch by 64 MiB and use the general traversal outside its supported domain. Native winding and magnitude checks share one readback and retain the original FP64 matrix products.
+
 - Cell-bin preparation may fuse checked FP64 winding and bin/ID arithmetic, but retain matrix-product arithmetic, the strict finite and |fractional| < 2**40 guard, floor/subtract/scale/clip order, signed integer images, and current-stream status ownership. Fixed-length histogram counting is allowed only for internally generated, clipped IDs with a proven allocation bound; arbitrary IDs retain generic validation. Fully periodic bounds are constants; mixed/nonperiodic bounds still use coordinate extrema. Unsupported storage or bin ranges retain the generic path. Search, skin and rebuild rules remain independent.
 
 - Exact geometry status reductions use per-call, current-stream-owned flags. Preserve numeric FP64 equality (NaN misses and signed-zero equality), every coordinate/cell/species element, integer widths, generic-storage fallback, and independent PBC/parameter checks. Frozen mask reductions belong only to test/benchmark tooling.
@@ -453,7 +455,7 @@
   fallback and invalidate the device inverse whenever cell metadata changes.
   Consume diagonal affine bounds only on an exact match to the original
   solve and an unambiguous reduction decision. Keep the original singular
-  values and threshold. HotPP pressure graphs may specialize the FP64
+  values and threshold. Native pressure graphs may specialize the FP64
   kinetic virial only after unique bitwise scratch agreement with both
   CaptureBlas and CuPy for the active row count. Retain BLAS on mismatch.
   Publish optional fresh HotPP results only from the plain physical binding
@@ -463,3 +465,11 @@
   Copy results into owned FP64 buffers. Never serialize CUDA graph handles.
   Rebuild after restore and verify energy, force and virial against same-weight
   FP64 inference with independently generated ASE neighbors.
+
+- Native physical-only checks must retain the independent state, geometry,
+  output and commit boundaries. Publish owned FP64 totals from strided
+  physical forces. Delay the inverse only when the cell was validated and
+  the current decision does not require it. Preserve the full sampling
+  height check and materialize the current inverse before search or selection.
+  Reload constant targets at every native chunk entry. Resolve ramps every
+  step and keep model hooks on their original validation path.

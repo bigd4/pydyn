@@ -256,9 +256,17 @@ class ResidentExecution:
             self.hotpp.motion = (config is not None and self.hotpp.displacement
                                   and service.skin > 0 and motion_abi in (1, 2))
             if self.hotpp.motion:
-                from ._hotpp_motion import motion_kernel
+                from ._resident_motion import motion_kernel
                 self.kernel_owners["hotpp_motion"] = motion_kernel(affine=motion_abi == 2)
             kernels.update({k: v.kernel.ptr for k, v in self.kernel_owners.items() if k.startswith("hotpp_")})
+        elif not self.binding.cv_size and getattr(module, "physical_checks_abi", None) == 1:
+            from ._resident_checks import physical_kernels
+            from ._resident_motion import motion_kernel
+            checks = physical_kernels()
+            if service.skin > 0:
+                checks["resident_motion"] = motion_kernel(affine=True, fixed=True)
+            self.kernel_owners.update(checks)
+            kernels.update({name: kernel.kernel.ptr for name, kernel in checks.items()})
         self.neighbors = module.NativeNeighbors(self.tensors['r'],self.tensors['h'],service.cutoff,service.skin,
             *self.binding.neighbor_parameters(service),kernels)
         self.neighbors.set_policy({'lammps':0,'deformation':1,'rebuild':2}[service.cell_policy])
@@ -270,7 +278,7 @@ class ResidentExecution:
         self.virial_parts = None
         if config is not None:
             self.blas = _native_npt.CaptureBlas()
-            if self.hotpp is not None:
+            if self.hotpp is not None or not self.binding.cv_size:
                 from . import _resident_virial
                 self.virial_parts = _resident_virial.select(self.blas, state.N)
             # Reuse fixed BLAS/LU scratch so pointer-array setup is outside capture.

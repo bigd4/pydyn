@@ -404,7 +404,12 @@ class Simulation(CheckpointDriver):
                         readback_boundaries.append("HotPP current cell and motion status")
                     elif hotpp.displacement:
                         native_fragments.append("HotPP fixed-cell Verlet check")
-            if hotpp and native.virial_parts is not None:
+            if not hotpp and getattr(native.program, "physical_checks", False):
+                native_fragments.append("Grouped FP64 state and physical force checks")
+                readback_boundaries.append("state, geometry and physical output status")
+                if native.program.physical_motion:
+                    native_fragments.append("Validated cell and displacement packet")
+            if native.virial_parts is not None:
                 native_fragments.append("Ordered FP64 kinetic virial")
             if plan.resident_execution.binding.cv_size:
                 readback_boundaries.extend(["dynamic sampling pair count", "sampling output and commit validation"])

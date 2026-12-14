@@ -21,7 +21,7 @@ class NativeNeighbors {
     struct CellCache {
         Tensor host, device, inverse, height;
         double magnitude=0.;
-    } hotpp_cell;
+    } validated_cell;
     uint64_t cell_hits=0,cell_refreshes=0,displacement_hits=0,displacement_uncertain=0;
     uint64_t motion_packets=0,affine_hits=0;
     struct MotionPacket {
@@ -29,6 +29,13 @@ class NativeNeighbors {
         double maximum2=0.;
         bool reuse=false;
         bool affine_decision(const Tensor& deformation, double threshold, bool& expired) const;
+        bool fixed_decision(double threshold, bool& expired) const {
+            const auto* bounds=host.data_ptr<double>()+12;
+            if(bounds[0]>=threshold)expired=true;
+            else if(bounds[1]<threshold)expired=false;
+            else return false;
+            return true;
+        }
     };
     MotionPacket read_motion();
     void require_inverse();
@@ -59,6 +66,12 @@ class NativeNeighbors {
         return first+second;
     }
     Tensor heights(const Tensor& inverse) {return torch::reciprocal(torch::sqrt((inverse*inverse).sum(0)));}
+    bool build_rows(const Tensor& wrapped, const Tensor& winding, const Tensor& atom_bins,
+                    const Tensor& starts, const Tensor& contents, const int64_t* bins,
+                    const int* reaches, double radius2);
+    void build_general_rows(const Tensor& wrapped, const Tensor& winding, const Tensor& atom_bins,
+                            const Tensor& starts, const Tensor& contents, const int64_t* bins,
+                            const int* reaches, double radius2);
     void rebuild(const Tensor& box,const Tensor& inverse,const Tensor& cached_height);
 public:
     NativeNeighbors(Tensor positions,Tensor cell,double radius,double pad,double sample,int64_t max_neighbors,
@@ -75,7 +88,7 @@ public:
         count_=torch::zeros({},r.options().dtype(torch::kInt64));
     }
     void set_policy(int value){if(value<0 || value>2)throw std::invalid_argument("Invalid cell policy");cell_policy=value;}
-    void prepare(bool check_sampling_cell=true, Tensor hotpp_status={}, bool cache_cell=false,
+    void prepare(bool check_sampling_cell=true, Tensor status={}, bool cache_cell=false,
                  bool fuse_displacement=false);
     bool supports_hotpp_displacement() const {
         return kernels.count("hotpp_displacement_geometry") && kernels.at("hotpp_displacement_geometry");
@@ -91,7 +104,15 @@ public:
     uint64_t hotpp_affine_hits() const {return affine_hits;}
     bool stage_hotpp(Tensor i, Tensor j, Tensor offsets, double cutoff2, Tensor coordinates={});
 
-    // Optional native_cuda bridge. Only the C++ resident loop has access to
+    bool has_kernel(const char* name) const {
+        auto it=kernels.find(name);
+        return it!=kernels.end() && it->second;
+    }
+    bool owns_geometry(const Tensor& positions,const Tensor& cell) const {
+        return r.is_same(positions) && h.is_same(cell);
+    }
+
+    // Optional HotPP bridge. Only the C++ resident loop has access to
     // these launches. The Python preparation owns the corresponding modules.
     bool hotpp_bridge_matches(const Tensor& positions, const Tensor& cell) const {
         if(r.data_ptr()!=positions.data_ptr() || h.data_ptr()!=cell.data_ptr() ||
@@ -100,7 +121,7 @@ public:
             if(!kernels.count(name) || !kernels.at(name)) return false;
         return true;
     }
-    template<class... Args> void hotpp_check(const char* name,Args... args) {
+    template<class... Args> void check(const char* name,Args... args) {
         launch(name,unsigned((std::max<int64_t>(3*n,9)+255)/256),256,0,n,args...);
     }
     void select();
