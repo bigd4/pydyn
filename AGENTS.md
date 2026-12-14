@@ -100,6 +100,9 @@
 - Real HotPP integration checks run as standalone scripts under
   `tests/gpu_checks/`: the shared pytest fixtures mock Torch. Compare identical
   weights and retain an independent ASE-neighbor/FP64 reference for E/F/virial.
+  Match native_cuda coordinate and image-offset precision to the captured graph
+  in both packing paths. Require the geometry64 extension ABI for FP64 inputs.
+  Verify installed wheels outside the checkout with isolated Python imports.
 
 - Keep reproducible tests under `tests/` for public behavior, scientific definitions, and meaningful regressions.
 - During development and PR review, batch related edits and run only the tests covering the affected behavior. Record the results in the PR and reuse passing results until relevant changes or new evidence warrant a rerun.
@@ -425,3 +428,26 @@
   so earlier direction or geometry calls cannot drop later radial derivatives.
   Real Torch spin-field tests run separately under tests/gpu_checks/spin_fields
   to avoid Torch mocks.
+
+
+- The native HotPP replay ABI is independent of the operator plan and NEP ABI.
+  Only explicit native_cuda requests may probe or load HotPP's native library.
+  Keep staged auto on Flash and native-only tests out of default sampling collection.
+  Freeze compensated projections in resident signatures and distinguish
+  enabled compensation in physical IDs and checkpoint identity. Preserve
+  legacy disabled identities and omit the optional keyword when disabled.
+  Keep the exact built-in staged provider, checked shared full view and model
+  identity guards. Capture a private replay on independent geometry, own it
+  through the last launch and allow checked observer inference to recapture
+  independently. Native CUDA replay uses fresh_native() and keeps the private
+  executable owner alive. Validate its handle and buffer identities at chunk
+  boundaries. Compact all current FP64 physical image edges stably, pad
+  every unused slot beyond cutoff and reject overflow before input writes.
+  Only omit the count readback if the current candidate count proves the
+  bound. Group checks within their existing boundaries only. Keep optional
+  native I/O independent of biased execution and restart identity.
+  Reuse validated cell metadata only on a complete FP64 device comparison.
+  Keep the most recent validated cell separate from the Verlet build reference.
+  Copy results into owned FP64 buffers. Never serialize CUDA graph handles.
+  Rebuild after restore and verify energy, force and virial against same-weight
+  FP64 inference with independently generated ASE neighbors.

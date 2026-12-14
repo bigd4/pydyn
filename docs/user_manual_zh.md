@@ -36,6 +36,93 @@ PyDyn 支持 Python 3.10 及更高版本，并需要匹配的 CuPy/CUDA 环境�
 
 ## 加速 HotPP 简明教程
 
+在 Linux x86-64 集群上可直接安装，无需 Windows 或 WSL。先在已分配的 GPU 节点上
+加载 CUDA Toolkit 12.8 或 12.9（含 nvcc）、兼容的 GCC 和 g++。还需可用的 NVIDIA
+驱动和 curl。脚本根据 PATH 中的 nvcc 选择对应的 PyTorch 2.11.0 和安装目录。
+在本分支根目录运行
+
+```bash
+bash install.sh
+source .venv-cu129/activate-pydyn  # CUDA 12.8 用 .venv/activate-pydyn
+```
+
+脚本优先探测 PATH 中的 CPython 3.10–3.12（含 venv、ensurepip 和开发头文件）。
+找不到时会下载并校验 uv，再安装 Python 3.10。指定解释器可用 `PYTHON=python3.10 bash install.sh`。
+已有环境会沿用原 Python 版本，换版本请指定新的 `PYDYN_ENV`。
+
+如果计算节点无法联网，可分两步完成。登录节点和计算节点需要使用相同的 Linux 环境，
+并共享源码、Python 安装路径、虚拟环境和缓存目录（包括 `XDG_CACHE_HOME` 和 `UV_CACHE_DIR`）。
+
+```bash
+# 联网的登录节点，加载与计算节点相同的 CUDA 模块，无需 GPU
+bash install.sh --prepare
+# 已分配的 GPU 节点，加载相同的 Python 模块及 CUDA、编译器后执行
+bash install.sh --offline
+source .venv-cu129/activate-pydyn  # CUDA 12.8 用 .venv/activate-pydyn
+```
+
+若登录节点没有 nvcc，默认准备 12.8。准备 12.9 时请用 `PYDYN_CUDA=12.9 bash install.sh --prepare`。
+首次安装完成后，后续作业加载相同模块并激活环境即可。在不同 GPU 架构的节点上首次安装时，
+建议分别指定环境目录。不要从多个作业同时写入同一环境。
+
+脚本下载并校验指定版本的 HotPP，安装 CUDA 版 PyTorch 和 CuPy，按所有可见 GPU
+的计算能力编译 PyDyn。在第一张可见 GPU 上，脚本用同一份临时 GaN 测试权重分别跑
+Flash 和 Native CUDA 常驻 NPT，核对 CUDA Graph 回放以及能量、力、维里与 FP64
+参考结果的误差。看到两行 `PASS` 和 `Ready` 后再使用。Native CUDA 首次使用某个
+架构时会自动编译并缓存。测试无需用户模型，生产前仍需验证实际权重。
+
+已有其他虚拟环境时可用 `PYDYN_ENV=$HOME/venvs/pydyn bash install.sh`，
+随后执行 `source "$HOME/venvs/pydyn/activate-pydyn"`。新终端也需激活。
+用 `CUDA_VISIBLE_DEVICES` 选择 GPU，用 `CUDA_HOME` 指定工具包。
+可用 `HOTPP_SOURCE=../HotPP` 改用自己信任的本地源码，此时跳过下载和版本校验。
+安装的是 wheel，源码改动后需重新执行安装。普通 PyDyn 用户可跳过此流程。
+
+[H–He NPT 样例](../examples/dynamics/npt-hotpp-hhe/README.md) 要求 Flash 常驻执行。
+用 `--temperature-K` 和 `--pressure-GPa` 指定温压，`--stop-after-equil` 在平衡终点存档，
+检查后用同一任务目录和 `--resume` 进入生产段。
+
+在下方示例命令中增加 `--resident --backend flash` 可要求原生常驻执行，也可选择 `fused` 或 `fast`。
+示例在常驻 NVE 下使用标准 Velocity Verlet。Flash 的 `--inline-radial` 和 `--compensated`
+分别启用径向插值和补偿式矩阵乘法。两个选项相互独立，默认关闭。启用前请用自己的权重核对数值误差。
+同时启用的 Python 写法如下。
+
+```python
+provider = OptimizedMiaoForceModel(
+    None, model_file="model.eager.pt", backend="flash",
+    radial_table="inline", compensated=True,
+)
+```
+
+HotPP Native CUDA 是可选后端。默认仍为 `fast`，PyDyn 使用固定输入缓冲区时，
+`backend="auto"` 直接选择 Flash。仅显式指定 `native_cuda` 时才加载该后端。
+使用 Flash resident 仍需编译 PyDyn 自身的设备扩展。
+
+安装支持原生 CUDA 后端的 HotPP 和含 nvcc 的 CUDA 工具包后，短程 MiaoNet 的冻结模型
+可选择 `backend="native_cuda"`。默认 `radial_table=False, compensated=False`，
+直接在 CUDA 上计算 Bessel 基函数和径向网络。通用示例中用 `--backend native_cuda`
+选择该后端。需要插值时另加 `--inline-radial` 或设置 `radial_table="inline"`。
+该后端不接受 `radial_table=True` 和 `fuse_radial=True`。
+另加 `--resident` 要求使用原生常驻积分循环。
+不带偏置的 native_cuda 常驻执行默认启用 `native_bridge=True`。扩展支持时会合并
+输入输出复制和校验，准备报告的 `hotpp_native_bridge` 与 `hotpp_native_bridge_reason`
+会注明实际选择和原因。设置 `native_bridge=False` 可使用原有的图重放接口。
+当扩展支持且九个晶胞分量均未改变时，默认复用已验证的晶胞信息。准备报告的
+`hotpp_cell_cache` 和 `hotpp_cell_cache_reason` 记录选择和原因。可用
+`native_cell_cache=False` 单独关闭此优化。每次更新几何仍检查坐标和物理边。
+续跑时保持后端名称、插值和精度选项与存档时一致。
+用 `--checkpoint-every 1000` 定期存档，续跑加 `--resume previous/latest.npz --outdir new-run`，
+保持模型选项相同，步数表示新增步数。请使用新的输出目录。
+
+常驻路径需要冻结的短程 FP32 eager 模型、支持分散补边和固定输入缓冲区的 HotPP、
+全周期 FP64 状态及通过 `PYDYN_WITH_TORCH=ON` 构建的匹配扩展。
+用 `model_file=` 可按文件内容识别模型。内存模型要支持完整重启，需提供 `checkpoint_identity()`。
+在构建力计算器前调用 `SharedNeighborList.bind({"physical": provider}, skin=0.5)`。
+执行 `sim.prepare(backend="device")` 后检查 `execution_type == "resident"` 和 HotPP 片段。
+有向边容量默认按准备时的邻居数、HotPP 扩容系数和对齐要求确定，运行时固定。
+可通过 `resident_edge_capacity=` 或 `--edge-capacity` 增大容量。超限后从完整存档用更大容量恢复。
+联用静态 pyGAS 时选支持 HotPP replay ABI 1 的独立包，两个分量权重均为 1，共享近邻，
+请求能量、力和维里，唯一 hook 为同一个静态 pairs_v1 TorchScript 偏置。
+
 ### 1. 准备环境和模型
 
 需要同一个 Python 环境能导入 CUDA 版 PyTorch、CuPy、ASE、PyDyn 和带

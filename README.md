@@ -37,6 +37,36 @@ exactly one CuPy package for your environment before running PyDyn.
 
 ## Installation
 
+### HotPP Flash and Native CUDA resident
+
+From this branch's root on a Linux x86-64 GPU node, with CPython 3.10–3.12
+(venv, ensurepip and headers), CUDA Toolkit 12.8 or 12.9, a compatible NVIDIA driver and GPU,
+GCC with g++ and curl, run
+
+```bash
+bash install.sh
+source .venv-cu129/activate-pydyn  # CUDA 12.8 uses .venv/activate-pydyn
+```
+
+Native Linux requires no Windows tools. The installer searches PATH for a
+compatible Python. Use `PYTHON=python3.10 bash install.sh` to select one.
+The first nvcc on PATH selects cu128 or cu129. Load the same modules in both stages.
+Without nvcc on the login node, use `PYDYN_CUDA=12.9 bash install.sh --prepare`
+to target CUDA 12.9. Preparation otherwise defaults to 12.8 when nvcc is absent.
+For compute nodes without internet, run `bash install.sh --prepare` on a
+connected login node, then `bash install.sh --offline` on the GPU node with
+the same shared checkout, Python installation, environment and caches.
+
+The installer creates a dedicated environment, fetches pinned HotPP source,
+builds PyDyn for the visible GPU architectures and checks both backends on
+the first visible GPU. Wait for two `PASS` lines and `Ready`. Use
+`--resident --backend flash` or `--resident --backend native_cuda` with
+[`examples/hotpp_dynamics.py`](examples/hotpp_dynamics.py).
+[Installation options](docs/user_manual.md#accelerated-hotpp-quick-start) ·
+[中文说明](docs/user_manual_zh.md#加速-hotpp-简明教程)
+
+### General development installation
+
 Clone the repository with its submodules:
 
 ```bash

@@ -41,7 +41,75 @@ class ResidentProgram {
 
     using Nep=int(*)(void*,const double*,const int*,const long long*,const long long*,const double*,int);
     using Error=const char*(*)();
-    Nep nep; Error error;void* engine;
+    Nep nep=nullptr;
+    Error error=nullptr;
+    void* engine=nullptr;
+    // configure_hotpp keeps the private Torch replay (and its memory pool)
+    // alive through this object's last launch. Never destroy a borrowed exec.
+    cudaGraphExec_t hotpp=nullptr;
+    cudaEvent_t hotpp_done=nullptr;
+    double hotpp_cutoff2=0.;
+    int64_t hotpp_calls=0,hotpp_count_reads=0;
+    T hotpp_status;
+    bool cache_hotpp_cell=false,fuse_hotpp_displacement=false;
+    bool matches_geometry() {
+        if(!hotpp_status.defined())
+            return torch::equal(snapshot_r,a.at("r")) && torch::equal(snapshot_h,a.at("h"));
+        hotpp_status.zero_();
+        neighbors->hotpp_check("hotpp_geometry",ptr("r"),ptr("h"),snapshot_r.data_ptr<double>(),
+                               snapshot_h.data_ptr<double>(),hotpp_status.data_ptr<int>());
+        return hotpp_status.item<int>()==0;
+    }
+    void validate_state() {
+        hotpp_status.zero_();
+        neighbors->hotpp_check("hotpp_state",ptr("p"),ptr("m"),hotpp_status.data_ptr<int>());
+        const int flags=hotpp_status.item<int>();
+        if(flags&1)throw std::runtime_error("Non-finite resident momenta");
+        if(flags&2)throw std::runtime_error("Non-finite resident masses");
+        if(flags&4)throw std::runtime_error("Masses must be positive");
+    }
+    int publish_hotpp() {
+        hotpp_status.zero_();
+        neighbors->hotpp_check("hotpp_publish",ptr("hp_energy"),a.at("hp_forces").data_ptr<float>(),
+                               a.count("hp_virial")?a.at("hp_virial").data_ptr<float>():nullptr,
+                               ptr("energy"),ptr("physical_force"),ptr("physical_virial"),
+                               ptr("force"),ptr("virial"),ptr("r"),ptr("h"),
+                               snapshot_r.data_ptr<double>(),snapshot_h.data_ptr<double>(),
+                               hotpp_status.data_ptr<int>());
+        return hotpp_status.item<int>();
+    }
+    int replay_hotpp(cudaStream_t stream) {
+        torch::NoGradGuard guard;
+        auto& energy=a.at("energy");
+        stage("hotpp_inputs",[&]{
+            const bool bridge=hotpp_status.defined();
+            if(neighbors->stage_hotpp(a.at("hp_i"),a.at("hp_j"),a.at("hp_offset"),hotpp_cutoff2,
+                                      bridge ? a.at("hp_coordinate") : T{})) ++hotpp_count_reads;
+            if(!bridge)a.at("hp_coordinate").copy_(a.at("r"));
+        });
+        stage("hotpp_graph",[&]{
+            cuda_checked(cudaGraphLaunch(hotpp,stream));
+            auto status=cudaEventRecord(hotpp_done,stream);
+            if(status!=cudaSuccess)cudaStreamSynchronize(stream);
+            cuda_checked(status);
+            ++hotpp_calls;
+        });
+        int flags=0;
+        stage("hotpp_outputs",[&]{
+            if(hotpp_status.defined()) {
+                flags=publish_hotpp();
+                if(flags&1)throw std::runtime_error("Non-finite resident HotPP energy");
+                return;
+            }
+            energy.copy_(a.at("hp_energy").reshape({}));
+            a.at("physical_force").copy_(a.at("hp_forces"));
+            if(a.count("hp_virial"))
+                a.at("physical_virial").copy_(a.at("hp_virial").reshape({3,3}));
+            else a.at("physical_virial").zero_(); // No pressure operators.
+            finite(energy,"HotPP energy");
+        });
+        return flags;
+    }
     double kt,dof,units,pressure_dof;
     int chain_length;
     int64_t cv_size;
@@ -71,15 +139,30 @@ class ResidentProgram {
         }
     }
     void forces(cudaStream_t stream) {
-        if(valid && torch::equal(snapshot_r,a.at("r")) && torch::equal(snapshot_h,a.at("h")))return;
-        stage("neighbors",[&]{neighbors->prepare();});
+        if(valid && matches_geometry())return;
+        stage("neighbors",[&]{neighbors->prepare(!hotpp || bool(model),hotpp_status,
+                                                 cache_hotpp_cell,fuse_hotpp_displacement);});
         if(model)stage("sampling_pairs",[&]{neighbors->select();});
+        if(hotpp) {
+            const int flags=replay_hotpp(stream);
+            if(hotpp_status.defined()) {
+                // No sampler on this route. The same checked packet owns
+                // separate FP64 totals, physical arrays and geometry snapshots.
+                ++calls;
+                if(flags&2)throw std::runtime_error("Non-finite resident physical force");
+                if(flags&4)throw std::runtime_error("Non-finite resident physical virial");
+                valid=true;
+                return;
+            }
+        } else {
+        if(!nep)throw std::runtime_error("Missing resident physical provider");
         auto c=neighbors->candidates();
         stage("nep",[&]{if(nep(engine,ptr("r"),c[1].data_ptr<int>(),reinterpret_cast<const long long*>(c[3].data_ptr<int64_t>()),
                reinterpret_cast<const long long*>(c[2].data_ptr<int64_t>()),ptr("h"),neighbors->max_neighbors()))
             throw std::runtime_error(error());});
-        ++calls;
         stage("nep_reduce",[&]{graphs[reduction_graph]->launch(stream);}); // Original CuPy energy/virial reductions.
+        }
+        ++calls;
         if(model) {
         auto pairs=neighbors->packet();
         stage("sampling_handoff",[&]{
@@ -113,11 +196,15 @@ public:
         double pdof,int plen,int64_t dimensions):a(std::move(arrays)),input(std::move(inputs)),graphs(std::move(segments)),neighbors(neighbor),
         kt(temperature),dof(thermal_dof),units(conversion),pressure_dof(pdof),chain_length(plen),cv_size(dimensions) {
         if(cv_size<0)throw std::invalid_argument("Positive CV dimension required");
-        if(bridge.size()!=3 || axes.size()!=3 || graphs.empty())throw std::invalid_argument("Invalid resident program packet");
+        if((!bridge.empty() && bridge.size()!=3) || axes.size()!=3)throw std::invalid_argument("Invalid resident program packet");
         flow.n=a.at("r").size(0);flow.dt=dt;flow.half_dt=dt*.5;flow.force_scale=scale;flow.count=0;
         for(int k=0;k<3;++k){flow.axes[k]=axes[k];if(axes[k]>=0)++flow.count;}
         for(auto& item:a)if(!item.second.is_cuda() || item.second.device()!=a.at("r").device())throw std::invalid_argument("Resident tensors must share a CUDA device");
-        nep=reinterpret_cast<Nep>(bridge[0]);error=reinterpret_cast<Error>(bridge[1]);engine=reinterpret_cast<void*>(bridge[2]);
+        if(!bridge.empty()){
+            nep=reinterpret_cast<Nep>(bridge[0]);
+            error=reinterpret_cast<Error>(bridge[1]);
+            engine=reinterpret_cast<void*>(bridge[2]);
+        }
         if(std::getenv("PYDYN_CUDA_TRACE")){
             nvtx_library=dlopen("libnvToolsExt.so.1",RTLD_NOW|RTLD_LOCAL);
             if(nvtx_library){push=reinterpret_cast<int(*)(const char*)>(dlsym(nvtx_library,"nvtxRangePushA"));pop=reinterpret_cast<int(*)()>(dlsym(nvtx_library,"nvtxRangePop"));}
@@ -129,11 +216,84 @@ public:
         // The original artifact owns forward, backward and virial calculation.
         if(cv_size)model=std::make_unique<ScriptRunner>(artifact,a.at("r").device().index());
     }
-    ~ResidentProgram(){if(nvtx_library)dlclose(nvtx_library);}
+    ~ResidentProgram(){
+        if(hotpp_done){
+            cudaEventSynchronize(hotpp_done);
+            cudaEventDestroy(hotpp_done);
+        }
+        if(nvtx_library)dlclose(nvtx_library);
+    }
+    void configure_hotpp(py::object replay, double cutoff2) {
+        if(configured || failed || nep || hotpp || valid || steps || !std::isfinite(cutoff2) || cutoff2<=0.)
+            throw std::invalid_argument("Invalid resident HotPP binding");
+        const auto limit=a.at("hp_i").numel();
+        auto check=[&](const char* key,at::ScalarType dtype,std::vector<int64_t> shape) {
+            const auto& t=a.at(key);
+            TORCH_CHECK(t.scalar_type()==dtype && t.is_contiguous() &&
+                        t.sizes()==torch::IntArrayRef(shape),"Invalid HotPP buffer: ",key);
+        };
+        TORCH_CHECK(limit>0 && limit<=INT_MAX,"Invalid HotPP edge capacity");
+        check("hp_i",torch::kInt64,{limit});
+        check("hp_j",torch::kInt64,{limit});
+        const auto geometry=a.at("hp_coordinate").scalar_type();
+        TORCH_CHECK(geometry==torch::kFloat32 || geometry==torch::kFloat64,"Invalid HotPP geometry dtype");
+        check("hp_offset",geometry,{limit,3});
+        check("hp_coordinate",geometry,{flow.n,3});
+        check("hp_forces",torch::kFloat32,{flow.n,3});
+        TORCH_CHECK(a.at("hp_energy").numel()==1,"Invalid HotPP energy");
+        TORCH_CHECK(!flow.count || a.count("hp_virial"),"Missing HotPP pressure output");
+        auto handle=replay.attr("graph").attr("raw_cuda_graph_exec")().cast<uintptr_t>();
+        if(!handle)throw std::invalid_argument("Missing HotPP CUDA Graph executable");
+        cuda_checked(cudaEventCreateWithFlags(&hotpp_done,cudaEventDisableTiming));
+        hotpp=reinterpret_cast<cudaGraphExec_t>(handle);
+        hotpp_cutoff2=cutoff2;
+    }
+    void enable_hotpp_native_bridge() {
+        if(!hotpp || configured || failed || valid || steps || model || cv_size || hotpp_status.defined()
+           || !neighbors->hotpp_bridge_matches(a.at("r"),a.at("h")))
+            throw std::invalid_argument("Invalid HotPP native I/O bridge");
+        auto check=[&](const char* name,at::ScalarType type,int64_t count) {
+            const auto& t=a.at(name);
+            TORCH_CHECK(t.scalar_type()==type && t.numel()==count && t.is_contiguous(),
+                        "Invalid HotPP native I/O buffer: ",name);
+        };
+        for(auto key:{"p","r","force","physical_force"})check(key,torch::kFloat64,3*flow.n);
+        for(auto key:{"h","virial","physical_virial"})check(key,torch::kFloat64,9);
+        for(auto key:{"hp_energy","energy"})check(key,torch::kFloat64,1);
+        if(a.count("hp_virial"))check("hp_virial",torch::kFloat32,9);
+        check("m",torch::kFloat64,flow.n);
+        TORCH_CHECK(a.at("force").data_ptr()!=a.at("physical_force").data_ptr() &&
+                    a.at("virial").data_ptr()!=a.at("physical_virial").data_ptr(),
+                    "HotPP native I/O requires independent physical buffers");
+        snapshot_r=torch::empty_like(a.at("r"));
+        snapshot_h=torch::empty_like(a.at("h"));
+        hotpp_status=torch::empty({},a.at("r").options().dtype(torch::kInt32));
+    }
+    int64_t hotpp_replays()const{return hotpp_calls;}
+    int64_t hotpp_count_readbacks()const{return hotpp_count_reads;}
+    bool hotpp_native_bridge()const{return hotpp_status.defined();}
+    void enable_hotpp_cell_cache() {
+        if(!hotpp_status.defined() || configured || failed || valid || steps || cache_hotpp_cell
+           || !neighbors->supports_hotpp_cell_cache())
+            throw std::invalid_argument("Invalid HotPP cell cache binding");
+        cache_hotpp_cell=true;
+    }
+    void enable_hotpp_displacement() {
+        if(!cache_hotpp_cell || configured || failed || valid || steps || fuse_hotpp_displacement
+           || !neighbors->supports_hotpp_displacement())
+            throw std::invalid_argument("Invalid HotPP displacement binding");
+        fuse_hotpp_displacement=true;
+    }
+    bool hotpp_displacement()const{return fuse_hotpp_displacement;}
+    uint64_t hotpp_displacement_hits()const{return neighbors->hotpp_displacement_hits();}
+    uint64_t hotpp_displacement_uncertain()const{return neighbors->hotpp_displacement_uncertain();}
+    bool hotpp_cell_cache()const{return cache_hotpp_cell;}
+    uint64_t hotpp_cell_hits()const{return neighbors->hotpp_cell_hits();}
+    uint64_t hotpp_cell_refreshes()const{return neighbors->hotpp_cell_refreshes();}
     void configure_plan(const std::vector<std::vector<double>>& code,std::vector<T> times,
                         int reduction,int constraint) {
         if(configured || valid || steps || failed)throw std::runtime_error("Cannot replace an active native operator plan");
-        if(code.empty() || code.size()>384 || reduction<0 || reduction>=(int)graphs.size()
+        if(code.empty() || code.size()>384 || (hotpp ? reduction!=-1 : (reduction<0 || reduction>=(int)graphs.size()))
            || constraint < -1 || constraint >= (int)graphs.size())throw std::invalid_argument("Invalid native operator plan resources");
         std::vector<Instruction> checked;
         for(const auto& row:code) {
@@ -208,13 +368,16 @@ public:
                     double stress[6];for(int k=0;k<6;++k){stress[k]=scheduled(schedules[k+1],clock);if(!std::isfinite(stress[k]))throw std::invalid_argument("Stress must be finite");}
                     launch_parameters(ptr("thermal0"),ptr("thermal1"),ptr("stress"),dof,kt,units,stress,stream);
                 }
-                finite(a.at("p"),"momenta");finite(a.at("m"),"masses");
-                if(!(a.at("m")>0).all().item<bool>())throw std::runtime_error("Masses must be positive");
+                if(hotpp_status.defined())validate_state();
+                else {
+                    finite(a.at("p"),"momenta");finite(a.at("m"),"masses");
+                    if(!(a.at("m")>0).all().item<bool>())throw std::runtime_error("Masses must be positive");
+                }
                 if(!configured)throw std::runtime_error("Resident execution requires a configured operator plan");
                 execute_plan(stream);
                 // A second validation at commit is intentional; no validity cache.
                 stage("commit",[&]{if(model)validate_output();
-                if(!torch::equal(snapshot_r,a.at("r")) || !torch::equal(snapshot_h,a.at("h")))throw std::runtime_error("Unnotified resident geometry mutation");
+                if(!matches_geometry())throw std::runtime_error("Unnotified resident geometry mutation");
                 ++committed;});
                 clock+=flow.dt;++steps;
             }
@@ -227,9 +390,27 @@ public:
 void bind_resident_program(py::module_& m) {
     m.attr("active_axis_mtk") = true;
     m.attr("operator_plan_abi")=4;
+    m.attr("hotpp_replay_abi")=1;
+    m.attr("hotpp_geometry64_abi")=1;
+    m.attr("hotpp_native_bridge_abi")=1;
+    m.attr("hotpp_cell_cache_abi")=1;
+    m.attr("hotpp_displacement_abi")=1;
     py::class_<ResidentProgram>(m,"ResidentProgram")
       .def(py::init<std::map<std::string,torch::Tensor>,std::map<std::string,torch::Tensor>,std::vector<std::shared_ptr<DeviceGraph>>,
          std::shared_ptr<NativeNeighbors>,py::bytes,std::vector<uintptr_t>,std::vector<int>,double,double,double,double,double,double,int,int64_t>())
+      .def("configure_hotpp",&ResidentProgram::configure_hotpp,py::keep_alive<1,2>())
+      .def_property_readonly("hotpp_replays",&ResidentProgram::hotpp_replays)
+      .def("enable_hotpp_native_bridge",&ResidentProgram::enable_hotpp_native_bridge)
+      .def_property_readonly("hotpp_native_bridge",&ResidentProgram::hotpp_native_bridge)
+      .def_property_readonly("hotpp_count_readbacks",&ResidentProgram::hotpp_count_readbacks)
+      .def("enable_hotpp_cell_cache",&ResidentProgram::enable_hotpp_cell_cache)
+      .def("enable_hotpp_displacement",&ResidentProgram::enable_hotpp_displacement)
+      .def_property_readonly("hotpp_displacement",&ResidentProgram::hotpp_displacement)
+      .def_property_readonly("hotpp_displacement_hits",&ResidentProgram::hotpp_displacement_hits)
+      .def_property_readonly("hotpp_displacement_uncertain",&ResidentProgram::hotpp_displacement_uncertain)
+      .def_property_readonly("hotpp_cell_cache",&ResidentProgram::hotpp_cell_cache)
+      .def_property_readonly("hotpp_cell_hits",&ResidentProgram::hotpp_cell_hits)
+      .def_property_readonly("hotpp_cell_refreshes",&ResidentProgram::hotpp_cell_refreshes)
       .def("configure_plan",&ResidentProgram::configure_plan)
       .def_property_readonly("instruction_dispatches",&ResidentProgram::dispatched)
       .def("run",&ResidentProgram::run,py::call_guard<py::gil_scoped_release>())

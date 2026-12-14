@@ -1471,3 +1471,45 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
 可选真实 HOTPP 测试使用相同权重和独立 ASE 近邻/FP64 对照。
 `tools.validate_spin_fields` 接受外部已加载模型及 ASE full 标签，明确记录 Tesla
 换算，将拟合误差与适配误差分开，仅做至多 8 步的验证。
+
+### HotPP 常驻执行
+
+用 `python -m tests.gpu_checks.hotpp_without_native` 在禁止导入 `hotpp.native_cuda` 的进程中检查图重放、诊断和重启。
+联用独立 pyGAS 的 Native CUDA 专项可单独运行
+`python -m pytest tests/gpu_checks/sampling/native_cuda_hotpp.py --confcutdir=tests/gpu_checks/sampling`。
+
+flash、fused 和 native_cuda 均可显式启用 `compensated=True`。为兼容旧版 HotPP，
+仅在开启时向推理实例传入此关键字。常驻执行签名固定该选项。
+关闭时保留旧的物理模型标识和检查点字段，存档中缺少此字段表示关闭。
+native_cuda 的径向求值可选择直接计算（`False`）或插值（`"inline"`）。
+普通与常驻私有实例均须与配置一致，两种模式不能交叉恢复。
+
+可选 LibTorch 扩展声明 `hotpp_replay_abi = 1`。仅原始 OptimizedMiaoForceModel、
+匹配的共享全向视图、固定缓冲区的短程 FP32 推理、分散补边和提供
+`raw_cuda_graph_exec()` 的图可以进入原生路径。native_cuda 通过 `fresh_native()` 共享冻结权重，
+持有独立的推理实例、输入、输出和可执行图。每个运行段启动前核对原生图句柄和缓冲区地址。
+Torch 图后端沿用独立推理实例。两种后端均在独立几何上捕获图。
+C++ 保留图的所有者，释放前等待最后一次重放事件完成。观察器可另用常规推理图。
+
+Native CUDA 的坐标和镜像偏移须匹配捕获图的几何精度。旧版使用 FP32；
+FP64 需要 `hotpp_geometry64_abi = 1`，普通回放和原生桥接都使用对应精度的打包内核，
+在模型计算相对位移之前保留双精度。安装 wheel 后，在源码目录外用 `python -I`
+运行 `tests/gpu_checks/installed_hotpp.py` 即可验证两个后端，无需私人权重。
+
+原生近邻服务按当前坐标、晶胞和整数镜像以 FP64 计算距离，按候选顺序筛选严格小于截断的边，
+常规路径回读边数。不带偏置的 native_cuda 常驻路径可使用 `hotpp_native_bridge_abi = 1`，
+在原有检查位置分别合并动量和质量、几何及输出状态。每个候选边最多贡献一条物理边，
+当本次候选总数不超过容量时，打包内核可在设备读取前缀和。否则仍在写入任何图输入前
+回读并检查实际边数。`hotpp_count_readbacks` 记录成功完成打包且回读边数的次数。
+采样继续使用原有接口。所有空位都用截断外自环填充。部分推进后如遇错误，须从新实例恢复。
+
+独立的 `hotpp_cell_cache_abi = 1` 提供 `hotpp_cell_hits` 和 `hotpp_cell_refreshes` 计数。
+每次更新力都检查坐标和晶胞的有限性。将当前晶胞的九个 FP64 分量逐项与上次经主机
+验证的独立副本比较，完全相等时才复用晶胞、逆矩阵、高度和设备逆矩阵。任一变化都
+重新检查行列式、条件数和逆矩阵。Verlet 失效判据始终基于上次邻居重建的参考几何。
+添加偏置前把能量、力和所需维里复制到轨迹独立持有的 FP64 缓冲区。数值和邻居检查保留主机回读。
+`hotpp_replays` 单独记录实际模型重放次数。模型身份和推理选项参与续跑检查，重新准备时可增加边容量。
+
+在已安装匹配的 HotPP 源码、独立 pyGAS 和 PyDyn 原生模块的 CUDA 环境中运行
+`python -m pytest tests/gpu_checks/hotpp_resident.py --confcutdir=tests/gpu_checks -q`。
+工程测试生成模型权重，用独立 ASE 邻居和 FP64 模型计算作参照。

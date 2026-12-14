@@ -49,6 +49,57 @@ The immutable `pydyn.dynamics.compiler` pointwise API can compose supported FP64
 
 ## Accelerated HotPP quick start
 
+On a Linux x86-64 GPU node, provide CPython 3.10–3.12 with venv, ensurepip and headers,
+CUDA Toolkit 12.8 or 12.9 with nvcc, a compatible NVIDIA driver and visible GPU,
+GCC with g++ and curl. The first nvcc on PATH selects cu128 or cu129. From the root of this branch run
+
+```bash
+bash install.sh
+source .venv-cu129/activate-pydyn  # CUDA 12.8 uses .venv/activate-pydyn
+```
+
+The installer tries `python3`, `python`, then versioned interpreters on PATH.
+If none qualify, it downloads and verifies uv to install Python 3.10.
+Select a specific interpreter with `PYTHON=python3.10 bash install.sh`. Choose
+a fresh `PYDYN_ENV` to change Python versions.
+
+On clusters without compute-node internet access, use the same Linux environment
+and shared paths for the checkout, Python installation, venv and caches
+(`XDG_CACHE_HOME`, `UV_CACHE_DIR`) on both nodes.
+
+```bash
+# Connected login node with the same CUDA module, no GPU required
+bash install.sh --prepare
+# Allocated GPU node with the same Python module, CUDA and compiler loaded
+bash install.sh --offline
+source .venv-cu129/activate-pydyn  # CUDA 12.8 uses .venv/activate-pydyn
+```
+
+Without nvcc on the login node, preparation defaults to 12.8. Use
+`PYDYN_CUDA=12.9 bash install.sh --prepare` to target 12.9 in that case.
+Later jobs can load the same modules and source the activation file. Use
+separate environments for different GPU architectures and avoid concurrent
+installation into a shared environment.
+
+The script verifies a pinned HotPP archive, installs CUDA PyTorch and CuPy
+and builds PyDyn wheels for all visible GPU architectures. On the first GPU
+it checks Flash and Native CUDA resident NPT graph replays and compares energy,
+forces and virial against an independent FP64 calculation using the same
+temporary GaN test weights. Look for two `PASS` lines and `Ready`. Native CUDA
+builds and caches its library per architecture on first use. Validate your
+own weights separately before production.
+
+Set `PYDYN_ENV=$HOME/venvs/pydyn` before the command to select a new directory
+and source its `activate-pydyn` in each shell. Use `CUDA_VISIBLE_DEVICES` to
+restrict GPU selection and `CUDA_HOME` to select the toolkit. Setting
+`HOTPP_SOURCE=../HotPP` uses trusted local sources and skips archive verification.
+Rerun the installer after source edits. Ordinary PyDyn use can skip this setup.
+
+The [H–He NPT example](../examples/dynamics/npt-hotpp-hhe/README.md)
+requires resident Flash, accepts temperature in K and pressure in GPa,
+and can pause at the end of equilibration for inspection. Use `--resume`
+with the same run directory to continue from its complete checkpoint.
+
 Use a CUDA PyTorch/CuPy environment with ASE, PyDyn and HotPP's
 `hotpp.inference.PreparedInference`. The accelerated adapter needs an **eager**
 model saved with `torch.save(model.cpu().eval(), "model.eager.pt")` after loading
@@ -60,6 +111,62 @@ uses `MiaoForceModel`; comparisons require identical weights.
 python examples/hotpp_dynamics.py --model model.eager.pt --structure model.xyz \
   --ensemble nve --steps 20 --dt-fs 0.25 --outdir outputs/hotpp-nve
 ```
+
+To require native execution, add `--resident --backend flash` (also available
+with `fused` or `fast`). Resident NVE uses standard Velocity Verlet.
+With HotPP Flash, the two independent options `--inline-radial` and
+`--compensated` enable radial interpolation and compensated matrix products.
+Both default to off. Check the result against your own weights before using
+either approximation. The equivalent Python configuration is
+
+```python
+provider = OptimizedMiaoForceModel(
+    None, model_file="model.eager.pt", backend="flash",
+    radial_table="inline", compensated=True,
+)
+```
+
+HotPP Native CUDA is optional. The default remains `fast`. With PyDyn's
+staged inputs, `backend="auto"` selects Flash without probing the native
+library. Only explicit `native_cuda` requests load that backend. Flash
+resident execution still needs PyDyn's own compiled device extensions.
+
+Select `--backend native_cuda` to evaluate the Bessel MLP directly in CUDA
+with a compatible HotPP build. The equivalent provider settings are
+`backend="native_cuda", radial_table=False, compensated=False`. To opt in to
+radial interpolation, add `--inline-radial` or pass `radial_table="inline"`.
+The native backend rejects `radial_table=True` and `fuse_radial=True`.
+Add `--resident` to require the native integration loop.
+The native backend needs a CUDA toolkit with nvcc and a supported frozen
+short-range MiaoNet. Compensation defaults to off for all providers.
+For a resident native_cuda run without a bias, `native_bridge=True` selects
+grouped validation and input/output copies when the extension supports them.
+Inspect `hotpp_native_bridge` and `hotpp_native_bridge_reason` in the prepare
+report. Pass `native_bridge=False` to use the original replay interface.
+Where available, this bridge also reuses validated cell metadata when all
+nine cell values are unchanged. Inspect `hotpp_cell_cache` and
+`hotpp_cell_cache_reason` or pass `native_cell_cache=False` to disable only
+this optimization. Atomic positions and physical edges are checked on each
+geometry update.
+Keep the same backend spelling, interpolation and precision on restore.
+Use `--checkpoint-every 1000` and resume with
+`--resume previous/latest.npz --outdir new-run` and matching model options.
+The resumed step count is additional. A fresh output directory avoids overwrites.
+
+Use a short-range, frozen FP32 eager model with staged distributed padding,
+a fully periodic FP64 state, and matching native extensions built with
+`PYDYN_WITH_TORCH=ON`. Select `model_file=` for file-based identity. In-memory
+models need an explicit `checkpoint_identity()` for complete restart. Use
+`SharedNeighborList.bind({"physical": provider}, skin=0.5)` before constructing
+the evaluator and inspect `sim.prepare(backend="device")`. Only
+`execution_type == "resident"` with a HotPP fragment confirms the native loop.
+The graph has a fixed directed-edge capacity. Default sizing uses HotPP's
+factor and alignment at preparation. Set `resident_edge_capacity=` or
+`--edge-capacity` to reserve more space. On overflow restore the last complete
+checkpoint with a larger capacity. For a single static pairs_v1 TorchScript
+pyGAS bias bind both providers at unit weight, request energy, forces and
+virial, and register the same bias as the sole hook. Use a standalone pyGAS
+version supporting HotPP replay ABI 1.
 
 The example starts at 300 K with seed 1234 and newly sampled momenta, runs five
 steps per chunk, and pauses one second between chunks. It writes `thermo.csv`

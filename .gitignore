@@ -120,6 +120,9 @@ celerybeat-schedule
 # Environments
 .env
 .venv
+.venv-cu129/
+.venv.python/
+.venv-cu129.python/
 env/
 venv/
 ENV/
