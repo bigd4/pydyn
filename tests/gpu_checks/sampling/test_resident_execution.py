@@ -133,6 +133,70 @@ def test_native_config_change_is_not_silently_ignored(factory):
     with pytest.raises(RuntimeError,match='prepare'):b[0].run(1)
 
 
+@pytest.mark.parametrize("field,committed,message", [
+    ("r", 0, "Unnotified resident geometry mutation"),
+    ("p", 1, "Non-finite resident momenta"),
+])
+def test_conditional_failure_stops_before_next_writer(factory, monkeypatch, field, committed, message):
+    """Inject a device fault after the constraint, between the two force requests."""
+    from pydyn.constraints import RemoveCOMMomentum
+    from pydyn.dynamics import _resident_execution as resident
+
+    sim, _ = factory()
+    sim.context.constraints = [RemoveCOMMomentum()]
+    original = resident.CapturedSegment
+    # Only the constraint capture returns None in this plan. Append one
+    # device write there without changing any public operator or schedule.
+    def fault(array):
+        cp.add(array, 1. if field == "r" else np.nan, out=array)
+
+    fault(cp.zeros_like(sim.state.r))
+
+    def capture_segment(module, warm, capture):
+        def capture_with_fault():
+            result = capture()
+            if result is None:
+                fault(getattr(sim.state, field))
+            return result
+        return original(module, warm, capture_with_fault)
+
+    monkeypatch.setattr(resident, "CapturedSegment", capture_segment)
+    report = sim.prepare(backend="device")
+    if not report["conditional_graphs"]:
+        pytest.skip("requires CUDA conditional graphs and kernel-only captures")
+    plan = sim._execution_plan.resident_execution
+    plan.refresh_at_current_step()
+    initial_calls = plan.program.force_calls
+    with pytest.raises(RuntimeError, match=message):
+        sim.run(4)
+    assert sim._failed
+    assert sim.step_count == plan.program.committed_step == plan.program.conditional_steps == committed
+    assert sim.time == committed * sim.dt
+    assert plan.program.force_calls == initial_calls + 1
+    with pytest.raises(RuntimeError, match="fresh"):
+        sim.run(1)
+
+
+def test_conditional_chunk_stops_at_callbacks(factory):
+    reference, native = factory(), factory()
+    seen = []
+    for sim, _ in (reference, native):
+        def observe(current):
+            if current is native[0]:
+                seen.append(current.step_count)
+            current.state.r[0, 0] += .2
+        sim.attach(observe, interval=3)
+    report = native[0].prepare(backend="device")
+    reference[0].run(7)
+    native[0].run(7)
+    compare(reference, native)
+    assert seen == [3, 6]
+    program = native[0]._execution_plan.resident_execution.program
+    if report["conditional_graphs"]:
+        # Two three-step graphs and a checked final single step.
+        assert program.conditional_steps == 6
+
+
 
 def test_native_geometry_edits_publish_before_observers_and_clear(factory,tmp_path):
     sim,bias,_=factory()

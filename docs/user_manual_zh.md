@@ -114,6 +114,12 @@ Native CUDA 库。扩展和图缓冲区布局支持时会合并
 正 skin 的变胞模拟中，`hotpp_motion=True` 表示支持合并回读晶胞和位移检查信息。
 用 `native_displacement=False` 可单独回到分开的检查路径。
 
+在无偏 NPT 模拟中，恒定目标温压、正 skin 和受支持的 NEP 或 HotPP 接口可启用
+CUDA 条件图。扩展需要用 CUDA 12.4 或更高版本编译，驱动和图节点也要支持。
+`sim.prepare(backend="device")` 返回的 `conditional_graphs=True` 表示可跨步执行积分。
+调用 `sim.run(steps)` 连续运行多步即可使用。回调与输出仍按原计划切分执行段，
+单步和不支持的配置保留原有检查路径。邻居表判定和重建仍有 CPU 参与。
+
 按体系规模比较常驻 NPT 完整步耗时和各模块诊断时，在已激活的安装环境运行
 
 ```bash
@@ -127,6 +133,11 @@ python tools/benchmark_hotpp_resident.py --model model.pt --structure POSCAR \
 `windows` 是连续运行的同步墙钟计时，不含准备和文件输出。随后单独测量的
 `synchronized_diagnostic` 会在模块间额外同步，用于定位开销，不可相加推算吞吐。
 在不同架构间比较时检查 JSON 中的包路径、扩展指纹和重建次数。
+测速 JSON 中的 `conditional_graphs` 表示准备时是否启用条件图，各窗口的
+`conditional_steps` 记录实际通过条件图提交的步数。分模块计时会切回逐段执行。
+具备 CUDA 性能分析权限时，可加 `--sync-steps 32`，在计时窗口外另跑 32 步。
+比较同样长度下的 `synchronization_trace.cuda_runtime.cudaStreamSynchronize`
+调用次数时，同时核对邻居表重建次数。
 
 HotPP 常驻 NPT 在准备时用独立输入检查当前 GPU 上的 FP64 动能维里计算。
 `hotpp_virial_parts`（测速 JSON 的 `virial_parts`）为 1 或 5 表示匹配的有序归约分段数。

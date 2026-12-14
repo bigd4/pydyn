@@ -4,6 +4,16 @@ import cupy as cp
 import numpy as np
 
 
+# Copy the 3x3 cell for pivoted LU in the same FP64 kernel that converts
+# kinetic units. Conditional graph bodies must not contain cudaMemcpyDefault.
+prepare_drive = cp.ElementwiseKernel(
+    "float64 raw, float64 box, float64 conversion",
+    "float64 kinetic, float64 lu",
+    "kinetic = raw * conversion; lu = box;",
+    "pydyn_prepare_pressure_drive",
+)
+
+
 # Each warp computes the nine distinct dot products over a contiguous
 # partition. Preserve the ordered FMAs inside it and add completed partials
 # in increasing order. Do not symmetrize p.T @ velocity before rounding.

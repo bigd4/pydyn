@@ -153,6 +153,15 @@ geometry update. In variable-cell runs with positive skin, `hotpp_motion`
 reports whether the combined cell and motion readback is enabled. Set
 `native_displacement=False` to use separate checks.
 
+For unbiased NPT with fixed temperature and stress targets, positive skin
+and supported NEP or HotPP bindings, `sim.prepare(backend="device")` reports
+`conditional_graphs=True` when CUDA can combine integration across step
+boundaries. This needs an extension built with CUDA 12.4 or newer and
+compatible driver and graph nodes. Use `sim.run(steps)` with multiple steps.
+Callbacks and outputs still split execution at their scheduled steps.
+Single steps and unsupported configurations keep the checked path.
+Neighbor decisions and rebuilds still involve the CPU.
+
 To profile resident NPT by system size, run in the active installation
 
 ```bash
@@ -167,6 +176,13 @@ fixed when comparing `--no-bridge` or `--no-displacement`. The continuous
 `windows` exclude startup and file I/O. The separate `synchronized_diagnostic`
 adds waits between stages, so use it for attribution only. Inspect the import
 paths, library hashes and neighbor rebuild counts when comparing systems.
+The benchmark records `conditional_graphs` at preparation and the number of
+committed `conditional_steps` in each window. The per-stage diagnostic uses
+separate submissions so it can synchronize between stages.
+Add `--sync-steps 32` to trace an additional 32 steps with the Torch CUDA
+profiler. Compare `synchronization_trace.cuda_runtime.cudaStreamSynchronize`
+and the rebuild counts at equal trace lengths. Profiling requires CUDA
+profiler access and runs outside the timed windows.
 
 Resident HotPP NPT probes the active FP64 kinetic virial calculation on
 independent data during preparation. The report field `hotpp_virial_parts`

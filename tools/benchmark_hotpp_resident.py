@@ -49,6 +49,7 @@ def build(args):
 def counters(plan):
     p = plan.program
     return dict(replays=p.hotpp_replays, calls=p.force_calls, rebuilds=plan.neighbors.rebuild_count,
+                conditional_steps=getattr(p, "conditional_steps", 0),
                 edge_reads=p.hotpp_count_readbacks, cell_hits=p.hotpp_cell_hits,
                 cell_refreshes=p.hotpp_cell_refreshes, motion_packets=getattr(p, "hotpp_motion_packets", 0),
                 affine_hits=getattr(p, "hotpp_affine_hits", 0))
@@ -73,6 +74,34 @@ def measure(sim, plan, steps):
                 & (cp.linalg.det(sim.state.box) > 0)):
         raise RuntimeError("Invalid final state")
     return dict(ms_per_step=ms, start=start, steps=steps, **counts)
+
+
+def profile_synchronization(sim, plan, steps):
+    """Count runtime calls on a separate uninterrupted, fully warmed chunk."""
+    from collections import Counter
+    from tempfile import TemporaryDirectory
+
+    import torch
+    from torch.profiler import ProfilerActivity, profile
+
+    before = counters(plan)
+    start = sim.step_count
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as trace:
+        sim.run(steps)
+    counts = {k: v - before[k] for k, v in counters(plan).items()}
+    if not (start + steps == sim.step_count == plan.program.committed_step
+            and counts["replays"] == counts["calls"] == steps):
+        raise RuntimeError(f"Unexpected profiling step counts: {counts}")
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "runtime.json"
+        trace.export_chrome_trace(str(path))
+        events = json.loads(path.read_text(encoding="utf-8"))["traceEvents"]
+    api = Counter(e["name"] for e in events if e.get("cat") == "cuda_runtime")
+    copies = Counter(e["name"] for e in events if e.get("cat") == "gpu_memcpy")
+    if not api["cudaGraphLaunch"]:
+        raise RuntimeError("No CUDA graph launches in the trace. Check CUDA profiler access.")
+    return dict(start=start, steps=steps, **counts, cuda_runtime=api, gpu_memcpy=copies)
 
 
 def profile(sim, args):
@@ -108,14 +137,16 @@ def profile(sim, args):
         }
     finally:
         plan.program.diagnostics(False)
+    trace = profile_synchronization(sim, plan, args.sync_steps) if args.sync_steps else None
     return dict(atoms=sim.state.N, backend=args.backend, options=vars(args),
+                conditional_graphs=report.get("conditional_graphs", False),
                 virial_parts=report.get("hotpp_virial_parts"),
                 gpu=torch.cuda.get_device_name(), torch=torch.__version__, cupy=cp.__version__,
                 pydyn=root, hotpp=hotpp.__file__, model_sha256=digest(args.model),
                 structure_sha256=digest(args.structure), libraries={str(p): digest(p) for p in modules},
                 fragments=report["native_fragments"], capacity=report["resident_edge_capacity"],
                 windows=windows, median_ms=ms, ns_per_day=args.dt_fs * 86.4 / ms,
-                synchronized_diagnostic=diagnostic)
+                synchronized_diagnostic=diagnostic, synchronization_trace=trace)
 
 
 def main():
@@ -138,10 +169,14 @@ def main():
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--windows", type=int, default=6)
     parser.add_argument("--probe-steps", type=int, default=32)
+    parser.add_argument("--sync-steps", type=int, default=0,
+                        help="extra steps to count CUDA runtime calls with the Torch profiler")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if min(args.steps, args.windows, args.probe_steps, args.warmup) < 1:
         parser.error("All step and window counts must be positive")
+    if args.sync_steps < 0:
+        parser.error("--sync-steps must be nonnegative")
     sim = build(args)
     try:
         result = profile(sim, args)

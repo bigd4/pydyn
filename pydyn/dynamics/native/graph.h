@@ -26,6 +26,16 @@ public:
     }
     void wait(cudaStream_t stream) {if(pending)cuda_checked(cudaStreamWaitEvent(stream,last,0));}
     void synchronize() {if(pending)cuda_checked(cudaEventSynchronize(last));}
+    cudaGraph_t definition() const {
+        if(!executable)throw std::runtime_error("Graph is not instantiated");
+        return graph;
+    }
+    void record(cudaStream_t stream) {
+        auto result=cudaEventRecord(last,stream);
+        if(result!=cudaSuccess)cudaStreamSynchronize(stream);
+        cuda_checked(result);
+        pending=true;
+    }
     uintptr_t stream_ptr() const {return reinterpret_cast<uintptr_t>(capture_stream);}
     void begin() {
         if(graph || capturing)throw std::runtime_error("Graph capture is single-use");
@@ -41,6 +51,6 @@ public:
         if(!executable)throw std::runtime_error("Graph is not instantiated");
         wait(stream);
         cuda_checked(cudaGraphLaunch(executable,stream));
-        cuda_checked(cudaEventRecord(last,stream));pending=true;
+        record(stream);
     }
 };

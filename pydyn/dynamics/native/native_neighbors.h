@@ -37,7 +37,9 @@ class NativeNeighbors {
             return true;
         }
     };
-    MotionPacket read_motion();
+    void launch_motion(const Tensor& packet);
+    MotionPacket decode_motion(const Tensor& host,const Tensor& packet);
+    Tensor count_edges(double cutoff2);
     void require_inverse();
     int64_t n,capacity;
     double cutoff,skin,sampling,roundoff=1.;
@@ -88,8 +90,22 @@ public:
         count_=torch::zeros({},r.options().dtype(torch::kInt64));
     }
     void set_policy(int value){if(value<0 || value>2)throw std::invalid_argument("Invalid cell policy");cell_policy=value;}
+    // Private to one iteration. The device packet owns the tested box even
+    // if the host elects to rebuild and discards its tentative edge scan.
+    struct Preview {
+        // The first 16 doubles belong to the motion kernel. The remaining
+        // slots transport the four integer checks and optional edge count.
+        static constexpr int status_slot=16, count_slot=18;
+        Tensor host,device,prefix;
+        std::array<int,4> flags() const;
+        int64_t active() const;
+    };
+    Preview preview(const Tensor& flags,int64_t limit,double cutoff2);
+    bool supports_preview() const {
+        return skin>0. && (has_kernel("hotpp_motion") || has_kernel("resident_motion"));
+    }
     void prepare(bool check_sampling_cell=true, Tensor status={}, bool cache_cell=false,
-                 bool fuse_displacement=false);
+                 bool fuse_displacement=false, Preview* queued=nullptr);
     bool supports_hotpp_displacement() const {
         return kernels.count("hotpp_displacement_geometry") && kernels.at("hotpp_displacement_geometry");
     }
@@ -102,7 +118,8 @@ public:
     uint64_t hotpp_cell_refreshes() const {return cell_refreshes;}
     uint64_t hotpp_motion_packets() const {return motion_packets;}
     uint64_t hotpp_affine_hits() const {return affine_hits;}
-    bool stage_hotpp(Tensor i, Tensor j, Tensor offsets, double cutoff2, Tensor coordinates={});
+    bool stage_hotpp(Tensor i, Tensor j, Tensor offsets, double cutoff2, Tensor coordinates={},
+                     const Preview* queued=nullptr);
 
     bool has_kernel(const char* name) const {
         auto it=kernels.find(name);

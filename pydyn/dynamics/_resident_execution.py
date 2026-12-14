@@ -299,8 +299,12 @@ class ResidentExecution:
                 self.blas.kinetic(s.p.data.ptr,velocity.data.ptr,raw.data.ptr,s.N,stream)
             else:
                 _resident_virial.kinetic(s.p, velocity, raw, self.virial_parts)
-            kinetic=raw*Constants.mv2_to_e
-            cp.copyto(lu,s.box)
+            if self.binding.cv_size:
+                kinetic=raw*Constants.mv2_to_e
+                cp.copyto(lu,s.box)
+            else:
+                kinetic=cp.empty_like(raw)
+                _resident_virial.prepare_drive(raw,s.box,Constants.mv2_to_e,kinetic,lu)
             self.blas.lu(self.lu_addresses.data.ptr,piv.data.ptr,info.data.ptr,stream)
             work=b.static_external_work()
             if active_stress_is_static(sim.conditions, config.components) and work is not None:

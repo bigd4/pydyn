@@ -1204,6 +1204,24 @@ Generated pointwise regions run through the prepared dispatcher. The device back
 
 ### Effect-bearing native NPT instruction IR
 
+For a plain constant-target NPT chunk with two force requests separated by
+geometry changes, `ResidentProgram` builds two conditional graphs from the
+actual instruction ranges. Both start after the second force publication.
+The final graph stops at the commit check. The continuing graph also validates
+the next state, executes the next prefix, compares the exact force geometry
+and executes the remaining drift only on a cache hit. A miss resumes at the
+first force request. Each check gates subsequent writes on the GPU. The host
+processes the four results in order and advances only successful commits.
+
+Only kernel-only segments can be embedded. The pressure drive copies the
+FP64 cell for pivoted LU while converting kinetic units. Each embedded
+segment keeps its original owner and last-launch event. The host reads
+the checks together with the next motion packet and, when needed, a count
+from a tentative edge scan. That scan cannot write model inputs. Rebuilding
+invalidates the scan and requires a new capacity check. The last graph has
+no lookahead. Ramps, bias, single steps, tracing, stage diagnostics and
+unsupported captures keep separate submissions.
+
 The native physical-only path groups checks at the state, geometry and output boundaries. `physical_checks_abi=1` allows the NEP route to publish strided forces into independent FP64 totals while recording exact geometry snapshots. Commit still checks the current geometry. The native neighbor service combines winding validation with the maximum coordinate magnitude and reads the candidate count and maximum row length together. The most recently validated cell and the rebuild reference have distinct lifetimes. A positive diagonal cell well above the single-image limit can defer inversion until a rebuild. Near the limit the original inverse and heights decide. A fixed-cell displacement reduction uses upper and lower bounds across all three summation orders and falls back to the original reduction if they disagree. Constant temperature and stress targets are loaded at each plain chunk entry. Ramps and sampling paths retain per-step updates.
 
 `compiler/npt.py` lowers each recognized original operator to an immutable instruction carrying source indices and actual substep lengths. It does not match the MTTK ten-entry sequence. Momentum and position remain separate instructions; a prepare-time pass coalesces known NEP/static-bias requests within a geometry lifetime. Explicit geometry instructions invalidate the native packet; force instructions retain exact coordinate/cell checks. The C++ `ResidentProgram` executes validated opcodes without invoking Python operators inside a chunk. Graph slots, pressure-chain time arrays and drive coefficients are built from the actual list, including repeated entries and asymmetric pressure subloops. Global reductions retain the original CuPy capture order, unit conversions and per-substep kinetic recomputation.

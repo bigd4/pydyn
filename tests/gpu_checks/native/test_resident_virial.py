@@ -8,6 +8,26 @@ from pydyn.dynamics import _resident_virial as virial
 from pydyn.dynamics._resident_execution import CapturedSegment
 
 
+def test_pressure_drive_preserves_cell_bits_and_units():
+    from pydyn.constants import Constants
+
+    native = pytest.importorskip("pydyn.dynamics._native_npt")
+    with cp.cuda.Stream(non_blocking=True) as stream:
+        box = cp.eye(3, dtype=cp.float64)
+        raw, kinetic, lu = (cp.zeros_like(box) for _ in range(3))
+
+        def prepare():
+            virial.prepare_drive(raw, box, Constants.mv2_to_e, kinetic, lu)
+
+        segment = CapturedSegment(native, prepare, prepare)
+        box[:] = cp.asarray([[9., -0., .25], [0., 8., -.125], [0., 0., 7.]])
+        raw[:] = cp.asarray(np.random.default_rng(123).normal(size=(3, 3)))
+        segment.graph.launch(stream)
+        cp.testing.assert_array_equal(lu.view(cp.uint64), box.view(cp.uint64))
+        expected = raw * Constants.mv2_to_e
+        cp.testing.assert_array_equal(kinetic.view(cp.uint64), expected.view(cp.uint64))
+
+
 @pytest.mark.parametrize("n", [64, 100, 1000, 2500, 6400, 6401])
 def test_ordered_kinetic_capture(n):
     native = pytest.importorskip("pydyn.dynamics._native_npt")

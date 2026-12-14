@@ -750,3 +750,23 @@ def test_native_cuda_overflow_and_lock(native_weights):
     assert plan.program.hotpp_replays == 2
     with pytest.raises(RuntimeError, match="fresh checkpoint"):
         sim.step()
+
+
+@pytest.mark.parametrize("backend", ["flash", "native_cuda"])
+def test_npt_capacity_crossing_inside_chunk(native_weights, backend):
+    # The 2-3 pair starts at 5.03 A. A 0.02 A drift per step takes both
+    # directed images inside the cutoff on step two without a rebuild.
+    sim, _ = make(native_weights, backend, capacity=8, npt=True, radial_table="inline")
+    sim.state.p[3, 0] = -200. * sim.state.m[3]
+    plan = prepare(sim)
+    plan.refresh_at_current_step()
+    builds = plan.neighbors.rebuild_count
+    with pytest.raises(RuntimeError, match="edge capacity exceeded"):
+        sim.run(4)
+    assert sim.step_count == plan.program.committed_step == 1
+    assert plan.neighbors.rebuild_count == builds
+    assert plan.program.hotpp_replays == 2
+    if getattr(plan.program, "conditional_graphs", False):
+        assert plan.program.conditional_steps == 1
+    with pytest.raises(RuntimeError, match="fresh"):
+        sim.run(1)

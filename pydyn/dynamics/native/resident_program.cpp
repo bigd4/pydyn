@@ -1,6 +1,7 @@
 #include "torch_runner.h"
 #include "native_neighbors.h"
-#include "graph.h"
+#include "step_graph.h"
+#include <cstring>
 #include "instruction_cursor.h"
 #include "flow.h"
 #include "chains.h"
@@ -51,20 +52,31 @@ class ResidentProgram {
     cudaEvent_t hotpp_done=nullptr;
     double hotpp_cutoff2=0.;
     int64_t hotpp_calls=0,hotpp_count_reads=0;
-    T check_status;
+    T check_status,step_flags;
+    std::unique_ptr<StepGraph> advance_graph,finish_graph;
+    size_t first_force=0,last_force=0;
+    int64_t graph_steps=0;
     bool cache_cell=false,fuse_displacement=false;
+    void queue_geometry(int* flags) {
+        neighbors->check(hotpp?"hotpp_geometry":"resident_geometry",ptr("r"),ptr("h"),
+                         snapshot_r.data_ptr<double>(),snapshot_h.data_ptr<double>(),flags);
+    }
     bool matches_geometry() {
         if(!check_status.defined())
             return torch::equal(snapshot_r,a.at("r")) && torch::equal(snapshot_h,a.at("h"));
         check_status.zero_();
-        neighbors->check(hotpp?"hotpp_geometry":"resident_geometry",ptr("r"),ptr("h"),snapshot_r.data_ptr<double>(),
-                               snapshot_h.data_ptr<double>(),check_status.data_ptr<int>());
+        queue_geometry(check_status.data_ptr<int>());
         return check_status.item<int>()==0;
+    }
+    void queue_state(int* flags) {
+        neighbors->check(hotpp?"hotpp_state":"resident_state",ptr("p"),ptr("m"),flags);
     }
     void validate_state() {
         check_status.zero_();
-        neighbors->check(hotpp?"hotpp_state":"resident_state",ptr("p"),ptr("m"),check_status.data_ptr<int>());
-        const int flags=check_status.item<int>();
+        queue_state(check_status.data_ptr<int>());
+        check_state(check_status.item<int>());
+    }
+    static void check_state(int flags) {
         if(flags&1)throw std::runtime_error("Non-finite resident momenta");
         if(flags&2)throw std::runtime_error("Non-finite resident masses");
         if(flags&4)throw std::runtime_error("Masses must be positive");
@@ -88,34 +100,36 @@ class ResidentProgram {
         check_status=torch::empty({},a.at("r").options().dtype(torch::kInt32));
         cache_cell=fuse_displacement=neighbors->has_kernel("resident_motion");
     }
-    void publish_physical() {
+    void publish_physical(bool deferred) {
         const auto& f=a.at("physical_force");
-        check_status.zero_();
+        (deferred?step_flags:check_status).zero_();
         neighbors->check("resident_publish",f.data_ptr<double>(),f.stride(0),f.stride(1),
             ptr("physical_virial"),ptr("force"),ptr("virial"),ptr("r"),ptr("h"),
             snapshot_r.data_ptr<double>(),snapshot_h.data_ptr<double>(),check_status.data_ptr<int>());
-        const auto flags=check_status.item<int>();
+        if(!deferred)accept_physical(check_status.item<int>());
+    }
+    void accept_physical(int flags) {
         if(flags&2)throw std::runtime_error("Non-finite resident physical force");
         if(flags&4)throw std::runtime_error("Non-finite resident physical virial");
         valid=true;
     }
-    int publish_hotpp() {
-        check_status.zero_();
+    int publish_hotpp(bool deferred) {
+        (deferred?step_flags:check_status).zero_();
         neighbors->check("hotpp_publish",ptr("hp_energy"),a.at("hp_forces").data_ptr<float>(),
                                a.count("hp_virial")?a.at("hp_virial").data_ptr<float>():nullptr,
                                ptr("energy"),ptr("physical_force"),ptr("physical_virial"),
                                ptr("force"),ptr("virial"),ptr("r"),ptr("h"),
                                snapshot_r.data_ptr<double>(),snapshot_h.data_ptr<double>(),
                                check_status.data_ptr<int>());
-        return check_status.item<int>();
+        return deferred?0:check_status.item<int>();
     }
-    int replay_hotpp(cudaStream_t stream) {
+    int replay_hotpp(cudaStream_t stream,bool deferred,const NativeNeighbors::Preview* queued) {
         torch::NoGradGuard guard;
         auto& energy=a.at("energy");
         stage("hotpp_inputs",[&]{
             const bool bridge=check_status.defined();
             if(neighbors->stage_hotpp(a.at("hp_i"),a.at("hp_j"),a.at("hp_offset"),hotpp_cutoff2,
-                                      bridge ? a.at("hp_coordinate") : T{})) ++hotpp_count_reads;
+                                      bridge ? a.at("hp_coordinate") : T{},queued)) ++hotpp_count_reads;
             if(!bridge)a.at("hp_coordinate").copy_(a.at("r"));
         });
         stage("hotpp_graph",[&]{
@@ -128,7 +142,7 @@ class ResidentProgram {
         int flags=0;
         stage("hotpp_outputs",[&]{
             if(check_status.defined()) {
-                flags=publish_hotpp();
+                flags=publish_hotpp(deferred);
                 if(flags&1)throw std::runtime_error("Non-finite resident HotPP energy");
                 return;
             }
@@ -169,20 +183,19 @@ class ResidentProgram {
             finite(v,name);
         }
     }
-    void forces(cudaStream_t stream) {
+    void forces(cudaStream_t stream,bool deferred=false,NativeNeighbors::Preview* queued=nullptr) {
         if(valid && matches_geometry())return;
         stage("neighbors",[&]{neighbors->prepare(!hotpp || bool(model),check_status,
-                                                 cache_cell,fuse_displacement);});
+                                                 cache_cell,fuse_displacement,queued);});
         if(model)stage("sampling_pairs",[&]{neighbors->select();});
         if(hotpp) {
-            const int flags=replay_hotpp(stream);
+            const int flags=replay_hotpp(stream,deferred,queued);
+            if(deferred)return;
             if(check_status.defined()) {
                 // No sampler on this route. The same checked packet owns
                 // separate FP64 totals, physical arrays and geometry snapshots.
                 ++calls;
-                if(flags&2)throw std::runtime_error("Non-finite resident physical force");
-                if(flags&4)throw std::runtime_error("Non-finite resident physical virial");
-                valid=true;
+                accept_physical(flags);
                 return;
             }
         } else {
@@ -195,7 +208,7 @@ class ResidentProgram {
         }
         ++calls;
         if(!hotpp && check_status.defined()) {
-            stage("physical_publish",[&]{publish_physical();});
+            stage("physical_publish",[&]{publish_physical(deferred);});
             return;
         }
         if(model) {
@@ -352,29 +365,160 @@ public:
         instructions=std::move(checked);pressure_times=std::move(times);
         reduction_graph=reduction;constraint_graph=constraint;configured=true;
     }
+private:
+    void submit(const Instruction& op,cudaStream_t stream) {
+        FlowConfig local=flow;local.half_dt=op.dt;local.dt=op.dt;
+        switch(op.kind) {
+            case 0: stage("barostat_chain",[&]{const auto& times=pressure_times[op.slot];
+                launch_barostat(ptr("xi"),ptr("p_xi"),ptr("R"),ptr("box_p"),ptr("W"),chain_length,flow.count,
+                                pressure_dof,kt,times.data_ptr<double>(),times.numel(),stream);});break;
+            case 1: stage("thermostat",[&]{graphs[op.slot]->launch(stream);});break;
+            case 2: stage("barostat_drive",[&]{graphs[op.slot]->launch(stream);});break;
+            case 3: stage("momentum",[&]{launch_flow(local,2,ptr("p"),ptr("r"),ptr("force"),ptr("m"),ptr("box_p"),ptr("W"),ptr("p"),nullptr,stream);});break;
+            case 4: stage("position",[&]{launch_flow(local,3,ptr("p"),ptr("r"),nullptr,ptr("m"),ptr("box_p"),ptr("W"),ptr("r"),nullptr,stream);});break;
+            case 5: stage("box",[&]{launch_flow(local,0,ptr("h"),ptr("r"),nullptr,ptr("m"),ptr("box_p"),ptr("W"),ptr("h"),nullptr,stream);});break;
+            case 6: forces(stream);break;
+            case 7: valid=false;break;
+            case 9: case 10: case 11:
+            case 8: stage("pointwise",[&]{graphs[op.slot]->launch(stream);});break;
+        }
+    }
     void execute_plan(cudaStream_t stream) {
         InstructionCursor cursor;
         cursor.resume(instructions,[&](const Instruction& op) {
-            FlowConfig local=flow;local.half_dt=op.dt;local.dt=op.dt;
-            switch(op.kind) {
-                case 0: stage("barostat_chain",[&]{const auto& times=pressure_times[op.slot];
-                    launch_barostat(ptr("xi"),ptr("p_xi"),ptr("R"),ptr("box_p"),ptr("W"),chain_length,flow.count,
-                                    pressure_dof,kt,times.data_ptr<double>(),times.numel(),stream);});break;
-                case 1: stage("thermostat",[&]{graphs[op.slot]->launch(stream);});break;
-                case 2: stage("barostat_drive",[&]{graphs[op.slot]->launch(stream);});break;
-                case 3: stage("momentum",[&]{launch_flow(local,2,ptr("p"),ptr("r"),ptr("force"),ptr("m"),ptr("box_p"),ptr("W"),ptr("p"),nullptr,stream);});break;
-                case 4: stage("position",[&]{launch_flow(local,3,ptr("p"),ptr("r"),nullptr,ptr("m"),ptr("box_p"),ptr("W"),ptr("r"),nullptr,stream);});break;
-                case 5: stage("box",[&]{launch_flow(local,0,ptr("h"),ptr("r"),nullptr,ptr("m"),ptr("box_p"),ptr("W"),ptr("h"),nullptr,stream);});break;
-                case 6: forces(stream);break;
-                case 7: valid=false;break;
-                case 9: case 10: case 11:
-                case 8: stage("pointwise",[&]{graphs[op.slot]->launch(stream);});break;
-            }
+            submit(op,stream);
             ++instruction_dispatches;
             return true;
         });
         if(constraint_graph>=0)stage("constraints",[&]{graphs[constraint_graph]->launch(stream);});
     }
+    // A chunk starts on the checked path. Each subsequent launch spans the
+    // second force request to the next step's second request. The last launch
+    // ends at commit, before observers or any other public boundary.
+    std::unique_ptr<StepGraph> build_step_graph(cudaStream_t stream,bool more) {
+        auto graph=std::make_unique<StepGraph>();
+        auto region=[&](size_t begin,size_t end) {
+            for(size_t i=begin;i<end;++i) {
+                const auto& op=instructions[i];
+                if(op.kind==1 || op.kind==2)graph->append(graphs[op.slot]);
+                else if(op.kind!=7)graph->capture(stream,[&]{submit(op,stream);});
+            }
+        };
+        int* flags=step_flags.data_ptr<int>();
+        graph->guard(flags,1);  // physical publication succeeded
+        region(last_force+1,instructions.size());
+        if(constraint_graph>=0)graph->append(graphs[constraint_graph]);
+        graph->capture(stream,[&]{queue_geometry(flags+1);});
+        if(more) {
+            graph->guard(flags,2);  // commit geometry matched
+            graph->capture(stream,[&]{queue_state(flags+2);});
+            graph->guard(flags,3);  // next step has valid masses and momenta
+            region(0,first_force);
+            graph->capture(stream,[&]{queue_geometry(flags+3);});
+            graph->guard(flags,4);  // exact match for first force reuse
+            region(first_force+1,last_force);
+        }
+        graph->instantiate();
+        return graph;
+    }
+    void prepare_step_graphs() {
+        advance_graph.reset();
+        finish_graph.reset();
+        if(!configured || model || !check_status.defined() || !constant_targets ||
+           !cache_cell || !fuse_displacement || !neighbors->supports_preview() ||
+           !flow.count || diagnostic || tracing || !StepGraph::available())return;
+        int requests=0;
+        bool changed=false;
+        for(size_t i=0;i<instructions.size();++i) {
+            int kind=instructions[i].kind;
+            if(kind>7)return;
+            if(kind==6) {
+                if(++requests==1)first_force=i;
+                else if(requests==2 && changed)last_force=i;
+                else return;
+            }
+            if(kind==4 || kind==5 || kind==7) {
+                if(requests!=1)return;
+                if(kind==7)changed=true;
+            }
+        }
+        if(requests!=2)return;
+        // Launch configuration embeds kT. A new schedule must build new
+        // definitions even when the operator program is unchanged.
+        kt=scheduled(schedules[0],0.);
+        auto capture=c10::cuda::getStreamFromPool(false,a.at("r").device().index());
+        step_flags=torch::empty({4},check_status.options());
+        check_status=step_flags.select(0,0);
+        c10::cuda::CUDAStreamGuard guard(capture);
+        try {
+            auto advance=build_step_graph(capture.stream(),true);
+            finish_graph=build_step_graph(capture.stream(),false);
+            advance_graph=std::move(advance);
+        } catch(const StepGraph::Unsupported&) {
+            // Only before execution. A failed submission is never retried.
+        }
+    }
+    void load_targets(cudaStream_t stream) {
+        kt=scheduled(schedules[0],clock);
+        if(!std::isfinite(kt)||kt<=0)throw std::invalid_argument("Temperature must be positive and finite");
+        double stress[6];for(int k=0;k<6;++k){stress[k]=scheduled(schedules[k+1],clock);if(!std::isfinite(stress[k]))throw std::invalid_argument("Stress must be finite");}
+        launch_parameters(ptr("thermal0"),ptr("thermal1"),ptr("stress"),dof,kt,units,stress,stream);
+    }
+    void run_graphs(int64_t count,cudaStream_t stream) {
+        using Preview=NativeNeighbors::Preview;
+        Preview pending;
+        auto approach_force=[&](size_t begin) {
+            for(size_t i=begin;i<last_force;++i) {
+                submit(instructions[i],stream);
+                ++instruction_dispatches;
+            }
+        };
+        validate_state();
+        approach_force(0);
+        for(int64_t i=0;i<count;++i) {
+            const bool more=i+1<count;
+            forces(stream,true,pending.host.defined()?&pending:nullptr);
+            (more?advance_graph:finish_graph)->launch(stream);
+            std::array<int,4> flags;
+            if(more) {
+                pending=neighbors->preview(step_flags,hotpp?a.at("hp_i").numel():0,hotpp_cutoff2);
+                flags=pending.flags();
+            } else {
+                auto host=step_flags.cpu();
+                std::memcpy(flags.data(),host.data_ptr<int>(),sizeof(flags));
+            }
+            // Observe failures in the original program order. Even if the next
+            // step failed, the preceding successful commit must remain visible.
+            if(hotpp) {
+                if(flags[0]&1)throw std::runtime_error("Non-finite resident HotPP energy");
+                ++calls;
+            }
+            accept_physical(flags[0]);
+            instruction_dispatches+=instructions.size()-last_force;
+            if(flags[1])throw std::runtime_error("Unnotified resident geometry mutation");
+            ++committed;
+            ++steps;
+            ++graph_steps;
+            clock+=flow.dt;
+            if(!more)break;
+            last_clock=clock;
+            check_state(flags[2]);
+            if(flags[3]) {
+                // The cache missed. Its consumers did not run, so resume
+                // at the first request and discard the tentative motion.
+                pending=Preview{};
+                instruction_dispatches+=first_force;
+                valid=false;
+                approach_force(first_force);
+            } else {
+                instruction_dispatches+=last_force;
+                valid=false;  // the graph crossed a GEOMETRY instruction
+            }
+        }
+    }
+public:
+    bool conditional_graphs()const{return bool(advance_graph);}
+    int64_t conditional_steps()const{return graph_steps;}
     int64_t dispatched()const{return instruction_dispatches;}
     bool physical_checks()const{return check_status.defined();}
     bool physical_motion()const{return cache_cell && fuse_displacement;}
@@ -386,6 +530,7 @@ public:
         for(auto& v:s){if(v.size()!=5)throw std::invalid_argument("Invalid schedule");for(double x:v)if(!std::isfinite(x))throw std::invalid_argument("Non-finite schedule");}
         constant_targets=std::all_of(s.begin(),s.end(),[](const auto& row){return row[2]==row[3];});
         schedules=std::move(s);
+        prepare_step_graphs();
     }
     void refresh(int64_t first,double start) {
         if(failed)throw std::runtime_error("Failed resident trajectory requires fresh restoration");
@@ -400,16 +545,19 @@ public:
         auto stream=c10::cuda::getCurrentCUDAStream().stream();
         steps=first;committed=first;clock=start;
         try {
+            if(advance_graph && count>1 && !diagnostic && !tracing) {
+                last_clock=clock;
+                load_targets(stream);
+                run_graphs(count,stream);
+                return;
+            }
             for(int64_t i=0;i<count;++i) {
                 StepRange range(tracing?push:nullptr,tracing?pop:nullptr);
                 last_clock=clock;
                 // Every chunk begins by reloading live controls. Within an
                 // uninterrupted plain chunk, only ramps need another upload.
                 if(!schedules.empty() && (!i || !constant_targets || model)) {
-                    kt=scheduled(schedules[0],clock);
-                    if(!std::isfinite(kt)||kt<=0)throw std::invalid_argument("Temperature must be positive and finite");
-                    double stress[6];for(int k=0;k<6;++k){stress[k]=scheduled(schedules[k+1],clock);if(!std::isfinite(stress[k]))throw std::invalid_argument("Stress must be finite");}
-                    launch_parameters(ptr("thermal0"),ptr("thermal1"),ptr("stress"),dof,kt,units,stress,stream);
+                    load_targets(stream);
                 }
                 if(check_status.defined())validate_state();
                 else {
@@ -424,7 +572,11 @@ public:
                 ++committed;});
                 clock+=flow.dt;++steps;
             }
-        } catch(...) {failed=true;throw;}
+        } catch(...) {
+            if(advance_graph)cudaStreamSynchronize(stream);
+            failed=true;
+            throw;
+        }
     }
     Packet values() const {Packet out;for(auto& item:current)out[item.first]=item.second.clone();return out;}
     int64_t step_count()const{return steps;}int64_t committed_step()const{return committed;}
@@ -459,6 +611,8 @@ void bind_resident_program(py::module_& m) {
       .def_property_readonly("hotpp_motion_packets",&ResidentProgram::hotpp_motion_packets)
       .def_property_readonly("hotpp_affine_hits",&ResidentProgram::hotpp_affine_hits)
       .def("configure_plan",&ResidentProgram::configure_plan)
+      .def_property_readonly("conditional_graphs",&ResidentProgram::conditional_graphs)
+      .def_property_readonly("conditional_steps",&ResidentProgram::conditional_steps)
       .def_property_readonly("instruction_dispatches",&ResidentProgram::dispatched)
       .def_property_readonly("physical_checks",&ResidentProgram::physical_checks)
       .def_property_readonly("physical_motion",&ResidentProgram::physical_motion)

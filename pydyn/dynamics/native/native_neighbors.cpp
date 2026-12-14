@@ -37,20 +37,54 @@ bool wide_diagonal(const torch::Tensor& box, double limit) {
 }
 }
 
-NativeNeighbors::MotionPacket NativeNeighbors::read_motion() {
-    auto packet=torch::zeros({16},h.options());
+void NativeNeighbors::launch_motion(const Tensor& packet) {
     // An affine policy (including small/multiple-image cells) must evaluate
     // the original deformation after validating this box on the host.
     const bool corners=cell_policy==0 && reference_single_image;
     launch(has_kernel("resident_motion")?"resident_motion":"hotpp_motion",unsigned((std::max<int64_t>(n,9)+127)/128),128,0,n,
            r.data_ptr(),h.data_ptr(),validated_cell.device.data_ptr(),ref_r.data_ptr(),
            ref_h.data_ptr(),corners?ref_wind.data_ptr():nullptr,packet.data_ptr());
-    auto result=packet.cpu();
+}
+
+NativeNeighbors::MotionPacket NativeNeighbors::decode_motion(const Tensor& result,const Tensor& packet) {
     const double* data=result.data_ptr<double>();
     if(data[9])throw std::invalid_argument("Geometry must be finite");
     ++motion_packets;
     return {result,packet.narrow(0,0,9).view({3,3}),
             data[11],data[10]==0.};
+}
+
+std::array<int,4> NativeNeighbors::Preview::flags() const {
+    std::array<int,4> result;
+    static_assert(sizeof(result)==(count_slot-status_slot)*sizeof(double));
+    std::memcpy(result.data(),host.data_ptr<double>()+status_slot,sizeof(result));
+    return result;
+}
+
+int64_t NativeNeighbors::Preview::active() const {
+    int64_t result;
+    std::memcpy(&result,host.data_ptr<double>()+count_slot,sizeof(result));
+    return result;
+}
+
+NativeNeighbors::Preview NativeNeighbors::preview(const Tensor& flags,int64_t limit,double cutoff2) {
+    // A speculative check reads only the currently allocated candidates and
+    // writes private scratch. No model input is touched until prepare() has
+    // accepted the geometry, the candidate list and the capacity.
+    auto packet=torch::zeros({Preview::count_slot+1},h.options());
+    launch_motion(packet);
+    auto stream=at::cuda::getCurrentCUDAStream().stream();
+    auto copy=[&](int offset,const void* src,size_t bytes) {
+        C10_CUDA_CHECK(cudaMemcpyAsync(packet.data_ptr<double>()+offset,src,bytes,
+                                       cudaMemcpyDeviceToDevice,stream));
+    };
+    copy(Preview::status_slot,flags.data_ptr<int>(),4*sizeof(int));
+    Tensor prefix;
+    if(limit>0 && dst.numel()>limit && dst.numel()<=INT_MAX) {
+        prefix=count_edges(cutoff2);
+        copy(Preview::count_slot,prefix.data_ptr<int64_t>()+dst.numel(),sizeof(int64_t));
+    }
+    return {packet.cpu(),packet,prefix};
 }
 
 bool NativeNeighbors::MotionPacket::affine_decision(
@@ -78,7 +112,7 @@ void NativeNeighbors::require_inverse() {
 }
 
 void NativeNeighbors::prepare(bool check_sampling_cell, Tensor status, bool cache_cell,
-                              bool fuse_displacement) {
+                              bool fuse_displacement,Preview* queued) {
     bool reuse=false,checked_displacement=false,exceeded=false;
     MotionPacket motion;
     if(cache_cell) {
@@ -86,8 +120,13 @@ void NativeNeighbors::prepare(bool check_sampling_cell, Tensor status, bool cach
                     "Expected a checked physical neighbor binding");
     }
     if(cache_cell && fuse_displacement && ref_r.defined() && validated_cell.device.defined()
-       && skin>0. && (has_kernel("hotpp_motion") || has_kernel("resident_motion"))) {
-        motion=read_motion();
+       && supports_preview()) {
+        if(queued)motion=decode_motion(queued->host,queued->device);
+        else {
+            auto packet=torch::zeros({16},h.options());
+            launch_motion(packet);
+            motion=decode_motion(packet.cpu(),packet);
+        }
         reuse=motion.reuse;
     } else if(cache_cell && !check_sampling_cell) {
         status.zero_();
@@ -230,6 +269,7 @@ void NativeNeighbors::prepare(bool check_sampling_cell, Tensor status, bool cach
         }
     }
     if(expired) {
+        if(queued)queued->prefix=Tensor{};
         if(cache_cell && !height.defined()) {
             inverse=validated_cell.inverse.defined()?validated_cell.inverse:torch::linalg_inv(box);
             height=heights(inverse);
@@ -354,22 +394,29 @@ void NativeNeighbors::build_general_rows(const Tensor& wrapped, const Tensor& wi
 
 // Keep integer image multiplicity and candidate order, including multiple
 // images of a single atom. Check capacity before writing the captured inputs.
-bool NativeNeighbors::stage_hotpp(Tensor i, Tensor j, Tensor offsets, double cutoff2, Tensor coordinates) {
-    const auto edges=dst.numel(), limit=i.numel();
-    const auto blocks=[](int64_t count){return unsigned((count+255)/256);};
-    TORCH_CHECK(edges<=INT_MAX && limit<=INT_MAX, "HotPP edge range exceeds int32");
+NativeNeighbors::Tensor NativeNeighbors::count_edges(double cutoff2) {
+    const auto edges=dst.numel();
     auto prefix=longs({edges+1});
     prefix.zero_();
     if(edges)
-        launch("hotpp_count",blocks(edges),256,0,edges,src.data_ptr(),dst.data_ptr(),
+        launch("hotpp_count",unsigned((edges+255)/256),256,0,edges,src.data_ptr(),dst.data_ptr(),
                images.data_ptr(),r.data_ptr(),h.data_ptr(),cutoff2,prefix.data_ptr());
-    prefix=prefix.cumsum(0);
+    return prefix.cumsum(0);
+}
+
+bool NativeNeighbors::stage_hotpp(Tensor i, Tensor j, Tensor offsets, double cutoff2, Tensor coordinates,
+                                  const Preview* queued) {
+    const auto edges=dst.numel(), limit=i.numel();
+    const auto blocks=[](int64_t count){return unsigned((count+255)/256);};
+    TORCH_CHECK(edges<=INT_MAX && limit<=INT_MAX, "HotPP edge range exceeds int32");
+    const bool reuse=queued && queued->prefix.defined();
+    auto prefix=reuse ? queued->prefix : count_edges(cutoff2);
     // Each candidate contributes either 0 or 1. Re-evaluate this bound for
     // every rebuilt list, independently of the preceding physical edge count.
     const bool read_count=!coordinates.defined() || edges>limit;
     int64_t active=0;
     if(read_count) {
-        active=prefix[edges].item<int64_t>();
+        active=reuse ? queued->active() : prefix[edges].item<int64_t>();
         TORCH_CHECK(active>=0 && active<=limit, "HotPP resident edge capacity exceeded (",active," > ",limit,
                     "). Restore a complete checkpoint and prepare with a larger resident_edge_capacity.");
     }

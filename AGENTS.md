@@ -473,3 +473,13 @@
   height check and materialize the current inverse before search or selection.
   Reload constant targets at every native chunk entry. Resolve ramps every
   step and keep model hooks on their original validation path.
+
+- Conditional NPT graphs derive both force boundaries from the lowered
+  instructions. Only embed kernel-only captures and keep the original
+  DeviceGraph events and storage alive. Guard the force consumers, commit,
+  next state and force reuse in program order. End the final graph at the
+  chunk boundary. A combined host read may include a read-only motion and
+  edge preview. Discard it on a cache miss and discard its scan on rebuild.
+  Never pack inputs before capacity validation or retry a partial launch.
+  Count only committed graph steps. Per-stage diagnostics use checked
+  dispatch and do not measure conditional graph throughput.
