@@ -39,7 +39,7 @@ def measure(atoms, radius, repeats, calls):
     kernels, owners = kernel_packet()
     if not hasattr(_native_device, "physical_checks_abi"):
         raise RuntimeError("Rebuild the native device extension with periodic row support")
-    ordinary = {name: value for name, value in kernels.items() if name != "search_rows"}
+    ordinary = {name: value for name, value in kernels.items() if not name.startswith("search_rows")}
     rr, hh = torch.from_dlpack(r), torch.from_dlpack(h)
     services = [_native_device.NativeNeighbors(rr, hh, radius, 0., radius/4, 1, packet)
                 for packet in (ordinary, kernels)]

@@ -68,13 +68,8 @@ def kinetic(p, velocity, out, parts):
             shared_mem=192 * parts * 8)
 
 
-def select(blas, n):
-    """Check both active BLAS paths on scratch inputs before graph capture."""
-    if not 64 <= n <= 9216:
-        return None
-    # Different CUDA versions, architectures and row counts can select
-    # different reductions. These are candidates, never unconditional rules.
-    choices = [1, 5]
+def _probes(blas, n):
+    """Supply scratch operands only while both active BLAS references agree."""
     # Independent local probes leave trajectory RNGs and live arrays untouched.
     rng = np.random.default_rng(1729)
     out = cp.empty((3, 3), dtype=cp.float64)
@@ -90,7 +85,22 @@ def select(blas, n):
         blas.kinetic(p.data.ptr, v.data.ptr, expected.data.ptr, n,
                      cp.cuda.get_current_stream().ptr)
         if not cp.array_equal(expected.view(cp.uint64), (p.T @ v).view(cp.uint64)):
+            yield None
+            return
+        yield p, v, expected, out
+
+
+def select(blas, n):
+    """Check both active BLAS paths on scratch inputs before graph capture."""
+    if not 64 <= n <= 9216:
+        return None
+    # Different CUDA versions, architectures and row counts can select
+    # different reductions. These are candidates, never unconditional rules.
+    choices = [1, 5]
+    for probe in _probes(blas, n):
+        if probe is None:
             return None
+        p, v, expected, out = probe
         for parts in tuple(choices):
             kinetic(p, v, out, parts)
             if not cp.array_equal(expected.view(cp.uint64), out.view(cp.uint64)):
@@ -98,3 +108,23 @@ def select(blas, n):
         if not choices:
             return None
     return choices[0] if len(choices) == 1 else None
+
+
+def verified_workspace(blas, n):
+    """Keep large split-K GEMM allocations out of the captured pressure drive."""
+    if n <= 9216 or not hasattr(blas, "kinetic_workspace"):
+        return None
+    try:
+        workspace = cp.empty(4 * 1024 * 1024, dtype=cp.uint8)
+        for probe in _probes(blas, n):
+            if probe is None:
+                return None
+            p, v, expected, out = probe
+            blas.kinetic_workspace(p.data.ptr, v.data.ptr, out.data.ptr, n,
+                                   cp.cuda.get_current_stream().ptr,
+                                   workspace.data.ptr, workspace.nbytes)
+            if not cp.array_equal(expected.view(cp.uint64), out.view(cp.uint64)):
+                return None
+        return workspace
+    except cp.cuda.memory.OutOfMemoryError:
+        return None

@@ -162,6 +162,15 @@ Callbacks and outputs still split execution at their scheduled steps.
 Single steps and unsupported configurations keep the checked path.
 Neighbor decisions and rebuilds still involve the CPU.
 
+For larger NPT cells, PyDyn checks a private 4 MiB cuBLAS workspace at
+preparation. The report field `blas_workspace_bytes` is 4194304 when selected
+and zero otherwise. Rebuild both PyDyn device extensions for this path.
+Flash and Native CUDA use the same periodic search and ordered edge compaction
+with the native I/O bridge. Existing HotPP models and weights are unchanged.
+NEP users can additionally rebuild their external library with
+`tools/build_nep_backend.py` to reuse candidate indices and images between
+rebuilds. Older candidate libraries remain usable.
+
 To profile resident NPT by system size, run in the active installation
 
 ```bash
@@ -183,6 +192,17 @@ Add `--sync-steps 32` to trace an additional 32 steps with the Torch CUDA
 profiler. Compare `synchronization_trace.cuda_runtime.cudaStreamSynchronize`
 and the rebuild counts at equal trace lengths. Profiling requires CUDA
 profiler access and runs outside the timed windows.
+
+To isolate PyDyn while developing HotPP, add `--interface-steps 32` instead
+of `--sync-steps`. The tool records 33 physical packets including the initial
+one, then replays them in a separate simulation with the same seed, model
+input layout and capacity. It checks the final state and packed inputs
+against the real trajectory. Each timed window includes neighbor checks,
+input packing, packet copy, publication and integration. It reports ms/step
+only. Use the normal mode for complete MD throughput. Interface mode uses
+the native bridge, one replay warmup window and `--windows` measured repeats.
+Recording and replay require additional GPU memory proportional to atom
+count and recorded steps.
 
 Resident HotPP NPT probes the active FP64 kinetic virial calculation on
 independent data during preparation. The report field `hotpp_virial_parts`

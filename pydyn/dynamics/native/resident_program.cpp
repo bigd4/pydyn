@@ -42,8 +42,12 @@ class ResidentProgram {
     bool configured=false;
 
     using Nep=int(*)(void*,const double*,const int*,const long long*,const long long*,const double*,int);
+    using PackedNep=int(*)(void*,const double*,const int*,const long long*,const long long*,const double*,int,int*,int);
     using Error=const char*(*)();
     Nep nep=nullptr;
+    PackedNep packed_nep=nullptr;
+    T topology;
+    uint64_t topology_generation=0,topology_builds=0;
     Error error=nullptr;
     void* engine=nullptr;
     // configure_hotpp keeps the private Torch replay (and its memory pool)
@@ -183,6 +187,32 @@ class ResidentProgram {
             finite(v,name);
         }
     }
+    void evaluate_nep() {
+        auto c=neighbors->candidates();
+        auto dst=c[1].data_ptr<int>();
+        auto rows=reinterpret_cast<const long long*>(c[3].data_ptr<int64_t>());
+        auto images=reinterpret_cast<const long long*>(c[2].data_ptr<int64_t>());
+        const int capacity=neighbors->max_neighbors();
+        const int64_t slots=int64_t(flow.n)*capacity;
+        int result;
+        // The optional transposed view belongs to this program. Never infer
+        // validity from device pointers: an allocator can recycle them.
+        if(packed_nep && flow.n<=(1<<20) && slots<=64*1024*1024/sizeof(int)) {
+            const auto generation=neighbors->rebuild_count();
+            const bool refresh=!topology.defined() || topology_generation!=generation;
+            if(!topology.defined() || topology.numel()<slots)
+                topology=torch::empty({slots},c[1].options());
+            result=packed_nep(engine,ptr("r"),dst,rows,images,ptr("h"),capacity,
+                              topology.data_ptr<int>(),refresh);
+            if(!result && refresh) {
+                topology_generation=generation;
+                ++topology_builds;
+            }
+        } else {
+            result=nep(engine,ptr("r"),dst,rows,images,ptr("h"),capacity);
+        }
+        if(result)throw std::runtime_error(error());
+    }
     void forces(cudaStream_t stream,bool deferred=false,NativeNeighbors::Preview* queued=nullptr) {
         if(valid && matches_geometry())return;
         stage("neighbors",[&]{neighbors->prepare(!hotpp || bool(model),check_status,
@@ -200,10 +230,7 @@ class ResidentProgram {
             }
         } else {
         if(!nep)throw std::runtime_error("Missing resident physical provider");
-        auto c=neighbors->candidates();
-        stage("nep",[&]{if(nep(engine,ptr("r"),c[1].data_ptr<int>(),reinterpret_cast<const long long*>(c[3].data_ptr<int64_t>()),
-               reinterpret_cast<const long long*>(c[2].data_ptr<int64_t>()),ptr("h"),neighbors->max_neighbors()))
-            throw std::runtime_error(error());});
+        stage("nep",[&]{evaluate_nep();});
         stage("nep_reduce",[&]{graphs[reduction_graph]->launch(stream);}); // Original CuPy energy/virial reductions.
         }
         ++calls;
@@ -244,7 +271,7 @@ public:
         double pdof,int plen,int64_t dimensions):a(std::move(arrays)),input(std::move(inputs)),graphs(std::move(segments)),neighbors(neighbor),
         kt(temperature),dof(thermal_dof),units(conversion),pressure_dof(pdof),chain_length(plen),cv_size(dimensions) {
         if(cv_size<0)throw std::invalid_argument("Positive CV dimension required");
-        if((!bridge.empty() && bridge.size()!=3) || axes.size()!=3)throw std::invalid_argument("Invalid resident program packet");
+        if((!bridge.empty() && bridge.size()!=3 && bridge.size()!=4) || axes.size()!=3)throw std::invalid_argument("Invalid resident program packet");
         flow.n=a.at("r").size(0);flow.dt=dt;flow.half_dt=dt*.5;flow.force_scale=scale;flow.count=0;
         for(int k=0;k<3;++k){flow.axes[k]=axes[k];if(axes[k]>=0)++flow.count;}
         for(auto& item:a)if(!item.second.is_cuda() || item.second.device()!=a.at("r").device())throw std::invalid_argument("Resident tensors must share a CUDA device");
@@ -252,6 +279,7 @@ public:
             nep=reinterpret_cast<Nep>(bridge[0]);
             error=reinterpret_cast<Error>(bridge[1]);
             engine=reinterpret_cast<void*>(bridge[2]);
+            if(bridge.size()==4)packed_nep=reinterpret_cast<PackedNep>(bridge[3]);
         }
         if(std::getenv("PYDYN_CUDA_TRACE")){
             nvtx_library=dlopen("libnvToolsExt.so.1",RTLD_NOW|RTLD_LOCAL);
@@ -518,6 +546,7 @@ private:
     }
 public:
     bool conditional_graphs()const{return bool(advance_graph);}
+    uint64_t nep_topology_builds()const{return topology_builds;}
     int64_t conditional_steps()const{return graph_steps;}
     int64_t dispatched()const{return instruction_dispatches;}
     bool physical_checks()const{return check_status.defined();}
@@ -586,6 +615,7 @@ void bind_resident_program(py::module_& m) {
     m.attr("active_axis_mtk") = true;
     m.attr("operator_plan_abi")=4;
     m.attr("physical_checks_abi")=1;
+    m.attr("nep_topology_abi")=1;
     m.attr("hotpp_replay_abi")=1;
     m.attr("hotpp_geometry64_abi")=1;
     m.attr("hotpp_motion_abi")=2;
@@ -612,6 +642,7 @@ void bind_resident_program(py::module_& m) {
       .def_property_readonly("hotpp_affine_hits",&ResidentProgram::hotpp_affine_hits)
       .def("configure_plan",&ResidentProgram::configure_plan)
       .def_property_readonly("conditional_graphs",&ResidentProgram::conditional_graphs)
+      .def_property_readonly("nep_topology_builds",&ResidentProgram::nep_topology_builds)
       .def_property_readonly("conditional_steps",&ResidentProgram::conditional_steps)
       .def_property_readonly("instruction_dispatches",&ResidentProgram::dispatched)
       .def_property_readonly("physical_checks",&ResidentProgram::physical_checks)

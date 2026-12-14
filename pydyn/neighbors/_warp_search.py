@@ -14,7 +14,7 @@ constexpr unsigned full = 0xffffffffu;
 extern "C" __global__ void search_rows(
     int n, const double* r, const double* h, const I* wind, const int* atom_bins,
     int nx, int ny, int nz, const I* starts, const int* contents, double cutoff2,
-    int capacity, int4* saved, I* counts, unsigned long long* summary,
+    int capacity, unsigned* saved, I* counts, unsigned long long* summary,
     const I* rows, int* src, int* dst, I* images) {
     const int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (i >= n) return;
@@ -22,13 +22,17 @@ extern "C" __global__ void search_rows(
     const I first = rows ? rows[i] : 0;
     if (rows && counts[i] <= capacity) {
         for (int k = lane; k < counts[i]; k += 32) {
-            const int4 v = saved[i * capacity + k];
+            // Only the local stencil shifts are ternary. Reconstruct the
+            // unbounded winding corrections in signed 64-bit arithmetic.
+            const unsigned code = saved[i * capacity + k];
+            const int j = code >> 6;
             const I e = first + k;
             src[e] = i;
-            dst[e] = v.x;
-            images[3*e]   = (I)v.y + wind[3*i]   - wind[3*v.x];
-            images[3*e+1] = (I)v.z + wind[3*i+1] - wind[3*v.x+1];
-            images[3*e+2] = (I)v.w + wind[3*i+2] - wind[3*v.x+2];
+            dst[e] = j;
+            for (int a=0; a<3; ++a) {
+                const I shift = (I)((code >> (2*a)) & 3u) - 1;
+                images[3*e+a] = shift + wind[3*i+a] - wind[3*j+a];
+            }
         }
         return;
     }
@@ -76,7 +80,8 @@ extern "C" __global__ void search_rows(
                     images[3*e+1] = (I)y + wind[3*i+1] - wind[3*j+1];
                     images[3*e+2] = (I)z + wind[3*i+2] - wind[3*j+2];
                 } else if (index < capacity) {
-                    saved[i*capacity+index] = make_int4(j, x, y, z);
+                    saved[i*capacity+index] = ((unsigned)j << 6) |
+                        ((z+1) << 4) | ((y+1) << 2) | (x+1);
                 }
             }
             count += __popc(mask);
@@ -94,9 +99,8 @@ search_rows = cp.RawKernel(_SOURCE, "search_rows", options=("--fmad=false",))
 
 
 def supported(n, bins, reaches, pbc):
-    # Sparse bins keep the serial traversal. Both int32 row counts and the
-    # flattened bin indices fit by construction at this scratch limit.
-    return (0 < n <= (64 * 1024 * 1024) // (96 * 16) and np.all(pbc)
+    # At this scratch limit even the largest atom ID fits in 26 bits.
+    return (0 < n <= (64 * 1024 * 1024) // (96 * 4) and np.all(pbc)
             and np.all(reaches == 1) and int(np.prod(bins)) <= n)
 
 
@@ -104,7 +108,7 @@ def build(wrapped, box, wind, atom_bins, bins, starts, contents, radius):
     """Count and fill contiguous rows on the current stream, without sorting."""
     n = len(wrapped)
     capacity = 96 if n >= 128 else 0
-    saved = cp.empty(n * capacity * 4, dtype=cp.int32)
+    saved = cp.empty(n * capacity, dtype=cp.uint32)
     counts = cp.empty(n, dtype=cp.int64)
     summary = cp.zeros(2, dtype=cp.int64)
     inputs = (np.int32(n), wrapped, box, wind, atom_bins, *map(np.int32, bins),

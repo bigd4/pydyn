@@ -249,6 +249,35 @@ def test_plain_packet_owns_totals_and_rechecks_displacement(make_plain):
     sim.finalize()
 
 
+def test_resident_topology_tracks_rebuilds_and_full_width_images(make_plain):
+    sim, physical = make_plain("nve")
+    if not hasattr(physical._lib, "pydyn_nep_topology_abi_version"):
+        pytest.skip("requires the optional packed NEP library")
+    _, checked = make_plain("nve")
+    sim.prepare(backend="device")
+    plan = sim._execution_plan.resident_execution
+    if not hasattr(plan.program, "nep_topology_builds"):
+        pytest.skip("requires the resident topology extension")
+    origin = sim.state.r.copy()
+    starts = []
+    for step, displacement in enumerate((0., .025, .2, .21, .22)):
+        sim.state.r[:] = origin
+        sim.state.r[0, 1] += displacement
+        if step >= 3:
+            # This image cannot be encoded in four bits. Its original signed
+            # int64 CSR shift must remain in use after a subsequent cache hit.
+            sim.state.r[1] -= 21 * sim.state.box[0]
+        plan.refresh_at_current_step()
+        checked.compute_fresh(sim.state)
+        for prop, key in (("forces", "physical_force"), ("virial", "physical_virial"),
+                          ("potential_energy", "energy")):
+            cp.testing.assert_allclose(plan.arrays[key], checked.results[prop], rtol=0, atol=1e-9)
+        starts.append(plan.program.nep_topology_builds)
+        assert starts[-1] == plan.neighbors.rebuild_count
+    assert starts == [1, 1, 2, 3, 3]
+    sim.finalize()
+
+
 def test_midstep_native_failure_locks_without_advancing_counters(make_plain):
     from pydyn.dynamics.compiler import PointwiseOp, PointwiseProgram, Store
     from pydyn.dynamics.compiler.ir import literal

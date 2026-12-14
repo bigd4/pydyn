@@ -358,6 +358,7 @@ class Simulation(CheckpointDriver):
                 "python_boundaries": [],
                 "readback_boundaries": [],
                 "conditional_graphs": False,
+                "blas_workspace_bytes": 0,
                 "hotpp_native_bridge": False,
                 "hotpp_motion": False,
                 "hotpp_virial_parts": None,
@@ -412,6 +413,8 @@ class Simulation(CheckpointDriver):
                     native_fragments.append("Validated cell and displacement packet")
             if native.virial_parts is not None:
                 native_fragments.append("Ordered FP64 kinetic virial")
+            if getattr(native, "blas_workspace", None) is not None:
+                native_fragments.append("Verified preallocated cuBLAS workspace")
             if getattr(native.program, "conditional_graphs", False):
                 native_fragments.append("Conditional CUDA graphs for multi-step NPT")
                 readback_boundaries.append("combined commit, next state, geometry and neighbor status")
@@ -430,6 +433,8 @@ class Simulation(CheckpointDriver):
             "fallbacks": list(plan.fallbacks),
             "backend": plan.backend,
             "conditional_graphs": bool(has_native_loop and getattr(native.program, "conditional_graphs", False)),
+            "blas_workspace_bytes": (native.blas_workspace.nbytes
+                                     if has_native_loop and getattr(native, "blas_workspace", None) is not None else 0),
             "resident_edge_capacity": native.hotpp.capacity if has_native_loop and native.hotpp else None,
             "hotpp_native_bridge": bool(has_native_loop and native.hotpp and native.hotpp.bridge),
             "hotpp_motion": bool(has_native_loop and native.hotpp and native.hotpp.motion),

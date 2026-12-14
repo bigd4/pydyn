@@ -8,6 +8,47 @@ from pydyn.dynamics import _resident_virial as virial
 from pydyn.dynamics._resident_execution import CapturedSegment
 
 
+@pytest.mark.parametrize("n", [32000, 100000])
+def test_split_k_workspace_keeps_fp64_blas_results(n):
+    native = pytest.importorskip("pydyn.dynamics._native_npt")
+    blas = native.CaptureBlas()
+    with cp.cuda.Stream(non_blocking=True) as stream:
+        workspace = virial.verified_workspace(blas, n)
+        if workspace is None:
+            pytest.skip("Installed BLAS or extension did not verify a private workspace")
+        assert workspace.nbytes == 4 * 1024 * 1024
+        rng = np.random.default_rng(41)
+        p = cp.asarray(rng.standard_normal((n, 3)))
+        velocity = p / cp.asarray(rng.uniform(1., 25., (n, 1)))
+        out = cp.empty((3, 3))
+
+        def drive():
+            blas.kinetic_workspace(p.data.ptr, velocity.data.ptr, out.data.ptr, n,
+                                   cp.cuda.get_current_stream().ptr,
+                                   workspace.data.ptr, workspace.nbytes)
+            return workspace
+
+        segment = CapturedSegment(native, drive, drive)
+        p *= .125
+        segment.graph.launch(stream)
+        cp.testing.assert_array_equal(out.view(cp.uint64), (p.T @ velocity).view(cp.uint64))
+
+
+def test_workspace_rejection_retains_regular_blas():
+    native = pytest.importorskip("pydyn.dynamics._native_npt")
+    assert virial.verified_workspace(object(), 100000) is None
+    assert virial.verified_workspace(native.CaptureBlas(), 6400) is None
+
+    class Mismatch:
+        def __init__(self):
+            self.kinetic = native.CaptureBlas().kinetic
+
+        def kinetic_workspace(self, p, velocity, out, n, stream, workspace, size):
+            cp.cuda.runtime.memsetAsync(out, 0, 9 * 8, stream)
+
+    assert virial.verified_workspace(Mismatch(), 32000) is None
+
+
 def test_pressure_drive_preserves_cell_bits_and_units():
     from pydyn.constants import Constants
 

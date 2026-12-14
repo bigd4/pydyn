@@ -104,6 +104,103 @@ def profile_synchronization(sim, plan, steps):
     return dict(start=start, steps=steps, **counts, cuda_runtime=api, gpu_memcpy=copies)
 
 
+def interface_windows(reference, reference_plan, args):
+    """Replay owned physical packets in a separate simulation, outside model inference.
+
+    This benchmark is single-process and single-threaded. Only the benchmark
+    preparation substitutes the graph. Never install a replay in a user's MD.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import cupy as cp
+    import torch
+    from pydyn.dynamics import _hotpp_resident
+
+    steps = args.interface_steps
+    real = reference_plan.hotpp
+    keys = ("hp_energy", "hp_forces", "hp_virial")
+    input_keys = ("hp_i", "hp_j", "hp_coordinate", "hp_offset")
+    packets = {k: real.tensors[k].new_empty((steps + 1, *real.tensors[k].shape)) for k in keys}
+    reference_plan.refresh_at_current_step()
+    for frame in range(steps + 1):
+        if frame:
+            reference.run(1)
+        for k in keys:
+            packets[k][frame].copy_(real.tensors[k])
+    torch.cuda.synchronize()
+
+    class PacketGraph:
+        def __init__(self, provider, dummy):
+            self.label = "Recorded HotPP outputs (interface benchmark)"
+            self.geometry64 = real.geometry64
+            self.capacity = real.capacity
+            self.tensors = {k: torch.empty_like(real.tensors[k]) for k in (*input_keys, *keys)}
+            self.index = torch.zeros(1, dtype=torch.int64, device=packets[keys[0]].device)
+
+            def load():
+                for key in keys:
+                    torch.index_select(packets[key], 0, self.index, out=self.tensors[key].unsqueeze(0))
+                self.index.add_(1)
+
+            load()
+            self.index.zero_()
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                load()
+            self.replay = SimpleNamespace(graph=graph)
+            self.handle = graph.raw_cuda_graph_exec()
+
+        def validate(self):
+            if self.handle != self.replay.graph.raw_cuda_graph_exec():
+                raise RuntimeError("Packet replay graph changed")
+
+    sim = build(args)
+    try:
+        with patch.object(_hotpp_resident, "HotPPGraph", PacketGraph):
+            report = sim.prepare(backend="device")
+        if report["execution_type"] != "resident" or not report["hotpp_native_bridge"]:
+            raise RuntimeError(f"Missing native HotPP input bridge: {report}")
+        plan = sim._execution_plan.resident_execution
+        route = plan.hotpp
+        arrays = [sim.state.r, sim.state.p, sim.state.box]
+        for _, ext in sim.state.iter_extensions():
+            arrays.extend(a for a in vars(ext).values() if isinstance(a, cp.ndarray))
+        saved = [a.copy() for a in arrays]
+
+        def verify():
+            if route.index.item() != steps + 1:
+                raise RuntimeError("Unexpected recorded packet count")
+            for k in ("r", "p", "box"):
+                cp.testing.assert_allclose(getattr(sim.state, k), getattr(reference.state, k),
+                                           rtol=0, atol=1.e-10)
+            for k in input_keys:
+                if not torch.equal(real.tensors[k], route.tensors[k]):
+                    raise RuntimeError(f"Different final graph input: {k}")
+
+        windows = []
+        for window in range(args.windows + 1):
+            if window:
+                for a, start in zip(arrays, saved):
+                    cp.copyto(a, start)
+                route.index.zero_()
+            plan.refresh_at_current_step()
+            if route.index.item() != 1:
+                raise RuntimeError("The initial packet was not consumed exactly once")
+            row = measure(sim, plan, steps)
+            verify()
+            if window:
+                windows.append(row)
+        return dict(mode="recorded_outputs", steps=steps, windows=windows,
+                    median_ms=median(w["ms_per_step"] for w in windows),
+                    conditional_graphs=report.get("conditional_graphs", False),
+                    blas_workspace_bytes=report.get("blas_workspace_bytes", 0),
+                    includes="integration, neighbor service, input packing, packet copy and publication")
+    finally:
+        sim.finalize()
+
+
 def profile(sim, args):
     import cupy as cp
     import hotpp
@@ -124,6 +221,14 @@ def profile(sim, args):
     plan = sim._execution_plan.resident_execution
     if args.backend == "native_cuda":
         modules.append(Path(plan.hotpp.replay.graph._lib._name))
+    if args.interface_steps:
+        data = interface_windows(sim, plan, args)
+        data.update(atoms=sim.state.N, backend=args.backend, gpu=torch.cuda.get_device_name(),
+                    pydyn=root, hotpp=hotpp.__file__, options=vars(args),
+                    torch=torch.__version__, cupy=cp.__version__,
+                    model_sha256=digest(args.model), structure_sha256=digest(args.structure),
+                    libraries={str(p): digest(p) for p in modules})
+        return data
     sim.run(args.warmup)
     windows = [measure(sim, plan, args.steps) for _ in range(args.windows)]
     ms = median(w["ms_per_step"] for w in windows)
@@ -140,6 +245,7 @@ def profile(sim, args):
     trace = profile_synchronization(sim, plan, args.sync_steps) if args.sync_steps else None
     return dict(atoms=sim.state.N, backend=args.backend, options=vars(args),
                 conditional_graphs=report.get("conditional_graphs", False),
+                blas_workspace_bytes=report.get("blas_workspace_bytes", 0),
                 virial_parts=report.get("hotpp_virial_parts"),
                 gpu=torch.cuda.get_device_name(), torch=torch.__version__, cupy=cp.__version__,
                 pydyn=root, hotpp=hotpp.__file__, model_sha256=digest(args.model),
@@ -171,16 +277,24 @@ def main():
     parser.add_argument("--probe-steps", type=int, default=32)
     parser.add_argument("--sync-steps", type=int, default=0,
                         help="extra steps to count CUDA runtime calls with the Torch profiler")
+    parser.add_argument("--interface-steps", type=int, default=0,
+                        help="isolate the PyDyn interface using this many pre-recorded physical steps")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if min(args.steps, args.windows, args.probe_steps, args.warmup) < 1:
         parser.error("All step and window counts must be positive")
     if args.sync_steps < 0:
         parser.error("--sync-steps must be nonnegative")
+    if args.interface_steps < 0 or (args.interface_steps and (args.no_bridge or args.sync_steps)):
+        parser.error("--interface-steps needs a positive count, the native bridge and no --sync-steps")
     sim = build(args)
     try:
         result = profile(sim, args)
         args.output.write_text(json.dumps(result, default=str, indent=2) + "\n", encoding="utf-8")
+        if args.interface_steps:
+            print(f"{args.backend} {sim.state.N} atoms, PyDyn with recorded outputs only, "
+                  f"{result['median_ms']:.4f} ms/step")
+            return
         print(f"{args.backend} {sim.state.N} atoms  {result['median_ms']:.4f} ms/step  "
               f"{result['ns_per_day']:.4f} ns/day")
     finally:

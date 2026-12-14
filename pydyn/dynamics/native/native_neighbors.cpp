@@ -79,12 +79,12 @@ NativeNeighbors::Preview NativeNeighbors::preview(const Tensor& flags,int64_t li
                                        cudaMemcpyDeviceToDevice,stream));
     };
     copy(Preview::status_slot,flags.data_ptr<int>(),4*sizeof(int));
-    Tensor prefix;
+    Tensor prefix,masks;
     if(limit>0 && dst.numel()>limit && dst.numel()<=INT_MAX) {
-        prefix=count_edges(cutoff2);
-        copy(Preview::count_slot,prefix.data_ptr<int64_t>()+dst.numel(),sizeof(int64_t));
+        prefix=count_edges(cutoff2,masks,true);
+        copy(Preview::count_slot,prefix.data_ptr<int64_t>()+prefix.numel()-1,sizeof(int64_t));
     }
-    return {packet.cpu(),packet,prefix};
+    return {packet.cpu(),packet,prefix,masks};
 }
 
 bool NativeNeighbors::MotionPacket::affine_decision(
@@ -269,7 +269,10 @@ void NativeNeighbors::prepare(bool check_sampling_cell, Tensor status, bool cach
         }
     }
     if(expired) {
-        if(queued)queued->prefix=Tensor{};
+        if(queued) {
+            queued->prefix=Tensor{};
+            queued->masks=Tensor{};
+        }
         if(cache_cell && !height.defined()) {
             inverse=validated_cell.inverse.defined()?validated_cell.inverse:torch::linalg_inv(box);
             height=heights(inverse);
@@ -288,15 +291,19 @@ bool NativeNeighbors::build_rows(const Tensor& wrapped, const Tensor& winding, c
     // wider stencils, older kernel packets and sizes outside the scratch budget.
     constexpr int slots=96;
     constexpr int64_t budget=64*1024*1024;
-    if(n>budget/(slots*4*sizeof(int)) || !has_kernel("search_rows") || reaches[0]!=1 || reaches[1]!=1 || reaches[2]!=1)
+    const bool packed=has_kernel("search_rows_u32");
+    const char* kernel=packed?"search_rows_u32":"search_rows";
+    const int words=packed?1:4;
+    static_assert(budget/(slots*sizeof(int)) < (1<<26));
+    if(n>budget/(slots*words*sizeof(int)) || !has_kernel(kernel) || reaches[0]!=1 || reaches[1]!=1 || reaches[2]!=1)
         return false;
     const int save=n>=128?slots:0;
-    auto saved=ints({n*save*4});
+    auto saved=ints({n*save*words});
     auto packet=torch::zeros({n+3},r.options().dtype(torch::kInt64));
     auto counts=packet.narrow(0,1,n);
     auto summary=packet.narrow(0,n+1,2);
     auto visit=[&](bool fill) {
-        launch("search_rows",unsigned((n+3)/4),128,0,int(n),wrapped.data_ptr(),h.data_ptr(),
+        launch(kernel,unsigned((n+3)/4),128,0,int(n),wrapped.data_ptr(),h.data_ptr(),
                winding.data_ptr(),atom_bins.data_ptr(),int(bins[0]),int(bins[1]),int(bins[2]),
                starts.data_ptr(),contents.data_ptr(),radius2,save,saved.data_ptr(),
                counts.data_ptr(),summary.data_ptr(),fill?rows.data_ptr():nullptr,
@@ -394,8 +401,17 @@ void NativeNeighbors::build_general_rows(const Tensor& wrapped, const Tensor& wi
 
 // Keep integer image multiplicity and candidate order, including multiple
 // images of a single atom. Check capacity before writing the captured inputs.
-NativeNeighbors::Tensor NativeNeighbors::count_edges(double cutoff2) {
+NativeNeighbors::Tensor NativeNeighbors::count_edges(double cutoff2,Tensor& masks,bool native_pack) {
     const auto edges=dst.numel();
+    if(native_pack && edges && has_kernel("hotpp_count_masks") && has_kernel("hotpp_pack_masks")) {
+        const auto words=(edges+31)/32;
+        masks=ints({words});
+        auto counts=longs({words+1});
+        launch("hotpp_count_masks",unsigned((edges+255)/256),256,0,edges,src.data_ptr(),
+               dst.data_ptr(),images.data_ptr(),r.data_ptr(),h.data_ptr(),cutoff2,
+               counts.data_ptr(),masks.data_ptr());
+        return counts.cumsum(0);
+    }
     auto prefix=longs({edges+1});
     prefix.zero_();
     if(edges)
@@ -410,17 +426,24 @@ bool NativeNeighbors::stage_hotpp(Tensor i, Tensor j, Tensor offsets, double cut
     const auto blocks=[](int64_t count){return unsigned((count+255)/256);};
     TORCH_CHECK(edges<=INT_MAX && limit<=INT_MAX, "HotPP edge range exceeds int32");
     const bool reuse=queued && queued->prefix.defined();
-    auto prefix=reuse ? queued->prefix : count_edges(cutoff2);
+    Tensor masks=reuse ? queued->masks : Tensor{};
+    auto prefix=reuse ? queued->prefix : count_edges(cutoff2,masks,coordinates.defined());
     // Each candidate contributes either 0 or 1. Re-evaluate this bound for
     // every rebuilt list, independently of the preceding physical edge count.
     const bool read_count=!coordinates.defined() || edges>limit;
     int64_t active=0;
     if(read_count) {
-        active=reuse ? queued->active() : prefix[edges].item<int64_t>();
+        active=reuse ? queued->active() : prefix[prefix.numel()-1].item<int64_t>();
         TORCH_CHECK(active>=0 && active<=limit, "HotPP resident edge capacity exceeded (",active," > ",limit,
                     "). Restore a complete checkpoint and prepare with a larger resident_edge_capacity.");
     }
-    if(coordinates.defined()) {
+    if(masks.defined()) {
+        TORCH_CHECK(coordinates.defined(), "HotPP mask compaction requires the native I/O bridge");
+        launch("hotpp_pack_masks",blocks(std::max({edges,limit,n})),256,0,edges,limit,n,
+               src.data_ptr(),dst.data_ptr(),images.data_ptr(),h.data_ptr(),prefix.data_ptr(),
+               i.data_ptr<int64_t>(),j.data_ptr<int64_t>(),offsets.data_ptr(),
+               float(std::sqrt(cutoff2)+1.0),r.data_ptr<double>(),coordinates.data_ptr(),masks.data_ptr());
+    } else if(coordinates.defined()) {
         launch("hotpp_native_pack",blocks(std::max({edges,limit,n})),256,0,edges,limit,n,
                src.data_ptr(),dst.data_ptr(),images.data_ptr(),h.data_ptr(),prefix.data_ptr(),
                i.data_ptr<int64_t>(),j.data_ptr<int64_t>(),offsets.data_ptr(),

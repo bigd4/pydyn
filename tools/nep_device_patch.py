@@ -28,6 +28,7 @@ def patch_device_box(path, text):
     if path == "force/nep.cuh":
         text = replace_once(text, "private:\n  ParaMB paramb;", """public:
   bool pydyn_external = false;
+  bool pydyn_shared_planes = false;
   int pydyn_external_capacity = 0;
   const ParaMB& pydyn_parameters() const { return paramb; }
   void pydyn_compute_external(Box& box, const GPU_Vector<int>& types,
@@ -51,7 +52,22 @@ private:
         old = "  const int big_neighbor_size = 2000;\n  const int size_x12 = type.size() * big_neighbor_size;"
         if text.count(old) != 2:
             raise RuntimeError("Unsupported GPUMD small-box stride layout")
-        text = text.replace(old, "  const int big_neighbor_size = pydyn_external ? pydyn_external_capacity : 2000;\n  const int size_x12 = type.size() * big_neighbor_size;")
+        text = text.replace(old, """  const int big_neighbor_size = pydyn_external ? pydyn_external_capacity : 2000;
+  const int size_x12 = type.size() * big_neighbor_size;
+  const bool shared_planes = pydyn_external && pydyn_shared_planes;
+  const int angular_base = shared_planes ? 0 : 3 * size_x12;""")
+        # Alias read-only angular inputs only if every species has identical
+        # radial/angular cutoffs. Preserve GPUMD's internal search layout.
+        for field in ("NN", "NL"):
+            target = f"small_box_data.{field}_angular.data()"
+            if text.count(target) != 8:
+                raise RuntimeError("Unsupported GPUMD angular neighbor layout")
+            text = text.replace(target, f"(shared_planes ? small_box_data.{field}_radial.data() : {target})")
+        for axis in range(3):
+            target = f"small_box_data.r12.data() + size_x12 * {3 + axis}"
+            if text.count(target) != 8:
+                raise RuntimeError("Unsupported GPUMD angular displacement layout")
+            text = text.replace(target, f"small_box_data.r12.data() + angular_base + size_x12 * {axis}")
         pattern = r'  find_neighbor_list_small_box<<<grid_size, BLOCK_SIZE>>>\(.*?\);\n  GPU_CHECK_KERNEL'
         text, count = re.subn(pattern, lambda m: "  if (!pydyn_external) {\n" + m[0] + "\n  }", text, flags=re.S)
         if count != 2:

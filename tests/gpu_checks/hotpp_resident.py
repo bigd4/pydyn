@@ -640,6 +640,42 @@ def test_native_cuda_bridge_rejects_invalid_state(native_weights, field, value, 
         plan.program.run(1, 0, 0.)
 
 
+@pytest.mark.parametrize("geometry64", [False, True])
+@pytest.mark.parametrize("edges", [1, 31, 32, 33, 255, 256, 279])
+def test_mask_compaction_matches_full_scan(geometry64, edges):
+    from pydyn.dynamics._hotpp_resident import add_kernels
+
+    kernels = {}
+    add_kernels(kernels, native_bridge=True, geometry64=geometry64)
+    n, limit = 11, edges + 17
+    dtype = cp.float64 if geometry64 else cp.float32
+    h = cp.asarray([[2., .1, .3], [0., 2., .2], [0., 0., 2.]])
+    r = cp.asarray(np.random.default_rng(9).normal(size=(n, 3)))
+    src = cp.arange(edges, dtype=cp.int32) % n
+    dst = (src + 3) % n
+    im = cp.zeros((edges, 3), dtype=cp.int64)
+    im[1::3, 0] = -1
+    im[2::4, 1] = 1
+    grid, block = ((limit + 255) // 256,), (256,)
+    args = (np.int64(edges), src, dst, im, r, h, np.float64(8.))
+    flags = cp.zeros(edges + 1, dtype=cp.int64)
+    masks = cp.empty((edges + 31) // 32, dtype=cp.uint32)
+    counts = cp.empty(len(masks) + 1, dtype=cp.int64)
+    kernels["hotpp_count"](grid, block, (*args, flags))
+    kernels["hotpp_count_masks"](grid, block, (*args, counts, masks))
+    outputs = []
+    for name, prefix, tail in (("hotpp_native_pack", flags.cumsum(), ()),
+                               ("hotpp_pack_masks", counts.cumsum(), (masks,))):
+        i, j = (cp.empty(limit, dtype=cp.int64) for _ in range(2))
+        offsets = cp.empty((limit, 3), dtype=dtype)
+        coordinates = cp.empty((n, 3), dtype=dtype)
+        kernels[name](grid, block, (np.int64(edges), np.int64(limit), np.int64(n), src, dst,
+                                    im, h, prefix, i, j, offsets, np.float32(4.), r, coordinates, *tail))
+        outputs.append((prefix[-1], i, j, offsets, coordinates))
+    for original, compact in zip(*outputs):
+        cp.testing.assert_array_equal(original, compact)
+
+
 def test_native_cuda_bridge_output_status():
     from pydyn.dynamics._hotpp_resident import add_kernels
 

@@ -21,7 +21,7 @@ extern "C" __global__ void displacement(const double* r,const double* ref,
 def kernel_packet():
     from ..neighbors._warp_search import search_rows
     owners = dict(search=_cell_list._SEARCH, capture=_cell_list._CAPTURE,
-                  search_rows=search_rows,
+                  search_rows_u32=search_rows,
                   overflow=_cell_list._OVERFLOW, pack_capture=_cell_list._PACK_CAPTURE,
                   wind=_cell_prepare._wind, wind_stats=_cell_prepare._wind_stats, bins=_cell_prepare._bins,
                   row_sort=_candidate_sort._ROW_SORT, select=_pair_rows._SELECT,

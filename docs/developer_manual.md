@@ -219,7 +219,7 @@ adding costs. The native complete-step timing uses a different probe setup.
 
 11. **Cell-bin preparation fuses winding and bin arithmetic.** The existing FP64 fractional-coordinate and Cartesian wrapping matrix products are retained. A checked kernel combines finite/range validation with integer winding generation, then a separate kernel preserves subtraction, scaling, floor, clipping and int64 cell-ID packing with FMA disabled. The bin kernel also counts internally generated, clipped IDs into a bounded int64 histogram, avoiding generic bincount range readbacks; arbitrary IDs retain generic validation. Invalid fractional coordinates still fail before a graph is published; status storage belongs to each call and the current stream. Fully periodic bounds are constant zero/one, so unused extrema need no device reduction/readback; mixed and nonperiodic cells retain actual extrema. Unsupported storage and bin ranges use the original array operations. Search distance arithmetic, periodic-image enumeration, sorting, cutoffs, skin and rebuild rules are unchanged; item 12 describes count-pass capture and conditional fill. `tools/_cell_prepare_reference.py` retains the original preparation for exact graph and trajectory comparisons.
 
-12. **Search captures a bounded row prefix during counting.** The general traversal can save 64 records per row for 128–65,536 atoms. The CuPy and native services also share `neighbors/_warp_search.py` for fully periodic cells with reach one on every axis. The CuPy route uses this kernel when there are at most as many bins as atoms. One warp follows each row in stencil and bin order, including distinct images of the same bin. This route can save 96 records per row for 128–43,690 atoms. Both paths count every edge, cap current-stream scratch at 64 MiB and repeat the exact fill search on overflow. Small systems use two passes. Keep FP64 cutoff arithmetic, signed int64 winding reconstruction and the original sort. Compare raw rows against `tools/_cell_capture_reference.py`.
+12. **Search captures a bounded row prefix during counting.** The general traversal can save 64 records per row for 128–65,536 atoms. The CuPy and native services also share `neighbors/_warp_search.py` for fully periodic cells with reach one on every axis. The CuPy route uses this kernel when there are at most as many bins as atoms. One warp follows each row in stencil and bin order, including distinct images of the same bin. This route saves up to 96 four-byte records per row for 128–174,762 atoms. Each record holds a 26-bit atom index and three two-bit local stencil shifts. Reconstruct signed int64 images with the full atom windings. Both paths count every edge, cap current-stream scratch at 64 MiB and repeat the exact fill search on overflow. Small systems use two passes. Keep FP64 cutoff arithmetic, signed int64 winding reconstruction and the original sort. Compare raw rows against `tools/_cell_capture_reference.py`.
 
 13. **Sampling output stream handoff is grouped.** After the existing Torch virial reorder, exact contiguous FP64 tensors on the current shared CUDA device establish one producer-to-consumer event dependency if the streams differ. Each output then transfers through its own DLPack capsule, retaining Torch storage ownership, borrowed bias/force aliases and independently owned reordered virial. Equal streams need no event. Tensor subclasses, alternate layouts/dtypes/devices and conjugate/negative views retain the generic per-tensor conversion. Model, finite-value and commit checks are unchanged; no host readiness token or unmanaged pointer is introduced. `tools/_output_handoff_reference.py` retains individual stream negotiation for controlled tests and benchmarks.
 
@@ -1221,6 +1221,28 @@ from a tentative edge scan. That scan cannot write model inputs. Rebuilding
 invalidates the scan and requires a new capacity check. The last graph has
 no lookahead. Ramps, bias, single steps, tracing, stage diagnostics and
 unsupported captures keep separate submissions.
+
+Above 9,216 atoms an unbiased pressure drive probes a private 4 MiB cuBLAS
+workspace on independent data. After setting the stream, bind that workspace
+before GEMM. Its result must agree bitwise with ordinary CaptureBlas and CuPy.
+The drive keeps the workspace alive until the last graph event. Older builds
+and mismatches keep regular cuBLAS. Only kernel-only captures can be embedded.
+
+The HotPP bridge evaluates the same FP64 predicate for every candidate. A
+warp writes a ballot mask and a count. An exclusive offset for each word plus
+a lane-local population count gives the original stable rank. A rebuild
+discards both arrays. The last partial word contributes no padding edges.
+The existing count check precedes all writes to model inputs.
+
+The optional NEP topology ABI 1 transposes a checked CSR once per rebuild
+into a program-owned buffer limited to 64 MiB. A word holds a 20-bit atom
+index and three shifts in [-7, 7]. A reserved word selects the original CSR
+values for wider images. Oversized domains and legacy libraries use CSR.
+Both paths recompute displacements from the live cell and coordinates.
+When each species has equal radial and angular cutoffs the two ordered
+neighbor lists and vector planes coincide. External NEP can pass the same
+read-only storage to both sets of kernels. Internal GPUMD search keeps
+separate storage.
 
 The native physical-only path groups checks at the state, geometry and output boundaries. `physical_checks_abi=1` allows the NEP route to publish strided forces into independent FP64 totals while recording exact geometry snapshots. Commit still checks the current geometry. The native neighbor service combines winding validation with the maximum coordinate magnitude and reads the candidate count and maximum row length together. The most recently validated cell and the rebuild reference have distinct lifetimes. A positive diagonal cell well above the single-image limit can defer inversion until a rebuild. Near the limit the original inverse and heights decide. A fixed-cell displacement reduction uses upper and lower bounds across all three summation orders and falls back to the original reduction if they disagree. Constant temperature and stress targets are loaded at each plain chunk entry. Ramps and sampling paths retain per-step updates.
 

@@ -120,6 +120,13 @@ CUDA 条件图。扩展需要用 CUDA 12.4 或更高版本编译，驱动和图�
 调用 `sim.run(steps)` 连续运行多步即可使用。回调与输出仍按原计划切分执行段，
 单步和不支持的配置保留原有检查路径。邻居表判定和重建仍有 CPU 参与。
 
+大体系 NPT 在准备时核验独立的 4 MiB cuBLAS 工作区。准备报告中的
+`blas_workspace_bytes` 为 4194304 表示已启用，为 0 表示沿用原路径。
+升级时需重新编译 PyDyn 的两个设备扩展。Flash 与 native_cuda 使用相同的
+周期邻居搜索和原生输入边压缩，无需改动 HotPP 模型或权重。
+使用 NEP 时，还可用 `tools/build_nep_backend.py` 重编外接库，以便在邻居表
+两次重建之间复用候选编号和镜像。已有的候选图接口仍可使用。
+
 按体系规模比较常驻 NPT 完整步耗时和各模块诊断时，在已激活的安装环境运行
 
 ```bash
@@ -138,6 +145,13 @@ python tools/benchmark_hotpp_resident.py --model model.pt --structure POSCAR \
 具备 CUDA 性能分析权限时，可加 `--sync-steps 32`，在计时窗口外另跑 32 步。
 比较同样长度下的 `synchronization_trace.cuda_runtime.cudaStreamSynchronize`
 调用次数时，同时核对邻居表重建次数。
+
+单测 PyDyn 和接口时，用 `--interface-steps 32` 代替 `--sync-steps`。
+工具先用真实 HotPP 记录初始帧及后续 32 步的能量、力和维里，再在另一条模拟中
+按相同种子、输入布局和容量回放。每个窗口均核对末态和实际打包输入。计时包含
+邻居检查、输入打包、结果复制与发布和积分，单位为 ms/步。测完整 MD 吞吐请用常规模式。
+接口模式使用原生输入桥接，先预热一个回放窗口，再按 `--windows` 重复测量。
+记录和回放需要额外显存，随原子数和记录步数增长。
 
 HotPP 常驻 NPT 在准备时用独立输入检查当前 GPU 上的 FP64 动能维里计算。
 `hotpp_virial_parts`（测速 JSON 的 `virial_parts`）为 1 或 5 表示匹配的有序归约分段数。

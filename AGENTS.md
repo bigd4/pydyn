@@ -177,7 +177,14 @@
 
 - Search may capture a bounded prefix per row during the count pass, but the count must include every image edge. Preserve original scan order, FP64 distance arithmetic and signed int64 winding reconstruction. Rows exceeding capture capacity must use the exact fill search without truncation or deduplication. Scratch is per-call/current-stream owned and bounded; small systems and sizes beyond the scratch budget retain two-pass search. Frozen two-pass references belong to tests/benchmarks only.
 
-- The shared warp search requires full periodicity and unit stencil reach in every dimension. Keep all 27 stencil visits even when bin IDs repeat. Preserve center order and the order within each bin. Bound the 96-record scratch by 64 MiB and use the general traversal outside its supported domain. Native winding and magnitude checks share one readback and retain the original FP64 matrix products.
+- The shared warp search requires full periodicity and unit stencil reach in every dimension. Keep all 27 stencil visits even when bin IDs repeat. Preserve center order and the order within each bin. Bound the 96-record scratch by 64 MiB and use the general traversal outside its supported domain. The packed search stores only local ternary shifts and a 26-bit atom ID. Reconstruct signed int64 images from the original windings. Distinguish packed and legacy scratch layouts by kernel key. Native winding and magnitude checks share one readback and retain the original FP64 matrix products.
+
+- A resident NEP topology view is private to one program and keyed by the
+  neighbor rebuild counter. Preserve the complete candidate CSR for wide
+  images and unsupported sizes. Recompute displacements and both cutoffs
+  from the live cell and positions. Only identical per-species radial and
+  angular cutoffs permit sharing read-only NEP neighbor and vector planes.
+  Older bridges retain the original candidate ABI.
 
 - Cell-bin preparation may fuse checked FP64 winding and bin/ID arithmetic, but retain matrix-product arithmetic, the strict finite and |fractional| < 2**40 guard, floor/subtract/scale/clip order, signed integer images, and current-stream status ownership. Fixed-length histogram counting is allowed only for internally generated, clipped IDs with a proven allocation bound; arbitrary IDs retain generic validation. Fully periodic bounds are constants; mixed/nonperiodic bounds still use coordinate extrema. Unsupported storage or bin ranges retain the generic path. Search, skin and rebuild rules remain independent.
 
@@ -483,3 +490,10 @@
   Never pack inputs before capacity validation or retry a partial launch.
   Count only committed graph steps. Per-stage diagnostics use checked
   dispatch and do not measure conditional graph throughput.
+
+- Bind a trajectory-owned cuBLAS workspace after setting the stream. Require
+  bitwise agreement with both the original GEMM and CuPy on independent
+  inputs at the active size. Keep the owner alive through pressure graph
+  completion. HotPP input compaction may scan per-warp counts only with
+  stable lane ranks, the original FP64 predicate and zero tail bits. Drop
+  both prefix and masks on rebuild and check capacity before input writes.

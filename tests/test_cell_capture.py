@@ -24,9 +24,10 @@ def test_periodic_warp_rows_overflow_and_winding(count):
 
 def test_warp_search_budget_and_stencil():
     from pydyn.neighbors._warp_search import supported
-    limit = (64*1024*1024)//(96*16)
+    limit = (64*1024*1024)//(96*4)
     one = np.ones(3, dtype=np.int32)
     assert supported(limit, one, one, [True]*3)
+    assert supported(100_000, one, one, [True]*3)
     assert not supported(limit+1, one, one, [True]*3)
     assert not supported(96, one, one+1, [True]*3)
     assert not supported(96, one, one, [True, False, True])

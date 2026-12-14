@@ -276,11 +276,16 @@ class ResidentExecution:
         dummy_barostat = dummy.get_extension('mttk_barostat')
         zero_virial = cp.zeros((3,3))
         self.virial_parts = None
+        self.blas_workspace = None
         if config is not None:
             self.blas = _native_npt.CaptureBlas()
             if self.hotpp is not None or not self.binding.cv_size:
                 from . import _resident_virial
                 self.virial_parts = _resident_virial.select(self.blas, state.N)
+                if not self.binding.cv_size and self.virial_parts is None:
+                    self.blas_workspace = _resident_virial.verified_workspace(self.blas, state.N)
+                    if self.blas_workspace is not None:
+                        self.buffers["blas_workspace"] = self.blas_workspace
             # Reuse fixed BLAS/LU scratch so pointer-array setup is outside capture.
             self.blas_scratch = (cp.empty((3,3)),cp.empty(3,dtype=cp.int32),cp.empty((),dtype=cp.int32))
             lu,piv,info=self.blas_scratch
@@ -295,7 +300,10 @@ class ResidentExecution:
             velocity=s.p/s.m[:,None]
             raw=cp.empty((3,3))
             stream=cp.cuda.get_current_stream().ptr
-            if self.virial_parts is None:
+            if self.blas_workspace is not None:
+                self.blas.kinetic_workspace(s.p.data.ptr,velocity.data.ptr,raw.data.ptr,s.N,stream,
+                                            self.blas_workspace.data.ptr,self.blas_workspace.nbytes)
+            elif self.virial_parts is None:
                 self.blas.kinetic(s.p.data.ptr,velocity.data.ptr,raw.data.ptr,s.N,stream)
             else:
                 _resident_virial.kinetic(s.p, velocity, raw, self.virial_parts)
@@ -322,7 +330,7 @@ class ResidentExecution:
                 self.dynamic_drive((1,),(1,),(v,kinetic,v,volume,b.box_p,np.int32(active),np.int32(coupled),
                     np.int64(s.N),np.float64(dt),np.int32(1),np.int32(1),self.buffers['stress']))
                 gradient=volume
-            return velocity,raw,kinetic,gradient
+            return velocity,raw,kinetic,gradient,self.blas_workspace
         drive_times = [sim.dt*.5]*2 if instructions is None else [node.dt for node in instructions if node.kind == DRIVE]
         self.drive_segments = [CapturedSegment(_native_npt,lambda dt=dt:drive(dummy,dummy_barostat,zero_virial,dt),
               lambda dt=dt:drive(state,barostat,self.buffers['virial'],dt)) for dt in drive_times]
@@ -389,6 +397,12 @@ class ResidentExecution:
             graphlist.append(self.constraint_segment.graph)
         bridge = [] if self.hotpp is not None else [ct.cast(self.physical._candidates,ct.c_void_p).value,
                   ct.cast(self.physical._lib.pydyn_nep_error,ct.c_void_p).value,self.engine.ptr]
+        if bridge and not self.binding.cv_size and getattr(module, "nep_topology_abi", None) == 1:
+            lib = self.physical._lib
+            version = getattr(lib, "pydyn_nep_topology_abi_version", None)
+            if (version is not None and self.physical._candidates is lib.pydyn_nep_compute_candidates
+                    and version() == 1):
+                bridge.append(ct.cast(lib.pydyn_nep_compute_resident_candidates, ct.c_void_p).value)
         axes = [config.components.index(a) if config is not None and a in config.components else -1 for a in ('x','y','z')]
         self.sampling_implementation = self.binding.implementation
         if self.hotpp is not None and not self.binding.cv_size:
@@ -453,7 +467,8 @@ class ResidentExecution:
         if is_hotpp(p):
             physical_key = signature(p)
         else:
-            physical_key = (tuple(id(function(getattr(p,k,None))) for k in nep_methods), id(p._candidates))
+            physical_key = (tuple(id(function(getattr(p,k,None))) for k in nep_methods), id(p._candidates),
+                            id(p._lib), id(getattr(p._lib, "pydyn_nep_compute_resident_candidates", None)))
         # Still validate the methods and values baked into the captured graphs.
         # A replacement target is handled before launching another chunk.
         target = self.pressure_spec if self.can_switch_pressure else self.sim.context.target_stress

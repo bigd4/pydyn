@@ -39,7 +39,7 @@ class NativeNeighbors {
     };
     void launch_motion(const Tensor& packet);
     MotionPacket decode_motion(const Tensor& host,const Tensor& packet);
-    Tensor count_edges(double cutoff2);
+    Tensor count_edges(double cutoff2, Tensor& masks, bool native_pack);
     void require_inverse();
     int64_t n,capacity;
     double cutoff,skin,sampling,roundoff=1.;
@@ -96,7 +96,7 @@ public:
         // The first 16 doubles belong to the motion kernel. The remaining
         // slots transport the four integer checks and optional edge count.
         static constexpr int status_slot=16, count_slot=18;
-        Tensor host,device,prefix;
+        Tensor host,device,prefix,masks;
         std::array<int,4> flags() const;
         int64_t active() const;
     };

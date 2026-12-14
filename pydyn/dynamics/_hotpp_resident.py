@@ -271,7 +271,7 @@ def add_kernels(owners, native_bridge=False, cell_cache=False, displacement=Fals
         from ._resident_checks import check_kernels
         # Keep the original private kernel keys for existing device extensions.
         owners.update({"hotpp_" + k: v for k, v in check_kernels().items()})
-        for name in ("hotpp_native_pack", "hotpp_publish"):
+        for name in ("hotpp_native_pack", "hotpp_publish", "hotpp_count_masks", "hotpp_pack_masks"):
             owners[name] = cp.RawKernel(source + _NATIVE, name, options=("--fmad=false",))
         if cell_cache:
             owners["hotpp_cell_geometry"] = cp.RawKernel(_CELL_CHECK, "hotpp_cell_geometry",
@@ -335,14 +335,17 @@ using I = long long;
 __device__ double shift(I e, int k, const I* im, const double* h) {
     return (im[3*e]*h[k] + im[3*e+1]*h[3+k]) + im[3*e+2]*h[6+k];
 }
-extern "C" __global__ void hotpp_count(I edges, const int* src, const int* dst,
-    const I* im, const double* r, const double* h, double cutoff2, I* flags) {
-    I e = (I)blockIdx.x*blockDim.x + threadIdx.x;
-    if (e >= edges) return;
+__device__ bool active_edge(I e, const int* src, const int* dst,
+    const I* im, const double* r, const double* h, double cutoff2) {
     double d[3];
     for (int k=0; k<3; ++k)
         d[k] = (r[3LL*dst[e]+k] - r[3LL*src[e]+k]) + shift(e,k,im,h);
-    flags[e+1] = (d[0]*d[0] + d[1]*d[1]) + d[2]*d[2] < cutoff2;
+    return (d[0]*d[0] + d[1]*d[1]) + d[2]*d[2] < cutoff2;
+}
+extern "C" __global__ void hotpp_count(I edges, const int* src, const int* dst,
+    const I* im, const double* r, const double* h, double cutoff2, I* flags) {
+    I e = (I)blockIdx.x*blockDim.x + threadIdx.x;
+    if (e < edges) flags[e+1] = active_edge(e,src,dst,im,r,h,cutoff2);
 }
 extern "C" __global__ void hotpp_pack(I edges, I limit, I active, I n,
     const int* src, const int* dst, const I* im, const double* h,
@@ -364,29 +367,64 @@ extern "C" __global__ void hotpp_pack(I edges, I limit, I active, I n,
 
 
 _NATIVE = r"""
+// One ordered 32-edge mask per warp. The tail participates in the vote
+// with zero bits, so a partial word needs no padding indices or reads.
+extern "C" __global__ void hotpp_count_masks(I edges, const int* src, const int* dst,
+    const I* im, const double* r, const double* h, double cutoff2, I* counts, unsigned* masks) {
+    const I e = (I)blockIdx.x*blockDim.x + threadIdx.x;
+    const unsigned mask = __ballot_sync(0xffffffffu,
+        e < edges && active_edge(e,src,dst,im,r,h,cutoff2));
+    if (e == 0) counts[0] = 0;
+    if (e < edges && !(e & 31)) {
+        masks[e/32] = mask;
+        counts[e/32+1] = __popc(mask);
+    }
+}
+
 // The count is a sum of {0,1} flags over at most INT_MAX candidates.
 // If edges > limit, C++ has checked this exact prefix before launch.
-extern "C" __global__ void hotpp_native_pack(I edges, I limit, I n,
+__device__ void pack_native(I edges, I limit, I n,
     const int* src, const int* dst, const I* im, const double* h,
     const I* prefix, I* i, I* j, Geometry* offset, float pad,
-    const double* r, Geometry* coordinates) {
+    const double* r, Geometry* coordinates, const unsigned* masks) {
     const I e = (I)blockIdx.x*blockDim.x + threadIdx.x;
-    const I active = prefix[edges];
+    const I active = prefix[masks ? (edges+31)/32 : edges];
     if (active < 0 || active > limit) return;
     if (e < n) {
         for (int k=0; k<3; ++k) coordinates[3*e+k] = Geometry(r[3*e+k]);
     }
-    if (e < edges && prefix[e+1] != prefix[e]) {
-        const I out = prefix[e];
-        i[out] = src[e];
-        j[out] = dst[e];
-        for (int k=0; k<3; ++k) offset[3*out+k] = Geometry(shift(e,k,im,h));
+    if (e < edges) {
+        I out;
+        if (masks) {
+            const unsigned bit = 1u << (e & 31), mask = masks[e/32];
+            out = (mask & bit) ? prefix[e/32] + __popc(mask & (bit-1)) : -1;
+        } else {
+            out = prefix[e+1] != prefix[e] ? prefix[e] : -1;
+        }
+        if (out >= 0) {
+            i[out] = src[e];
+            j[out] = dst[e];
+            for (int k=0; k<3; ++k) offset[3*out+k] = Geometry(shift(e,k,im,h));
+        }
     }
     if (e >= active && e < limit) {
         i[e] = j[e] = e % n;
         offset[3*e] = pad;
         offset[3*e+1] = offset[3*e+2] = 0.f;
     }
+}
+
+extern "C" __global__ void hotpp_native_pack(I edges, I limit, I n,
+    const int* src, const int* dst, const I* im, const double* h,
+    const I* prefix, I* i, I* j, Geometry* offset, float pad,
+    const double* r, Geometry* coordinates) {
+    pack_native(edges,limit,n,src,dst,im,h,prefix,i,j,offset,pad,r,coordinates,nullptr);
+}
+extern "C" __global__ void hotpp_pack_masks(I edges, I limit, I n,
+    const int* src, const int* dst, const I* im, const double* h,
+    const I* prefix, I* i, I* j, Geometry* offset, float pad,
+    const double* r, Geometry* coordinates, const unsigned* masks) {
+    pack_native(edges,limit,n,src,dst,im,h,prefix,i,j,offset,pad,r,coordinates,masks);
 }
 
 // Read all physical outputs and materialize independent FP64 arrays.
