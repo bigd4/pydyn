@@ -443,7 +443,7 @@ def test_native_cuda_bridge_differential(native_weights):
 
 
 @pytest.mark.parametrize("bridge", [False, True])
-def test_native_geometry_precision(native_weights, bridge):
+def test_native_cuda_geometry_precision(native_weights, bridge):
     sim, _, plan = _bridged(native_weights, native_bridge=bridge)
     sim.state.r[0, 0] += 2.**-34
     sim.state.box[0, 1] += 2.**-33

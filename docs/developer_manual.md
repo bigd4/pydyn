@@ -1801,7 +1801,8 @@ from adapter parity, and bounds dynamics to at most eight validation steps.
 Run `python -m tests.gpu_checks.hotpp_without_native` to exercise ordinary
 replay, diagnostics and restart with imports of `hotpp.native_cuda` blocked.
 Run `python -m pytest tests/gpu_checks/sampling/native_cuda_hotpp.py --confcutdir=tests/gpu_checks/sampling`
-explicitly for optional Native CUDA plus standalone pyGAS coverage.
+explicitly for optional Native CUDA plus standalone pyGAS coverage. Use the
+[checkpoint-aware pyGAS adapter](https://github.com/tensor4627/pygas/commit/8ad5164d9ff75153aefb0824d4a6efe9edef47ea).
 
 `compensated=True` is opt-in for flash, fused and native_cuda. Forward the
 keyword only when enabled so older HotPP versions still load. The runtime
