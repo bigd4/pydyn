@@ -260,7 +260,7 @@ def test_resident_signature_survives_lazy_checked_neighbor_query():
     sim = make()
     sim.state.r[1, 0] = 1.
     execution = SimpleNamespace(physical=physical, service=service, sim=sim,
-                                binding=ResidentBinding(None), barostat=None)
+                                binding=ResidentBinding(None), barostat=None, can_switch_pressure=False)
 
     assert service._master is None
     prepared = ResidentExecution.key(execution)
