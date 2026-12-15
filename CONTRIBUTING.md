@@ -27,6 +27,23 @@ interfaces. For an ordinary fix, start with the user workflow and the
 
 ## Coordinate across sessions
 
+Use the five roadmap stages to reassess progress. Schedule work by the
+prerequisites of each task. For example, start P05 and P06 alongside the
+initial fixes, then verify the shared Verlet program with real NEP and
+HotPP before freezing its interfaces. Once their respective prerequisites
+hold, independent sampling, memory planning and distributed work can
+proceed in parallel. Qualify NEP and HotPP separately on multiple GPUs.
+Keep a working reference at each stage. If an experiment fails, record
+which paths remain usable and which dependent work is blocked.
+
+For P07a, target the small P07a1–P07a5 PRs at a temporary State integration
+branch. Link each review and tested commit from the tracking issue. Keep
+any temporary forwarding on that branch, backed by the same storage.
+The aggregate PR to `main` must remove the forwarding, migrate callers and
+both manuals, and verify the combined single-GPU path including restart.
+Use a separate checkout and independent review for the aggregate as well.
+The project owner performs all merges, including into the integration branch.
+
 Keep the latest handoff on the issue and the evidence on the PR. A project
 board can mirror this information. A new contributor should be able to resume
 from the issue and the repository without access to a particular chat.
@@ -52,12 +69,19 @@ tasks and close or split those whose assumptions have changed.
 - During development, batch related edits and run focused checks. Exercise
   supported operations, including foreseeable configuration mistakes. State
   how the user triggers a problem, what you observed and which consequences
-  are inferred.
+  are inferred. Exclude cases that require corrupting internals or violating
+  the public contract without a supported way to reach the condition.
 - For a roadmap **code** PR, run `python -m pytest tests/ -q` once on the
-  candidate before requesting formal review. For review fixes, rerun the
+  candidate before requesting formal review. This applies to each State
+  code PR and to the aggregate PR. For review fixes, rerun the
   affected checks. Repeat the full suite if the fix introduces broader
   regression risk. For documentation and GitHub templates alone, check
   content, links, template structure and the diff.
+- Plan [roadmap acceptance](TESTING.md#roadmap-acceptance) separately from
+  pytest. Record references and limits before measuring candidates. Run
+  costly model, long-run and multi-GPU checks for affected combinations only,
+  including downstream users of a changed shared contract. Record a P18
+  decision per combination. A passing suite alone grants no production default.
 - Report the revision, commands, outcomes, skips and environment blockers.
   Identify any earlier revision whose results still apply. A blocked or
   incomplete run remains open. See [TESTING.md](TESTING.md) for test setup.
@@ -67,10 +91,12 @@ tasks and close or split those whose assumptions have changed.
 
 ## Schedule GPU validation
 
-Reserve a GPU or an entire multi-GPU allocation for one measurement at a time.
-Coordinate the time window with the other active tasks. Run profiling and
-throughput measurements separately. Use scheduler exclusivity with a CUDA
-compute mode that lets tests and child processes share their allocated GPU.
+Coordinate one GPU schedule across active tasks, including full-suite runs.
+Reserve all participating devices together for a multi-GPU job. Keep other
+jobs off the allocation and separate profiling from throughput runs. Use
+scheduler exclusivity with shared/default CUDA compute mode so tests and
+child processes can use the same allocated GPU. Treat an allocation failure
+as blocked coverage and record the missing checks.
 
 For performance claims, record the imported source and binary revisions,
 hardware, precision, model fingerprint, initial state, ensemble, time step,

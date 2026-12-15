@@ -1,6 +1,6 @@
 # PyDyn refactoring roadmap
 
-**Version 1 · Final · 2026-12-15**
+**Version 1 · Final · 2026-12-16**
 
 The production goal is to advance **one large molecular system** for a long
 physical time with NEP, HotPP or another machine-learned potential. Measure
@@ -47,71 +47,201 @@ IDs are stable references, independent of GitHub numbers.
   The interface work stops at the model boundary. PyDyn and HotPP can
   evolve the adapter together without committing to current model internals.
 
-## Phase 0. Establish trustworthy references
+## Phase 1. Establish trustworthy references
 
-Start P05 and P06 alongside the four independent fixes. Prioritize P01.
-Reproduce errors on the original revision, then freeze a corrected reference
-for comparisons. A path that silently drops interactions cannot serve as a
-performance baseline.
+The five phases describe milestones. Use each task's dependencies to decide
+when to integrate it. Start independent work earlier and reassess the
+remaining tasks at each milestone. Follow the contribution workflow for
+incremental checks and independent review.
+
+Start P01–P06 in parallel, prioritizing P01. P11 can start immediately.
+Reproduce each defect through a public operation on the original revision.
+Keep the original for diagnosis and use the corrected revision for scientific
+and performance comparisons. Withhold claims for any workload whose
+interactions or reference results cannot be verified.
 
 | ID | Work | Evidence for acceptance |
 | --- | --- | --- |
 | P01 | Validate neighbor coverage at every force entry | A too-short supplied view fails before integration writes. Correct and larger shared lists reproduce edges, energies, forces and virials. |
-| P02 | Define failure, commit and save boundaries | A force timeout after a partial step prevents unsafe retries. Publish a completed step once. Under S08, candidate validation, writing or final replacement failure locks the driver even after commit. Check output failure too. Recover the previous file in a fresh process. Retain these cases as the R04 reference. |
+| P02 | Define failure, commit and save boundaries | Pass candidate step and time, resolved conditions and their clock to updaters and history hooks. Adapt bundled pyGAS in this change. Keep public progress at `k` until all commits succeed, then publish `k + 1` once. A partial force failure or failed commit locks the driver without observation, saving or retry. Post-commit output failure preserves completed progress but locks the driver. Under S08, also check failed save validation, writing and atomic replacement. Recover the previous file in a fresh process. Retain these cases for R04. |
 | P03 | Route requests and invalidations by instance identity | Distinct but equal providers receive their own properties. A repeated reference to one provider is evaluated once per request scope. |
 | P04 | Keep valid execution plans when reading observables | Reading conserved quantities preserves the trajectory and plan. Count observer evaluations separately. A real scheduling change invalidates the plan. |
-| P05 | Establish large-cell benchmarks | Measure each model against its own matched reference. Compare no output, production cadence and frequent observation. Separate ordinary and rebuild steps. Include output and saves in long-run timing. Report variation, simulated time per day, actual backend, evaluations, transfers, waits and peak memory. |
-| P06 | Validate pressure control and restart | Check partial-axis coupling, pressure units, extended variables and fresh-process continuation using the supported format. |
+| P05 | Establish large-cell benchmarks | For NEP and at least one real HotPP route, record entry point, actual backend, model and library fingerprints, precision, initial state, timestep, event and save schedules. Compare each against its own corrected reference. Interleave no-output, production and frequent-observation runs with matching controls. Include output and saves. Measure startup, ordinary steps and rebuilds separately. Report variation, time per complete step, simulated time per day, evaluations by purpose, bytes transferred, waits and peak device memory. |
+| P06 | Validate pressure control and restart | Check partial-axis coupling, pressure units, extended variables and fresh-process continuation using the supported format. Include the static-load change below. |
 
-## Phases 1 and 2. Execution and model interfaces
+| ID | Depends on | Deliverable and acceptance |
+| --- | --- | --- |
+| P11 | Independent | Build optional modules reproducibly. Verify the installed package and separate missing modules from broken installations. |
 
-Dependencies indicate what must be available for integration. Work on
-independent checks can start earlier.
+**Acceptance across time scales.** Use P05 and, for pressure control, P06 to set the S10
+workload lengths, reference versions, tolerances and limits on performance
+regression and memory by model, precision and workload before inspecting
+candidate results. Document and independently review any revision.
 
-### State, model inputs and execution scope
+1. Match physical operations, step and event identities, order, draw reuse,
+   commits and failure boundaries exactly. Verify one owner per global ID
+   in each layout. Check each output against its configured global cadence.
+2. Compare short windows with an independent reference and repeated runs
+   on the same path. Check energy, force components, full virial,
+   constraints, the first resumed step, next scheduled event and short-window
+   endpoint. Retain any declared bitwise guarantees.
+3. For long runs check NVE drift and timestep convergence, or equilibrated
+   NVT and NPT distributions with uncertainty accounting for correlations.
+   Use ensemble-specific observables for other workflows. Long-run statistics
+   cannot excuse a first-step error. Long-run atom-by-atom agreement is
+   required only where promised.
 
-**P07** consists of three separately reviewed PRs. Dependencies on P07 require
-all three. This phase establishes the contracts on one GPU. M01–M08
+For P06 and the NPT cases in R06c, deform a nonhydrostatic cell and change
+one independent static pressure target with `update_target_stress` at a completed step.
+Save immediately and, in a separate run, after `sim.prepare()` without
+advancing. Compare each fresh-process restart with its matching continuous
+control. Check pending and bound loads, untouched targets, reference cell,
+external-work gradient, next piston half-step and subsequent cell.
+Expressing the same pressure in other units must preserve the reference.
+
+## Phase 2. Migrate State on one GPU
+
+**P07** requires P07a, P07b and P07c. Start P07a after the four fixes.
+P05 can continue in parallel. A task involving pressure control also
+requires P06. Single-GPU runs allocate no communication resources. M01–M08
 implement and qualify distributed execution.
+
+Use a temporary State integration branch. Give each migration PR its own
+branch, worktree and independent review against that integration branch.
+Split the module migrations into separate PRs. Keep transitional aliases
+on the integration branch and its topic branches only. If a module fails,
+fix or revert it there and defer alias removal. After P07a5 and integrated
+acceptance, submit one P07a PR to `main`. Only the owner merges.
+Review P07b and P07c separately.
 
 | Part | Depends on | Deliverable and acceptance |
 | --- | --- | --- |
-| P07a | P01, P02, P03, P04 | Establish one logical State and extension field ownership (S01–S02). Access positions, momenta and masses only through `state.local`. Verify `state.local.n_owned` equals `state.n_global` on one GPU. Check `state.box`, integration, copy and restart without communication resources. Migrate callers off top-level atom aliases. |
+| P07a1 | P01, P02, P03, P04 | Bring forward the core of R06a. Give S01–S02 fields stable IDs, versions, units, axes, owners, aliases and cache dependency names. Trace each core field through copy, binding, invalidation and recovery. |
+| P07a2 | P07a1 | Put positions, momenta and masses under `state.local`. Check `state.local.n_owned` equals `state.n_global` and `state.box` remains shared. Temporary aliases must follow the same storage even after rebinding. |
+| P07a3 | P07a2 | Drive copy, restore, device binding and force dependencies from those declarations. Verify independent copies of initialized states, shared slots within each copy, same-layout replacements, force invalidation after edits and valid forces after restart. |
+| P07a4 | P07a3 | Use separate PRs for dynamics, models and neighbors, MC and minimization, the sampling adapter, examples and tools. Migrate tests with each module. For each use of `state.N` select the relevant owned count, global count or model extent. Compare each module with its reference. |
+| P07a5 | P07a4 | Remove top-level atom aliases and remaining legacy calls. Check examples, tests and tools, update both language manuals and document migration. Verify integrated dynamics, copies, binding and disk restart using the supported format. |
+
+| Part | Depends on | Deliverable and acceptance |
+| --- | --- | --- |
+| P07a | P07a5 | Review the combined change. Require the full integrated checks and the view cases below. Verify a clean single-GPU installation and no dependency on transitional names or legacy checkpoint readers. |
 | P07b | P07a | Declare operator inputs, writes, evaluator routes, model views and result scope (S03–S05). Cover a regular Python provider and separate center, dependency and derivative mappings. Adding the provider requires no integrator or native loop changes. |
 | P07c | P07b | Bind execution scope before initialization or restore (S03, S06, S08–S09). Mark substep reductions and event boundaries. Verify direct steps, runs, prepare, clearing and restart. Reject unsupported partitioned routes before mutation. No implicit collective on attribute reads. |
 
-### Shared architecture
+For P07a and P08 check the first run, segmented runs, direct steps,
+callbacks, explicit preparation, clearing and restore. The `State` handle
+is stable. Reacquire local arrays and slices on callback entry and after
+each such operation or rebind. Preserve supported edits made during valid
+access. Check Verlet and NPT against independent historical copies. Apply
+the same rule to `auto` and relocate atoms by global ID after migration.
 
-P07 defines the interfaces. The following tasks implement them. The order
-of rows identifies responsibilities. Follow the dependencies for scheduling.
-Use the same small reference cases across these changes and qualify each
-production route separately. Require P06 when a task covers pressure control.
+## Phase 3. Prove the shared program with both models
+
+Once P05 and minimal R01 and R02 implementations are available, run the
+same single-GPU NVE Verlet sequence on a large cell with real NEP and at
+least one real HotPP backend. For each model compare geometry, active
+edges and images, energy, force components and full virial with its own
+corrected baseline and an independent numerical reference. Trace requests,
+actual calls, copies, waits and complete-step time. Include ordinary output,
+a checkpoint on disk and a fresh-process restart on a verified path.
+
+Require this evidence to freeze the shared interfaces and extend dependent
+optimizations. Keep native NEP and hybrid HotPP implementations behind
+the common request and result contract. If the second model needs a
+different integration loop or loses its specialized path, retain the
+verified implementation, revise the boundary and repeat the comparison.
+This check can precede R03 reuse, P10 and P12–P14 qualification, full
+R06c recovery, graph capture and performance claims. Independent work
+can proceed while the interfaces are provisional.
+
+P09 supplies the capacity checks for R03. R04 can progress in parallel.
+R06a extends the early field declarations as soon as P07a lands.
 
 | ID | Depends on | Deliverable and acceptance |
 | --- | --- | --- |
 | R01 | P07 | Translate Python composition into one ordered program (S06). Execute it directly and lower eligible regions. Trace each region to source operators. Compare requests, coefficients, constraints and reductions with an independent reference for Verlet and each enabled NPT substep. Preserve custom Python boundaries. Verify `checked` bypasses execution optimizations. |
-| R02 | P07b | Separate model definitions, per-trajectory bindings and results (S04). Interleave two trajectories sharing one model definition. Check weighted totals and retain a `sim.get_forces()` snapshot across steps, plan changes and same-layout replacements. Verify that editing it leaves cached forces and the next step unchanged. Check explicit borrowing on two nonblocking streams, output bindings and fallback without a second evaluation. |
-| R03 | R01, R02, P05, P09 | Pass valid results directly between consumers (S04–S05). Check the S10 cold-start count. Compare forces, energies and full virials after public edits, weight changes and cutoff crossings. Measure public snapshots separately from internal copies and waits. Retain exact checks at untrusted boundaries. |
-| R04 | R01, P02 | Give the trajectory sole authority over commit, event order and failure (S03, S08). Compare direct, segmented and prepared runs, including a due update, callback and save on the same step. Check partial failure, first error, no duplicate history and the last recoverable file. |
-| R05 | R03, R04, P04 | Separate read-only observables, controllers and writers (S03). Declare which values a restartable controller owns, its initial settings and versioned rule. Verify the S10 pressure and weight-change cases, including reads on both sides of an update. Check co-scheduled reads, snapshot independence after buffer reuse, bounded buffering and stop on write failure. R06c checks continuation. |
+| R02 | P07b | Separate model definitions, trajectory bindings and results (S04). Interleave two trajectories using one definition. Verify the public reads and history cases below. Check explicit borrowing across nonblocking streams, output bindings and fallback without a second evaluation. |
+| P09 | P05, P07, R02 | Distinguish owned atoms, contributing centers, input slots, active edges, row limits and allocated capacity. Diagnose capacity failures before unsafe writes. |
+| R03 | R01, R02, P05, P09 | Pass valid results between consumers (S04–S05). Only under S10 cold-start assumptions require `2n` force uses and `n + 1` evaluations for `n` Verlet steps. Compare forces, energies and full virials after public edits, weight changes and cutoff crossings. Measure public snapshots separately from internal copies and waits. Keep exact checks at untrusted boundaries. |
+| R04 | R01, P02 | Give the trajectory sole authority over commit and failure (S03, S08). Schedule an update, bundled bias deposition, observation, callback and save together. Compare direct, segmented and prepared runs. Verify one deposition, the observed clock, first error and last trusted file in the P02 cases. |
+
+**R02 acceptance.** Test these cases on the supported routes.
+
+- `sim.get_forces()` returns an independent snapshot of the force valid
+  for dynamics. If the route is ambiguous and has no declared default,
+  require `route`. Check the weighted total by default. Select an unscaled
+  `component` with `sim.get_forces(component="bias")`. Reject unknown
+  routes and components. Reuse a valid pre-deposition packet without evaluating or
+  depositing again. Refresh stale results only where supported. Otherwise
+  reject the read. Check energy and virial where offered. Edit and retain
+  snapshots across steps, plan changes and same-layout replacements
+  without affecting caches or the next step.
+- Evaluation may update caches. Commit scientific history only at the
+  designated physical event. Compare runs with and without extra logging.
+  After a rejected MC trial discard its proposal and preserve accepted
+  history while advancing attempt and random counters. Avoid per-step
+  history copies for stateless models.
+
+## Phase 4. Qualify single-GPU production routes
+
+Start with separate storage. Certify the actual model backend, execution
+mode, event schedule and restart together. P08 can proceed independently
+of the memory planner. As soon as a combination meets P18, it can ship
+independently of other models, distributed execution and optional sampling.
+Keep unsupported routes disabled and retain a qualified fallback if available.
+
+| ID | Depends on | Deliverable and acceptance |
+| --- | --- | --- |
+| R05 | R03, R04, P04, P06 for pressure control | Separate read-only observables, controllers and writers (S03). Check S10 reads before and after weight changes and, where applicable, pressure changes. R06c verifies continuation. Coalesce reads only within unchanged dependencies. Verify snapshot independence after reuse, bounded buffering and stop on write failure. Declare controlled values and their initial settings. |
 | R06 | P07a, R04 | Use one field description for copies, migration and restart and address random draws by physical event (S02, S07–S09). Complete the field and restart work below. Qualify random streams for every supported stochastic route. |
 | R07 | P07b, R06a | Derive required copies and safe storage reuse from the program and current bindings ([S11](architecture.md#s11-automatic-gpu-memory-planning)). Apply per-GPU budgets to all three memory modes. Complete and qualify the applicable parts below. Preserve a checked path with separate storage. |
 
-Track R06 in independently reviewed parts. Field declarations can start
-after P07a. Deterministic paths do not require a stochastic implementation.
+For R05 and R06c, allow opaque Python callbacks in checked runs. A
+complete restart requires declared effects and stable identities for all
+trajectory-changing operations, even stateless ones. Record rule, version,
+parameters, phase, relative order, sharing and cadence. Save private
+history once per owner where needed. Reject unsupported complete saves
+before writing a candidate.
+
+Use `sim.attach` to rescale momentum every 100 steps and save at step 80.
+Compare steps 81 and 100 and the following force evaluation. Omission, an
+interval of 200 or reversed dependent operations must fail before applying
+state. Permit changed read-only logging.
+
+Review R06 by part. Start deterministic NVE work on R06c without controllers after
+R06a and R04. Add R05 for controllers, R06b for stochastic routes and
+P06 for pressure control.
 
 | Part | Depends on | Deliverable and acceptance |
 | --- | --- | --- |
 | R06a | P07a | Register field versions, axes, owners, aliases, units and copy, migration and recovery rules. Verify an independent copy with shared slots, a non-leading atom axis and a replicated field. |
 | R06b | R06a, R01 | Use versioned counter-based draws for layout-independent stochastic routes. Compare by atom ID. For every supported generator verify segmented execution, distributions, correlations, distinct PILE half-steps and shared noise within each SIB call where applicable. Include rejected attempts in MC progress. |
-| R06c | R06a, R04, R06b for stochastic routes, R05 for controller events | Save continuation state once per logical owner. Compare continuous execution with save, exit and fresh-process restart. Check the first resumed step, next scheduled action and next draw or deposition where applicable. Run the S10 control and publication cases. Reject incompatible identities before mutation. For each supported execution change, verify the actual source and destination routes on the same force backend. |
+| R06c | R06a, R04, R06b for stochastic routes, R05 for controller events, P06 for pressure control | Save continuation state once per logical owner. Compare continuous execution with save, exit and fresh-process restart. Check the first resumed step, next scheduled action and next draw or deposition where applicable. Run the S10 publication cases. Add weight control for controller paths and both pressure binding cases for NPT. Reject incompatible identities before mutation. For each supported execution change, verify the actual source and destination routes on the same force backend. |
 
 Before enabling a combination by default, exercise its applicable R01–R07
 parts together on an actual trajectory. Verify the supported S10
 observables, a mid-run save and a fresh-process continuation. Keep
-unqualified paths disabled or use
-a validated implementation with the same semantics. Never retry a partially
+unqualified paths disabled or use a validated implementation with the same semantics. Never retry a partially
 executed step to obtain a fallback.
+
+### Model integration
+
+| ID | Depends on | Deliverable and acceptance |
+| --- | --- | --- |
+| P08 | R01, R02, R04 | Bind eligible device regions to the shared program. Compare implicit preparation with `sim.prepare()` and verify plan reuse, no warmup progress and accurate reporting. Check optional compilation controls. With a Python-only force call, verify checked fallback when permitted and strict `resident` rejection before advancing. Cover scheduled callbacks, pending failures, overrides, cross-stream graph teardown, lightweight imports and no new per-step device-wide synchronization. |
+| P10 | P09, R03, P06 for pressure control | Verify NEP topology reuse against independent search, including periodic images and physical cutoffs at current coordinates. |
+| P12 | P09, P11, R03, R06c, P08 for device regions | Qualify the versioned PyDyn–HotPP adapter. Map existing entry points to actual backends and document their status under S05. Check dynamic edge counts, required derivatives, output ownership, model identity, same-backend restart and rejection of backend changes. Verify graph lifetimes when used. |
+| P13 | P12, P06 for pressure control | Verify Native CUDA geometry precision with real weights, boundary crossings, full steps and restart. |
+| P14 | P12, P06 for pressure control | Verify Flash independently with real weights, coordinate precision, boundary crossings, complete steps, same-backend restart and operation without the Native CUDA library. |
+
+## Phase 5. Extend qualified combinations
+
+Start each workstream as its dependencies become available, even during
+earlier phases. Repeat P18 for each new production combination. Keep
+bundled sampling until the independent plugin passes. Keep separate
+storage if reuse fails, and a qualified single-GPU route where the system
+fits if distributed validation fails. Reassess optional experiments on
+their own evidence.
 
 ### Automatic GPU memory planning
 
@@ -122,17 +252,34 @@ supplies field and alias declarations. R06b and R06c add random-event and
 restart checks where applicable. Keep model-private allocation policies
 behind their adapters.
 
+Use two checks for startup, restore, clearing and plan changes. First use
+metadata, capacities and minimum workspace to reject known infeasible
+budgets and strict requests before drawing random values, depositing
+bias, changing state or releasing live storage. Then confirm the actual
+bindings and peak on each GPU. Count concurrent allocations once,
+including overlapping lifetimes of old and new buffers. Take the maximum
+across phases. Disclose external costs, headroom and unknowns. A budget
+cannot guarantee allocation success. Apply S08 after partial execution.
+
 | Part | Depends on | Deliverable and acceptance |
 | --- | --- | --- |
 | R07a | P07b, R06a | Map logical values to allocation generations and overlapping ranges. Between runs edit a coordinate slice and replace same-layout fields with overlapping sources and destinations. Verify original source values, refreshed forces, independent snapshots and aliases across CuPy and Torch views. |
-| R07b | R07a, R01, R02, R03, R04, R05 for scheduled reads or writes, R06b for stochastic routes | Plan direct writes, copies and reuse on one stream. Expose `auto` (default, complete-step speed), `performance` (overlap) and `memory` (lower peak) independently of execution policy. Verify explicit and inferred per-GPU budgets, plan selection and rejection before writes when no plan fits. Demonstrate private scratch reuse and explain a required copy. Check S10 Verlet counts, unscaled components and weighted totals across weight changes, retained snapshots and opaque fallback. Preserve old spins and shared noise for SIB when enabled. |
-| R07c | R07b, R05 for output, P08 for device programs, M03 for communication | Order accesses on two nonblocking streams, including reuse after an unread output. Compare asynchronous snapshots with serialized output. Check separate buffers for overlap and safe reuse after a wait against the same output. Clear a graph after cross-stream use and check the next step. On two GPUs repeat sends and reverse force exchange. Verify failure isolation without new per-step device-wide synchronization. |
+| R07b | R07a, R01, R02, R03, R04, R05 for scheduled reads or writes, R06b for stochastic routes | Plan direct writes, copies and reuse on one stream. Expose `auto` (default, complete-step speed), `performance` (overlap) and `memory` (lower peak) independently of execution policy. Verify explicit and inferred per-GPU budgets, plan selection and rejection before writes for known infeasible plans. Demonstrate private scratch reuse and explain a required copy. Check S10 Verlet counts, unscaled components and weighted totals across weight changes, retained snapshots and opaque fallback. Preserve old spins and shared noise for SIB when enabled. |
+| R07c | R07b, R05 for output, P08 for device programs, M03 for communication | Check input readiness, output completion and completion of the last consumer separately. Order accesses on two nonblocking streams, including reuse after an unread output. Compare asynchronous snapshots with serialized output. Check separate buffers for overlap and safe reuse after a wait against the same output. Clear a graph after cross-stream use and check the next step. On two GPUs repeat sends and reverse force exchange. Verify failure isolation without new per-step device-wide synchronization. |
 | R07d | R07b, P09, R07c for outstanding accesses or graphs, M02 for migration, M03 for real exchange | Replan and rebind only at safe boundaries. Include simultaneous old and new allocations in growth estimates. Compare compression and supported growth with sufficient preallocation. Check fixed limits and equal-size migrations. When one rank exceeds capacity, verify collective growth or a switch to a plan that fits, and a coordinated stop if none fits. Verify no missing edges, duplicate evaluations or stale graph bindings. Apply S08 on partial failure. |
-| R07e | P05, R07b, R06c, applicable R07c and R07d, P10 or P13 or P14 for the selected model, P15 for bias, M08 for distributed runs | Qualify all three modes with matched large-cell runs under S10–S11. Use ample and tight budgets. Compare reported plans, actual paths and estimated versus measured peaks. Verify supported mode changes and automatic reselection on fresh-process restart with the original force backend. Check the first resumed use of retained history. Report copies, waits, peak memory during growth, fallback counts and complete-step time. Rehearse disabling the optimization at a safe boundary on a size both plans can run. Apply the S11 capacity rule at larger sizes. |
+| R07e | P05, R07b, R06c, applicable R07c and R07d, P10 or P13 or P14 for the selected model, P15 for bias, M08 for distributed runs | Qualify all three modes on matched large cells under S10–S11 with ample and tight budgets. Compare reported and actual plans and estimated and measured peaks across the lifecycle below. Verify supported mode changes and automatic reselection on the original backend, including first resumed use of retained history. Report copies, waits, fallbacks and complete-step time. Rehearse disabling the optimization at a safe boundary where both plans fit. Apply the S11 capacity rule at larger sizes. |
+
+Measure cold input through the first step, warmup and capture,
+ordinary and rebuild steps, growth, output and saving, fresh-process
+restore through the first resumed step, replanning and clearing. Verify
+a safe exit. Claim recoverable capacity only for the size and budget
+that also pass restart.
 
 Use separate storage to establish P08, P09 and M03 independently of R07.
 Apply only the relevant checks within each part. A single GPU needs no
-M-series task. The selected HotPP qualification already includes P12.
+M-series task. The selected HotPP qualification already includes P12. For an
+additional backend, R07e accepts equivalent S05 model evidence and
+M06 requires equivalent model and exchange checks. Qualify each separately.
 
 - R07e requires R07c for cross-stream use, asynchronous transfers, graph
   replay or communication. Test each enabled capability separately and
@@ -145,19 +292,7 @@ M-series task. The selected HotPP qualification already includes P12.
   combined effect if selected. Fewer allocations alone cannot justify a
   default change.
 
-### Model integration
-
-| ID | Depends on | Deliverable and acceptance |
-| --- | --- | --- |
-| P08 | R01, R02, R04 | Bind eligible device regions to the shared program. Compare implicit preparation with `sim.prepare()` and verify plan reuse, no warmup progress and accurate reporting. Check optional compilation controls. With a Python-only force call, verify checked fallback when permitted and strict `resident` rejection before advancing. Cover scheduled callbacks, pending failures, overrides, cross-stream graph teardown, lightweight imports and no new per-step device-wide synchronization. |
-| P09 | P05, P07, R02 | Distinguish owned atoms, contributing centers, input slots, active edges, row limits and allocated capacity. Diagnose capacity failures before unsafe writes. |
-| P10 | P09, R03, P06 for pressure control | Verify NEP topology reuse against independent search, including periodic images and physical cutoffs at current coordinates. |
-| P11 | Independent | Build optional modules reproducibly. Verify the installed package and separate missing modules from broken installations. |
-| P12 | P09, P11, R03, R06c, P08 for device regions | Qualify the versioned PyDyn–HotPP adapter. Map existing entry points to actual backends and document their status under S05. Check dynamic edge counts, required derivatives, output ownership, model identity, same-backend restart and rejection of backend changes. Verify graph lifetimes when used. |
-| P13 | P12, P06 for pressure control | Verify Native CUDA geometry precision with real weights, boundary crossings, full steps and restart. |
-| P14 | P12, P06 for pressure control | Verify Flash independently with real weights, coordinate precision, boundary crossings, complete steps, same-backend restart and operation without the Native CUDA library. |
-
-## Phase 3. Separate pyGAS
+### Separate pyGAS
 
 | ID | Depends on | Deliverable and acceptance |
 | --- | --- | --- |
@@ -165,9 +300,10 @@ M-series task. The selected HotPP qualification already includes P12.
 | P16 | P15 | Move core GPU checks out of optional sampling suites. Demonstrate test collection and execution both with and without the plugin. |
 | P17 | P16 | Remove bundled pyGAS, synchronization tooling and legacy forwarding. Check clean installation, upgrade, explicit plugin imports and unbiased MD without pyGAS. |
 
-## Phase 4. Distribute one trajectory
+### Distribute one trajectory
 
-Decompose space with one process per GPU. For supported workflows keep the
+Start M01 as soon as P07, P09 and R06a are ready. Decompose space
+with one process per GPU. For supported workflows keep the
 simulation script unchanged and enable distributed execution explicitly at
 launch or in the job configuration. Keep single-device execution free
 of communication setup, halo allocation and per-step rank dispatch.
@@ -176,6 +312,16 @@ validate bookkeeping. Real communication requires multiple physical GPUs.
 M04 and M06 establish independent two-GPU NVE references. Use the
 applicable one for M05 and M07. For controlled ensembles repeat M05 on
 each requested model and backend.
+
+At M03 agree on model fingerprints, numerical settings, timestep and
+event order before the first dependent write. Allow unequal local capacities.
+All ranks join reads that may trigger model evaluation in the same order.
+Return owned results keyed by global ID. Gather or shard explicitly. A single writer consumes only
+delivered snapshots. Use a validated reference for M03 and repeat with
+each actual model in M04 and M06. Move one rank's boundary atom between
+runs without triggering a rebuild. Compare both ranks' forces by ID and
+global pressure against one GPU, including the rank whose local positions
+were unchanged.
 
 | ID | Depends on | Deliverable and acceptance |
 | --- | --- | --- |
@@ -198,7 +344,7 @@ density and atoms per GPU. Use the slowest rank's synchronized elapsed time
 with matched precision and output. For systems too large for one GPU,
 report capacity and absolute time without extrapolating a single-GPU baseline.
 
-## Phase 5. Evaluate optimizations independently
+### Evaluate optimizations independently
 
 These experiments can proceed when their prerequisites are met. Compare
 each change against a matched reference and measure combined changes directly.
@@ -217,8 +363,9 @@ A negative result can close an experiment.
 
 ## Release decisions
 
-**P18** applies separately to each model, ensemble, precision, device and
-execution path. Require P05, P07, P09, the applicable R01–R06 parts and
+**P18** is a repeatable release decision for each model, force backend,
+ensemble, precision, hardware topology, execution path, storage plan and
+set of enabled optimizations. Require P05, P07, P09, the applicable R01–R06 parts and
 the corresponding model qualification (P10, P13, P14 or an equivalent
 task for an additional backend under S05). Add P06 for
 pressure control, P17 for independent sampling, P08 for hybrid or resident
@@ -228,19 +375,22 @@ mode admit only plans qualified for automatic use within each GPU's budget.
 A capacity result alone cannot establish a speedup. Validate every enabled
 optimization in the selected combination. Admit only combinations that
 pass the default criteria to S06 automatic selection. Check that `auto`
-preserves the force backend, scope and live state views. Compare reported
+preserves the force backend, scope and S02 access rules. Compare reported
 and actual execution paths with and without advance preparation.
-Require restart evidence for each advertised execution change, including
-automatic selections. Qualify changes of distributed layout separately.
+Start with same-backend, same-layout recovery. Record the versions and
+scope of the actual execution and storage plans and every qualified
+source-to-destination transition, including automatic selections.
+On restore, choose a qualified transition within every device's budget
+or reject before advancing. Qualify changes of distributed layout separately.
 
 For HotPP, publish the P12 mapping of entry points to actual backends.
 Require evidence for each production route at its claimed precision.
 An entry point retained only as a reference or scheduled for migration
 does not inherit production qualification from another backend.
 
-Define scientific tolerances, performance criteria and memory limits before comparing results.
-Check actual long runs, at least two successful saves, a fresh-process
-continuation and a rollback rehearsal. Where only the planned storage
+Apply all three levels of scientific acceptance. Include output and at
+least two successful saves in production wall time. Verify fresh-process
+continuation and rehearse rollback. Where only the planned storage
 fits, follow S11 and record the limit on rollback at the target size.
 Keep paths without required correctness, failure and
 restart evidence disabled or use a verified fallback. Scientifically

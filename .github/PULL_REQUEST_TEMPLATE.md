@@ -14,7 +14,9 @@ For other changes, follow the testing matrix. For docs, check content and diff. 
 ## Scientific and performance evidence
 
 <!-- Delete this section if inapplicable. Identify the reference, model,
-precision, tolerances, device count and execution path. Separate observations
+precision, predeclared limits, device count and actual execution path.
+For roadmap work, cite the applicable checks in TESTING.md, affected
+combinations and outstanding qualification. Separate observations
 from inferences and full-step measurements from kernel or batch throughput.
 Include new-process restart checks when state or output can change. -->
 

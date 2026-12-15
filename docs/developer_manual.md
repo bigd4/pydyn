@@ -1042,8 +1042,10 @@ local README.
 
 ## Testing Matrix
 
-During development and PR review, select tests for the behavior changed in
-each round and record the results in the PR. For example:
+During development and PR review, start from a supported operation or a
+likely configuration mistake. Batch related edits and exercise the changed
+workflows. In the PR, separate observed results from inferred consequences.
+Choose focused checks such as the following.
 
 ```bash
 python -m pytest tests/test_forces.py -q
@@ -1051,10 +1053,11 @@ python -m pytest tests/test_ensembles.py -q
 python -m pytest tests/test_examples.py -q
 ```
 
-For [roadmap](roadmap.md) code PRs, run `python -m pytest tests/ -q` once
-on the candidate before requesting formal review. After review fixes, run
-affected checks and repeat the full suite only for broader regression risk.
-For documentation and GitHub templates alone, check the content and diff.
+For each [roadmap](roadmap.md) code PR, including the State migration
+sub-PRs and aggregate PR, run `python -m pytest tests/ -q` once on the
+candidate before formal review. After review fixes, rerun affected checks
+and repeat the full suite only for broader regression risk. For documentation
+and GitHub templates alone, check content, links, structure and the diff.
 
 For other PRs, choose merge tests by asking which workflows could produce a different result,
 including runs with a new feature disabled. A one-line change to a shared unit
@@ -1072,9 +1075,46 @@ those workflows, the tested commit, commands, results, skips and environment
 blockers in the PR. Report incomplete runs explicitly. Reuse passing results
 while the relevant code and tests are unchanged.
 
-Use [TESTING.md](../TESTING.md) for the current test-suite organization.
+Use the [test environment](../TESTING.md#test-environment) and
+[GPU schedule](../CONTRIBUTING.md#schedule-gpu-validation). Reserve all
+participating devices together. Allow CUDA child processes within the job.
 
-Add tests for:
+### Roadmap acceptance
+
+Select expensive model, long-run and distributed checks by the combinations
+affected, including callers of shared code. Follow the
+[task checks](../TESTING.md#checks-by-task) as implementation targets.
+Keep a working reference at each of the five stages, proceed by dependency
+and record a separate P18 decision per combination. Passing pytest alone
+does not qualify a production default.
+
+For [scientific acceptance](../TESTING.md#scientific-acceptance) under S10,
+P05/P06 calibrate same-route variation and fix reference versions, precision,
+run lengths, tolerances, statistical criteria and performance and memory
+limits before candidate comparisons. Never relax limits after seeing results.
+
+1. Match clocks, program and event order, random event identity, commit counts,
+   failure boundaries and rank agreement exactly. Check one owner per global ID
+   in each layout and each output's configured cadence.
+2. Use independent numerical references for substeps, energy, forces and full
+   virial. Compare the first resumed step, next relevant event and predefined
+   short-window endpoint with uninterrupted execution.
+3. Check NVE drift and timestep convergence, or equilibrated NVT/NPT
+   distributions and uncertainty. Statistics cannot excuse an incorrect first
+   step. For production, measure one large system through output completion and
+   at least two successful saves. Report batch throughput separately.
+
+For [nonhydrostatic NPT restart](../TESTING.md#nonhydrostatic-npt-restart),
+change one independent target after cell deformation. Save immediately in
+one run and after `sim.prepare()` in another. Compare each fresh-process
+restart on the original backend with its own continuous control. Verify
+bound and pending loads, reference cell, external work gradient, first
+piston half-step and subsequent cell. An equivalent change from 0.3 GPa
+to 3000 bar must preserve the reference.
+
+### Regression coverage
+
+Add regression tests for these changes.
 
 - New canonical force properties and result validation.
 - New operator metadata and required force properties.
@@ -1526,9 +1566,13 @@ The legacy adapter disables its outer exact-cache claim when a physical provider
 
 ### Complete driver checkpoint format
 
-Callback state uses the same paired export/import contract. Validate the ordered
-relative registration order and cadence of stateful callbacks and load each
-object once. Restored drivers reserve a segment for each distinct output writer
+Callback state uses the same paired export/import contract. The current
+format checks the relative order and cadence of stateful callbacks and loads
+each object once. The [S08 target](architecture.md#s08-failure-and-restart)
+also requires explicit identity and scheduling for stateless operations
+that affect future evolution. Read-only output may change independently.
+
+Restored drivers reserve a segment for each distinct output writer
 before opening it, including writers added through the observer list or wrapped
 by `attach()`. Closing and reopening a writer reuses its segment. FIRE initializes
 observers before restoring their state and reuses them on the first run. Plain functions

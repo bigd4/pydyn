@@ -1,6 +1,6 @@
 # PyDyn architecture specification
 
-English | [中文](architecture_zh.md) · **Version 1 · Final · 2026-12-15**
+English | [中文](architecture_zh.md) · **Version 1 · Final · 2026-12-16**
 
 **Scope.** This specification defines the contracts that refactoring changes
 must preserve or establish. The [roadmap](roadmap.md) orders the work.
@@ -83,6 +83,16 @@ restart checkpoint have distinct meanings. Explicitly gather or shard
 global exports by ID. Support partitioned input without first staging the
 whole system on one GPU. Ordinary attribute access never starts a collective.
 
+**Migration.** P07a1–P07a5 bring forward the core of R06a. Register the
+versioned fields, atom axes, owners, aliases and cache dependency names
+before moving consumers. Classify each use of `state.N` by meaning. Allocate
+momenta for `state.local.n_owned` rows, use `state.n_global` for the global
+kinetic target and use the model's own center and slot counts for inference.
+On the State integration branch only, temporary accessors must follow the
+same storage through replacement and rebinding. Remove them before P07a
+lands on the main branch. Keep the single-GPU path free of communication
+setup. Full extension registration follows under R06a.
+
 ### Units and ownership
 
 | Quantity | Internal convention |
@@ -111,10 +121,16 @@ supply its own scientific validation and restoration logic.
 - Simulation arrays stay on the GPU. Keep CuPy state and specialized CUDA
   kernels, with Torch tensors at the model boundary. Host metadata and offline
   frame readers are allowed. Declare any precision conversion explicitly.
-- Preserve the `State` object. Explicit device preparation and clearing may
-  rebind its arrays. Reacquire views after either operation. Import supported
-  same-layout replacements at public boundaries. A changed device, layout,
-  species, periodicity or extension binding invalidates the affected plan.
+- Keep `sim.state` stable for the life of one driver. Borrow `state.local`,
+  fields and slices only for the current callback or public access interval.
+  Reacquire on each callback and after `run`, `step`, preparation, clearing,
+  restoration, array replacement or layout change. Resolve rows by global ID
+  after migration, even if counts are unchanged. An old CuPy or DLPack view
+  may still be readable and may alias reused storage. For history take a
+  `.copy()` or `State.copy()` within the interval. Neither is a full checkpoint.
+- At public boundaries import supported same-layout replacements. A changed
+  device, layout, species, periodicity or extension binding invalidates the
+  affected plan.
 - Each mutable buffer has one owner. Copy borrowed results before retaining
   history or invoking a provider that may reuse the storage. Across streams,
   order production, consumption and subsequent reuse, and keep owners alive
@@ -148,19 +164,27 @@ observable even when one native submission advances several steps.
    at their prescribed positions. Notify geometry changes before subsequent
    reads. Respect distinct trial and predictor evaluations. Neither deposits
    bias nor invokes completed-step observers.
-3. **Commit.** Supply candidate index `k + 1` to updaters. Apply their changes
-   and invalidate affected results. After successful propagation and updates,
-   commit each history-bearing hook exactly once, before observation.
-   Confirm the completed step only after all required commits succeed.
+3. **Commit.** Give updaters and hooks the candidate step `k + 1`, candidate
+   time `t + dt` and the conditions resolved for propagation with their own
+   clock. Keep public progress at `k` and `t`. Apply updates and invalidate
+   affected results. Commit each required history once after updates succeed.
+   Only then advance both public counters once.
 4. **Observe.** Dispatch due callbacks in registration order. `Simulation.attach`
    uses positive intervals on total completed steps, with no implicit step-zero
    call. A model may have a separate initialization event. Revalidate after
    opaque callbacks and refresh affected geometry and results without repeating
    the commit. Unknown observer schedules retain per-step dispatch.
-5. **Publish.** Finish state-changing callbacks and deferred provider checks
-   before publishing a checkpoint. Stop native chunks at required boundaries.
-   Keep the committed step, the step eligible for saving and the last
-   successfully published checkpoint distinct.
+5. **Publish.** Complete required output, state-changing callbacks and
+   deferred checks before taking a checkpoint candidate. Stop native chunks
+   at required boundaries. Only successful publication advances the trusted
+   generation.
+
+P02 and R04 apply this order to the bundled pyGAS adapter before plugin
+extraction. A step-zero event belongs to initialization. A failed commit
+leaves progress at `k` and suppresses observation and saving. After commit
+observers see `k + 1` even if output then fails. In either failure lock the
+instance under S08. Partial writes need no rollback and must never be retried.
+The device may maintain these clocks without a host wait per step.
 
 For example, seven steps split into runs of three, three and one with an
 interval-three callback must observe steps 3 and 6. A scheduled save at step 6
@@ -184,6 +208,16 @@ For a distributed observation, schedule collective work at the declared
 event in callback order. Let a designated writer consume complete results
 or write distinct shards. Refresh dependencies changed by earlier callbacks.
 Reject a callback without a supported distributed execution policy before use.
+
+**Callback identity.** Classify whether each registration affects future
+evolution separately from whether it owns private history. Ordinary runs
+allow opaque Python callbacks under checked execution. For a complete
+checkpoint, require an explicit declaration even for a stateless function
+registered through `sim.attach` that changes momenta. Explicitly read-only
+logging may be added or removed without changing scientific identity.
+If effects or required identity are unknown, reject complete checkpointing
+when requested, before writing a candidate. Never infer effects from Python
+code or store executable callbacks. S08 defines the comparison.
 
 ## S04. Force requests and reuse
 
@@ -213,6 +247,29 @@ Copy only when needed to guarantee independence. Zero-copy access requires
 an explicit read-only borrow with a defined lifetime. Make a snapshot
 within that lifetime to keep the data.
 
+Return the force valid for the current dynamics at this boundary. Use the
+unique applicable atomic-force route or a declared default. Otherwise
+require an explicit `route`. Reject missing, unknown or inapplicable routes.
+Never guess from call order or sum independent routes. A composition is
+one route. Return its weighted total unless `component` names an unweighted
+child, as in `sim.get_forces(component="bias")` for a child named `bias`.
+Reject unknown components and unsupported properties. Apply the same
+selection, phase and lifetime rules to `sim.get_potential_energy()` and
+`sim.get_virial()` where supported.
+
+For metadynamics the valid force after deposition can still be the
+pre-deposition packet required by the next kick (S07). Read or republish it
+when its inputs and phase match. Do not reevaluate against the new history
+on a read. If stale, refresh only under the provider's declared protocol
+or reject the request. Studying the newly deposited potential separately
+requires an isolated evaluation that leaves the trajectory untouched.
+
+In distributed execution, all ranks issue any query that can evaluate a
+model in the same order, even on local cache hits. Validate remote inputs
+together. Pair owned force rows with their global IDs and exclude ghosts.
+Respect the declared reduction for energy and virial. Gather or shard
+exports explicitly. A single writer consumes delivered snapshots only.
+
 Integrators may borrow results directly. For built-in observers, use the
 declared read lifetime to decide when a copy is needed. Writers and retained
 history still own independent snapshots. Preserve the final device access
@@ -226,6 +283,16 @@ reuse deadline. Order input readiness, completion of all required outputs
 and final consumer use before reuse or release, including communication,
 graph teardown and failure. Use stream order where sufficient and explicit
 dependencies across streams.
+
+**Evaluation and history.** For every physical or bias model, `evaluate`
+may update computational caches. Only the designated accepted event may
+`commit` a candidate scientific history, once per owner. On rejection
+`discard` the candidate. These are semantics. Stateless NEP and HotPP
+need no extra hooks or per-step copies. Bind one-time reference data at
+initialization. Logging, warmup, trial and predictor calls must leave
+committed history and all still-needed packets intact. A rejected MC
+trial discards proposed model history while the attempt and random stream
+advance according to the sampler.
 
 ### Routing and reuse
 
@@ -355,9 +422,12 @@ before mutation. A single-GPU provider cannot run on a shard by default.
 Prepare as needed and reuse a valid plan. Select only optimizations
 qualified for this combination under P18. The S11 memory policy is a
 separate choice. If no optimization applies, use a supported checked
-route only if it fits the budget on every GPU. Automatic selection
-preserves the force backend, execution scope, array ownership and existing
-state views. Allow users to disable costly optional compilation.
+route only if it fits the budget on every GPU. Keep the force backend,
+execution scope and declared ownership unchanged. Apply S02 under `auto`,
+explicit preparation and checked execution alike. Honor valid views and
+supported edits within each interval. Publish current fields at each public
+boundary. No pointer stability across intervals or per-step staging copy
+is required. Allow users to disable costly optional compilation.
 
 An optional `sim.prepare()` applies the same policy before a run and reports
 the selected route, preparation cost, array rebinding, Python boundaries
@@ -461,16 +531,23 @@ trajectory. Do not reuse a partial frame or advance the failed instance to
 - **Changing execution on restart.** With the same physical program and
   scientific configuration, allow qualified changes of dynamics execution
   mode, operator fusion or memory planning. For example, `resident` may
-  resume as `checked` on the same force backend. Record the source route
-  as metadata. Rebuild the plan after restore and check the actual target
-  route, including `auto` selections, before advancing. Require evidence for
-  the specific transition. Repartitioning and GPU count changes require
-  separate S09 qualification.
+  resume as `checked` on the same force backend if verified. Record the
+  actual S06 route and S11 storage plan family, their versions and scope.
+  Start with the same layout. Rebuild after restore and allow only tested
+  source-to-target transitions within their recorded scope. For `auto`
+  select a qualified target within budget or reject before advancing.
+  Repartitioning and GPU count changes require separate S09 qualification.
 - Save versioned data, units, driver progress, state, extensions, component
-  slots and aliases, required history, random streams, schedules and stateful
-  callback order and cadence. Save a shared component once. Include result
-  packets that determine the next scientific update. Omit transient caches,
-  addresses, execution plans and graphs. An atomic frame alone is insufficient.
+  slots and aliases, required history, random streams, schedules and packets
+  that determine the next update. Omit transient caches, addresses, plans
+  and graphs. An atomic frame alone is insufficient.
+- **Scientific registrations.** Before applying state, match every operation
+  affecting future evolution, including stateless callbacks. Match stable
+  identity, versioned rule, configuration, phase, cadence, relative order
+  among scientific operations and sharing across slots. Preserve every
+  registration. Save and restore private history once per owner when present.
+  Exclude declared output-only registrations from this comparison. Preserve
+  the configured output cadence on the global clock.
 - Store the committed bias history and the pre-deposition packet needed
   for the next kick in one generation. Record the packet's phase and
   allowed consumer. Restoring that packet must not reevaluate the model.
@@ -525,6 +602,14 @@ from input through the first step. Verify that no GPU stages the entire
 system and check first-step results by ID and global observables. Test
 checkpoint restore separately.
 
+Before cold-start writes, agree on model fingerprints, force backends,
+precision and numerical settings, timestep and event order. Local capacities
+may differ. Use a validated reference for M03 and repeat with the actual
+models for M04 and M06. Move a boundary atom on one rank between runs
+without triggering a rebuild. Query collectively
+under S04. Compare both sides' forces by ID and global pressure against
+one GPU. A local hit must still account for the remote change.
+
 1. Assign each atom a stable global ID. Owned ID sets must be disjoint
    and cover every global atom exactly once.
    Bind owners, local slots, periodic images and the layout generation.
@@ -572,11 +657,70 @@ scope, dependencies, acceptance criteria and rollback. The PR records the
 tested revision, actual execution route, results, limitations and independent
 review. Follow the [contribution workflow](../CONTRIBUTING.md) for test scope.
 
+Use the five overlapping stages in the [roadmap](roadmap.md). Establish
+corrected references, migrate State, exercise one program with two models,
+qualify execution and restart, then extend to plugins, memory planning and
+distributed runs as their dependencies permit. Pause only the affected
+path on failure. Repeat P18 for each claimed combination of model, backend,
+precision, ensemble, hardware, layout, execution, storage and enabled
+features. A single-GPU release can proceed independently of unrelated
+distributed or sampling work.
+
+### Three scales of acceptance
+
+Record the corrected reference, workload, precision, device, actual route,
+windows, tolerances, statistical tests, memory limits and maximum permitted
+slowdown before examining candidate results. Calibrate numerical limits in
+P05 and P06 using repeated same-route runs. Leave uncalibrated limits open.
+A change requires separate justification and independent review. Never
+relax a limit to accept an observed result.
+
+1. **Exact events.** Match the physical program and order, clocks, control
+   phases, attempts, random event identities, rank agreement, commit and
+   deposition counts and failure boundaries. Verify unique ownership of
+   every global atom ID within each layout. The owning rank can change.
+   Match each output to its declared global cadence and compare common
+   schedules across runs. Honor any explicit bitwise guarantees.
+2. **Substeps and short windows.** Against an independent reference compare
+   energy, per-atom force components, full virial, coordinates, momenta, cell
+   and applicable piston and chain variables. Check the first resumed step,
+   the next relevant event and the endpoint of a predefined short window.
+   Measure restart deviations against same-route repeat variation.
+3. **Long trajectories.** Check NVE energy drift and timestep convergence.
+   For NVT and NPT compare equilibrated distributions and fluctuations of
+   temperature, pressure and volume as applicable. Report equilibration,
+   autocorrelation, effective sample size and uncertainty. Choose relevant
+   conserved quantities or observables for NPH, spin and biased dynamics.
+   Long runs need no atom-by-atom endpoint match across paths. Agreement in
+   distribution cannot override a failed event or short-window check.
+
+See [scientific acceptance](../TESTING.md#scientific-acceptance) for the
+measurements and [task checks](../TESTING.md#checks-by-task) for coverage.
+
 ### Reference cases
 
 - **Program.** Verify individual substeps and the first resumed step
   against a numerical reference independent of the production IR, planner
   and kernels under review. An unprepared run can still share their code.
+- **Two real models.** Before freezing shared interfaces or broad optimization,
+  combine P05 with minimal R01 and R02. Run the same large-cell, single-GPU
+  NVE Verlet sequence with real NEP and one real HotPP backend. Compare each
+  with its own corrected reference. Record model and library hashes, actual
+  backend and flags, initial state and event schedule. Check image edges,
+  requested energy, forces and full virial, calls, copies, waits, complete
+  steps, real output and a disk restart in a fresh process. Leave native
+  calls, dynamic edge packing and differentiation in adapters. Revisit the
+  boundary if the second model needs a new integration loop or breaks the
+  specialized NEP path. This early check precedes full R06c and backend
+  qualification.
+- **Stateless control.** Scale momenta every 100 steps and save at 80.
+  Check step 81, the control at 100 and the next force. Allow a different
+  read-only log. Reject a missing control, cadence 200 or a change to the
+  order of dependent controls before loading state.
+- **Commit.** Schedule deposition, observation and saving together. Check
+  one deposit and the observed clock. Separately fail the commit and the
+  output and verify the different completed counts under S03 and recovery
+  from the previous generation.
 - **Reuse.** For `n` positive velocity Verlet steps from a cold start with
   one deterministic geometry-only provider, distinct successive geometries,
   fixed parameters, no extra requests or invalidations and reuse across
@@ -604,6 +748,16 @@ review. Follow the [contribution workflow](../CONTRIBUTING.md) for test scope.
   and correlations. For each qualified layout-independent route, compare
   the next draws by physical ID across migration and fresh-process restart.
   Check trajectories separately at the agreed numerical tolerances.
+- **Pressure.** For deformed nonhydrostatic `MTTKNPT` with `couple="none"`,
+  change only the constant x target with `sim.context.update_target_stress`
+  between steps. Save immediately with the old load and reference still
+  bound and the new target pending, or call `sim.prepare()` to bind the new
+  load to the current cell without advancing and then save. Compare each
+  fresh-process restart with its own continuous control. Check the condition
+  clock, unchanged y target, pending and bound loads, reference cell, external
+  work gradient, next piston half-step and subsequent cell. Bind the changed
+  load exactly once. An equivalent change from 0.3 GPa to 3000 bar preserves
+  the original reference in both cases. See the [pressure test](../TESTING.md#nonhydrostatic-npt-restart).
 
 ### Evidence for release
 
@@ -611,15 +765,13 @@ review. Follow the [contribution workflow](../CONTRIBUTING.md) for test scope.
 | --- | --- |
 | Correct inputs and forces | Compare image-resolved edges, energy, force components and the full virial against an independent or validated reference. Include cutoff crossings and valid oversized shared lists. |
 | Equivalent dynamics | Compare matched initial states and short trajectories. Check conservation and time-step convergence where applicable, and equilibrated distributions for controlled ensembles. Preserve active pressure axes, MTK corrections and external work. |
-| Safe recovery | Compare continuous execution with save, exit and fresh-process restore on the original force backend. Check the first resumed step, next random or deposition event, final state and output segments. Cover force backend rejection and a failed output destination. |
+| Safe recovery | Compare continuous execution with save, exit and fresh-process restore on the original force backend. Check the first resumed step, next control, random or deposition event, short-window endpoint and output segments. Cover force backend rejection and a failed output destination. |
 | Change of execution mode or optimization | Repeat the recovery comparison for each supported transition. Verify the actual routes. Scheduled event order and trajectory counters must match exactly. Compare physical results at predefined tolerances without requiring bitwise equality across routes. Reject unqualified transitions before advancement. |
 | Faster production | Interleave matched runs with identical model, precision, steps and outputs. Report variability, elapsed time per complete step, simulated time per day and peak device memory. Separate startup, profiling and component timings. |
 | Multi-GPU benefit | Use the slowest rank's synchronized elapsed time. Report fixed total size and fixed atoms per GPU separately. For systems exceeding single-GPU capacity, report capacity and absolute time without inventing a single-GPU baseline. |
 
-Set model-specific tolerances, reference versions, workload length and memory
-and performance limits before examining candidate results. Keep small cells
-and empirical potentials for rapid checks. A production default requires
-large-system evidence for the actual combination, including long runs,
+Keep small cells and empirical potentials for rapid checks. A production
+default requires large-system evidence for the actual combination, including long runs,
 two successful saves, a fresh-process restart and a rollback rehearsal.
 For paths that rely on memory planning to fit, apply the S11 rollback rule.
 Match initial states, devices and timestep. Compare no output, production
@@ -652,16 +804,25 @@ force backend, precision, physical program or neighbor coverage.
 | `performance` | Preserve overlap between computation, communication and output. Prefer separate buffers when reuse would serialize independent work. |
 | `memory` | Prefer a lower peak memory footprint per GPU. Allow waits for prior users to finish so buffers can be reused safely. |
 
-Users may set a planning budget per GPU. For an unspecified budget, derive
-and report a conservative estimate from available memory and existing
-allocations at preparation. Count each allocation once at a given time.
-Include graph pools, simultaneous old and new buffers during growth and
-headroom for model and other external allocations. Disclose unmeasured
-costs. The budget governs plan selection and cannot guarantee that an
-external allocator will succeed.
+Accept a per-GPU planning budget at construction and for restore, before
+`prepare`. If omitted, estimate and report a conservative budget from
+available memory and current allocations. Make two decisions.
 
-Select during preparation. Reconsider only at a safe boundary when
-assumptions change, for example when a neighbor list outgrows its buffer.
+1. **Screen without mutation.** Use input and checkpoint metadata, known
+   capacities, minimum workspaces and simultaneous staging allocations.
+   Reject known budget or strict execution conflicts before drawing initial
+   values, committing step-zero history, applying saved state or dismantling
+   a working plan. This check preserves the S08 restore-before-prepare order.
+2. **Confirm at binding.** Check actual layouts and capacities and account
+   for graph pools, old and new buffers, and external allocator headroom.
+   Report unmeasured costs. A budget cannot guarantee allocation success.
+   Follow S08 after any partial failure and discard a partial restore.
+
+Start with separate buffers and qualify bounded single-stream reuse first.
+Extend to multiple streams, graphs, dynamic growth and communication only
+as each is verified. Single-GPU operation needs no global optimizer.
+Reconsider only at a safe boundary when assumptions change, for example
+when a neighbor list outgrows its buffer.
 Keep planning off ordinary steps. Ranks must agree on a feasible transition
 or stop together. If no plan fits, report the affected GPU, required peak
 and available budget. Reject before mutation or stop under S08 after work
@@ -747,6 +908,14 @@ paths. Compare speed on the same large system that fits both plans.
 Beyond the reference's capacity, report its failure point, the demonstrated
 system size and absolute time under the same memory budget. Do not
 extrapolate a speedup.
+
+A production capacity claim must fit the same per-GPU budget from input
+through initialization, warmup, capture, first step, ordinary and rebuild
+steps, checkpoint publication, fresh-process restore through the first
+resumed step, replanning, clearing and exit. Measure each stage separately.
+Count coexisting old and new allocations, including restore staging and
+resources awaiting their last user. Verify safe release even when a
+fallback plan would not fit.
 
 **Rollback at the capacity limit.** Rehearse disabling the optimization
 at a safe boundary on a large system that both plans can run. If only the
