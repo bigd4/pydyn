@@ -1048,7 +1048,12 @@ python -m pytest tests/test_ensembles.py -q
 python -m pytest tests/test_examples.py -q
 ```
 
-Choose merge tests by asking which workflows could produce a different result,
+For [roadmap](roadmap.md) code PRs, run `python -m pytest tests/ -q` once
+on the candidate before requesting formal review. After review fixes, run
+affected checks and repeat the full suite only for broader regression risk.
+For documentation and GitHub templates alone, check the content and diff.
+
+For other PRs, choose merge tests by asking which workflows could produce a different result,
 including runs with a new feature disabled. A one-line change to a shared unit
 conversion can affect several drivers.
 

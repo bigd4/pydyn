@@ -1,0 +1,34 @@
+name: Feature or refactoring task
+description: Propose a workflow, interface change or implementation task.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For roadmap work, include the task ID in the title. Check for an
+        existing issue first. Use public or synthetic examples only.
+  - type: textarea
+    id: workflow
+    attributes:
+      label: Workflow and goal
+      description: Who needs this change, what do they do today and what should improve?
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and dependencies
+      description: Identify affected interfaces, exclusions, prerequisites and related issues or source PRs.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: List observable behavior, scientific checks, reference results and required hardware where relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Migration and rollback
+      description: Explain effects on callers and saved state, plus any required documentation or fallback.

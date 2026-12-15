@@ -27,14 +27,18 @@ tests/
 ## Running Tests
 
 During development and PR review, run the tests covering the current change.
-Use the [developer testing matrix](docs/developer_manual.md#testing-matrix) to
+For [roadmap](docs/roadmap.md) code PRs, run `python -m pytest tests/ -q` once
+on the candidate before requesting formal review. After fixes, run affected
+checks and repeat the full suite only for broader regression risk.
+Documentation and GitHub template changes alone need content and diff checks.
+
+For other PRs, use the [developer testing matrix](docs/developer_manual.md#testing-matrix) to
 select merge tests. Small changes need a public entry-point check and the closest
 existing regression. For changes confined to one subsystem, exercise its affected
 workflows. Run the full suite on the final merge candidate when shared behavior
 changes across subsystems or the affected callers cannot be reliably identified.
-Documentation-only updates need a content and diff check.
 
-### Run the full suite for broad or uncertain impact
+### Run the full suite
 
 ```bash
 python -m pytest tests/ -q

@@ -1,0 +1,28 @@
+## Change and scope
+
+<!-- Link the issue and roadmap ID if applicable. Describe a user operation,
+the result before and after this change, exclusions and prerequisites.
+Credit source authors and commits for reused work. -->
+
+## Verification
+
+<!-- Give the tested commit, commands, results, skips and unresolved failures.
+For roadmap code, include the full-suite run before requesting formal review.
+For other changes, follow the testing matrix. For docs, check content and diff. -->
+
+## Scientific and performance evidence
+
+<!-- Delete this section if inapplicable. Identify the reference, model,
+precision, tolerances, device count and execution path. Separate observations
+from inferences and full-step measurements from kernel or batch throughput.
+Include new-process restart checks when state or output can change. -->
+
+## Compatibility and rollback
+
+<!-- Describe migration, checkpoint support, documentation and how to revert.
+Keep private inputs, credentials and machine-specific logs out of the PR. -->
+
+## Review handoff
+
+<!-- For roadmap work, identify the independent reviewer, current revision,
+outstanding checks and next action. The project owner performs the merge. -->

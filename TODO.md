@@ -21,6 +21,11 @@
 - [ ] Define how component checkpoint files identify their format version and
   which earlier versions the reader supports. Validate compatibility before
   replacing any live component state.
+
+The legacy MTK tasks below apply to formats the reader still supports.
+For unsupported versions, verify rejection before any live state changes.
+See the [checkpoint policy](docs/roadmap.md#design-decisions).
+
 - [ ] Preserve the MTK piston coupling when restoring a compatible legacy NPT
   checkpoint. Older files record `components`, `component_taus` and
   `pressure_dof` but omit `couple`. Use the writer's counting rule when it

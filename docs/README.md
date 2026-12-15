@@ -15,4 +15,6 @@ Useful entry points:
 
 - [Project README](../README.md)
 - [Examples index](../examples/README.md)
+- [Contribution workflow](../CONTRIBUTING.md)
+- [Refactoring roadmap](roadmap.md)
 - [Testing guide](../TESTING.md)
