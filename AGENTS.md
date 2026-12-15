@@ -82,6 +82,7 @@
 
 - Keep generated output, logs, model weights/checkpoints, private-model artifacts, and machine-specific validation evidence untracked.
 - The entire `benchmarks/` tree and GPUMD's `neighbor.out` diagnostics are ignored; keep reusable validation code under `tests/` or `tools/`.
+- Use the [architecture specification](docs/architecture.md) for cross-module refactoring contracts. Cite affected section IDs in the tracking issue and PR. Keep the [Chinese specification](docs/architecture_zh.md) aligned when contracts change.
 - The approved public [roadmap](docs/roadmap.md) records project direction and dependencies. Track live work in GitHub issues and PRs. The manuals remain authoritative for implemented behavior.
 - Keep internal reports, handoffs, review notes, and planning artifacts untracked, including `docs/superpowers/`.
 - Document user-facing behavior in the user manuals and implementation contracts in the developer manuals; consult relevant sections as needed. Separate maintained design documents require the project owner's explicit approval.

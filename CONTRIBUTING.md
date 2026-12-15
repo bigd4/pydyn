@@ -11,9 +11,12 @@ interfaces. For an ordinary fix, start with the user workflow and the
 1. Search open and closed issues and PRs for the task ID. Use one tracking issue
    per active task. Include the ID in its title, for example `[P01] Validate neighbor coverage`. Use the defect, feature or performance
    form that best fits the work.
-2. Record the affected public workflow, scope, dependencies, acceptance criteria
-   and rollback. Check the actual base and prerequisite commits. Mention source
-   commits and authors when reusing code, including partial ports.
+2. Use the tracking issue as the task specification. Cite affected sections
+   of the [architecture specification](docs/architecture.md), for example
+   S04 and S05 for P01. Record the public workflow, scope, dependencies,
+   acceptance criteria and rollback. Check the actual base and prerequisite
+   commits. Mention source commits and authors when reusing code, including
+   partial ports.
 3. Name an implementer and a different reviewer. An agent implementing the change
    cannot serve as its independent reviewer. Use a separate worktree and branch
    for each PR. Fetch the current target branch before creating the worktree.

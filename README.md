@@ -8,6 +8,8 @@ Earlier merge requests and discussions are available in the
 
 See the [contribution workflow](CONTRIBUTING.md) and
 [refactoring roadmap](docs/roadmap.md) to coordinate development.
+The architecture specification defines the contracts shared across modules
+([English](docs/architecture.md) | [中文](docs/architecture_zh.md)).
 
 ## Prerequisites
 

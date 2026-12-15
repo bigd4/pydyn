@@ -1,7 +1,8 @@
 ## Change and scope
 
-<!-- Link the issue and roadmap ID if applicable. Describe a user operation,
-the result before and after this change, exclusions and prerequisites.
+<!-- Link the issue, roadmap ID and relevant architecture sections if applicable.
+Describe a user operation and the result before and after this change.
+Include exclusions and prerequisites.
 Credit source authors and commits for reused work. -->
 
 ## Verification

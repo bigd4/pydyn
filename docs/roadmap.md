@@ -5,7 +5,9 @@ physical time with NEP, HotPP or another machine-learned potential. Measure
 wall time to reach that physical time, scientific agreement and peak memory.
 Track independent-system throughput separately.
 
-This page describes planned changes. Consult the [manuals](README.md) for
+This page describes planned changes. The architecture specification
+([English](architecture.md) | [中文](architecture_zh.md)) defines the
+cross-module contracts. Consult the [manuals](README.md) for
 current behavior. Follow the [contribution workflow](../CONTRIBUTING.md) for
 ownership, validation and handoff. Look up a task ID in
 [issues](https://github.com/bigd4/pydyn/issues) and
@@ -20,7 +22,11 @@ IDs are stable references, independent of GitHub numbers.
 - Public APIs may change. Update callers, both language versions of the
   manuals and examples together. Describe how to migrate.
 - Readers may drop legacy checkpoint formats. Reject unsupported versions
-  before mutating live state. Verify the supported format on disk in a fresh
+  before mutating live state. The first refactored release requires the original
+  force backend for each route. An output failure stops the trajectory.
+  Resume only from the last trusted checkpoint on a fresh driver, as defined
+  in [S08](architecture.md#s08-failure-and-restart).
+  Verify the supported format on disk in a fresh
   process against a continuous run, including the first resumed step, output
   cadence and the next stochastic or deposition event where applicable.
 - Move pyGAS to an independently installed and released package. PyDyn owns
@@ -40,7 +46,7 @@ performance baseline.
 | ID | Work | Evidence for acceptance |
 | --- | --- | --- |
 | P01 | Validate neighbor coverage at every force entry | A too-short supplied view fails before integration writes. Correct and larger shared lists reproduce edges, energies, forces and virials. |
-| P02 | Define failure, commit and save boundaries | A force timeout after a partial step prevents unsafe retries and preserves the last good checkpoint. A completed step is published once. |
+| P02 | Define failure, commit and save boundaries | A force timeout after a partial step prevents unsafe retries and preserves the last good checkpoint. Publish a completed step once. Output failure locks the driver even after commit. |
 | P03 | Route requests and invalidations by instance identity | Distinct but equal providers receive their own properties. A repeated reference to one provider is evaluated once per request scope. |
 | P04 | Keep valid execution plans when reading observables | Reading conserved quantities preserves the trajectory and plan. Count observer evaluations separately. A real scheduling change invalidates the plan. |
 | P05 | Establish large-cell benchmarks | Recompute full-step times and simulated time per day from matched NEP and HotPP runs. Measure baseline variation and verify actual backend selection. |
@@ -58,7 +64,7 @@ independent checks can start earlier.
 | P09 | P05, P07 | Distinguish candidate storage, per-row limits and total model edges. Diagnose capacity failures before unsafe writes and distinguish local from global counts. |
 | P10 | P09, P06 for pressure control | Verify NEP topology reuse against independent search, including periodic images and physical cutoffs at current coordinates. |
 | P11 | Independent | Build optional modules reproducibly. Verify the installed package and separate missing modules from broken installations. |
-| P12 | P08, P09, P11 | Share HotPP buffers, graph lifetimes and explicit model identity. Check dynamic edge counts, gradients, output ownership and restart. |
+| P12 | P08, P09, P11 | Share HotPP buffers, graph lifetimes and explicit model identity. Check dynamic edge counts, gradients, output ownership, same-backend restart and rejection of backend changes. |
 | P13 | P12, P06 for pressure control | Verify Native CUDA geometry precision with real weights, boundary crossings, full steps and restart. |
 | P14 | P12, P06 for pressure control | Verify Flash independently, including coordinate precision and operation without the Native CUDA library. |
 
@@ -84,7 +90,7 @@ validate bookkeeping. Real communication requires multiple physical GPUs.
 | M04 | M03, P10 | Run two-GPU NEP NVE. Count each center once and verify forces, virials and energy drift across migrations. |
 | M05 | M04, P06 | Reduce global kinetic and pressure tensors. Check thermostats, barostats and changing cells against single-device results. |
 | M06 | M03, P12, (P13 or P14), M05 for pressure control | Verify each HotPP model's full dependency range or layer-by-layer feature and reverse gradient exchange. |
-| M07 | M04, P02, M05 for temperature or pressure control, M06 for HotPP | Publish a single manifest after all shards succeed. Verify fresh-process recovery, including supported changes in GPU count. |
+| M07 | M04, P02, M05 for temperature or pressure control, M06 for HotPP | Publish a single manifest after all shards succeed. Verify fresh-process recovery, including supported changes in GPU count on the same backend. |
 | M08 | M07, P05, applicable model and ensemble | Compare two GPUs on one node with one GPU on each of two nodes, then scale to four and eight where available. Record restart, time, communication and per-device peak memory. |
 
 Measure strong scaling at fixed total atom count and weak scaling at fixed

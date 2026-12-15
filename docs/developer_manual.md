@@ -1,5 +1,8 @@
 # PyDyn Developer Manual
 
+See the [architecture specification](architecture.md) for the contracts
+refactoring changes must preserve or establish.
+
 [Operator compilation, fusion and adapter development](#operator-compilation-fusion-and-adapter-development)
 
 ## Explicit callback schedules
