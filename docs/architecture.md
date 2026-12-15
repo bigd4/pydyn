@@ -32,8 +32,8 @@ the implementation or before it. Update both languages together.
 
 | Review question | Contracts | Related work |
 | --- | --- | --- |
-| Who owns each quantity and advances the clock? | [S01](#s01-responsibilities-and-dependencies), [S02](#s02-state-units-and-storage), [S03](#s03-one-md-step) | P02, P06, P07, X01 |
-| Which results and edges can a model use? | [S04](#s04-force-requests-and-reuse), [S05](#s05-neighbors-and-model-inputs) | P01, P03, P09, P10, Y01, Y02, Y05 |
+| Who owns each quantity and advances the clock? | [S01](#s01-responsibilities-and-dependencies), [S02](#s02-state-units-and-storage), [S03](#s03-one-md-step) | P02, P06, P07a, P07c, X01 |
+| Which results and edges can a model use? | [S04](#s04-force-requests-and-reuse), [S05](#s05-neighbors-and-model-inputs) | P01, P03, P07b, P09, P10, Y01, Y02, Y05 |
 | Where can execution be optimized or extended? | [S06](#s06-preparation-and-gpu-execution), [S07](#s07-plugins-and-scientific-history) | P04, P08, P11–P17, Y03, Y04, Y06, X06 |
 | What survives failure or repartitioning? | [S08](#s08-failure-and-restart), [S09](#s09-distributed-execution-target) | P02, P06, P12, M01–M08 |
 | When can a path become the default? | [S10](#s10-evidence-and-release-decisions) | P05, P18, M08 |
@@ -44,6 +44,7 @@ the implementation or before it. Update both languages together.
 | --- | --- | --- |
 | Driver | Initialization, clock, sequencing, failure state and checkpoint publication | Resolves conditions, dispatches work and calls registered components. Does not implement a potential. |
 | `State` and extensions | Live physical fields, including auxiliary degrees of freedom | Expose the current values to operators. Keep execution resources out of scientific state. |
+| Spatial decomposition | Ownership, local indexing, migration and boundary copies | The domain supplies mappings and exchange requirements. The executor schedules communication. |
 | `SimulationContext` | Target schedules, stress components and constraints | Resolves numeric conditions for the current step. Target changes do not reset physical history. |
 | Ensemble and operators | Ordered equations, time coefficients, reads and writes | Request physical properties through their actual evaluator routes. |
 | `ForceEvaluator` and providers | Property routing and model-specific evaluations, respectively | The evaluator selects providers. Each provider owns its model, cache policy and output lifetime. |
@@ -59,9 +60,30 @@ trial results from leaking into the next request.
 
 ## S02. State, units and storage
 
+### One trajectory, three scopes
+
+P07a, P07b and P07c establish the following target interface. The names
+illustrate the roles. A single public `State` contract covers one GPU and
+multiple GPUs. Each rank may hold its own handle to the same logical system.
+
+| Scope | Data and users | Validity |
+| --- | --- | --- |
+| `State` | The trajectory's physical state, including `n_global`, the common cell, periodicity and extensions. | Stable logical identity across preparation and migration. Global arrays need no replica on each GPU. |
+| `LocalAtoms` | Operators access `state.local` with owned IDs and fields. Only the owner integrates an atom. | `n_owned` rows, all atoms on one GPU. Reacquire the view when its layout or storage changes. |
+| `ModelInput` | A provider reads the centers and dependency slots for its evaluation, including required ghost data, edges, images and mappings. | Valid for the bound layout and current inputs. Ghost fields are read-only. Derivative accumulation has separate storage. |
+
+For example, a drift can use `atoms.r += dt * atoms.p / atoms.m[:, None]`
+on its owned view. Pass only the fields, resolved global values and force
+results an operator needs. A local copy, a full-system snapshot and a
+restart checkpoint have distinct meanings. Explicitly gather or shard
+global exports by ID. Support partitioned input without first staging the
+whole system on one GPU. Ordinary attribute access never starts a collective.
+
+### Units and ownership
+
 | Quantity | Internal convention |
 | --- | --- |
-| Coordinates, momenta and masses | `r` and `p` have shape `(N, 3)` in Å and amu·Å/ps. `m` has shape `(N,)` in amu. |
+| Coordinates, momenta and masses | Local `r` and `p` have shape `(n_owned, 3)` in Å and amu·Å/ps. Local `m` has shape `(n_owned,)` in amu. |
 | Geometry | `box` holds three row vectors in Å. Periodicity is specified per axis. Retain integer image offsets. |
 | Time and thermodynamic targets | MD time and `dt` in ps, temperature in K, internal stress targets in eV/Å³. |
 | Mechanical properties | Total potential energy in eV, forces in eV/Å, full configurational virial in eV with shape `(3, 3)`. For tensile-positive configurational stress, `virial = -volume * stress`. Add the kinetic term once where required. |
@@ -70,6 +92,10 @@ Convert units at boundaries. `State.from_atoms` converts standard ASE momenta
 by default. Each extension defines its axes, units, copy semantics and
 restart requirements. For example, unwrapped bead data are primary for path
 integrals. Copying only the centroid loses the internal modes.
+For partitioned use, declare each field's atom axis or global scope,
+ownership, exchange, migration and recovery rules. Bead arrays, for
+example, place atoms on their second axis. Single-GPU extensions can
+remain local to that path.
 
 - Simulation arrays stay on the GPU. Keep CuPy state and specialized CUDA
   kernels, with Torch tensors at the model boundary. Host metadata and offline
@@ -82,8 +108,18 @@ integrals. Copying only the centroid loses the internal modes.
   history or invoking a provider that may reuse the storage. Across streams,
   order production, consumption and subsequent reuse, and keep owners alive
   through the final device use. Concurrent external writes are unsupported.
+- Views may share an allocation, for example an owned prefix and a halo
+  suffix. Keep access bounds and lifetimes explicit. A separate model
+  view requires no mandatory per-step concatenation.
 
 ## S03. One MD step
+
+Select the execution scope when configuring the trajectory, before
+initialization or restoration. Stage and validate any incoming partition
+mapping before applying it. Check all configured components for that scope
+before their first dependent writes, including initializers, constraints,
+callbacks and hooks. Direct steps and runs follow the same rules. Preparing
+or clearing an optimization plan leaves the scope intact.
 
 For an initialized trajectory at completed step `k`, the following order is
 observable even when one native submission advances several steps.
@@ -113,12 +149,20 @@ For example, seven steps split into runs of three, three and one with an
 interval-three callback must observe steps 3 and 6. A scheduled save at step 6
 includes the effects of that callback.
 
+For a distributed observation, schedule collective work at the declared
+event in callback order. Let a designated writer consume complete results
+or write distinct shards. Refresh dependencies changed by earlier callbacks.
+Reject a callback without a supported distributed execution policy before use.
+
 ## S04. Force requests and reuse
 
 - An ordinary provider implements [`ForceProviderLike`](../pydyn/protocols.py)
   and supplies every requested [canonical property](../pydyn/forces/properties.py)
   in `results`. A new potential must be usable through this path without editing
-  the integrator or native loop. Acceleration is an additional capability.
+  the integrator or native loop. Acceleration and partitioned evaluation
+  require separate qualification. In a partitioned run each route must
+  declare its contributing centers, dependency range, derivative return
+  and whether energy and virial are partial contributions or global results.
 - Validate each operator against its own route. Explicit property mappings
   take precedence over the default. Discover other owners through the pure
   `force_evaluators()` query. Group by object identity, including during
@@ -131,7 +175,8 @@ includes the effects of that callback.
 - Default cache hits require complete state and context dependencies, a
   parameter key, exact input agreement and all requested properties.
   `None` means unknown. An explicit empty set declares no dependencies of
-  that kind. A step number alone cannot certify a cache hit.
+  that kind. Include remote contributions and layout-dependent bindings.
+  A step number or a layout generation alone cannot certify a cache hit.
 - Force composition owns scaled totals and independent unscaled component
   results. Copy borrowed arrays before the next child runs. Apply weight
   changes atomically between completed steps and invalidate affected packets.
@@ -159,13 +204,23 @@ physical inputs to another consumer.
    NEP applies its own radial and angular cutoffs to all candidates. Supply
    HotPP with its actual directed physical edges. Padding requires an explicit
    model protocol, legal indices and masking before singular arithmetic.
-4. **Capacity.** Distinguish candidate row and total storage, a consumer's
-   per-row limit, and the model's total active-edge or captured-buffer limit.
+4. **Capacity.** Track contributing centers (`n_centers`), addressable
+   input slots (`n_slots`), active edges (`n_edges`) and allocated capacity
+   separately. Intermediate layers may need additional centers. Distinguish
+   candidate row and total storage, a consumer's per-row limit, and the
+   model's total active-edge or captured-buffer limit.
    Verify capacity before writing bounded output. Counting may stage a
    bounded prefix but must include every edge. Grow only at a safe boundary with revalidated
    bindings or stop with the required and available capacity. Never silently
    truncate. A capacity encoded in scientific identity cannot be changed as
    an allocation detail.
+
+**Model boundary.** PyDyn supplies the requested geometry and schedules
+exchanges. The model declares the dependencies and derivative paths it
+needs. PyDyn and HotPP can evolve their interface together. Keep layout,
+packing and execution choices specific to a negotiated adapter version.
+Qualify changes against the same physical inputs and requested outputs.
+The current NEP and HotPP implementations do not prescribe a common layout.
 
 ## S06. Preparation and GPU execution
 
@@ -173,7 +228,10 @@ Python defines `op_list` order, coefficients, force requests and effects.
 The [compiler](../pydyn/dynamics/compiler) may specialize eligible regions.
 Preserve geometry notifications, reductions, stochastic draw order,
 constraint placement and request lifetimes. An opaque operation ends fusion.
-Treat an unrecognized override as checked Python work.
+Use checked Python for unrecognized overrides only within a supported
+execution scope. Every fallback must preserve partition semantics and the
+communication schedule. Reject unsupported combinations across all ranks
+before mutation. A single-GPU provider cannot run on a shard by default.
 
 | Route | Contract |
 | --- | --- |
@@ -260,8 +318,9 @@ trajectory. Do not reuse a partial frame or advance the failed instance to
   packets that determine the next scientific update. Omit transient caches,
   addresses, execution plans and graphs. An atomic frame alone is insufficient.
 - Write a complete temporary file before atomic replacement. For multiple
-  files, publish a manifest last. Never overwrite the last trusted checkpoint
-  with a failed attempt. Readers may reject legacy formats.
+  files, write a distinct generation of shards and publish its manifest last.
+  Keep the last trusted checkpoint and all files it references intact
+  if publication fails. Readers may reject legacy formats.
 - Restore on a fresh, caller-configured driver before initialization,
   preparation, stepping or running. Validate version, driver kind,
   layout, clock, model and component configuration before applying state.
@@ -271,30 +330,46 @@ trajectory. Do not reuse a partial frame or advance the failed instance to
 
 ## S09. Distributed execution target
 
-One trajectory has one logical clock, one cell and one commit decision.
-Partition support is opt-in. Ordinary single-GPU execution must avoid
+Use spatial domain decomposition with one process per GPU for the first
+distributed implementation. One trajectory has one logical clock, one cell
+and one commit decision. Partition support is opt-in. Ordinary single-GPU execution must avoid
 communication setup, halo allocations and per-step rank dispatch.
 
-1. Bind a stable global atom ID, owner, local slot, periodic image and layout
-   generation. Distinguish local owned count, local storage including ghost
-   copies, and global count. Only owners integrate atoms.
-2. Agree on failure, capacity and rebuild decisions across ranks. Refresh
-   boundary copies on ordinary steps too. Migrate atom-associated fields
-   together. Rebuild mappings and invalidate stale neighbors, buffers and
-   graphs after repartitioning.
+1. Assign each atom a stable global ID. Owned ID sets must be disjoint
+   and cover every global atom exactly once.
+   Bind owners, local slots, periodic images and the layout generation.
+   Apply each image shift once. Resolve half-list ownership by global ID and
+   oriented image. An empty rank must participate with zero contributions
+   or all ranks must agree on a supported repartition or stop.
+2. Agree on failure, capacity and rebuild decisions. Refresh changed remote
+   inputs before their next use, including substeps and trials, even when
+   candidate edges persist. Overlap interior work with exchange only while
+   independent. Wait for outstanding users before reusing storage. Migrate
+   all atom fields by ID and preserve any irreplaceable next-step packets.
+   Even an equal-size permutation changes the mapping. Invalidate affected
+   views, forces, neighbors and graph bindings before reuse.
 3. Count center energy and virial contributions once. Return forces on ghost
    atoms to their owners or prove equivalent recomputation without double
    counting. Check NEP descriptor coverage. For a multi-layer model, cover
    its complete dependency range or exchange features and reverse derivatives
    by layer. Reject unverified global or long-range dependencies.
-4. Reduce global kinetic and virial tensors, degrees of freedom and constraint
-   contributions at the required substeps. Keep thermostat, pressure control
-   and cell updates consistent. No rank may independently skip a required
-   collective, including during graph replay.
+4. Use local extents for array operations and global counts for system-wide
+   formulas. Resolve degrees of freedom and constraints globally. Maxwell
+   initialization uses one global kinetic rescaling over `3 * n_global`
+   degrees of freedom before constraint projection. When `RemoveCOMMomentum`
+   is configured, project using global momentum and mass and deduct three
+   degrees of freedom once. Use the global atom count in classical MTK corrections
+   and piston masses. Combine current kinetic and virial contributions
+   at the required substeps, including each thermostat chain substep that
+   consumes kinetic energy. Count replicated terms once. Keep thermostat,
+   pressure control and cell updates consistent. No rank may independently
+   skip a required collective, including during graph replay.
 5. Publish progress only after agreement. A fatal communication failure
    stops the group. Publish one manifest only after all shards validate.
-   Restore by global ID. Test supported repartitioning on the original backend
-   separately from same-layout continuation.
+   Restore by global ID. Rebuild local runtime mappings. Verify the next
+   stochastic and history events where applicable. Qualify same-layout
+   restart, repartitioning and GPU-count changes separately on the original
+   backend.
 
 ## S10. Evidence and release decisions
 

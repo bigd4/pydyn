@@ -57,11 +57,24 @@ performance baseline.
 Dependencies indicate what must be available for integration. Work on
 independent checks can start earlier.
 
+### State, model inputs and execution scope
+
+**P07** consists of three separately reviewed PRs. Dependencies on P07 require
+all three. This phase establishes the contracts on one GPU. M01–M08
+implement and qualify distributed execution.
+
+| Part | Depends on | Deliverable and acceptance |
+| --- | --- | --- |
+| P07a | P01, P02, P03, P04 | Establish one logical State, owned atom views and extension field ownership (S01–S02). Keep local array extents distinct from global physical counts. Verify ordinary single-GPU integration, copy and restart without communication resources. |
+| P07b | P07a | Bind operator inputs, actual evaluator routes and model views (S03–S05). Declare centers, dependencies, derivative return and output scope. Add a regular provider without modifying the integrator or native loop. Keep the PyDyn–HotPP interface independent of current model internals. |
+| P07c | P07b | Select execution scope before initialization or restore (S03, S06, S08–S09). Schedule reductions at their physical substeps. Verify direct steps, runs, prepare, clearing and restart. Unsupported partitioned routes fail before mutation. No implicit collective on attribute reads. |
+
+### Model integration
+
 | ID | Depends on | Deliverable and acceptance |
 | --- | --- | --- |
-| P07 | P01, P02, P03, P04 | Separate state ownership, force requests and ordered operators. Add a regular provider without modifying the native loop. Reserve partition metadata at preparation. |
 | P08 | P07 | Register eligible resident adapters with explicit stream dependencies. Verify checked fallback for overrides and lightweight imports without plugins. |
-| P09 | P05, P07 | Distinguish candidate storage, per-row limits and total model edges. Diagnose capacity failures before unsafe writes and distinguish local from global counts. |
+| P09 | P05, P07 | Distinguish owned atoms, contributing centers, input slots, active edges, row limits and allocated capacity. Diagnose capacity failures before unsafe writes. |
 | P10 | P09, P06 for pressure control | Verify NEP topology reuse against independent search, including periodic images and physical cutoffs at current coordinates. |
 | P11 | Independent | Build optional modules reproducibly. Verify the installed package and separate missing modules from broken installations. |
 | P12 | P08, P09, P11 | Share HotPP buffers, graph lifetimes and explicit model identity. Check dynamic edge counts, gradients, output ownership, same-backend restart and rejection of backend changes. |
@@ -78,19 +91,20 @@ independent checks can start earlier.
 
 ## Phase 4. Distribute one trajectory
 
-Single-device execution should incur no communication setup, halo allocation
-or per-step rank dispatch. A single GPU running two logical partitions can
+Decompose space with one process per GPU. Keep single-device execution free
+of communication setup, halo allocation and per-step rank dispatch.
+A single GPU running two logical partitions can
 validate bookkeeping. Real communication requires multiple physical GPUs.
 
 | ID | Depends on | Deliverable and acceptance |
 | --- | --- | --- |
-| M01 | P07, P09 | Define stable atom IDs, owners, local slots, image identity and model dependencies. Verify that changing partitions preserves the state. |
-| M02 | M01 | Compare migration and boundary copies in two logical domains with full-system edges, including tilted cells and multiple images. |
+| M01 | P07, P09 | Map stable global IDs to owners, slots and images. Verify exact coverage, unequal partitions, the empty-domain policy and invalidation after equal-size migrations. |
+| M02 | M01 | Verify field migration by ID and refresh after remote changes in two logical domains. Match full-system edges including tilted cells and distinct images. |
 | M03 | M02, P02 | Use two GPUs to exchange boundary data, return forces and coordinate rebuilds and failures. Check that all ranks stop at the same committed step. |
 | M04 | M03, P10 | Run two-GPU NEP NVE. Count each center once and verify forces, virials and energy drift across migrations. |
-| M05 | M04, P06 | Reduce global kinetic and pressure tensors. Check thermostats, barostats and changing cells against single-device results. |
+| M05 | M04, P06 | Compare global velocity initialization, center-of-mass projection, substep kinetic and pressure tensors, thermostat chains, piston masses, MTK corrections and cell updates with single-device results on unequal partitions. |
 | M06 | M03, P12, (P13 or P14), M05 for pressure control | Verify each HotPP model's full dependency range or layer-by-layer feature and reverse gradient exchange. |
-| M07 | M04, P02, M05 for temperature or pressure control, M06 for HotPP | Publish a single manifest after all shards succeed. Verify fresh-process recovery, including supported changes in GPU count on the same backend. |
+| M07 | M04, P02, M05 for temperature or pressure control, M06 for HotPP | Publish a manifest after all shards succeed. Verify recovery of the previous generation after a write failure. Test fresh-process restart by ID, repartitioning and supported changes in GPU count separately on the same backend. |
 | M08 | M07, P05, applicable model and ensemble | Compare two GPUs on one node with one GPU on each of two nodes, then scale to four and eight where available. Record restart, time, communication and per-device peak memory. |
 
 Measure strong scaling at fixed total atom count and weak scaling at fixed
