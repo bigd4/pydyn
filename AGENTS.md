@@ -52,15 +52,25 @@
 
 ## Complete driver checkpoints
 
-- Save the configured trajectory as one versioned NPZ with typed arrays and JSON.
+- Use a versioned NPZ with typed arrays and JSON for single-file checkpoints.
   Compare force routes, model contents, scientific configuration and shared slots
   before applying the saved state. Use the existing paired component methods.
   Save stateful physical providers once across all their routes and reject
   checkpoints missing their history. Include only stateful callbacks when
   comparing scientific registration order. FIRE initializes observers before
-  restoring their history. Match physical real-valued controls by exact value.
+  restoring their history. Match fixed real-valued controls and controller
+  initial settings by exact value.
   Preserve State identity, fail closed after a partial component load, and skip
   startup initializers on restore. The file must never choose executable code.
+- Under S08, keep the original force backend and scientific settings on
+  restart. Allow only qualified changes of execution mode, fusion or memory
+  planning. Verify actual source and target routes, including automatic
+  choices. Rebuild execution resources from restored scientific state.
+- Require exact fixed weights. Validate and restore controller-managed
+  values, clock, progress and the next event together after matching the original
+  settings and versioned rule. Check the candidate against reader requirements
+  before replacing a file or publishing a shard manifest. On failure stop the
+  trajectory and preserve the last trusted generation.
 - Keep atomic frame extraction independent of the driver, ensemble, force model
   and GPU runtime. Read only the shared core arrays and step. Preserve physical
   units and missing momenta or masses when exposing velocities or converting to ASE.
@@ -83,7 +93,12 @@
 - Keep generated output, logs, model weights/checkpoints, private-model artifacts, and machine-specific validation evidence untracked.
 - The entire `benchmarks/` tree and GPUMD's `neighbor.out` diagnostics are ignored; keep reusable validation code under `tests/` or `tools/`.
 - Use the [architecture specification](docs/architecture.md) for cross-module refactoring contracts. Cite affected section IDs in the tracking issue and PR. Keep the [Chinese specification](docs/architecture_zh.md) aligned when contracts change.
-- For P07 and distributed work, distinguish the logical trajectory, owned atom views and model input slots. Bind scope before initialization or restore. Preserve it through fallback and plan clearing. Keep single-GPU execution independent of communication setup.
+- For P07 and distributed work, use `state.local` for owned atom fields and `state.local.n_owned` on one or more GPUs. Keep `state.n_global` and `state.box` global. Exclude model ghost slots from owned counts and avoid top-level atom aliases. Bind scope before initialization or restore. Preserve it through fallback and plan clearing. Keep single-GPU execution independent of communication setup.
+- Enable distributed execution explicitly at launch or through job configuration. Partition a single structure before GPU placement or read prepartitioned input directly. Preserve global IDs across both routes. For same-layout restart read assigned shards from the published manifest. Never stage the full distributed system on one GPU.
+- For R01–R06, preserve one ordered physical program and one trajectory commit policy across execution paths. Separate model definitions, trajectory bindings and individual results. Keep observable reads, control changes and output distinct. Use declared field ownership and logical event identity for migration and recovery. Check production paths against independent numerical references.
+- Under S04, high-level simulation force queries default to independent snapshots. Public zero-copy access requires an explicit read-only borrow with a defined lifetime. Integrators and built-in observers may borrow within proven lifetimes. Keep writer and history snapshots independent.
+- For R07, separate result validity from permission to overwrite storage. Track actual aliases and all outstanding uses, including asynchronous copies, graph replay and communication. Preserve borrowed results and independent history. Qualify storage changes against the same physical program with separate buffers.
+- Keep the S11 memory modes independent of execution policy. Within every GPU's planning budget, `auto` (default) favors measured complete-step speed, `performance` favors overlap and `memory` favors lower peak usage. Replan only at safe boundaries. Report the actual plan and qualify restart transitions on the original force backend.
 - The approved public [roadmap](docs/roadmap.md) records project direction and dependencies. Track live work in GitHub issues and PRs. The manuals remain authoritative for implemented behavior.
 - Keep internal reports, handoffs, review notes, and planning artifacts untracked, including `docs/superpowers/`.
 - Document user-facing behavior in the user manuals and implementation contracts in the developer manuals; consult relevant sections as needed. Separate maintained design documents require the project owner's explicit approval.
@@ -261,7 +276,8 @@
   consume acquired force packets once. Partial native/hybrid failures require
   fresh restoration; native counters advance only after commit validation.
 
-- Prepared execution is explicit and instance-local. Freeze operator structure and routing, but keep numeric arrays and thermodynamic targets live. Revalidate at public run/direct-step entry and after opaque callbacks; preserve request scopes, operation order, geometry notifications, failure locking and checkpoint restoration without plans. Trust built-in operators only against definition-time method identities; class and instance overrides must remain checked boundaries before subsequent work.
+- Preparation is instance-local. Until the S06 policy is implemented, keep preparation explicit. Under S06, automatic and explicit preparation share a plan. Only P18-qualified defaults may be selected automatically. Preserve live state views under automatic selection, honor checked execution and reject unsupported strict resident requests before advancement.
+- Freeze operator structure and routing, but keep numeric arrays and thermodynamic targets live. Revalidate at public run/direct-step entry and after opaque callbacks; preserve request scopes, operation order, geometry notifications, failure locking and checkpoint restoration without plans. Trust built-in operators only against definition-time method identities; class and instance overrides must remain checked boundaries before subsequent work.
 - Plain provider eligibility must work without importing the optional sampling or Torch stack. Plain ensembles may omit force_evaluator; device eligibility and opaque-boundary invalidation must preserve this contract. Device routes are identity-deduplicated from op_list; the ensemble evaluator only supplements compatibility checks and invalidation. Hybrid nodes retain their own evaluators. Resident binding requires exactly one actual operator evaluator and reports missing/multiple routes before allocation; preserve these reasons in hybrid preparation reports. Freeze the optional compatibility route in prepared signatures. Native resident execution owns its buffers, warms up independent data, and reports resident, hybrid and fallback coverage separately. Unknown operators remain checked Python boundaries; graph submissions are not kernel counts or throughput evidence.
 
 - Generated prepared call sequences bind only internally generated numeric names, never user source text. Preserve request context entry/exit, exception unwinding, opaque validation and callback order; empty requests need no context manager. Bound request-method changes invalidate plans. Keep a bounded interpreted fallback and frozen interpreter/fragment references in tooling. Precompute only static kernel arguments; retain current-array and returned-force checks before launch.

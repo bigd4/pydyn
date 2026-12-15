@@ -1,6 +1,6 @@
 # PyDyn architecture specification
 
-English | [中文](architecture_zh.md) · Revision 1
+English | [中文](architecture_zh.md) · **Version 1 · Final · 2026-12-15**
 
 **Scope.** This specification defines the contracts that refactoring changes
 must preserve or establish. The [roadmap](roadmap.md) orders the work.
@@ -32,23 +32,25 @@ the implementation or before it. Update both languages together.
 
 | Review question | Contracts | Related work |
 | --- | --- | --- |
-| Who owns each quantity and advances the clock? | [S01](#s01-responsibilities-and-dependencies), [S02](#s02-state-units-and-storage), [S03](#s03-one-md-step) | P02, P06, P07a, P07c, X01 |
-| Which results and edges can a model use? | [S04](#s04-force-requests-and-reuse), [S05](#s05-neighbors-and-model-inputs) | P01, P03, P07b, P09, P10, Y01, Y02, Y05 |
-| Where can execution be optimized or extended? | [S06](#s06-preparation-and-gpu-execution), [S07](#s07-plugins-and-scientific-history) | P04, P08, P11–P17, Y03, Y04, Y06, X06 |
-| What survives failure or repartitioning? | [S08](#s08-failure-and-restart), [S09](#s09-distributed-execution-target) | P02, P06, P12, M01–M08 |
-| When can a path become the default? | [S10](#s10-evidence-and-release-decisions) | P05, P18, M08 |
+| Who owns each quantity and advances the clock? | [S01](#s01-responsibilities-and-dependencies), [S02](#s02-state-units-and-storage), [S03](#s03-one-md-step) | P02, P06, P07a, P07c, R04, R05, X01 |
+| Which results and edges can a model use? | [S04](#s04-force-requests-and-reuse), [S05](#s05-neighbors-and-model-inputs) | P01, P03, P07b, P09, P10, R02, R03, Y01, Y02, Y05 |
+| Where can execution be optimized or extended? | [S06](#s06-preparation-and-gpu-execution), [S07](#s07-plugins-and-scientific-history) | P04, P08, P11–P17, R01, R06, Y03, Y04, Y06, X06 |
+| What survives failure or repartitioning? | [S08](#s08-failure-and-restart), [S09](#s09-distributed-execution-target) | P02, P06, P12, R04, R06, M01–M08 |
+| When can a path become the default? | [S10](#s10-evidence-and-release-decisions) | P05, P18, R01–R07, M08 |
+| When can GPU storage be shared, overwritten or released? | [S11](#s11-automatic-gpu-memory-planning) | R07a–R07e, P08, P09, M03 |
 
 ## S01. Responsibilities and dependencies
 
 | Component | Owns | Boundary |
 | --- | --- | --- |
-| Driver | Initialization, clock, sequencing, failure state and checkpoint publication | Resolves conditions, dispatches work and calls registered components. Does not implement a potential. |
+| Driver | One trajectory's clock, events, commit, failure and publication | Owns progress across all executors. Components own their scientific updates. |
 | `State` and extensions | Live physical fields, including auxiliary degrees of freedom | Expose the current values to operators. Keep execution resources out of scientific state. |
 | Spatial decomposition | Ownership, local indexing, migration and boundary copies | The domain supplies mappings and exchange requirements. The executor schedules communication. |
 | `SimulationContext` | Target schedules, stress components and constraints | Resolves numeric conditions for the current step. Target changes do not reset physical history. |
 | Ensemble and operators | Ordered equations, time coefficients, reads and writes | Request physical properties through their actual evaluator routes. |
-| `ForceEvaluator` and providers | Property routing and model-specific evaluations, respectively | The evaluator selects providers. Each provider owns its model, cache policy and output lifetime. |
+| `ForceEvaluator` and providers | Property routing and model-specific evaluations, respectively | Select the actual bindings. Each result declares ownership and lifetime. |
 | Neighbor service | Trajectory-local candidates, images, geometry and rebuild decisions | Each consumer retains its physical cutoff and safety requirements. |
+| Memory planner | Storage assignments, required copies and release conditions within an execution plan | Respect declared owners, actual aliases and the last use of each value. |
 | Execution plan and executors | Structural bindings, buffers, kernels, graphs and progress through a program | Preserve the declared operations, visible events and failure boundaries. |
 | Hooks, updaters and observers | Component history, declared changes and scheduled observations | A trial evaluation cannot advance the driver clock or commit sampling history. |
 
@@ -62,19 +64,21 @@ trial results from leaking into the next request.
 
 ### One trajectory, three scopes
 
-P07a, P07b and P07c establish the following target interface. The names
-illustrate the roles. A single public `State` contract covers one GPU and
-multiple GPUs. Each rank may hold its own handle to the same logical system.
+P07a, P07b and P07c establish the same public `State` interface on one
+or more GPUs. Each rank may hold its own handle to the same logical system.
 
 | Scope | Data and users | Validity |
 | --- | --- | --- |
-| `State` | The trajectory's physical state, including `n_global`, the common cell, periodicity and extensions. | Stable logical identity across preparation and migration. Global arrays need no replica on each GPU. |
-| `LocalAtoms` | Operators access `state.local` with owned IDs and fields. Only the owner integrates an atom. | `n_owned` rows, all atoms on one GPU. Reacquire the view when its layout or storage changes. |
+| `State` | The global atom count `state.n_global`, shared cell `state.box`, periodicity and extensions. | Stable logical identity across preparation and migration. Global arrays need no replica on each GPU. |
+| `LocalAtoms` | Operators access owned IDs and fields through `state.local`. Only the owner integrates an atom. | `state.local.n_owned` rows excluding ghost copies. Covers all atoms on one GPU. Reacquire the view when layout or storage changes. |
 | `ModelInput` | A provider reads the centers and dependency slots for its evaluation, including required ghost data, edges, images and mappings. | Valid for the bound layout and current inputs. Ghost fields are read-only. Derivative accumulation has separate storage. |
 
-For example, a drift can use `atoms.r += dt * atoms.p / atoms.m[:, None]`
-on its owned view. Pass only the fields, resolved global values and force
-results an operator needs. A local copy, a full-system snapshot and a
+**Atom access.** Use `state.local.r`, `state.local.p` and `state.local.m`
+on both single-GPU and multi-GPU runs. The target API has no top-level `state.r`, `state.p`,
+`state.m`, `state.n_owned` or ambiguous `state.N`. With `atoms = state.local`,
+a drift can use `atoms.r += dt * atoms.p / atoms.m[:, None]`.
+Pass only the fields, resolved global values and force results an operator
+needs. A local copy, a full-system snapshot and a
 restart checkpoint have distinct meanings. Explicitly gather or shard
 global exports by ID. Support partitioned input without first staging the
 whole system on one GPU. Ordinary attribute access never starts a collective.
@@ -96,6 +100,13 @@ For partitioned use, declare each field's atom axis or global scope,
 ownership, exchange, migration and recovery rules. Bead arrays, for
 example, place atoms on their second axis. Single-GPU extensions can
 remain local to that path.
+
+Components register a versioned field description with stable slot names,
+aliases, units, type, axes, owner and validation rules. Copy, migration and
+restart use the same descriptions with separate policies. Preserve aliases
+within a copy while isolating it from the source. Distinguish persistent
+scientific fields, derived values and transient workspaces. A component may
+supply its own scientific validation and restoration logic.
 
 - Simulation arrays stay on the GPU. Keep CuPy state and specialized CUDA
   kernels, with Torch tensors at the model boundary. Host metadata and offline
@@ -121,6 +132,12 @@ before their first dependent writes, including initializers, constraints,
 callbacks and hooks. Direct steps and runs follow the same rules. Preparing
 or clearing an optimization plan leaves the scope intact.
 
+The trajectory owns a single schedule and commit policy (R04). An executor
+may process a chunk on device and report the completed prefix, pending
+event and first error at a boundary. A pending callback must succeed and
+pass validation before execution resumes. No per-step Python round trip or
+full-state backup is required.
+
 For an initialized trajectory at completed step `k`, the following order is
 observable even when one native submission advances several steps.
 
@@ -131,10 +148,10 @@ observable even when one native submission advances several steps.
    at their prescribed positions. Notify geometry changes before subsequent
    reads. Respect distinct trial and predictor evaluations. Neither deposits
    bias nor invokes completed-step observers.
-3. **Commit.** Supply the new index `k + 1` to updaters. Apply their changes
+3. **Commit.** Supply candidate index `k + 1` to updaters. Apply their changes
    and invalidate affected results. After successful propagation and updates,
-   commit each history-bearing hook exactly once, before observation. A counter already
-   advanced for an updater cannot certify a successful commit.
+   commit each history-bearing hook exactly once, before observation.
+   Confirm the completed step only after all required commits succeed.
 4. **Observe.** Dispatch due callbacks in registration order. `Simulation.attach`
    uses positive intervals on total completed steps, with no implicit step-zero
    call. A model may have a separate initialization event. Revalidate after
@@ -149,6 +166,20 @@ For example, seven steps split into runs of three, three and one with an
 interval-three callback must observe steps 3 and 6. A scheduled save at step 6
 includes the effects of that callback.
 
+### Observation, control and output
+
+R05 separates three roles. A read-only `Observable` declares its physical
+instant, inputs, reductions and cadence. A `Controller` or updater declares
+its effects and acts in its assigned phase. Within a phase, preserve
+registration order. Combine compatible reads only at the same instant
+with unchanged dependencies. A restartable controller declares which
+values it manages, their initial settings and its versioned update rule.
+Batch scalar transfers where safe. A `Writer` consumes an owned snapshot.
+Bound buffering and wait for space without dropping frames.
+Confirm the required output before advancing past that event. Failure locks
+the trajectory under S08, even after a physical commit. Preserve the order
+and checks of callbacks with unknown effects.
+
 For a distributed observation, schedule collective work at the declared
 event in callback order. Let a designated writer consume complete results
 or write distinct shards. Refresh dependencies changed by earlier callbacks.
@@ -156,13 +187,48 @@ Reject a callback without a supported distributed execution policy before use.
 
 ## S04. Force requests and reuse
 
-- An ordinary provider implements [`ForceProviderLike`](../pydyn/protocols.py)
-  and supplies every requested [canonical property](../pydyn/forces/properties.py)
-  in `results`. A new potential must be usable through this path without editing
-  the integrator or native loop. Acceleration and partitioned evaluation
-  require separate qualification. In a partitioned run each route must
-  declare its contributing centers, dependency range, derivative return
-  and whether energy and virial are partial contributions or global results.
+### Model, binding and result
+
+R02 separates three lifetimes. The names describe roles and allow a
+lightweight Python provider.
+
+| Role | Contract |
+| --- | --- |
+| `ForceModel` | Declare physical dependencies, output capabilities and configuration identity. Share immutable parameters only when safe for the device and execution contexts. |
+| `ForceExecution` | Bind a route to its trajectory, device, backend, layout and stream policy. Isolate mutable caches, workspaces and captured resources. Revalidate changed bindings. |
+| `ForceResult` | Describe one evaluation's properties, input and history phase, scope, readiness, owner and expiry. Keep retained results independent of the next call. |
+
+The current [`ForceProviderLike`](../pydyn/protocols.py) path exposes every
+requested [canonical property](../pydyn/forces/properties.py) through `results`.
+An adapter can capture these results within their lifetime. A new regular
+provider needs no integrator or native loop changes. Qualify writes to caller
+buffers, device execution and partitioning separately. In a partitioned run each
+route declares its contributing centers, dependency range, derivative return
+and whether energy and virial are partial contributions or global results.
+
+**Public force access.** The target `sim.get_forces()` returns an independent
+snapshot by default. Later evaluations, integration or plan changes cannot
+alter it. Editing the snapshot cannot change cached forces or the trajectory.
+Copy only when needed to guarantee independence. Zero-copy access requires
+an explicit read-only borrow with a defined lifetime. Make a snapshot
+within that lifetime to keep the data.
+
+Integrators may borrow results directly. For built-in observers, use the
+declared read lifetime to decide when a copy is needed. Writers and retained
+history still own independent snapshots. Preserve the final device access
+even when a borrow ends before asynchronous work completes.
+
+For caller-provided outputs, check current bindings, device, layout,
+capacity, overwrite or accumulation mode and any overlap with inputs,
+other outputs or live results before writing. Reject undeclared overlap.
+Never publish a partial result. For borrowed outputs respect the owner's
+reuse deadline. Order input readiness, completion of all required outputs
+and final consumer use before reuse or release, including communication,
+graph teardown and failure. Use stream order where sufficient and explicit
+dependencies across streams.
+
+### Routing and reuse
+
 - Validate each operator against its own route. Explicit property mappings
   take precedence over the default. Discover other owners through the pure
   `force_evaluators()` query. Group by object identity, including during
@@ -182,6 +248,15 @@ Reject a callback without a supported distributed execution policy before use.
   changes atomically between completed steps and invalidate affected packets.
   Full invalidation reaches every provider, including constant ones.
   Neighbor safety remains independent of result reuse.
+
+R03 passes a valid result directly to subsequent consumers. Track layout
+validity, candidate topology safety and current result validity separately.
+Within a region with exclusive write access and complete dependency tracking,
+the program can prove that inputs have stayed identical. Public re-entry,
+writable aliases or opaque calls require exact checks or invalidation.
+Unknown dependencies disable reuse. Replacing an existing per-call exact
+check requires independent review of the equivalence proof. Keep mandatory
+sampling checks and history transitions even when geometry is unchanged.
 
 ## S05. Neighbors and model inputs
 
@@ -222,12 +297,48 @@ packing and execution choices specific to a negotiated adapter version.
 Qualify changes against the same physical inputs and requested outputs.
 The current NEP and HotPP implementations do not prescribe a common layout.
 
+**HotPP entry points.** For P12 and P18, map each supported configuration
+of `MiaoForceModel`, `OptimizedMiaoForceModel` and other existing entry
+points to the backend it actually runs. Record whether the route is
+retained for production, reference only or being migrated. Document the
+replacement for a migrated route. Qualify each production backend, model
+and precision separately. Equivalent entry points may share evidence only
+after their execution paths and scientific settings are shown to match.
+Any additional production backend needs its own qualification task with
+the same evidence requirements as P13 or P14 before it enters P18.
+
 ## S06. Preparation and GPU execution
 
-Python defines `op_list` order, coefficients, force requests and effects.
+### One ordered program
+
+R01 translates Python composition, including `op_list`, into one ordered
+intermediate representation (IR) for all execution paths. Each occurrence
+keeps its source position, coefficient, reads, writes, evaluator route
+and result lifetime. Preserve repeated occurrences of the same object.
+Represent trial states, geometry notifications, exchanges, reductions,
+constraints, random events, updates, commits and observation boundaries
+at their actual physical instants. Keep a readable Python implementation.
+
+The execution plan binds that program to current resources. Only independent
+work may overlap. For example, each fourth-order atomic thermostat substep
+recomputes kinetic energy from the current rounded momenta before the chain
+update. Neither a step-end reduction nor analytical rescaling can replace it.
+Report which source operations each compiled region covers, where it hands
+control back and why. A custom step override may require one opaque call
+for the entire step. Never execute both that call and its presumed expansion.
+
+During preparation, [S11](#s11-automatic-gpu-memory-planning) maps logical
+values to storage. Executors check the actual bindings and enforce completion
+dependencies at runtime. Keep planning off the ordinary step path.
+
+### Execution routes
+
 The [compiler](../pydyn/dynamics/compiler) may specialize eligible regions.
 Preserve geometry notifications, reductions, stochastic draw order,
 constraint placement and request lifetimes. An opaque operation ends fusion.
+An opaque call also ends request lookahead. Reconcile its effects and
+revalidate the program before continuing. The generic executor delegates
+model work to bindings and scientific history to plugins.
 Use checked Python for unrecognized overrides only within a supported
 execution scope. Every fallback must preserve partition semantics and the
 communication schedule. Reject unsupported combinations across all ranks
@@ -240,7 +351,25 @@ before mutation. A single-GPU provider cannot run on a shard by default.
 | Hybrid | Stop at each required Python boundary. Use that operator's evaluator, own results needed later and resume only after the callback and validation succeed. |
 | Resident | Execute an eligible program with owned buffers and explicit completion ordering. Publish state at required boundaries. Report executed regions and rejection reasons. |
 
-A request for `prepare(backend="device")` does not prove resident coverage.
+**Execution policy.** In the target API, `sim.run(n)` defaults to `auto`.
+Prepare as needed and reuse a valid plan. Select only optimizations
+qualified for this combination under P18. The S11 memory policy is a
+separate choice. If no optimization applies, use a supported checked
+route only if it fits the budget on every GPU. Automatic selection
+preserves the force backend, execution scope, array ownership and existing
+state views. Allow users to disable costly optional compilation.
+
+An optional `sim.prepare()` applies the same policy before a run and reports
+the selected route, preparation cost, array rebinding, Python boundaries
+and rejection reasons without advancing the trajectory. Report actual
+coverage at runtime. `checked` bypasses execution optimizations for
+debugging. `resident` requires native integration between scheduled
+events. Preserve callbacks, output and saves. Before advancing, reject
+incompatible steps such as a force call that requires Python and identify
+the cause. Never downgrade a strict request to hybrid or checked execution.
+Revalidate after callbacks and apply S08 on partial failure.
+
+The current `prepare(backend="device")` request alone does not prove resident coverage.
 The existing continuous NEP route requires one actual operator evaluator and
 full three-dimensional periodicity. Keep such eligibility checks local to
 the adapter. An optional ensemble evaluator cannot replace the actual routes.
@@ -280,6 +409,23 @@ sources, synchronization tools and compatibility forwarding at cutover.
 The [roadmap](roadmap.md) retains CuPy and the direct provider interface.
 No TorchSim compatibility layer is planned.
 
+### Random events
+
+R06 addresses each draw by a stable logical event. For layout-independent
+streams, use a versioned counter-based generator. Include the effective
+trajectory seed, operator occurrence, physical step or attempt, substep,
+draw index and applicable global atom ID, bead or mode and component.
+Exclude process rank, local slot and execution-plan indices. Specify the
+distribution transform. Separate intended streams, even for repeated uses
+of one component. A supported stateful generator may remain limited to
+its verified layout.
+
+The two PILE half-steps draw separately. Each SIB invocation uses one
+sample for its predictor and corrector. Warmup, observation and fallback
+must not consume extra trajectory draws. Each MC attempt, including a
+rejection, advances its attempt count independently of sweeps and MD steps.
+When supported across partitions, select sites from the global eligible set.
+
 ## S08. Failure and restart
 
 ### Recovery rules
@@ -293,7 +439,8 @@ resident execution. The common failure policy is a P02 deliverable.
 | Configuration rejected before any mutation | Report the offending input. Allow correction on the same instance only if no dependent state or history could have changed. |
 | Possibly partial integration, update, commit, callback or deferred validation failure | Stop and lock the trajectory. No further advance, preparation, replay or checkpoint publication from that instance. Deliver registered error notifications once and preserve the original error. |
 | Output failure, including a full disk after a successful step | Stop and lock the trajectory, even if the physical state appears intact. Preserve the previous complete checkpoint. Do not repair or append to a partial output or continue on the failed driver. |
-| Unsupported format, backend mismatch or incompatible scientific identity | Reject the restore before applying saved state. Do not substitute another backend or infer missing identity fields. |
+| Candidate checkpoint fails validation, writing or publication | Stop and lock the trajectory. Preserve the previous trusted generation and all its files. Never resume from an unpublished candidate. |
+| Unsupported format, force backend mismatch or incompatible scientific identity | Reject the restore before applying saved state. Do not substitute another force backend or infer missing identity fields. |
 | Failure after loading has started to mutate state | Discard the partially restored driver. Retry only with a fresh configured instance. |
 
 **Example.** A trajectory file fails during step 1000 output. The latest
@@ -306,21 +453,48 @@ trajectory. Do not reuse a partial frame or advance the failed instance to
 
 ### Checkpoint identity and publication
 
-- **Original backend only.** Save and validate the actual force-evaluation
-  backend for each route, model contents, numerical options, property bindings,
-  ordered composition and weights. A HotPP Flash checkpoint cannot resume
-  with Native CUDA, even with identical weights. An unavailable or unknown
-  original backend is an error. Rebuilding a scheduling plan does not authorize
-  a backend change. A different GPU count is a separate, qualified S09 case.
+- **Keep the original force backend.** Save and validate each route's actual
+  force backend, model contents, required numerical settings, property
+  bindings, composition order and fixed weights. HotPP Flash cannot resume
+  with Native CUDA, even with identical weights. Reject an unknown or
+  unavailable original force backend.
+- **Changing execution on restart.** With the same physical program and
+  scientific configuration, allow qualified changes of dynamics execution
+  mode, operator fusion or memory planning. For example, `resident` may
+  resume as `checked` on the same force backend. Record the source route
+  as metadata. Rebuild the plan after restore and check the actual target
+  route, including `auto` selections, before advancing. Require evidence for
+  the specific transition. Repartitioning and GPU count changes require
+  separate S09 qualification.
 - Save versioned data, units, driver progress, state, extensions, component
   slots and aliases, required history, random streams, schedules and stateful
   callback order and cadence. Save a shared component once. Include result
   packets that determine the next scientific update. Omit transient caches,
   addresses, execution plans and graphs. An atomic frame alone is insufficient.
-- Write a complete temporary file before atomic replacement. For multiple
-  files, write a distinct generation of shards and publish its manifest last.
-  Keep the last trusted checkpoint and all files it references intact
-  if publication fails. Readers may reject legacy formats.
+- Store the committed bias history and the pre-deposition packet needed
+  for the next kick in one generation. Record the packet's phase and
+  allowed consumer. Restoring that packet must not reevaluate the model.
+- **Controlled values.** Recreate a restartable controller with its original
+  configuration. Match its declared fields, initial settings, update rule
+  and version. Validate the saved effective values, clock, progress and next
+  event together before applying state. Restore them together without
+  repeating the last update. This includes controlled weights and resolved
+  temperature or pressure targets. Fixed weights must match exactly at
+  restore, including manual changes outside a declared controller.
+- Save resolved conditions and their clock. Persist the random algorithm,
+  version, distribution transform, effective seed and event position or
+  complete stream state, including applicable layout restrictions. Check
+  these independently of force-backend identity before applying saved data.
+- **Validate before publication.** At the save boundary, apply the same
+  required data checks as the reader to the candidate snapshot. Check
+  version, required fields, layout, clock, finiteness of core physical
+  arrays and declared history invariants. Use the snapshot being saved.
+  This check requires no additional per-step device synchronization.
+- Atomically replace a single file only after validation and a complete
+  temporary write. For multiple files, write a new generation separately.
+  Validate every shard and agree on generation, clock and complete global
+  ID coverage before publishing the manifest last. Any failure preserves
+  the previous trusted generation. Readers may reject legacy formats.
 - Restore on a fresh, caller-configured driver before initialization,
   preparation, stepping or running. Validate version, driver kind,
   layout, clock, model and component configuration before applying state.
@@ -332,8 +506,24 @@ trajectory. Do not reuse a partial frame or advance the failed instance to
 
 Use spatial domain decomposition with one process per GPU for the first
 distributed implementation. One trajectory has one logical clock, one cell
-and one commit decision. Partition support is opt-in. Ordinary single-GPU execution must avoid
-communication setup, halo allocations and per-step rank dispatch.
+and one commit decision. For supported workflows, keep the same simulation
+script and opt in through a distributed launch or job configuration.
+Discover ranks only within that group. Visible GPUs or concurrent processes
+alone must never join independent runs. Ordinary single-GPU execution must
+avoid communication setup, halo allocations and per-step rank dispatch.
+
+**Partitioned cold start.** Given one supported structure file, PyDyn
+partitions atoms by position and distributes them before GPU placement.
+Support chunked host reads and distribution for large inputs. Also allow
+direct reads of prepartitioned input. Both routes preserve the same global
+IDs independently of how atoms are assigned to ranks.
+
+M03 exercises both routes on two GPUs with unequal owned counts. Compare
+ownership and initial fields by global ID. M08 repeats both routes at the
+target size. For each route, measure elapsed time and per-GPU peak memory
+from input through the first step. Verify that no GPU stages the entire
+system and check first-step results by ID and global observables. Test
+checkpoint restore separately.
 
 1. Assign each atom a stable global ID. Owned ID sets must be disjoint
    and cover every global atom exactly once.
@@ -366,10 +556,14 @@ communication setup, halo allocations and per-step rank dispatch.
    skip a required collective, including during graph replay.
 5. Publish progress only after agreement. A fatal communication failure
    stops the group. Publish one manifest only after all shards validate.
-   Restore by global ID. Rebuild local runtime mappings. Verify the next
-   stochastic and history events where applicable. Qualify same-layout
-   restart, repartitioning and GPU-count changes separately on the original
-   backend.
+   M07 requires same-layout restart on the original backend. Each rank
+   reads its assigned shards directly using the published manifest.
+   Validate the generation across ranks before applying saved state.
+   Restore by global ID without staging the full system on one GPU.
+   Rebuild local runtime mappings. Verify the next stochastic and history
+   events where applicable. Qualify restart with repartitioning
+   or a GPU-count change separately when offered. Reject unsupported
+   changes before applying saved state.
 
 ## S10. Evidence and release decisions
 
@@ -378,11 +572,47 @@ scope, dependencies, acceptance criteria and rollback. The PR records the
 tested revision, actual execution route, results, limitations and independent
 review. Follow the [contribution workflow](../CONTRIBUTING.md) for test scope.
 
+### Reference cases
+
+- **Program.** Verify individual substeps and the first resumed step
+  against a numerical reference independent of the production IR, planner
+  and kernels under review. An unprepared run can still share their code.
+- **Reuse.** For `n` positive velocity Verlet steps from a cold start with
+  one deterministic geometry-only provider, distinct successive geometries,
+  fixed parameters, no extra requests or invalidations and reuse across
+  steps, expect `2n` force uses and `n + 1` actual evaluations. Report
+  extra diagnostic evaluations separately.
+- **Observation.** Request energy, temperature and pressure together
+  after the last kick. Reuse a valid configurational virial, but compute
+  the kinetic tensor from the final momenta. Repeat with an earlier callback
+  that changes coordinates. Refresh the affected results before observation.
+  Schedule a save on that event and verify continuation and output cadence.
+- **Control.** At a completed-step boundary, read a weighted energy, let
+  the controller change one weight from 0.2 to 0.6, read again and save.
+  Verify each reading against its own weights. Restart in a fresh process
+  with the original 0.2 configuration. Verify the first resumed step uses
+  0.6 and the next control event matches continuous execution. A changed
+  fixed weight or control rule must fail before mutation.
+- **Publication.** After a successful save, exercise three failures
+  separately on the next save. Cover invalid candidate data, a write
+  failure and a failed atomic replacement after the temporary file is
+  complete. For sharded saves, cover one failed shard and a manifest
+  publication failure after all shards succeed. In each case verify that
+  the trajectory locks, the failed generation stays unpublished and the
+  previous checkpoint resumes in a fresh process.
+- **Randomness.** Verify distinct streams, intended sharing, distribution
+  and correlations. For each qualified layout-independent route, compare
+  the next draws by physical ID across migration and fresh-process restart.
+  Check trajectories separately at the agreed numerical tolerances.
+
+### Evidence for release
+
 | Claim | Evidence required for the affected path |
 | --- | --- |
 | Correct inputs and forces | Compare image-resolved edges, energy, force components and the full virial against an independent or validated reference. Include cutoff crossings and valid oversized shared lists. |
 | Equivalent dynamics | Compare matched initial states and short trajectories. Check conservation and time-step convergence where applicable, and equilibrated distributions for controlled ensembles. Preserve active pressure axes, MTK corrections and external work. |
-| Safe recovery | Compare continuous execution with save, exit and fresh-process restore on the original backend. Check the first resumed step, next random or deposition event, final state and output segments. Cover backend rejection and a failed output destination. |
+| Safe recovery | Compare continuous execution with save, exit and fresh-process restore on the original force backend. Check the first resumed step, next random or deposition event, final state and output segments. Cover force backend rejection and a failed output destination. |
+| Change of execution mode or optimization | Repeat the recovery comparison for each supported transition. Verify the actual routes. Scheduled event order and trajectory counters must match exactly. Compare physical results at predefined tolerances without requiring bitwise equality across routes. Reject unqualified transitions before advancement. |
 | Faster production | Interleave matched runs with identical model, precision, steps and outputs. Report variability, elapsed time per complete step, simulated time per day and peak device memory. Separate startup, profiling and component timings. |
 | Multi-GPU benefit | Use the slowest rank's synchronized elapsed time. Report fixed total size and fixed atoms per GPU separately. For systems exceeding single-GPU capacity, report capacity and absolute time without inventing a single-GPU baseline. |
 
@@ -391,4 +621,137 @@ and performance limits before examining candidate results. Keep small cells
 and empirical potentials for rapid checks. A production default requires
 large-system evidence for the actual combination, including long runs,
 two successful saves, a fresh-process restart and a rollback rehearsal.
-A correctness fix can ship independently of a speedup.
+For paths that rely on memory planning to fit, apply the S11 rollback rule.
+Match initial states, devices and timestep. Compare no output, production
+cadence and frequent observation. Report model calls by purpose, bytes
+copied, host and communication waits, and ordinary and rebuild steps
+separately. Include output completion and checkpoint publication in
+long-run wall time. Keep routes without scientific, failure
+or required restart evidence disabled or use a verified fallback. A correct
+route with uncertain performance can remain opt-in. A correctness fix can
+ship independently of a speedup.
+
+## S11. Automatic GPU memory planning
+
+R07 lets the executor derive copies, storage reuse and release from the
+ordered program. Operators and adapters declare what they read, write,
+retain or borrow, permitted overlaps and completion signals. A Python
+integrator need not schedule copies. The planner manages PyDyn buffers
+within a trajectory. Respect the existing CuPy, Torch and native owners.
+Keep model-private workspaces outside the plan and account for any inputs
+retained for derivatives.
+
+**Memory policy.** Choose a memory mode independently of the S06 execution
+policy. Consider only qualified plans that satisfy the requested execution
+constraints and fit the budget on **every GPU**. No mode may change the
+force backend, precision, physical program or neighbor coverage.
+
+| Mode | Preference among feasible plans |
+| --- | --- |
+| `auto` (default) | Prefer the shortest expected wall time per complete step, based on matched production runs under S10. Without evidence of a gain, keep a qualified baseline if it fits. |
+| `performance` | Preserve overlap between computation, communication and output. Prefer separate buffers when reuse would serialize independent work. |
+| `memory` | Prefer a lower peak memory footprint per GPU. Allow waits for prior users to finish so buffers can be reused safely. |
+
+Users may set a planning budget per GPU. For an unspecified budget, derive
+and report a conservative estimate from available memory and existing
+allocations at preparation. Count each allocation once at a given time.
+Include graph pools, simultaneous old and new buffers during growth and
+headroom for model and other external allocations. Disclose unmeasured
+costs. The budget governs plan selection and cannot guarantee that an
+external allocator will succeed.
+
+Select during preparation. Reconsider only at a safe boundary when
+assumptions change, for example when a neighbor list outgrows its buffer.
+Keep planning off ordinary steps. Ranks must agree on a feasible transition
+or stop together. If no plan fits, report the affected GPU, required peak
+and available budget. Reject before mutation or stop under S08 after work
+has begun. Never retry a partial step. On restart, rebuild the plan and
+verify the actual source and target paths even when the mode is unchanged.
+
+### R07a. Values and storage
+
+Each declared write produces a logical value, even in place. Distinguish
+a field's schema version, its current value and the generation of its
+allocation. A version cannot certify unchanged inputs at a writable public
+boundary. Preserve S04 checks.
+Bind each view to the device, owner, underlying allocation, byte offset,
+shape, strides, type, alignment and capacity. Track partial overlap across
+slices and DLPack views. Object identity and pointer equality alone cannot
+establish independence or lifetime. Treat uncertain overlap as possible.
+
+### R07b. Copies and reuse
+
+R03 decides whether a result remains scientifically valid. R07 separately
+decides when its storage can be overwritten. Follow all live aliases across
+branches, repeated steps, callbacks, commits, output and recovery boundaries.
+For example, the final Verlet force can remain live through the first kick
+of the next step. Keep public `State` views bound to their declared purpose.
+
+Derive each value's lifetime from its producers and consumers. Assign
+compatible private values to the same slot only when their lifetimes
+cannot overlap under the chosen schedule. Preserve separate slots when
+reuse would introduce an unwanted wait. Recheck assumptions before writes
+and retain a validated plan with separate storage as a fallback.
+
+| Situation | Planner action |
+| --- | --- |
+| A consumer only reads within a guaranteed lifetime | Pass a read-only view. A producer may write directly into a validated destination under S04. |
+| A result must survive its borrow or become independent history | Copy before expiry. Preserve required aliases within the snapshot. Keep borrowed physical and bias forces intact. Accumulate in a separate owned total. |
+| An old value in a compatible private slot is no longer needed | Reuse the slot after all prior accesses. In-place updates also require explicit operator permission and safe ordering of overlapping reads and writes within the operation. |
+| An opaque call may retain a view or its effects are unknown | Exclude exposed storage from reuse until release is established. Use the checked path with independent storage where safe, or reject before mutation. |
+
+### R07c. Completion and release
+
+For overlapping bytes, order reads after prior writes. Order writes and
+release after **all** earlier reads and writes, even for an output with
+no readers. Include asynchronous snapshots, transfers and graph replays.
+Use stream order or explicit dependencies without adding a device-wide
+synchronization per step. Retain graph bindings while replay is possible.
+Before retiring them, prevent further launches and honor the graph owner's
+last launch and all external accesses. Wait for send completion before
+reusing a send buffer and for receive completion and device visibility
+before reading it, including host staging. On failure follow S08–S09.
+Isolate buffers with uncertain completion from further use.
+
+### R07d. Capacity and rebinding
+
+Check bindings at public entry and after opaque changes. Validate all
+replacements together and import their original values even if sources
+overlap destinations. Equal-size migration can change atom mappings.
+Across ranks, agree on growth or stop before the next dependent exchange
+or replay. Within capacity, update active lengths and respect the model's
+shape contract. Check S05 limits before bounded writes.
+For supported growth, switch affected buffers, views, plans and graph
+bindings together at a safe boundary. Preserve live values, revalidate
+and recapture where needed. Keep old allocations until all uses finish.
+Otherwise report required and available capacity and stop. Preserve
+scientific limits. Never truncate, evaluate again for an acquired result or
+replay partial work. Rebuild plans from restored state on restart.
+
+### R07e. Evidence and default selection
+
+Report the requested mode, effective budget and estimated peak per GPU,
+the selected plan, the actual path and reasons for any change. Different
+modes may select the same plan. Compare estimates with measured peaks.
+
+Explain each planned copy, reuse, wait or fallback by its source operation
+and lifetime constraint. Compare against a validated plan with separate
+storage and identical R03 decisions. Apply S10 to complete trajectories.
+Measure peak live bytes by unique allocation, allocator reservations and
+observed per-device peak separately. Include external workspaces, graph
+pools and overlapping generations during growth. Record coverage gaps.
+Never sum independent peaks. For ordinary and rebuild steps, count actual
+direct writes, reuses, copies and fallbacks. Report copy bytes by purpose
+and direction, waits, reallocations and recaptures. Qualify only exercised
+paths. Compare speed on the same large system that fits both plans.
+Beyond the reference's capacity, report its failure point, the demonstrated
+system size and absolute time under the same memory budget. Do not
+extrapolate a speedup.
+
+**Rollback at the capacity limit.** Rehearse disabling the optimization
+at a safe boundary on a large system that both plans can run. If only the
+optimized plan fits the target size, verify rejection before mutation or
+a safe stop under S08. Preserve the last trusted checkpoint and demonstrate
+recovery on the original backend with a plan that fits. Record that the
+target size cannot continue with the optimization disabled. A safe stop
+does not count as successful rollback at that size.
