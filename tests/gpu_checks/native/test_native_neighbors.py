@@ -1,6 +1,13 @@
 """PyDyn neighbor selection and ownership across Python and native CUDA."""
+from importlib.util import find_spec
+
 import pytest
 import torch
+
+pytestmark = pytest.mark.skipif(
+    find_spec("pydyn.dynamics._native_device") is None,
+    reason="Resident neighbor checks require the optional Torch device extension",
+)
 
 
 @pytest.mark.parametrize("n,length", [(100, 5.), (160, 7.), (300, 11.), (19, 2.1)])
