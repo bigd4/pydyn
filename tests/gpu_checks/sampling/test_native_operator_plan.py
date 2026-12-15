@@ -53,8 +53,7 @@ def test_native_program_uses_actual_composition(factory, variant):
     compare(reference,compiled)
     program=compiled[0]._execution_plan.resident_execution.program
     assert program.instruction_dispatches==4*len(instructions)
-    if report['conditional_graphs']:
-        assert program.conditional_steps==4
+    assert not report['conditional_graphs']  # Biased trajectories keep checked dispatch.
 
 
 def test_native_program_checkpoint_and_layout_boundary(factory,tmp_path):

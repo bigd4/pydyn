@@ -278,6 +278,96 @@ def test_resident_topology_tracks_rebuilds_and_full_width_images(make_plain):
     sim.finalize()
 
 
+def _plain_npt(make_plain):
+    from pydyn.dynamics import BarostatConfig, MTTKNPT
+
+    sim, _ = make_plain("nve")
+    sim.ensemble = MTTKNPT(.1, BarostatConfig.iso(1.), sim.ensemble.force_evaluator)
+    sim.context.target_stress = TargetStress.constant(dict.fromkeys(("x", "y", "z"), 0.), unit="GPa")
+    return sim
+
+
+@pytest.mark.parametrize("field,committed,message", [
+    ("r", 0, "Unnotified resident geometry mutation"),
+    ("p", 1, "Non-finite resident momenta"),
+])
+def test_conditional_failure_stops_before_next_writer(make_plain, monkeypatch, field, committed, message):
+    """Inject a device fault after the constraint, between the two force requests."""
+    from pydyn.constraints import RemoveCOMMomentum
+    from pydyn.dynamics import _resident_execution as resident
+
+    sim = _plain_npt(make_plain)
+    sim.context.constraints = [RemoveCOMMomentum()]
+    original = resident.CapturedSegment
+    # Only the constraint capture returns None in this plan. Append one
+    # device write there without changing any public operator or schedule.
+    def fault(array):
+        cp.add(array, 1. if field == "r" else np.nan, out=array)
+
+    fault(cp.zeros_like(sim.state.r))
+
+    def capture_segment(module, warm, capture):
+        def capture_with_fault():
+            result = capture()
+            if result is None:
+                fault(getattr(sim.state, field))
+            return result
+        return original(module, warm, capture_with_fault)
+
+    monkeypatch.setattr(resident, "CapturedSegment", capture_segment)
+    report = sim.prepare(backend="device")
+    if not report["conditional_graphs"]:
+        pytest.skip("requires CUDA conditional graphs and kernel-only captures")
+    plan = sim._execution_plan.resident_execution
+    plan.refresh_at_current_step()
+    initial_calls = plan.program.force_calls
+    with pytest.raises(RuntimeError, match=message):
+        sim.run(4)
+    assert sim._failed
+    assert sim.step_count == plan.program.committed_step == plan.program.conditional_steps == committed
+    assert sim.time == committed * sim.dt
+    assert plan.program.force_calls == initial_calls + 1
+    with pytest.raises(RuntimeError, match="fresh"):
+        sim.run(1)
+
+
+@pytest.mark.parametrize("split_position", [False, True])
+def test_conditional_chunk_stops_at_callbacks(make_plain, split_position):
+    reference, native = _plain_npt(make_plain), _plain_npt(make_plain)
+    seen = []
+
+    def observe(current):
+        if current is native:
+            seen.append(current.step_count)
+        current.state.r[0, 0] += .2
+
+    for sim in (reference, native):
+        if split_position:
+            ops = sim.ensemble.op_list
+            op, _ = ops[4]
+            ops[4:5] = [(op, .4), (op, .6)]
+        sim.attach(observe, interval=3)
+    report = native.prepare(backend="device")
+    assert report["execution_type"] == "resident", report
+    reference.run(7)
+    native.run(7)
+    assert seen == [3, 6]
+    assert native.step_count == reference.step_count == 7
+    for field in ("r", "p", "box"):
+        cp.testing.assert_allclose(getattr(native.state, field), getattr(reference.state, field),
+                                   rtol=0, atol=1e-10)
+    for (_, a), (_, b) in zip(native.state.iter_extensions(), reference.state.iter_extensions()):
+        for name, value in vars(a).items():
+            if isinstance(value, cp.ndarray):
+                cp.testing.assert_allclose(value, getattr(b, name), rtol=0, atol=1e-10)
+    plan = native._execution_plan
+    program = plan.resident_execution.program
+    assert program.instruction_dispatches == 7 * len(plan.native_operator_program)
+    if report["conditional_graphs"]:
+        # Two three-step graphs and a checked final single step.
+        assert program.conditional_steps == 6
+
+
 def test_midstep_native_failure_locks_without_advancing_counters(make_plain):
     from pydyn.dynamics.compiler import PointwiseOp, PointwiseProgram, Store
     from pydyn.dynamics.compiler.ir import literal
