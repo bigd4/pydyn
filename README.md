@@ -6,6 +6,9 @@ Development and pull requests are hosted on [GitHub](https://github.com/bigd4/py
 Earlier merge requests and discussions are available in the
 [GitLab history](https://gitlab.com/bigd4/pydyn/-/merge_requests?scope=all&state=all).
 
+See the [contribution workflow](CONTRIBUTING.md) and
+[refactoring roadmap](docs/roadmap.md) to coordinate development.
+
 ## Prerequisites
 
 PyDyn bundles a pinned pyGAS snapshot for native Python CV/bias definitions,

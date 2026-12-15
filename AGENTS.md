@@ -82,6 +82,7 @@
 
 - Keep generated output, logs, model weights/checkpoints, private-model artifacts, and machine-specific validation evidence untracked.
 - The entire `benchmarks/` tree and GPUMD's `neighbor.out` diagnostics are ignored; keep reusable validation code under `tests/` or `tools/`.
+- The approved public [roadmap](docs/roadmap.md) records project direction and dependencies. Track live work in GitHub issues and PRs. The manuals remain authoritative for implemented behavior.
 - Keep internal reports, handoffs, review notes, and planning artifacts untracked, including `docs/superpowers/`.
 - Document user-facing behavior in the user manuals and implementation contracts in the developer manuals; consult relevant sections as needed. Separate maintained design documents require the project owner's explicit approval.
 - Record confirmed, reusable repository conventions and design invariants in the relevant `AGENTS.md` within the same change; replace superseded rules and omit temporary discussion or proposals.
@@ -104,7 +105,8 @@
 - Keep reproducible tests under `tests/` for public behavior, scientific definitions, and meaningful regressions.
 - During development and PR review, batch related edits and run only the tests covering the affected behavior. Record the results in the PR and reuse passing results until relevant changes or new evidence warrant a rerun.
 - The isolated real-Torch sampling subprocess includes native spin checks; allow up to 3600 seconds for it to finish before treating a timeout as an infrastructure failure.
-- Choose merge tests by the workflows whose behavior can change, including existing callers with a new feature disabled. Line and file counts do not determine scope.
+- For a [roadmap](docs/roadmap.md) code PR, run `python -m pytest tests/ -q` once on the candidate before requesting formal review. After fixes, run affected checks and repeat the full suite only for broader regression risk. Documentation and template changes alone require content and diff checks.
+- For other PRs, choose merge tests by the workflows whose behavior can change, including existing callers with a new feature disabled. Line and file counts do not determine scope.
   - **Small, isolated change.** When an opt-in feature or local fix has identifiable callers and preserves surrounding contracts, run its public entry-point tests and the closest existing regression. Skip the full suite.
   - **Subsystem change.** When shared behavior changes within one identifiable subsystem, run the affected subsystem tests, covering existing and new workflows. Skip the full suite.
   - **Broad or uncertain impact.** When shared behavior can change across subsystems or the affected callers cannot be reliably identified, run `python -m pytest tests/ -q` once on the final merge candidate. Shared force-cache invalidation and unit conversions used by multiple drivers are examples.
@@ -113,6 +115,8 @@
 
 ## Pull requests
 
+- For roadmap tasks, follow [CONTRIBUTING.md](CONTRIBUTING.md). Use a separate worktree and branch per PR. Assign implementation and independent review to different people or agents. Record the current revision, dependencies, checks and next action on the linked issue and PR so a new session can resume the task.
+- Coordinate GPU reservations across tasks. Reserve all participating devices together and separate profiling from throughput runs. Report single-trajectory, multi-system and component results separately.
 - Place validation where a supported operation introduces or can change an input. Reuse that check while its assumptions hold. A repeated check in an integration loop or a GPU-to-host synchronization needs a concrete failure it prevents in that workflow.
 - When an edge case might block a merge, identify the simulation or extension workflow (or explicit API guarantee), how the failure is reached, and its effect. Include foreseeable input mistakes. Deliberately assembling inconsistent internal state without such a use case or guarantee is insufficient grounds for a blocker.
 - Use GitHub (`bigd4/pydyn`) for new branches and pull requests. GitLab preserves historical merge requests and discussions.

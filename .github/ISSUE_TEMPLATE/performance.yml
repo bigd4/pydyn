@@ -1,0 +1,36 @@
+name: Performance investigation
+description: Investigate time, memory or scaling on a reproducible workload.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Include the roadmap ID in the title if relevant. Use a public model or
+        a non-sensitive fingerprint. Do not upload private weights or raw job logs.
+  - type: textarea
+    id: workload
+    attributes:
+      label: Workload and metric
+      description: Specify one trajectory or independent systems, model, atom count, precision, ensemble, time step and output cadence.
+    validations:
+      required: true
+  - type: textarea
+    id: baseline
+    attributes:
+      label: Baseline and environment
+      description: Give the revision, execution path, device count, topology and library versions. Identify unknowns.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Observations or proposed experiment
+      description: Separate measurements from hypotheses. Explain warmup, matched inputs, timing windows, variability and peak memory.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Correctness and performance criteria
+      description: Specify scientific observables, tolerances and full-step metrics. For scaling, distinguish fixed size, fixed atoms per GPU and capacity.
+    validations:
+      required: true
