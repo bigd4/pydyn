@@ -348,3 +348,7 @@ def _batch_force_method(registry, properties, routes, bead_count):
     if supports is not None and (not callable(supports) or not supports(bead_count, properties)):
         return None
     return method
+
+
+_RESIDENT_REGISTRY_ORIGINALS = {name: getattr(ForceRegistry, name) for name in
+    ('model_for', 'group_by_model', 'validate_properties', '_declared_properties')}
