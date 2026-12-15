@@ -4,8 +4,11 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 
 def test_real_torch_coordination_umbrella():
+    pytest.importorskip("pygas")
     root = Path(__file__).resolve().parents[1]
     suite = root / "tests/gpu_checks/colvars"
     result = subprocess.run(

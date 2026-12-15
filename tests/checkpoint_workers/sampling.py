@@ -110,11 +110,11 @@ def hydrogen_state():
     ))
 
 
-def make_metad(directory, leg, history, *, changed=False, legacy=False,
-               changed_route=False, changed_weight=False):
+def make_metad(directory, leg, history, *, changed=False, changed_weight=False):
     import torch
 
-    from pydyn.bias import BiasedForceEvaluator, PyGASForceModel, SamplingConfig
+    from pygas.pydyn import PyGASForceModel
+    from pygas.runtime import SamplingConfig
     from pydyn.forces import LinearCombinationForceModel
     from pydyn.neighbors.small_cell_neighbor import SmallCellNeighborList
     from tests.gpu_checks.sampling.models import PairMetaD
@@ -126,21 +126,14 @@ def make_metad(directory, leg, history, *, changed=False, legacy=False,
     config = SamplingConfig(
         "metad", (1, 1), 1, 2.0, 4, history_capacity=16, deposit_interval=3 if changed else 2,
     )
-    log_leg = "prefix" if leg == "resume" else leg
     bias = PyGASForceModel(
-        artifact, config, SmallCellNeighborList(2.0), log_dir=directory / f"{log_leg}-sampling",
+        artifact, config, SmallCellNeighborList(2.0), log_dir=directory / f"{leg}-sampling",
     )
     physical = EMTForceModel()
-    if legacy:
-        base = ForceEvaluator.from_model(physical)
-        if changed_route:
-            base.registry.register(FORCES, EMTForceModel())
-        evaluator = BiasedForceEvaluator(base, bias)
-        if changed_weight:
-            evaluator.registry.default_model.set_weights({"physical": 1.0, "bias": 0.5})
-    else:
-        profile = LinearCombinationForceModel({"physical": physical, "bias": bias})
-        evaluator = ForceEvaluator.from_model(profile)
+    profile = LinearCombinationForceModel({"physical": physical, "bias": bias})
+    if changed_weight:
+        profile.set_weights({"physical": 1.0, "bias": 0.5})
+    evaluator = ForceEvaluator.from_model(profile)
     driver = Simulation(
         state, SimulationContext(), 0.0001, [], VelocityVerlet(evaluator), hooks=[bias],
     )
@@ -162,7 +155,7 @@ def make_metad(directory, leg, history, *, changed=False, legacy=False,
 
 
 def make_umbrella(directory, leg, history, *, changed=False):
-    from pydyn.bias.base.switch import LessThanCubic
+    from pygas.base.switch import LessThanCubic
     from pydyn.bias.centroid import CentroidBiasBeadEvaluator
     from pydyn.bias.colvar_log import ColvarLogger
     from pydyn.bias.colvars import CoordinationRestraint, MolecularCount, centroid_pairs
@@ -214,7 +207,7 @@ def assert_rejected(driver, checkpoint, field):
 def run_bias(kind, leg, directory):
     history = []
     makers = {
-        "metad": make_metad, "metad_legacy": partial(make_metad, legacy=True),
+        "metad": make_metad,
         "umbrella": make_umbrella,
     }
     make_driver = makers[kind]
@@ -223,21 +216,19 @@ def run_bias(kind, leg, directory):
     checkpoint = directory / "checkpoint.npz"
     dedicated = leg == "dedicated"
     if kind == "metad":
-        from pydyn.bias import load_checkpoint, save_checkpoint
+        from pygas.pydyn import load_checkpoint, save_checkpoint
 
     if leg in ("resume", "dedicated"):
         if dedicated:
-            load_checkpoint(driver, bias, directory / "pair.json", physical_id="ASE-EMT")
+            load_checkpoint(driver, directory / "dedicated.state", physical_id="ASE-EMT")
         else:
             driver.restore_checkpoint(checkpoint)
-            rejected, _ = make_driver(directory, leg, [], changed=True)
+            rejected, _ = make_driver(directory, "bad-config" if metad else leg, [], changed=True)
             assert_rejected(
                 rejected, checkpoint, ".deposit_interval:" if metad else ".target:",
             )
-            if kind == "metad_legacy":
-                rejected, _ = make_driver(directory, leg, [], changed_route=True)
-                assert_rejected(rejected, checkpoint, ".physical_evaluator.routes:")
-                rejected, _ = make_driver(directory, leg, [], changed_weight=True)
+            if metad:
+                rejected, _ = make_driver(directory, "bad-weight", [], changed_weight=True)
                 assert_rejected(rejected, checkpoint, ".components[1][1]:")
         assert driver.step_count == 4
         assert history == []
@@ -256,14 +247,14 @@ def run_bias(kind, leg, directory):
     if leg == "prefix":
         driver.save_checkpoint(checkpoint)
         if kind == "metad":
-            save_checkpoint(driver, bias, directory / "pair.json", physical_id="ASE-EMT")
+            save_checkpoint(driver, directory / "dedicated.state", physical_id="ASE-EMT")
     data = {key: np.stack([frame[key] for frame in history]) for key in history[0]}
     np.savez(directory / f"{leg}.npz", **data)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("mc", "embedded", "metad", "metad_legacy", "umbrella"))
+    parser.add_argument("kind", choices=("mc", "embedded", "metad", "umbrella"))
     parser.add_argument("leg", choices=("continuous", "prefix", "resume", "dedicated"))
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()

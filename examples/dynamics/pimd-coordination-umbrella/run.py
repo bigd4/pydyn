@@ -10,7 +10,7 @@ from pydyn import (
     EMTForceModel, FORCES, ForceEvaluator, POTENTIAL_ENERGY,
     RingPolymerExtension, SimulationContext, State, VIRIAL,
 )
-from pydyn.bias.base.switch import LessThanCubic
+from pygas.base.switch import LessThanCubic
 from pydyn.bias.centroid import CentroidBiasBeadEvaluator
 from pydyn.bias.colvar_log import ColvarLogger
 from pydyn.bias.colvars import CoordinationRestraint, MolecularCount, centroid_pairs

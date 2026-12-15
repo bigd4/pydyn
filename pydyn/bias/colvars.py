@@ -9,8 +9,8 @@ from ase.neighborlist import primitive_neighbor_list
 
 from ..constants import Constants
 from ..dynamics.pimd.ringpolymer import _array_module
-from .base.colvar import CoordNum
-from .base.neighbor import PCVectorLB
+from pygas.base.colvar import CoordNum
+from pygas.base.neighbor import PCVectorLB
 from .centroid import _checkpoint_identity, _periodic_axes, _to_host
 
 
@@ -97,7 +97,7 @@ class MolecularCount(torch.nn.Module):
         self.bead = GaussianBead(lower, upper, smear)
 
     def checkpoint_identity(self):
-        from .base.switch import LessThanCubic
+        from pygas.base.switch import LessThanCubic
 
         switch = self.coord.switch
         if type(switch) is LessThanCubic:

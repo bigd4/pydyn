@@ -11,7 +11,7 @@ from ase import Atoms
 from ase.calculators.emt import EMT
 
 from pydyn import EMTForceModel, ForceEvaluator, RingPolymerExtension, SimulationContext, State
-from pydyn.bias.base.switch import LessThanCubic
+from pygas.base.switch import LessThanCubic
 from pydyn.bias.centroid import CentroidBiasBeadEvaluator
 from pydyn.bias.colvar_log import ColvarLogger
 from pydyn.bias.colvars import CoordinationRestraint, MolecularCount, centroid_pairs
