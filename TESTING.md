@@ -143,6 +143,13 @@ correctness checks.
 
 ### Nonhydrostatic NPT restart
 
+In P02, co-schedule a paired MD and sampling save, a deposition and a
+pressure change. Test both callback orders and a manual save after
+`sim.prepare()`. In a new process, configure the requested target and
+compare the applied load, reference cell, first resumed step and next
+deposition with uninterrupted controls. Loading must consume no model
+evaluation or deposition.
+
 P06 establishes the reference for R05 and R06c. Follow the
 [directional NPT workflow](docs/user_manual.md#directional-npt) with
 independent constant x and y targets (`couple="none"`). After the cell
@@ -163,6 +170,30 @@ reference cell, external work gradient, first piston half-step and
 subsequent cell. Verify exactly one binding of the changed load. Repeat with
 only an equivalent unit change from 0.3 GPa to 3000 bar. The original
 reference cell must survive both paths.
+
+### R04a. Fresh trajectory startup
+
+Exercise [S08](docs/architecture.md#r04a-fresh-trajectory-startup) through
+public calls. For each correctable rejection, check unchanged state, clocks,
+random streams, attempts and history. Correct the input on the same
+driver and compare with a correctly configured first run from the same
+inputs and seeds.
+
+| Workflow | Required evidence |
+| --- | --- |
+| P02, PIMD MTK NPT and NPH | Call `initialize()` with `RingPolymerExtension(P=4)` and an empty initializer list, with and without `trajectory_seed`. Require a diagnostic naming the missing initializer. Append `RingPolymerInitializer()` and compare first-step bead positions, momenta and the next noise draw where applicable. Also start from populated beads without resampling. |
+| P02, standalone MC | Omit the temperature separately at `initialize()`, first `step()` and first `run(1)`. Set `target_temp` to 300 K and compare the first sweep, attempts, acceptance decisions, spins and next draw. Verify that `run(0)` neither starts sampling nor advances progress. |
+| Resource staging | Exercise an allocation failure before scientific initialization. Check that temporary resources can be released safely and the retry matches the control. Uncertain cleanup requires a lock. |
+| Partial startup or first attempt | Check a failure to open a `TableLogger` file after velocity initialization and a model error during the first MC trial. Even at zero completed steps or sweeps, preserve the first error and reject reinitialization, preparation, continuation and saving where exposed. Check the same lock for a failing custom initializer with unknown effects. |
+| Minimization | Compare a first FIRE iteration via `step()` and `run(1)` from a nonconverged structure. For an initially converged structure verify that `run(1)` reports zero iterations. |
+| Recovery | Keep initializers configured. Save to disk, exit and restore in a fresh process. Compare the first resumed update and next random or deposition event with a continuous run. Check for zero startup draws and no repeated step-zero history on restore. |
+
+Use P07c to check scope before startup and restore writes. In P08 compare
+explicit `sim.prepare()` and implicit preparation. Count one initialization
+and no extra draws, commits or progress from warmup. Repeat the applicable
+checks for R06b streams and R06c recovery. In R07b reject a known infeasible
+budget before scientific writes or draws. In M03 fail preflight on one
+rank and verify that no rank begins scientific initialization.
 
 ### Checks by task
 

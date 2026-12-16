@@ -35,7 +35,7 @@ the implementation or before it. Update both languages together.
 | Who owns each quantity and advances the clock? | [S01](#s01-responsibilities-and-dependencies), [S02](#s02-state-units-and-storage), [S03](#s03-one-md-step) | P02, P06, P07a, P07c, R04, R05, X01 |
 | Which results and edges can a model use? | [S04](#s04-force-requests-and-reuse), [S05](#s05-neighbors-and-model-inputs) | P01, P03, P07b, P09, P10, R02, R03, Y01, Y02, Y05 |
 | Where can execution be optimized or extended? | [S06](#s06-preparation-and-gpu-execution), [S07](#s07-plugins-and-scientific-history) | P04, P08, P11–P17, R01, R06, Y03, Y04, Y06, X06 |
-| What survives failure or repartitioning? | [S08](#s08-failure-and-restart), [S09](#s09-distributed-execution-target) | P02, P06, P12, R04, R06, M01–M08 |
+| What survives failure or repartitioning? | [S08](#s08-failure-and-restart), [S09](#s09-distributed-execution-target) | P02, P06, P12, R04, R04a, R06, M01–M08 |
 | When can a path become the default? | [S10](#s10-evidence-and-release-decisions) | P05, P18, R01–R07, M08 |
 | When can GPU storage be shared, overwritten or released? | [S11](#s11-automatic-gpu-memory-planning) | R07a–R07e, P08, P09, M03 |
 
@@ -147,6 +147,11 @@ mapping before applying it. Check all configured components for that scope
 before their first dependent writes, including initializers, constraints,
 callbacks and hooks. Direct steps and runs follow the same rules. Preparing
 or clearing an optimization plan leaves the scope intact.
+
+On a fresh trajectory, `initialize()`, `sim.prepare()` and implicit startup
+through `step()` or `run()` follow [S08](#r04a-fresh-trajectory-startup).
+Finish initialization once before propagation. Keep startup checks out of
+ordinary steps. They require no per-step state copy or device-wide wait.
 
 The trajectory owns a single schedule and commit policy (R04). An executor
 may process a chunk on device and report the completed prefix, pending
@@ -431,8 +436,9 @@ is required. Allow users to disable costly optional compilation.
 
 An optional `sim.prepare()` applies the same policy before a run and reports
 the selected route, preparation cost, array rebinding, Python boundaries
-and rejection reasons without advancing the trajectory. Report actual
-coverage at runtime. `checked` bypasses execution optimizations for
+and rejection reasons. It can initialize a fresh trajectory without
+advancing the MD clock. Report actual coverage at runtime.
+`checked` bypasses execution optimizations for
 debugging. `resident` requires native integration between scheduled
 events. Preserve callbacks, output and saves. Before advancing, reject
 incompatible steps such as a force call that requires Python and identify
@@ -496,18 +502,44 @@ must not consume extra trajectory draws. Each MC attempt, including a
 rejection, advances its attempt count independently of sweeps and MD steps.
 When supported across partitions, select sites from the global eligible set.
 
+Under R04a, preflight and resource staging leave trajectory state, random
+streams, attempt counts and history unchanged. Keep initialization draws
+separate from draws for the first step or trial. Commit any required
+step-zero history once.
+
 ## S08. Failure and restart
+
+### R04a. Fresh trajectory startup
+
+MD, standalone MC and minimization share three internal stages. Each
+driver keeps its own progress unit and stopping rules for MD steps,
+MC sweeps or optimization iterations. The public `sim.prepare()` can
+trigger all three stages.
+
+| Stage | Allowed work | On failure |
+| --- | --- | --- |
+| Read-only preflight | Check inputs, existing fields, required components, execution scope and known resource limits. | Identify the offending input and allow correction on the same instance. |
+| Resource staging | Prepare disposable buffers and random stream descriptions without writing to the trajectory. | Retry on the same instance only after safe cleanup and confirmation of no scientific effects. |
+| Scientific initialization | Generate or adopt initial values, populate extensions, initialize samplers and commit required step-zero history. | Lock the driver once partial execution is possible. |
+
+Scientific effects include changes to state or component history, random
+draws and MC attempts. On failure, lock if any effect is possible or safe
+cleanup is uncertain. This includes custom components with unknown
+effects. Exception type and progress counters alone cannot establish that
+retry is safe. Restore uses separate validation and loading on a fresh
+driver and skips startup initializers.
 
 ### Recovery rules
 
 These are requirements for the first refactored release, including runs
 without hooks. The following rules also apply to prepared, hybrid and
-resident execution. The common failure policy is a P02 deliverable.
+resident execution. P02 establishes the common failure policy. R04a
+applies it across startup paths.
 
 | Event | Required outcome |
 | --- | --- |
 | Configuration rejected before any mutation | Report the offending input. Allow correction on the same instance only if no dependent state or history could have changed. |
-| Possibly partial integration, update, commit, callback or deferred validation failure | Stop and lock the trajectory. No further advance, preparation, replay or checkpoint publication from that instance. Deliver registered error notifications once and preserve the original error. |
+| Startup failure with possible scientific effects or uncertain cleanup, or possibly partial integration, update, commit, callback or deferred validation failure | Stop and lock the trajectory. No further initialization, advance, preparation, replay or checkpoint publication from that instance. Deliver registered error notifications once and preserve the original error. |
 | Output failure, including a full disk after a successful step | Stop and lock the trajectory, even if the physical state appears intact. Preserve the previous complete checkpoint. Do not repair or append to a partial output or continue on the failed driver. |
 | Candidate checkpoint fails validation, writing or publication | Stop and lock the trajectory. Preserve the previous trusted generation and all its files. Never resume from an unpublished candidate. |
 | Unsupported format, force backend mismatch or incompatible scientific identity | Reject the restore before applying saved state. Do not substitute another force backend or infer missing identity fields. |
@@ -602,8 +634,10 @@ from input through the first step. Verify that no GPU stages the entire
 system and check first-step results by ID and global observables. Test
 checkpoint restore separately.
 
-Before cold-start writes, agree on model fingerprints, force backends,
-precision and numerical settings, timestep and event order. Local capacities
+All ranks must pass preflight and finish resource staging before any rank
+begins scientific initialization. Before cold-start writes, agree on model
+fingerprints, force backends, precision and numerical settings, timestep
+and event order. Local capacities
 may differ. Use a validated reference for M03 and repeat with the actual
 models for M04 and M06. Move a boundary atom on one rank between runs
 without triggering a rebuild. Query collectively

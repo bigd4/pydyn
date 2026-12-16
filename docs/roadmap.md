@@ -73,6 +73,16 @@ interactions or reference results cannot be verified.
 | --- | --- | --- |
 | P11 | Independent | Build optional modules reproducibly. Verify the installed package and separate missing modules from broken installations. |
 
+P02 checks a paired MD and sampling save when a callback changes pressure
+at a deposition boundary. Preserve the applied load and the requested target
+separately. P06 expands [pressure restart checks](../TESTING.md#nonhydrostatic-npt-restart)
+to directional loads and equivalent units.
+
+P02 also covers two correctable startup errors. Supply a missing bead
+initializer for PIMD MTK or a missing temperature for standalone MC and
+retry on the same driver. Retain the [public regressions](../TESTING.md#r04a-fresh-trajectory-startup)
+for R04a.
+
 **Acceptance across time scales.** Use P05 and, for pressure control, P06 to set the S10
 workload lengths, reference versions, tolerances and limits on performance
 regression and memory by model, precision and workload before inspecting
@@ -164,6 +174,15 @@ R06a extends the early field declarations as soon as P07a lands.
 | P09 | P05, P07, R02 | Distinguish owned atoms, contributing centers, input slots, active edges, row limits and allocated capacity. Diagnose capacity failures before unsafe writes. |
 | R03 | R01, R02, P05, P09 | Pass valid results between consumers (S04–S05). Only under S10 cold-start assumptions require `2n` force uses and `n + 1` evaluations for `n` Verlet steps. Compare forces, energies and full virials after public edits, weight changes and cutoff crossings. Measure public snapshots separately from internal copies and waits. Keep exact checks at untrusted boundaries. |
 | R04 | R01, P02 | Give the trajectory sole authority over commit and failure (S03, S08). Schedule an update, bundled bias deposition, observation, callback and save together. Compare direct, segmented and prepared runs. Verify one deposition, the observed clock, first error and last trusted file in the P02 cases. |
+| R04a | R01, P02 | Apply [three startup stages](architecture.md#r04a-fresh-trajectory-startup) to MD, standalone MC and minimization (S03, S07, S08). Verify safe correction, resource cleanup, locking after possible scientific effects and restore without reinitialization. |
+
+**R04a acceptance.** Complete this part of R04 in its own implementation
+PR with independent review of the [startup checks](../TESTING.md#r04a-fresh-trajectory-startup).
+R04 requires R04a for completion. Both can start after R01 and P02.
+Use the scope bound by P07c before startup or restore. Carry the same
+checks into P08 for explicit and implicit preparation and warmup, R06b
+for random streams, R06c for restart, R07b for known budget conflicts
+and M03 for agreement across ranks. Each task verifies its own routes.
 
 **R02 acceptance.** Test these cases on the supported routes.
 
