@@ -237,7 +237,13 @@ unknown interfaces and explicit linalg error checking retain checked Python/CuPy
 execution; ordinary MD remains available.
 
 You can correct a configuration rejected before any writes on the same
-simulation. Once propagation starts, a force, update or history failure leaves
+simulation. For PIMD MTK with unpopulated beads and no initializers, append
+`RingPolymerInitializer()` to `sim.initializer` and retry, including when using
+`trajectory_seed`. For standalone MC, set a missing `mc.context.target_temp`
+and retry `initialize()`, `step()` or `run(1)`. If setup fails after bead or
+sampler initialization, start fresh even if the counter is zero.
+
+Once propagation starts, a force, update or history failure leaves
 `step_count` and `time` at the previous completed step. If observation, logging,
 deferred validation or saving fails after commit, they include the committed
 step. Either failure locks the simulation, with or without hooks, on every
@@ -1553,6 +1559,13 @@ The specialized paired biased-MD format uses `pydyn.bias.save_checkpoint` and
 physical-potential identity. Their complete MD generation now includes the
 common component payload and force routing/weights, supports independent bias
 histories, and keeps reading the former single-bias checkpoint format.
+
+For a new paired NPT save, rebuild with the pressure requested at the end
+of the saved step. If a callback changed the target from 0 to 1 GPa, use
+1 GPa even when the piston still holds the 0 GPa reference. The next step
+binds the new load. If `sim.prepare()` already bound it before saving,
+continuation retains that reference. Loading does not evaluate the bias
+or repeat a deposition. Older paired files lack this binding history.
 
 ## Save and resume a complete run
 

@@ -62,11 +62,20 @@ def test_metad_log_write_failure_preserves_completed_progress(tmp_path, monkeypa
         sim.step()
 
 
-@pytest.mark.parametrize("failure", ["commit", "observer"])
-def test_deposition_and_paired_writer_recovery(tmp_path, failure):
-    """A writer registered before another observer still publishes last."""
-    command = [sys.executable, "-m", "tests.checkpoint_workers.bias_commit", str(tmp_path), failure]
+def _run_checkpoint_worker(module, tmp_path, *args):
+    command = [sys.executable, "-m", f"tests.checkpoint_workers.{module}", str(tmp_path), *args]
     for flags in ([], ["--resume"]):
         result = subprocess.run(command + flags, cwd=Path(__file__).resolve().parents[3],
                                 capture_output=True, text=True, timeout=180)
         assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("failure", ["commit", "observer"])
+def test_deposition_and_paired_writer_recovery(tmp_path, failure):
+    """A writer registered before another observer still publishes last."""
+    _run_checkpoint_worker("bias_commit", tmp_path, failure)
+
+
+def test_paired_restart_at_metad_pressure_change(tmp_path):
+    """Cover both callback orders and a manual save after pressure binding."""
+    _run_checkpoint_worker("bias_pressure", tmp_path)

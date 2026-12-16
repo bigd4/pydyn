@@ -87,6 +87,12 @@
   until required output and deferred force checks succeed. A failed save
   disables stepping, preparation and further saves. Notify each registered
   error handler once, retaining the first exception across cleanup.
+- Share MD condition clocks, applied targets and piston validation between
+  driver and paired saves. Stage before publication and restore. Keep a
+  requested pressure change pending until its normal binding boundary.
+- Check PIMD initializer presence before seeded wrapping and standalone MC
+  temperature before the first sweep. Allow correction before scientific
+  effects. Keep the failure lock after possible writes or draws even at zero.
 - Keep atomic frame extraction independent of the driver, ensemble, force model
   and GPU runtime. Read only the shared core arrays and step. Preserve physical
   units and missing momenta or masses when exposing velocities or converting to ASE.

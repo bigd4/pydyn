@@ -1649,6 +1649,19 @@ recovery source even if a newer convenience frame exists. Distinct destinations
 are independent. On failure, discard queued requests, lock the driver before
 notifying handlers and propagate the first exception.
 
+The paired MD payload `pydyn-pygas-md-v2` shares the driver's MD state
+collection, staging and restore code. Keep the requested context in the
+signature. Stage the component clock, resolved targets and their clock
+with the saved piston before manifest publication and again before restore.
+Validate the applied load without rebinding. Only the next pressure entry
+may bind a pending target. The paired adapter still owns the sampling file,
+physical identity, routing checks and output directories.
+
+Check the original PIMD initializer list before wrapping it for seeded
+execution. Check standalone MC's initial temperature before entering the
+sweep failure handler. Once initialization may have written state or
+consumed a draw, keep the failure lock even at zero progress.
+
 Compare scalar temperatures and real-valued FIRE controls by exact numerical
 value across Python and NumPy scalar representations. Arrays retain their dtype
 and integral controls and Boolean flags retain their types.

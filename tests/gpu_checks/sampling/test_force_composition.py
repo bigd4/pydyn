@@ -190,7 +190,11 @@ def test_original_single_bias_checkpoint_format_remains_readable(tmp_path):
     manifest = json.loads(path.read_text())
     md_path = path.parent / manifest['files']['md']['path']
     md = torch.load(md_path, map_location='cpu', weights_only=True)
-    del md['components']
+    # Recreate the historical raw-extension payload (before component export).
+    from pydyn.bias.integrations.pydyn_checkpoint import _cpu
+    md['schema'] = 'pydyn-pygas-md-v1'
+    md['time'] = md.pop('progress')['time']
+    md['extensions'] = {name: _cpu(vars(ext)) for name, ext in sim.state.iter_extensions()}
     del md['signature']['force_routes']
     torch.save(md, md_path)
     manifest['files']['md']['sha256'] = hashlib.sha256(md_path.read_bytes()).hexdigest()

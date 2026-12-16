@@ -17,7 +17,10 @@ import numpy as np
 import torch
 
 from pydyn.state import State, NHThermostatExtension, MTTKBarostatExtension
-from pydyn.checkpoint import collect_component_state, restore_component_state
+from pydyn._driver_checkpoint import stage_core
+from pydyn.checkpoint import restore_component_state
+from pydyn.dynamics.checkpoint import collect_md_state, restore_md_state, stage_md_state
+from pydyn.observers import initialize_observers
 
 
 _EXTENSIONS = {"nh_thermostat": NHThermostatExtension, "mttk_barostat": MTTKBarostatExtension}
@@ -40,13 +43,13 @@ def _cpu(value):
     raise TypeError(f"Unsupported checkpoint value: {type(value).__name__}")
 
 
-def _gpu(value):
+def _arrays(value, convert):
     if isinstance(value, torch.Tensor):
-        return cp.asarray(value.numpy())
+        return convert(value.numpy())
     if isinstance(value, dict):
-        return {key: _gpu(item) for key, item in value.items()}
+        return {key: _arrays(item, convert) for key, item in value.items()}
     if isinstance(value, (tuple, list)):
-        return type(value)(_gpu(item) for item in value)
+        return type(value)(_arrays(item, convert) for item in value)
     return value
 
 
@@ -120,22 +123,28 @@ def save_checkpoint(sim, bias, path, *, physical_id):
     return target
 
 
-def _save_pair(sim, bias, target, physical_id):
-    from pydyn._driver_checkpoint import validate_core
+def _stage_pair(sim, bias, md, sampling):
+    """Read both files before publishing a manifest or changing a trajectory."""
+    core = stage_core(sim.state, _arrays(md["state"], np.asarray))
+    progress = _arrays(md["progress"], np.asarray)
+    staged = stage_md_state(sim, md["step"], core, progress)
+    bias._check_geometry(State(**core))
+    bias.runtime._stage_checkpoint(sampling)
+    return core, progress, staged
 
+
+def _save_pair(sim, bias, target, physical_id):
     if sim.step_count != bias.runtime.last_step:
         raise ValueError("Cannot checkpoint mismatched MD/sampling clocks")
     bias._assert_geometry(sim.state)
     signature = _signature(sim, physical_id)
-    extensions = {}
     for name, extension in sim.state.iter_extensions():
         if name not in _EXTENSIONS or type(extension) is not _EXTENSIONS[name]:
             raise TypeError(f"Exact restart does not support extension {name}")
-        extensions[name] = _cpu(vars(extension))
-    md = {"schema": "pydyn-pygas-md-v1", "signature": signature,
-          "step": sim.step_count, "time": sim.time,
-          "state": {key: _cpu(getattr(sim.state, key)) for key in _STATE_FIELDS},
-          "extensions": extensions, "components": _cpu(collect_component_state(sim))}
+    # Extension state has one owner in the MD component payload.
+    md = {"schema": "pydyn-pygas-md-v2", "signature": signature,
+          "step": sim.step_count, "progress": _cpu(collect_md_state(sim)),
+          "state": {key: _cpu(getattr(sim.state, key)) for key in _STATE_FIELDS}}
     target.parent.mkdir(parents=True, exist_ok=True)
     generation = target.parent / (target.stem + "." + uuid.uuid4().hex)
     generation.mkdir()
@@ -147,12 +156,10 @@ def _save_pair(sim, bias, target, physical_id):
             os.fsync(handle.fileno())
     # Exercise the same reader before the manifest can name this generation.
     saved = torch.load(md_path, map_location="cpu", weights_only=True)
-    validate_core(sim.state, {key: value.numpy() if isinstance(value, torch.Tensor) else value
-                              for key, value in saved["state"].items()})
     sampling = torch.load(bias_path, map_location="cpu", weights_only=True)
     if saved["step"] != sim.step_count or sampling["last_step"] != sim.step_count:
         raise ValueError("Paired checkpoint steps differ")
-    bias.runtime._stage_checkpoint(sampling)
+    _stage_pair(sim, bias, saved, sampling)
     manifest = {"schema": "pydyn-pygas-pair-v1", "step": sim.step_count,
                 "files": {name: {"path": str(file.relative_to(target.parent)), "sha256": _digest(file)}
                           for name, file in (("md", md_path), ("sampling", bias_path))}}
@@ -183,7 +190,11 @@ def load_checkpoint(sim, bias, path, *, physical_id):
             raise ValueError("Checkpoint path/hash mismatch")
         payloads[name] = torch.load(file, map_location="cpu", weights_only=True)
     md, sampling = payloads["md"], payloads["sampling"]
-    if "force_routes" not in md["signature"]:
+    legacy = md.get("schema") == "pydyn-pygas-md-v1"
+    if not legacy and md.get("schema") != "pydyn-pygas-md-v2":
+        raise ValueError("Unknown paired MD schema")
+    legacy_routes = legacy and "force_routes" not in md["signature"]
+    if legacy_routes:
         from .pydyn import PyGASForceModel
         from pydyn.forces.composite import LinearCombinationForceModel
         if sum(isinstance(hook, PyGASForceModel) for hook in sim.hooks) != 1:
@@ -195,22 +206,40 @@ def load_checkpoint(sim, bias, path, *, physical_id):
                 if (not isinstance(model, LinearCombinationForceModel)
                         or any(weight != 1.0 for weight in model.weights.values())):
                     raise ValueError("Legacy checkpoint requires unit composition weights")
-    if md.get("schema") != "pydyn-pygas-md-v1" or md["signature"] != _signature(sim, physical_id, include_routing="force_routes" in md["signature"]):
+    if md["signature"] != _signature(sim, physical_id, include_routing=not legacy_routes):
         raise ValueError("MD integrator, potential, timestep or context mismatch")
     if md["step"] != manifest["step"] or md["step"] != sampling["last_step"]:
         raise ValueError("Paired checkpoint steps differ")
-    restored = State(**_gpu(md["state"]))
+    if legacy:
+        return _load_legacy_pair(sim, bias, md, sampling)
+
+    core, progress, staged = _stage_pair(sim, bias, md, sampling)
+    sim._checkpoint_started = True
+    try:
+        restore_md_state(sim, md["step"], core, progress, staged)
+        # Paired callers choose their own output directories for each segment.
+        initialize_observers(sim.observers)
+        sim._checkpoint_ready = True
+    except BaseException as error:
+        sim._mark_failed(error)
+        raise
+    return sim
+
+
+def _load_legacy_pair(sim, bias, md, sampling):
+    """Version 1 stored raw extension fields and no resolved conditions."""
+    restored = State(**_arrays(md["state"], cp.asarray))
     for name, values in md["extensions"].items():
         if name not in _EXTENSIONS:
             raise ValueError(f"Unknown restart extension: {name}")
-        restored.register_extension(_EXTENSIONS[name](**_gpu(values)), name=name)
+        restored.register_extension(_EXTENSIONS[name](**_arrays(values, cp.asarray)), name=name)
     bias._check_geometry(restored)
     sim._checkpoint_started = True
     try:
         sim.state, sim.step_count, sim.time = restored, md["step"], md["time"]
         if "components" in md:
             sim._resolve_conditions()
-            restore_component_state(sim, _gpu(md["components"]))
+            restore_component_state(sim, _arrays(md["components"], cp.asarray))
             # The component payload is authoritative and loads each bias once.
             if bias.runtime.last_step != md["step"]:
                 raise ValueError("Component bias and MD checkpoint steps differ")

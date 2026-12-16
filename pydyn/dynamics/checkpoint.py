@@ -150,11 +150,19 @@ def _restore_conditions(sim, clock, targets):
     )
 
 
-def collect(sim):
+def collect_md_state(sim):
+    """State common to the driver and paired MD/sampling formats."""
     components = collect_component_state(sim)
     for descriptor in components["layout"]:
         if descriptor["slots"][0][0] == "extension" and not descriptor["stateful"]:
             raise TypeError(f"Missing checkpoint state export for {descriptor['type']}")
+    return {"time": sim.time, "conditions_clock": sim._conditions_clock,
+            "resolved_targets": _resolved_targets(sim.conditions, sim.context),
+            "components": components, "trajectory_noise_pending": sim._trajectory_noise_pending}
+
+
+def collect(sim):
+    progress = collect_md_state(sim)
     evaluator_payloads = []
     for evaluator in _routes(sim)[1]:
         save, _ = _evaluator_state_methods(evaluator)
@@ -162,10 +170,7 @@ def collect(sim):
         if save is not None and not isinstance(payload, dict):
             raise TypeError("Evaluator state_dict must return a dictionary")
         evaluator_payloads.append(payload)
-    return {"time": sim.time, "conditions_clock": sim._conditions_clock,
-            "resolved_targets": _resolved_targets(sim.conditions, sim.context),
-            "components": components, "evaluators": evaluator_payloads,
-            "trajectory_noise_pending": sim._trajectory_noise_pending}
+    return {**progress, "evaluators": evaluator_payloads}
 
 
 def _stage_layout(sim, core, saved, conditions):
@@ -230,8 +235,8 @@ def _stage_layout(sim, core, saved, conditions):
             if not sim.state.has_extension(name)}
 
 
-def validate_progress(sim, step, core, progress):
-    """Stage the candidate's clocks, extension templates and evaluator layout."""
+def stage_md_state(sim, step, core, progress):
+    """Validate the saved piston against the applied load, without rebinding it."""
     time = progress["time"]
     if type(time) not in (float, int) or not math.isfinite(time) or time < 0:
         raise ValueError("Invalid MD checkpoint time")
@@ -263,6 +268,12 @@ def validate_progress(sim, step, core, progress):
     if validate is not None:
         validate(conditions)
     new_extensions = _stage_layout(sim, core, saved, conditions)
+    return conditions, new_extensions
+
+
+def validate_progress(sim, step, core, progress):
+    """The driver format also carries per-evaluator state."""
+    staged = stage_md_state(sim, step, core, progress)
     evaluator_payloads = progress["evaluators"]
     evaluators = _routes(sim)[1]
     if not isinstance(evaluator_payloads, list) or len(evaluator_payloads) != len(evaluators):
@@ -272,23 +283,28 @@ def validate_progress(sim, step, core, progress):
         if (load is None and payload is not None) or (load is not None and not isinstance(payload, dict)):
             raise ValueError("Invalid MD evaluator checkpoint payload")
 
-    return time, clock, conditions, new_extensions, loads, evaluator_payloads
+    return staged, list(zip(loads, evaluator_payloads))
 
 
 def restore(sim, step, core, progress, model_states=()):
-    time, clock, conditions, new_extensions, loads, evaluator_payloads = validate_progress(
-        sim, step, core, progress
-    )
+    staged, evaluators = validate_progress(sim, step, core, progress)
+    restore_md_state(sim, step, core, progress, staged,
+                     model_states=model_states, evaluators=evaluators)
+
+
+def restore_md_state(sim, step, core, progress, staged, *, model_states=(), evaluators=()):
+    """Restore a validated boundary without replaying startup or changing load."""
+    conditions, new_extensions = staged
     saved = progress["components"]
     sim._check_commit_callbacks()
     try:
         vars(sim.state).update(core)
         for name, ext in new_extensions.items():
             sim.state.register_extension(ext, name=name)
-        sim.step_count, sim.time = step, time
+        sim.step_count, sim.time = step, progress["time"]
         sim._trajectory_noise_pending = progress["trajectory_noise_pending"]
         sim.conditions = conditions
-        sim._conditions_clock = clock
+        sim._conditions_clock = progress["conditions_clock"]
         sim._call_hooks("validate", sim)
         restore_component_state(sim, saved, model_states=model_states)
         sim.ensemble.validate_state(sim.state)
@@ -296,7 +312,7 @@ def restore(sim, step, core, progress, model_states=()):
         check_entry = getattr(sim.ensemble, "check_step_entry", None)
         if check_entry is not None:
             check_entry(sim.state, sim.conditions)
-        for load, payload in zip(loads, evaluator_payloads):
+        for load, payload in evaluators:
             if load is not None:
                 load(payload, sim.state, sim.conditions)
         sim._call_hooks("on_initialize", sim)
