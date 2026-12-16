@@ -543,7 +543,7 @@ applies it across startup paths.
 | Output failure, including a full disk after a successful step | Stop and lock the trajectory, even if the physical state appears intact. Preserve the previous complete checkpoint. Do not repair or append to a partial output or continue on the failed driver. |
 | Candidate checkpoint fails validation, writing or publication | Stop and lock the trajectory. Preserve the previous trusted generation and all its files. Never resume from an unpublished candidate. |
 | Unsupported format, force backend mismatch or incompatible scientific identity | Reject the restore before applying saved state. Do not substitute another force backend or infer missing identity fields. |
-| Failure after loading has started to mutate state | Discard the partially restored driver. Retry only with a fresh configured instance. |
+| Failure after loading has started to mutate state | Discard the partially restored driver. Retry only on a new instance. |
 
 **Example.** A trajectory file fails during step 1000 output. The latest
 trusted checkpoint is step 900. Repair the destination, start a fresh driver
@@ -552,6 +552,47 @@ scheduled output, keeping the original cadence. Treat rows
 after 900 in the old segment as superseded when assembling the resumed
 trajectory. Do not reuse a partial frame or advance the failed instance to
 1001. With no trusted checkpoint, restart from the original inputs.
+
+### R06. Self-describing checkpoints
+
+A complete checkpoint must describe the scientific configuration and
+saved state needed to resume a supported trajectory in a new process.
+For example, after NVT equilibration followed by NPT production, a user
+can resume NPT without replaying NVT or preinstalling its thermostat.
+An atomic frame alone is insufficient.
+
+- **Format and system.** Identify the format version, producing PyDyn
+  version and unit system. Preserve global atom IDs, species, masses,
+  coordinates, momenta, cell and periodic boundaries where applicable.
+  Describe field distribution and map per-atom data by global ID,
+  independently of temporary device indices.
+- **Scientific identity.** Record a versioned configuration with the driver
+  kind, ensemble, constraints, timestep, ordered operators and coefficients,
+  force routes, model fingerprints, backends, parameters and schedules.
+  Preserve the order of hooks, updaters and scientific callbacks within
+  their phases.
+- **Components and fields.** Use stable IDs, declared types and schema
+  versions. Map named slots and aliases to their logical owners. Record
+  units, axes, shape, dtype and payload size for each persistent field.
+  Match extensions by slot, type and sharing when registration order has
+  no scientific effect. Use the same mapping for validation and loading.
+- **Continuation.** Store state and extensions, driver and conditions clocks,
+  progress and event counters, pending and applied controls, random streams,
+  committed history and force packets needed for the next update. Exclude
+  transient caches, pointers, GPU resources, execution plans and graphs.
+
+Retain `driver.restore_checkpoint(path)` on a fresh, caller-configured
+driver. R06 also requires automatic reconstruction from these records.
+`Simulation.from_checkpoint(path, models=..., device=...)` illustrates a
+proposed interface. The caller supplies required external models and
+explicit bindings for components that cannot be reconstructed automatically.
+Verify their identities, including model content, regardless of file path.
+
+Both paths validate the same records before mutating live state. Automatic
+reconstruction uses only known types and trusted factories already
+registered by PyDyn or the application. Reject missing identities,
+unsupported schemas and unresolved or incompatible bindings. Never import
+a class named by the file, unpickle objects or execute supplied code.
 
 ### Checkpoint identity and publication
 
@@ -569,10 +610,6 @@ trajectory. Do not reuse a partial frame or advance the failed instance to
   source-to-target transitions within their recorded scope. For `auto`
   select a qualified target within budget or reject before advancing.
   Repartitioning and GPU count changes require separate S09 qualification.
-- Save versioned data, units, driver progress, state, extensions, component
-  slots and aliases, required history, random streams, schedules and packets
-  that determine the next update. Omit transient caches, addresses, plans
-  and graphs. An atomic frame alone is insufficient.
 - **Scientific registrations.** Before applying state, match every operation
   affecting future evolution, including stateless callbacks. Match stable
   identity, versioned rule, configuration, phase, cadence, relative order
@@ -590,26 +627,29 @@ trajectory. Do not reuse a partial frame or advance the failed instance to
   repeating the last update. This includes controlled weights and resolved
   temperature or pressure targets. Fixed weights must match exactly at
   restore, including manual changes outside a declared controller.
-- Save resolved conditions and their clock. Persist the random algorithm,
-  version, distribution transform, effective seed and event position or
-  complete stream state, including applicable layout restrictions. Check
-  these independently of force-backend identity before applying saved data.
-- **Validate before publication.** At the save boundary, apply the same
-  required data checks as the reader to the candidate snapshot. Check
-  version, required fields, layout, clock, finiteness of core physical
-  arrays and declared history invariants. Use the snapshot being saved.
-  This check requires no additional per-step device synchronization.
+- Save resolved conditions and their clock. Keep a requested pressure
+  change separate from the applied load and its reference cell. Restore
+  the binding phase so a pending change takes effect once.
+- Persist the random algorithm, version, distribution transform, effective
+  seed and event position or complete stream state, including applicable
+  layout restrictions. Check these independently of force-backend identity
+  before applying saved data.
+- **Validate before publication.** Apply the reader's checks to the candidate
+  snapshot independently of the writer's live extension registry. Check
+  version, required fields, layout, clocks, finiteness of core physical
+  arrays and declared history invariants. Verify metadata and payload
+  integrity, including sizes and checksums, before publication and on
+  read. These checks require no additional per-step device synchronization.
 - Atomically replace a single file only after validation and a complete
   temporary write. For multiple files, write a new generation separately.
   Validate every shard and agree on generation, clock and complete global
   ID coverage before publishing the manifest last. Any failure preserves
   the previous trusted generation. Readers may reject legacy formats.
-- Restore on a fresh, caller-configured driver before initialization,
-  preparation, stepping or running. Validate version, driver kind,
-  layout, clock, model and component configuration before applying state.
-  Never instantiate code selected by a file. Rebuild runtime resources,
-  skip all startup initializers and preserve global event cadence across new output
-  segments. A restored history must not cause another initial deposition.
+- Restore before initialization, preparation, stepping or running. Validate
+  version, driver kind, layout, clocks, model and component configuration
+  before applying state. Rebuild runtime resources from restored state.
+  Skip startup initializers and draws, never repeat a step-zero commit or
+  initial deposition, and preserve global cadence across new output segments.
 
 ## S09. Distributed execution target
 
@@ -635,9 +675,13 @@ system and check first-step results by ID and global observables. Test
 checkpoint restore separately.
 
 All ranks must pass preflight and finish resource staging before any rank
-begins scientific initialization. Before cold-start writes, agree on model
-fingerprints, force backends, precision and numerical settings, timestep
-and event order. Local capacities
+begins scientific initialization. A failure on one rank at either stage
+prevents draws, trajectory writes and step-zero commits on every rank.
+Discard staged resources. Retry only by agreement after all ranks confirm
+safe cleanup and no scientific effects. Otherwise lock the trajectory.
+
+Before cold-start writes, agree on model fingerprints, force backends,
+precision and numerical settings, timestep and event order. Local capacities
 may differ. Use a validated reference for M03 and repeat with the actual
 models for M04 and M06. Move a boundary atom on one rank between runs
 without triggering a rebuild. Query collectively

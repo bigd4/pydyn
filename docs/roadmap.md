@@ -23,7 +23,10 @@ IDs are stable references, independent of GitHub numbers.
   compatibility layer are outside this roadmap.
 - Public APIs may change. Update callers, both language versions of the
   manuals and examples together. Describe how to migrate.
-- Readers may drop legacy checkpoint formats. Reject unsupported versions
+- R06 makes complete checkpoints self-describing. A fresh process can rebuild
+  the supported scientific configuration from versioned records and verified
+  external bindings. Retain restore on a caller-configured driver.
+  Readers may drop legacy checkpoint formats. Reject unsupported versions
   before mutating live state. The first refactored release requires the original
   force backend for each route. Qualify changes to the dynamics execution
   mode, fusion or memory plan on restart under S08 and S10. An output
@@ -80,8 +83,9 @@ to directional loads and equivalent units.
 
 P02 also covers two correctable startup errors. Supply a missing bead
 initializer for PIMD MTK or a missing temperature for standalone MC and
-retry on the same driver. Retain the [public regressions](../TESTING.md#r04a-fresh-trajectory-startup)
-for R04a.
+retry on the same driver. P02 permits retry only for preflight failures
+the driver can prove safe. R04a retains these [startup checks](../TESTING.md#r04a-fresh-trajectory-startup)
+and adds a missing temperature for Maxwell velocity initialization.
 
 **Acceptance across time scales.** Use P05 and, for pressure control, P06 to set the S10
 workload lengths, reference versions, tolerances and limits on performance
@@ -212,7 +216,7 @@ Keep unsupported routes disabled and retain a qualified fallback if available.
 | ID | Depends on | Deliverable and acceptance |
 | --- | --- | --- |
 | R05 | R03, R04, P04, P06 for pressure control | Separate read-only observables, controllers and writers (S03). Check S10 reads before and after weight changes and, where applicable, pressure changes. R06c verifies continuation. Coalesce reads only within unchanged dependencies. Verify snapshot independence after reuse, bounded buffering and stop on write failure. Declare controlled values and their initial settings. |
-| R06 | P07a, R04 | Use one field description for copies, migration and restart and address random draws by physical event (S02, S07–S09). Complete the field and restart work below. Qualify random streams for every supported stochastic route. |
+| R06 | P07a, R04 | Deliver [self-describing checkpoints](architecture.md#r06-self-describing-checkpoints) and fresh-process reconstruction (S02, S07–S09). Share field descriptions across copies, migration and restart. Address draws by physical event and qualify streams for every supported stochastic route. |
 | R07 | P07b, R06a | Derive required copies and safe storage reuse from the program and current bindings ([S11](architecture.md#s11-automatic-gpu-memory-planning)). Apply per-GPU budgets to all three memory modes. Complete and qualify the applicable parts below. Preserve a checked path with separate storage. |
 
 For R05 and R06c, allow opaque Python callbacks in checked runs. A
@@ -231,11 +235,23 @@ Review R06 by part. Start deterministic NVE work on R06c without controllers aft
 R06a and R04. Add R05 for controllers, R06b for stochastic routes and
 P06 for pressure control.
 
+Use the R06a field declarations to describe the system, units, logical
+owners and distribution. Bind per-atom data to global IDs. Record format
+and producer versions. M07 qualifies distributed recovery under S09.
+
+R06c must reconstruct the ordered scientific program, schedules and
+continuation state without replaying the original setup. Resolve known
+types through trusted registered factories and verify caller-supplied
+models and explicit bindings. Never execute code from the file. Apply the
+same identity and integrity checks to [both restore paths](../TESTING.md#r06-self-describing-checkpoints).
+Preserve execution order and sharing independently of incidental extension
+registration order.
+
 | Part | Depends on | Deliverable and acceptance |
 | --- | --- | --- |
-| R06a | P07a | Register field versions, axes, owners, aliases, units and copy, migration and recovery rules. Verify an independent copy with shared slots, a non-leading atom axis and a replicated field. |
+| R06a | P07a | Register stable component and field IDs, types, schema versions, slots, owners, aliases, units, axes, shapes, dtypes, sizes and copy, migration and recovery rules. Verify an independent copy with shared slots, a non-leading atom axis and a replicated field. |
 | R06b | R06a, R01 | Use versioned counter-based draws for layout-independent stochastic routes. Compare by atom ID. For every supported generator verify segmented execution, distributions, correlations, distinct PILE half-steps and shared noise within each SIB call where applicable. Include rejected attempts in MC progress. |
-| R06c | R06a, R04, R06b for stochastic routes, R05 for controller events, P06 for pressure control | Save continuation state once per logical owner. Compare continuous execution with save, exit and fresh-process restart. Check the first resumed step, next scheduled action and next draw or deposition where applicable. Run the S10 publication cases. Add weight control for controller paths and both pressure binding cases for NPT. Reject incompatible identities before mutation. For each supported execution change, verify the actual source and destination routes on the same force backend. |
+| R06c | R06a, R04, R06b for stochastic routes, R05 for controller events, P06 for pressure control | Save continuation state once per logical owner. Compare continuous execution with save, exit and fresh-process restart by both paths. Check the first resumed step, next scheduled action and next draw or deposition where applicable. Run the S10 publication cases. Add weight control for controller paths and both pressure binding cases for NPT. Reject missing or incompatible identities before mutation. For each supported execution change, verify the actual source and destination routes on the same force backend. |
 
 Before enabling a combination by default, exercise its applicable R01–R07
 parts together on an actual trajectory. Verify the supported S10
@@ -334,6 +350,9 @@ each requested model and backend.
 
 At M03 agree on model fingerprints, numerical settings, timestep and
 event order before the first dependent write. Allow unequal local capacities.
+Exercise one rank failing preflight and, separately, one failing resource
+staging after all ranks pass preflight. Apply the [collective startup checks](../TESTING.md#r04a-fresh-trajectory-startup).
+
 All ranks join reads that may trigger model evaluation in the same order.
 Return owned results keyed by global ID. Gather or shard explicitly. A single writer consumes only
 delivered snapshots. Use a validated reference for M03 and repeat with

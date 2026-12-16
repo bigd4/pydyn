@@ -150,6 +150,24 @@ compare the applied load, reference cell, first resumed step and next
 deposition with uninterrupted controls. Loading must consume no model
 evaluation or deposition.
 
+For P02, run the following MetaD cases with both unified NPZ and paired MD
+checkpoints. Save the NPT production run at step 4 with deposition every
+two steps. Start each production run in one of three ways.
+
+- Start NPT directly as a control.
+- Run Nosé–Hoover NVT and pass `state.copy()` to NPT with a compatible
+  thermostat.
+- Copy a populated NPT state and call
+  `state_copy.remove_extension("mttk_barostat")`
+  before starting NPT with a fresh piston.
+
+Exit and restore each in a fresh process using an NPT driver built from
+the same atoms without preinstalled extensions. Also restore the direct
+NPT file on a fresh driver with a compatible thermostat copied from a
+separate NVT run. Match temperature, degrees of freedom and chain settings.
+Compare the saved state and step 5 against each workflow's continuous
+control. Verify exactly one new deposition at step 6.
+
 P06 establishes the reference for R05 and R06c. Follow the
 [directional NPT workflow](docs/user_manual.md#directional-npt) with
 independent constant x and y targets (`couple="none"`). After the cell
@@ -183,6 +201,7 @@ inputs and seeds.
 | --- | --- |
 | P02, PIMD MTK NPT and NPH | Call `initialize()` with `RingPolymerExtension(P=4)` and an empty initializer list, with and without `trajectory_seed`. Require a diagnostic naming the missing initializer. Append `RingPolymerInitializer()` and compare first-step bead positions, momenta and the next noise draw where applicable. Also start from populated beads without resampling. |
 | P02, standalone MC | Omit the temperature separately at `initialize()`, first `step()` and first `run(1)`. Set `target_temp` to 300 K and compare the first sweep, attempts, acceptance decisions, spins and next draw. Verify that `run(0)` neither starts sampling nor advances progress. |
+| R04a, NVE with Maxwell initialization | Call `initialize()` with `MaxwellBoltzmannDistribution()` and no context temperature. Reject during preflight before drawing velocities. Set `sim.context.target_temp` to 300 K, retry and compare momenta and the first step. |
 | Resource staging | Exercise an allocation failure before scientific initialization. Check that temporary resources can be released safely and the retry matches the control. Uncertain cleanup requires a lock. |
 | Partial startup or first attempt | Check a failure to open a `TableLogger` file after velocity initialization and a model error during the first MC trial. Even at zero completed steps or sweeps, preserve the first error and reject reinitialization, preparation, continuation and saving where exposed. Check the same lock for a failing custom initializer with unknown effects. |
 | Minimization | Compare a first FIRE iteration via `step()` and `run(1)` from a nonconverged structure. For an initially converged structure verify that `run(1)` reports zero iterations. |
@@ -192,8 +211,48 @@ Use P07c to check scope before startup and restore writes. In P08 compare
 explicit `sim.prepare()` and implicit preparation. Count one initialization
 and no extra draws, commits or progress from warmup. Repeat the applicable
 checks for R06b streams and R06c recovery. In R07b reject a known infeasible
-budget before scientific writes or draws. In M03 fail preflight on one
-rank and verify that no rank begins scientific initialization.
+budget before scientific writes or draws.
+
+In M03 exercise two separate failures on two GPUs. First reject one rank
+at preflight. Then let all ranks pass preflight but fail an allocation on
+one rank during staging while its peer is ready. In both cases verify zero
+draws, trajectory writes and step-zero commits on every rank. Check that
+all ranks discard staged resources and agree before retry. Compare a safe
+retry with a clean start. Lock the trajectory across ranks if cleanup or
+the absence of scientific effects is uncertain.
+
+### R06. Self-describing checkpoints
+
+Apply [S08](docs/architecture.md#r06-self-describing-checkpoints) to each
+supported R06c workflow. Save to disk, exit and use a fresh process for
+each restore. Reconstruct automatically with only the required external
+models, explicit bindings and execution settings. Separately restore on
+a fresh configured driver. Use the same continuous control for both.
+
+1. Check format and producer versions, scientific configuration, field
+   metadata, payload sizes and integrity. Compare cell, periodicity, units
+   and atom fields by global ID. Verify one history per owner, named slots and aliases,
+   independent storage and exact scientific operation order. For NPT,
+   restore from the [three production starts](#nonhydrostatic-npt-restart)
+   without replaying equilibration. Exercise pending and applied pressure
+   changes separately.
+2. Compare the saved boundary, first resumed step, next scheduled event
+   and short-window endpoint. Check driver and conditions clocks, counters,
+   controls, next draws, history and the first use of each retained force
+   packet where applicable. Check for zero startup draws, no repeated updates
+   or depositions and no reevaluation of a restored packet. Compare energy,
+   force, virial and ensemble observables against independent references
+   under [scientific acceptance](#scientific-acceptance).
+   Join output segments and check global cadence, intact old files and
+   no missing or repeated rows.
+3. Try a missing external model, different model contents at the same path,
+   a different force backend, incompatible chain length, changed fixed
+   weight and an omitted required callback binding where applicable. Reject
+   before mutation and identify the mismatch. Accept matching model
+   contents at a new path. Use an incomplete file transfer to check
+   integrity rejection. Exercise the [S10 publication failures](docs/architecture.md#s10-evidence-and-release-decisions)
+   and resume the previous generation. Keep same-layout restart separate
+   from qualified execution changes and S09 redistribution.
 
 ### Checks by task
 
