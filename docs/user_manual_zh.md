@@ -248,11 +248,15 @@ winding，整晶胞运动仍会触发安全检查。
 CuPy 13.6.0 FP64 LU 接口；其他版本、未知接口或开启 linalg 错误检查时保留
 经检查的 Python/CuPy 路径。该限制不影响普通 MD 的使用。
 
-配置在任何写入前被拒绝时，可在同一模拟上修正。PIMD MTK 的珠数组尚未填充且初始化器
+只有驱动器在预检时拒绝配置，并能确定尚未修改状态或抽取随机数，才可在同一实例上
+修正后重试。PIMD MTK 的珠数组尚未填充且初始化器
 列表为空时，可向 `sim.initializer` 追加 `RingPolymerInitializer()` 后重试，指定了
 `trajectory_seed` 时同样适用。独立 MC 首次漏设温度时，补上 `mc.context.target_temp`
-即可重试 `initialize()`、`step()` 或 `run(1)`。如果在珠或采样器初始化后出错，
-即使计数为零也须重新构造实例。
+即可重试 `initialize()`、`step()` 或 `run(1)`。
+
+一旦调用了 MD 初始化器或 MC 采样器，启动失败就会锁定实例，即使步数仍为零。
+例如，NVE 中的 `MaxwellBoltzmannDistribution()` 和上下文都未指定温度时，
+初始化器会在抽取动量前报错。此时请补上温度并新建模拟。
 
 传播开始后，如果力计算、更新或
 历史提交失败，`step_count` 和 `time` 保留在上一个完成步。如果提交后观察、日志、
@@ -1376,6 +1380,11 @@ driver.restore_checkpoint("outputs/latest.npz")
 driver.run(12 - driver.step_count)
 driver.save_checkpoint("outputs/latest.npz")
 ```
+
+如果 NPT 生产段沿用了 NVT 的恒温链，或在 NPT 状态副本上更换过活塞，
+可以直接用相同配置的新 NPT 模拟恢复该生产段。统一 NPZ 与配对 MD v2
+都会恢复保存的恒温链和活塞，无需重跑平衡段。自行注册的其他扩展名和
+共享关系仍须保持一致。
 
 对于 MD 和 MC，`run(n)` 继续执行 `n` 步或 sweep。目标是总步数时，减去恢复后的 `step_count`。
 `checkpoint_every(interval, path)` 在全局已完成步数达到间隔的整数倍时保存。

@@ -236,12 +236,18 @@ currently require the verified CuPy 13.6.0 FP64 LU interface. Other versions,
 unknown interfaces and explicit linalg error checking retain checked Python/CuPy
 execution; ordinary MD remains available.
 
-You can correct a configuration rejected before any writes on the same
-simulation. For PIMD MTK with unpopulated beads and no initializers, append
+Retry on the same instance only when the driver rejects a setting during
+preflight and can rule out state changes and random draws.
+For PIMD MTK with unpopulated beads and no initializers, append
 `RingPolymerInitializer()` to `sim.initializer` and retry, including when using
 `trajectory_seed`. For standalone MC, set a missing `mc.context.target_temp`
-and retry `initialize()`, `step()` or `run(1)`. If setup fails after bead or
-sampler initialization, start fresh even if the counter is zero.
+and retry `initialize()`, `step()` or `run(1)`.
+
+Once an MD initializer or MC sampler has been called, a setup failure locks
+the instance even at step zero. For example, in NVE, if neither
+`MaxwellBoltzmannDistribution()` nor the context specifies a temperature,
+the initializer raises before drawing momenta. Set the temperature and
+create a fresh simulation.
 
 Once propagation starts, a force, update or history failure leaves
 `step_count` and `time` at the previous completed step. If observation, logging,
@@ -1583,6 +1589,13 @@ driver.restore_checkpoint("outputs/latest.npz")
 driver.run(12 - driver.step_count)
 driver.save_checkpoint("outputs/latest.npz")
 ```
+
+If you started an NPT segment with a thermostat copied from NVT or
+replaced the piston on a copy of an NPT state, you can restore that segment
+directly into a fresh matching NPT simulation. Both the driver NPZ and
+paired MD v2 formats recover the saved thermostat and piston. You can omit
+the earlier equilibration run. Preserve any additional extension names and
+sharing relationships you configured.
 
 For MD and MC, `run(n)` advances by another `n` steps or sweeps. Subtract the restored `step_count`
 when the requested target is a total. `checkpoint_every(interval, path)` saves

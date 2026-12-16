@@ -157,8 +157,9 @@ def test_mtk_initializes_p_only_ring_before_binding_piston(ensemble_type, root):
         sim = _mtk_sim(state, ensemble_type, root, [] if retry else [RingPolymerInitializer()])
         if retry:
             before = state.copy()
-            with pytest.raises(ValueError, match="bead arrays are not populated"):
+            with pytest.raises(ValueError, match="bead arrays are not populated") as error:
                 sim.initialize()
+            assert "RingPolymerInitializer()" in str(error.value)
             assert not state.has_extension("mttk_barostat")
             assert ring.bead_r is ring.bead_p is None
             assert sim.step_count == 0 and sim.time == 0

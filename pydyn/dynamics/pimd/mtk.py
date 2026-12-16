@@ -240,7 +240,13 @@ class _PIMDMTKPressureEnsemble(PIMDBase, _MTTKPressureEnsemble):
     def check_initializers(self, state, initializers):
         """An empty initializer list requires beads before any piston setup."""
         if not initializers:
-            _extension_geometry(state)._check_state_layout(state)
+            ring = _extension_geometry(state)
+            if ring.bead_r is None or ring.bead_p is None:
+                raise ValueError(
+                    "PIMD-MTK bead arrays are not populated. Append RingPolymerInitializer() "
+                    "to sim.initializer or supply both bead_r and bead_p."
+                )
+            ring._check_state_layout(state)
 
     def check_initial_entry(self, state, context):
         """Validate ring and pressure bindings before initializers can write momenta."""

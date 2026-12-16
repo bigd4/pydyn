@@ -381,8 +381,15 @@ deferred validation calls `_mark_failed(error)` even with no hooks. Lock before
 notifying each `on_error(sim, error)` once. Preserve the original exception
 through cleanup. Never restart a partial step. A failed commit suppresses
 observation and saving. Output failure preserves completed progress and
-discards pending saves. Pure configuration rejection before mutation permits
-correction on the same instance.
+discards pending saves.
+
+Allow correction on the same instance only for driver preflight failures
+known to precede state changes and random draws. Check for missing PIMD MTK
+bead initialization before wrapping the initializer list for `trajectory_seed`,
+and check standalone MC temperature before calling the sampler. In MD, set
+`writes_started` before invoking an initializer or `extend_state`. A missing
+temperature reported inside `MaxwellBoltzmannDistribution()` therefore locks
+the simulation even when the initializer has drawn no momenta.
 
 ## Force Property Protocol
 
@@ -1656,6 +1663,13 @@ with the saved piston before manifest publication and again before restore.
 Validate the applied load without rebinding. Only the next pressure entry
 may bind a pending target. The paired adapter still owns the sampling file,
 physical identity, routing checks and output directories.
+
+For NPZ and paired MD v2, match exact built-in extensions by their full
+set of named slots, type and state contract. Align each payload with its
+owner for both staging and in-place restore. Keep operators, hooks, updaters
+and unknown owners in order. At publication, rebuild unaliased built-in
+chains and pistons from their operators on a private copy. Preserve
+caller-supplied extensions and shared slots.
 
 Check the original PIMD initializer list before wrapping it for seeded
 execution. Check standalone MC's initial temperature before entering the

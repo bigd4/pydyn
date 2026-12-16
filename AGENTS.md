@@ -90,9 +90,17 @@
 - Share MD condition clocks, applied targets and piston validation between
   driver and paired saves. Stage before publication and restore. Keep a
   requested pressure change pending until its normal binding boundary.
+- For NPZ and paired MD v2, match exact built-in extension owners by all
+  named slots, aliases, type and state contract. Keep descriptor and payload
+  aligned through staging and restore. Preserve operator, hook, updater and
+  unknown-owner order. Stage unaliased generated chains and pistons on a
+  private State as a fresh reader would.
+- Preserve the first exception in frontend examples. Clear the execution
+  plan only on success. Cleanup errors still propagate after successful work.
 - Check PIMD initializer presence before seeded wrapping and standalone MC
-  temperature before the first sweep. Allow correction before scientific
-  effects. Keep the failure lock after possible writes or draws even at zero.
+  temperature before the first sweep. Diagnose missing bead initialization
+  with `RingPolymerInitializer()`. Allow correction only at safe preflights.
+  Keep the failure lock after possible writes or draws even at zero.
 - Keep atomic frame extraction independent of the driver, ensemble, force model
   and GPU runtime. Read only the shared core arrays and step. Preserve physical
   units and missing momenta or masses when exposing velocities or converting to ASE.
