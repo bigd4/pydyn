@@ -79,3 +79,8 @@ def test_deposition_and_paired_writer_recovery(tmp_path, failure):
 def test_paired_restart_at_metad_pressure_change(tmp_path):
     """Cover both callback orders and a manual save after pressure binding."""
     _run_checkpoint_worker("bias_pressure", tmp_path)
+
+
+def test_metad_paired_and_unified_restart_with_fresh_piston(tmp_path):
+    """Direct NPT, copied NVT and copied NPT with a replacement piston."""
+    _run_checkpoint_worker("bias_piston", tmp_path)

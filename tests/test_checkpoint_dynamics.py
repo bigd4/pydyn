@@ -48,3 +48,37 @@ def test_md_checkpoint_continues_in_fresh_process(tmp_path, kind):
             assert joined.shape == expected.shape, field
             for step, (actual, reference) in enumerate(zip(joined, expected), 1):
                 assert actual.tobytes() == reference.tobytes(), f"step {step}, {field}"
+
+
+def test_npt_restore_preserves_thermostat_aliases_across_registration_order(tmp_path):
+    """Two names for the same bath must stay shared after a staged restart."""
+    from tests.checkpoint_workers.dynamics import make
+
+    def configured(*names):
+        warm = make("nhc")
+        warm.run(1)
+        bath = warm.state.nh_thermostat.copy()
+        warm.finalize()
+        sim = make("npt_pressure_edit")
+        for name in names:
+            sim.state.register_extension(bath, name=name)
+        return sim, bath
+
+    original, _ = configured("nh_thermostat", "particle_bath")
+    original.run(2)
+    path = original.save_checkpoint(tmp_path / "aliased.npz")
+    restored, bath = configured("particle_bath", "nh_thermostat")
+    restored.restore_checkpoint(path)
+    assert restored.state.particle_bath is restored.state.nh_thermostat is bath
+    original.step()
+    restored.step()
+    np.testing.assert_array_equal(bath.eta.get(), original.state.nh_thermostat.eta.get())
+    np.testing.assert_array_equal(restored.state.p.get(), original.state.p.get())
+
+    # An omitted registration in the restart script must fail before writes.
+    missing, _ = configured("nh_thermostat")
+    before = missing.state.r.get()
+    with pytest.raises(ValueError, match="component layout"):
+        missing.restore_checkpoint(path)
+    assert missing.step_count == 0 and not missing.state.has_extension("mttk_barostat")
+    np.testing.assert_array_equal(missing.state.r.get(), before)

@@ -173,6 +173,43 @@ def collect(sim):
     return {**progress, "evaluators": evaluator_payloads}
 
 
+def _align_md_components(saved, records, builtin_extensions):
+    """Match built-in extension owners by all their slots, never by insertion order."""
+    layout = [desc for desc, _ in records]
+
+    # An owner with a hook/operator role is still ordered. Only the local
+    # configured type can opt a pure extension into name-based matching.
+    def slots(desc):
+        return tuple(sorted(name for kind, name in desc["slots"] if kind == "extension"))
+
+    named = {slots(desc): desc for desc, owner in records
+             if type(owner) in builtin_extensions
+             and all(kind == "extension" for kind, _ in desc["slots"])}
+    matched = {}
+    ordered = []
+    for desc, payload in zip(saved["layout"], saved["payloads"]):
+        key = slots(desc)
+        if key not in named:
+            ordered.append((desc, payload))
+            continue
+        if key in matched:
+            raise ValueError("Duplicate MD checkpoint extension owner")
+        expected = named[key]
+        # Alias order is incidental, but the full set of roles, type and
+        # state contract must agree before associating a payload with a slot.
+        require_match({**desc, "slots": sorted(desc["slots"])},
+                      {**expected, "slots": sorted(expected["slots"])}, "component layout")
+        matched[key] = payload
+    if matched.keys() != named.keys() or len(ordered) + len(matched) != len(layout):
+        raise ValueError("Checkpoint mismatch at component layout or extension aliases")
+
+    remaining = iter(ordered)
+    aligned = [(desc, matched[slots(desc)]) if slots(desc) in matched else next(remaining)
+               for desc in layout]
+    require_match([desc for desc, _ in aligned], layout, "component layout")
+    return {**saved, "layout": layout, "payloads": [payload for _, payload in aligned]}
+
+
 def _stage_layout(sim, core, saved, conditions):
     """Create built-in initialization templates without touching the live State."""
     from ..state import (
@@ -211,16 +248,28 @@ def _stage_layout(sim, core, saved, conditions):
         template.load_state_dict(extensions["ring_polymer"], stage.state, conditions)
         install_template(ring, template)
 
-    extension_ops = (MTTKNPTBarostatOp, _NPHBarostatOp, PIMDMTKBarostatOp,
-                     NoseHooverChainThermostatOp, TSPINNoseHooverChainThermostatOp)
-    for op, _ in sim.ensemble.op_list:
-        if type(op) in extension_ops:
-            op.extend_state(stage.state, conditions)
+    extension_ops = {
+        MTTKNPTBarostatOp: MTTKBarostatExtension,
+        _NPHBarostatOp: MTTKBarostatExtension,
+        PIMDMTKBarostatOp: MTTKBarostatExtension,
+        NoseHooverChainThermostatOp: NHThermostatExtension,
+        TSPINNoseHooverChainThermostatOp: TSPINNHThermostatExtension,
+    }
+    creators = [op for op, _ in sim.ensemble.op_list if type(op) in extension_ops]
+    if sim._initialized:
+        # Publication checks run on the writer. Exercise fresh-reader setup
+        # on its private copy, retaining caller-supplied slots and aliases.
+        generated = {extension_ops[type(op)] for op in creators}
+        for desc, ext in _components(stage):
+            if type(ext) in generated and desc["slots"] == [["extension", ext.descriptor]]:
+                stage.state.remove_extension(ext.descriptor)
+    for op in creators:
+        op.extend_state(stage.state, conditions)
 
     records = _components(stage)
-    require_match(saved["layout"], [descriptor for descriptor, _ in records], "component layout")
     staged_extensions = (CanonicalSpinExtension, SpinExtension, MTTKBarostatExtension,
                          NHThermostatExtension, TSPINNHThermostatExtension)
+    saved = _align_md_components(saved, records, (*staged_extensions, RingPolymerExtension))
     for (descriptor, ext), payload in zip(records, saved["payloads"]):
         if descriptor["slots"][0][0] == "extension" and type(ext) in staged_extensions:
             template = copy(ext)
@@ -231,8 +280,9 @@ def _stage_layout(sim, core, saved, conditions):
     check_entry = getattr(stage.ensemble, "check_step_entry", None)
     if check_entry is not None:
         check_entry(stage.state, conditions)
-    return {name: ext for name, ext in stage.state.iter_extensions()
-            if not sim.state.has_extension(name)}
+    new_extensions = {name: ext for name, ext in stage.state.iter_extensions()
+                      if not sim.state.has_extension(name)}
+    return new_extensions, saved
 
 
 def stage_md_state(sim, step, core, progress):
@@ -267,8 +317,8 @@ def stage_md_state(sim, step, core, progress):
     validate = getattr(sim.ensemble, "validate_resolved_targets", None)
     if validate is not None:
         validate(conditions)
-    new_extensions = _stage_layout(sim, core, saved, conditions)
-    return conditions, new_extensions
+    new_extensions, aligned = _stage_layout(sim, core, saved, conditions)
+    return conditions, new_extensions, aligned
 
 
 def validate_progress(sim, step, core, progress):
@@ -294,8 +344,7 @@ def restore(sim, step, core, progress, model_states=()):
 
 def restore_md_state(sim, step, core, progress, staged, *, model_states=(), evaluators=()):
     """Restore a validated boundary without replaying startup or changing load."""
-    conditions, new_extensions = staged
-    saved = progress["components"]
+    conditions, new_extensions, saved = staged
     sim._check_commit_callbacks()
     try:
         vars(sim.state).update(core)

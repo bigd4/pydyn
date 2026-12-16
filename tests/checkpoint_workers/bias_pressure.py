@@ -24,10 +24,11 @@ def trajectory(artifact):
     return sim, bias
 
 
-def check_boundary(sim, bias, step, calls, *, prepared=False):
+def check_boundary(sim, bias, step, calls, *, prepared=False, pressure_step=4):
     assert sim.step_count == bias.runtime.last_step == step
     assert sim.time == step * sim.dt
     assert bias.runtime.model_calls == calls
+    assert bias.runtime.revision == step + 1
     assert bias.runtime.state["saved_cv_nums"].item() == step // 2
     # Preparation can bind the new load without advancing the trajectory.
     start = step if prepared else step - 1
@@ -35,14 +36,15 @@ def check_boundary(sim, bias, step, calls, *, prepared=False):
     requested = sim.context.resolve(step=step, time=sim.time)
     pressure = pressure_to_eVA3(1.0, "GPa")
     assert requested.target_stress == dict.fromkeys("xyz", pressure)
-    applied = pressure if start >= 4 else 0.0
+    applied = pressure if start >= pressure_step else 0.0
     assert sim.conditions.target_stress == dict.fromkeys("xyz", applied)
     piston = sim.state.mttk_barostat
     np.testing.assert_array_equal(cp.asnumpy(piston.reference_target_stress), applied * np.eye(3))
 
 
 def snapshot(sim, bias):
-    frame = {key: cp.asnumpy(getattr(sim.state, key)) for key in ("r", "p", "box")}
+    fields = ("r", "p", "m", "box", "atomic_number", "pbc")
+    frame = {key: cp.asnumpy(getattr(sim.state, key)) for key in fields}
     for name, extension in sim.state.iter_extensions():
         for key, value in extension.state_dict(sim.state, sim.conditions).items():
             if value is not None:
