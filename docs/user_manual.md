@@ -570,6 +570,12 @@ More advanced setups can route different properties to different providers via
 from a magnetic model. Canonical property names live in
 [`pydyn/forces/properties.py`](../pydyn/forces/properties.py).
 
+When you request named properties, explicit registrations take precedence over
+the default model. To compute several properties together, register the same
+instance for each one. Two instances that compare equal still receive separate
+requests and cache invalidations. After changing a prepared simulation's
+registrations, call `sim.prepare()` again.
+
 Only load HotPP model files from a trusted source: the optimized loader uses
 Python object deserialization (`torch.load(weights_only=False)`). A checksum
 can establish file identity, but does not make an untrusted model safe.

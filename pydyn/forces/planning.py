@@ -4,8 +4,8 @@ Plans expand requests, never move operations or decide that cached data is valid
 Actual input equality remains the provider's responsibility.
 """
 from dataclasses import dataclass
-from types import MappingProxyType
 
+from ._identity import IdentityMap
 from .cache import fields_intersect
 
 
@@ -62,16 +62,21 @@ def compile_force_plan(op_list):
             pending.clear()
             continue
         # All reads of a declared atomic op precede all its writes.
-        for key in list(pending):
+        for key, (provider, _) in list(pending.items()):
             if fields_intersect(getattr(op, 'modifies', None),
-                                getattr(key[1], 'cache_state_fields', None)):
+                                getattr(provider, 'cache_state_fields', None)):
                 del pending[key]
         for evaluator, provider, props in routes:
+            key = (id(evaluator), id(provider))
             if not getattr(provider, 'has_exact_cache', False):
-                pending.pop((evaluator, provider), None)
+                pending.pop(key, None)
                 continue
-            key = (evaluator, provider)
-            pending[key] = tuple(dict.fromkeys((*props, *pending.get(key, ()))))
-            steps[index].setdefault(evaluator, {})[provider] = pending[key]
-    return tuple(PlannedStep(MappingProxyType({e: MappingProxyType(p) for e, p in step.items()}))
-                 for step in steps)
+            _, later = pending.get(key, (provider, ()))
+            requested = tuple(dict.fromkeys((*props, *later)))
+            pending[key] = provider, requested
+            _, requests = steps[index].setdefault(id(evaluator), (evaluator, []))
+            requests.append((provider, requested))
+    return tuple(
+        PlannedStep(IdentityMap((e, IdentityMap(p)) for e, p in step.values()))
+        for step in steps
+    )

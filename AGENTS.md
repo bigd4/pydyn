@@ -246,6 +246,7 @@
 - Distinguish unknown dependencies or mutations (`None`) from explicitly empty sets. Default force caching requires complete state/context dependencies and parameter keys, with exact input equality.
 - Full result invalidation must reach every provider, including providers with no State dependencies. Cache snapshots must preserve container types and independently copy nested mutable inputs.
 - Result invalidation must not replace independent neighbor-list safety checks. Optimized integrators must own saved forces and receive external state-mutation notifications.
+- Keep force-property grouping, request lookahead and invalidation keyed by evaluator and provider identity. Preserve explicit routes, first-use order and unhashable providers. Retain owners while using their IDs. MC local energy differences require one actual provider for all requested terms.
 - Property planning may expand requests only within explicitly declared read-before-write operators and provider input lifetimes; preserve operation order, time coefficients, and opaque predictor evaluations.
 
 ## Path-integral molecular dynamics
