@@ -49,6 +49,18 @@ def stress_schedules(target):
     return {} if target is None else target._schedules
 
 
+_NATIVE_REBUILD_SCHEDULE = (0, 1, True, True)
+
+
+def _rebuild_schedule(service):
+    # SharedNeighborList first creates its Python Verlet list on a query such
+    # as get_conserved_energy(). Until then the same default schedule applies.
+    master = service._master
+    if master is None:
+        return _NATIVE_REBUILD_SCHEDULE
+    return master.delay, master.every, master.check, master.safety_check
+
+
 def native_support(sim, instructions=None):
     evaluator, reason = resident_evaluator(sim.ensemble)
     if reason:
@@ -130,8 +142,7 @@ def native_support(sim, instructions=None):
     service = physical.neighbor_list.service
     if type(service) is not SharedNeighborList or not binding.check_neighbor_service(service):
         return 'Native loop requires one shared neighbor service'
-    master=service._master
-    if master is not None and (master.delay,master.every,master.check,master.safety_check)!=(0,1,True,True):
+    if _rebuild_schedule(service) != _NATIVE_REBUILD_SCHEDULE:
         return 'Custom neighbor rebuild schedules retain Python execution'
     return None
 
@@ -363,7 +374,7 @@ class ResidentExecution:
         return (runtime_methods(self.sim,target),self.sim.context.target_temp,repr(stress_schedules(target)),
                 tuple(id(function(getattr(p,k))) for k in nep_methods),
                 self.binding.key(),
-                (s._master.delay,s._master.every,s._master.check,s._master.safety_check) if s._master is not None else None,
+                _rebuild_schedule(s),
                 p.cache_parameter_key(),id(p._candidates), s.cutoff,s.skin,s.cell_policy,
                 self.barostat.reference_hydrostatic_pressure if self.barostat is not None else None,
                 tuple((name,tuple((k,repr(v)) for k,v in sorted(vars(ext).items())
