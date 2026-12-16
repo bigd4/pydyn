@@ -9,6 +9,8 @@ from pydyn.plugins import ForcePlugin
 from pydyn.dynamics.hooks import SimulationHook
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from pydyn.forces.base import ForceModel
+from pydyn.forces._validation import validate_neighbor_coverage
+from pydyn.forces.cache import neighbor_parameter_key
 from pydyn.forces.evaluator import ForceEvaluator, ForceRegistry, _EXECUTION_ORIGINALS as _BASE_EVALUATOR_ORIGINALS
 from pydyn.forces.composite import LinearCombinationForceModel
 from pydyn.forces.ml import cupy_to_torch, torch_to_cupy
@@ -48,9 +50,7 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
         self.debug_neighbor_checks = debug_neighbor_checks
         self._expected_numbers = None
         self._checked_inputs = False
-        cutoff = getattr(neighbor_list, "rc", getattr(neighbor_list, "cutoff", None))
-        if cutoff is None or not math.isclose(float(cutoff), config.neighbor_rc, rel_tol=0, abs_tol=1e-12):
-            raise ValueError("Sampling neighbor cutoff must equal the declared neighbor_rc")
+        self.validate_neighbor_binding()
         self._sim = None
         self._active = False
         self._dirty = False
@@ -60,6 +60,16 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
         self._failed = False
         self._packet_step = -1
         self._owned_evaluators = ()
+
+    def validate_neighbor_binding(self, properties=(), *, state=None):
+        required = self.runtime.config.neighbor_rc
+        radius = validate_neighbor_coverage(
+            self.neighbor_list, required, consumer="Sampling", explicit_images=False, state=state)
+        if not math.isclose(radius, required, rel_tol=0, abs_tol=1e-12):
+            raise ValueError("Sampling neighbor cutoff must equal the declared neighbor_rc")
+        if state is not None and self._sim is None:
+            # Reject unsupported starting cells before initialization writes.
+            self._check_cell(state)
 
     def start_output_segment(self):
         if self.runtime.log_dir is not None:
@@ -157,7 +167,8 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
         # A completed force packet precedes that step's history deposition.
         # Preserve it for the next first kick; geometry notification advances
         # the packet generation even when coordinates remain exactly equal.
-        return (self.runtime.fingerprint, vars(self.runtime.config), self._packet_step)
+        return (self.runtime.fingerprint, vars(self.runtime.config), self._packet_step,
+                neighbor_parameter_key(self.neighbor_list))
 
     def neighbor_request(self):
         from pydyn.neighbors import NeighborRequest
@@ -234,6 +245,10 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
             raise ValueError("Atom count/order/species differs from SamplingConfig")
         if checked_neighbors:
             return  # The exact built-in view checks current PBC/cell/images below.
+        self._check_cell(state)
+
+    def _check_cell(self, state):
+        cfg = self.runtime.config
         if not bool(cp.all(cp.asarray(state.pbc))) or cp.asarray(state.pbc).shape != (3,):
             raise ValueError("pyGAS ABI v1 bridge requires full three-dimensional PBC")
         box = state.box
@@ -252,6 +267,7 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
             raise ValueError("Geometry changed without a supported integration notification")
 
     def _inputs(self, state):
+        self.validate_neighbor_binding()
         self._checked_inputs = False
         checked = (not self.debug_neighbor_checks and type(self.neighbor_list) is NeighborView
                    and self.neighbor_list._request == self.neighbor_request())
@@ -361,6 +377,9 @@ class _RoutedForceModel(ForceModel):
         super().__init__()
         self.evaluator = evaluator
         self._refresh_routing()
+
+    def validate_neighbor_binding(self, properties, *, state=None):
+        self.evaluator.validate_neighbor_binding(properties, state=state)
 
     def _refresh_routing(self):
         # The legacy registry is mutable outside prepared execution. Its
@@ -480,7 +499,8 @@ class BiasedForceEvaluator(ForceEvaluator):
 
 
 _ROUTED_ORIGINALS = {name: getattr(_RoutedForceModel, name) for name in
-    ('_refresh_routing', 'compute', 'cache_parameter_key', 'invalidate_results', 'begin_batch', 'end_batch')}
+    ('_refresh_routing', 'validate_neighbor_binding', 'compute', 'cache_parameter_key',
+     'invalidate_results', 'begin_batch', 'end_batch')}
 
 
 _LEGACY_EVALUATOR_ORIGINALS = dict(_BASE_EVALUATOR_ORIGINALS,
@@ -488,10 +508,10 @@ _LEGACY_EVALUATOR_ORIGINALS = dict(_BASE_EVALUATOR_ORIGINALS,
 
 
 _RESIDENT_ORIGINALS = {name: getattr(PyGASForceModel, name) for name in
-    ('validate', 'on_initialize', 'before_step', 'after_step',
+    ('validate', 'validate_neighbor_binding', 'on_initialize', 'before_step', 'after_step',
      'force_evaluators', 'state_dict', 'load_state_dict', 'cache_parameter_key', 'invalidate_results',
      'geometry_changed', 'compute', '_evaluate',
-     '_inputs', '_check_geometry', '_assert_geometry', '_set_results')}
+     '_inputs', '_check_geometry', '_check_cell', '_assert_geometry', '_set_results')}
 
 
 # Error hooks run at the checked failure boundary, rather than in native MD.

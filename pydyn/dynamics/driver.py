@@ -11,6 +11,7 @@ from numbers import Integral
 import time
 
 from .._driver_checkpoint import CheckpointDriver
+from ..forces._validation import validate_provider_neighbors
 from ..forces.cache import normalize_fields
 from ..forces.ownership import component_evaluators, distinct_evaluators
 
@@ -20,7 +21,6 @@ from ..observers import (
     finalize_observers,
     initialize_observers,
     notify_observer,
-    notify_observers,
 )
 from ..protocols import (
     EnsembleLike,
@@ -188,6 +188,36 @@ class Simulation(CheckpointDriver):
         return [op for op, _ in getattr(self.ensemble, "op_list", ())
                 if "mttk_barostat" in getattr(op, "required_extensions", ())]
 
+    def _force_requests(self):
+        """Use the same routes for neighbor preflight and property validation."""
+        for updater in self.updaters:
+            requests = getattr(updater, "force_requests", None)
+            if callable(requests):
+                yield from requests()
+        operators = getattr(self.ensemble, "op_list", ())
+        if not operators:
+            evaluator = getattr(self.ensemble, "force_evaluator", None)
+            if evaluator is not None:
+                yield evaluator, getattr(self.ensemble, "required_properties", ())
+            return
+        for op, _ in operators:
+            properties = getattr(op, "required_properties", ())
+            evaluator = getattr(op, "force_evaluator", None)
+            if evaluator is None:
+                evaluator = getattr(self.ensemble, "force_evaluator", None)
+            if properties and evaluator is not None:
+                yield evaluator, properties
+
+    def _validate_neighbor_bindings(self):
+        """Check metadata before a thermostat or another operator can write."""
+        requests = {}
+        for evaluator, properties in self._force_requests():
+            if properties:
+                _, requested = requests.setdefault(id(evaluator), (evaluator, []))
+                requested.extend(properties)
+        for evaluator, properties in requests.values():
+            validate_provider_neighbors(evaluator, tuple(dict.fromkeys(properties)), state=self.state)
+
     def _check_step_entry(self, state, conditions):
         if self._execution_plan is not None:
             from ._execution import custom_conditions
@@ -244,6 +274,7 @@ class Simulation(CheckpointDriver):
         if self._initialized:
             return
 
+        self._validate_neighbor_bindings()
         self._validate_mtk_entry()
         if self.hooks:
             try:
@@ -275,19 +306,8 @@ class Simulation(CheckpointDriver):
         if hasattr(self.ensemble, "validate_state"):
             self.ensemble.validate_state(self.state)
 
-        operators = getattr(self.ensemble, "op_list", ())
-        if operators:
-            for op, _ in operators:
-                properties = getattr(op, "required_properties", ())
-                evaluator = getattr(op, "force_evaluator", None)
-                if evaluator is None:
-                    evaluator = getattr(self.ensemble, "force_evaluator", None)
-                if properties and evaluator is not None:
-                    evaluator.validate_properties(properties)
-        else:
-            evaluator = getattr(self.ensemble, "force_evaluator", None)
-            if evaluator is not None:
-                evaluator.validate_properties(getattr(self.ensemble, "required_properties", ()))
+        for evaluator, properties in self._force_requests():
+            evaluator.validate_properties(properties)
 
         for constraint in conditions.constraints:
             constraint.apply(self.state, conditions)
@@ -345,6 +365,8 @@ class Simulation(CheckpointDriver):
         if backend not in ("auto", "device"):
             raise ValueError("backend must be auto or device")
         start = time.perf_counter()
+        if optimize and self._initialized:
+            self._validate_neighbor_bindings()
         self._clear_execution_plan()
         if not optimize:
             return {
@@ -418,6 +440,7 @@ class Simulation(CheckpointDriver):
         if self._failed:
             raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
         if self._initialized and not from_run:
+            self._validate_neighbor_bindings()
             self._validate_mtk_entry()
         if self._execution_plan is not None and not self._prepared_run_depth:
             self._execution_plan.validate()
@@ -481,12 +504,12 @@ class Simulation(CheckpointDriver):
                 self._execution_plan.validate()
 
         self._call_hooks("after_step", self)
-        if self._execution_plan is None:
-            notify_observers(self.observers, self)
-        else:
-            for observer in due_observers(self.observers, self.step_count):
-                notify_observer(observer, self)
+        for observer in due_observers(self.observers, self.step_count):
+            notify_observer(observer, self)
+            if self._execution_plan is not None:
                 self._execution_plan.validate()
+            # A callback can replace a view before the next step of this run.
+            self._validate_neighbor_bindings()
 
     def force_evaluators(self):
         """All declared force routes owned by this simulation's components."""
@@ -532,6 +555,8 @@ class Simulation(CheckpointDriver):
 
     def _run(self, nsteps):
         # A fresh positive-length run checks once, at initialization.
+        if self._initialized and nsteps > 0:
+            self._validate_neighbor_bindings()
         if self._initialized or nsteps <= 0:
             self._validate_mtk_entry()
         if self._execution_plan is not None:

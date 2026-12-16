@@ -1,9 +1,53 @@
 """Internal validation shared by force routing and composition."""
+import math
 from typing import Iterable, Optional
 
 from ..protocols import ForceProviderLike
 from .base import ForceModel
 from .properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+
+
+def validate_provider_neighbors(provider, properties, *, state):
+    """Preflight the selected route without evaluating it or importing a backend."""
+    validate = getattr(provider, "validate_neighbor_binding", None)
+    if callable(validate):
+        validate(properties, state=state)
+
+
+def validate_neighbor_coverage(neighbor_list, cutoff, *, consumer, list_type="full",
+                               require_cutoff=True, explicit_images=True, state=None):
+    """Check the bound view, never its master radius or rebuild skin.
+
+    Some legacy spin providers supply just a pair iterator. For those providers
+    check any declared limits and leave packet checks to the consumer.
+    """
+    if neighbor_list is None:
+        raise ValueError(f"{consumer} requires a bound neighbor list")
+    if not math.isfinite(cutoff) or cutoff <= 0:
+        raise ValueError(f"{consumer} requires a finite positive cutoff")
+    direction = getattr(neighbor_list, "list_type", "full")
+    if list_type is not None and direction != list_type:
+        raise ValueError(f"{consumer} requires a {list_type} neighbor list, got {direction!r}")
+    if explicit_images and getattr(neighbor_list, "image_mode", "explicit") != "explicit":
+        raise ValueError(f"{consumer} requires explicit periodic images")
+    supplied = getattr(neighbor_list, "cutoff", getattr(neighbor_list, "rc", None))
+    if supplied is None and not require_cutoff:
+        return None
+    try:
+        radius = float(supplied)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{consumer} neighbor list must declare a finite cutoff") from exc
+    if not math.isfinite(radius) or radius < cutoff:
+        raise ValueError(
+            f"{consumer} neighbor cutoff {radius!r} does not cover required cutoff {cutoff}"
+        )
+    if state is not None:
+        # Some lists only support one image per pair. Validate the present
+        # cell before integration and still check the actual cell at search.
+        check_images = getattr(neighbor_list, "validate_image_coverage", None)
+        if callable(check_images):
+            check_images(state)
+    return radius
 
 
 def declared_properties(model: ForceProviderLike) -> Optional[set]:
@@ -101,7 +145,8 @@ def validate_physical_packet(results, properties, state, *, provider_name):
     return packet
 
 
-def validate_neighbor_packet(packet, state, *, consumer, checked_internal=False):
+def validate_neighbor_packet(packet, state, *, consumer, checked_internal=False,
+                             allow_fp32_offsets=False):
     """Validate the common ``(i, j, Cartesian offsets)`` neighbor packet."""
     import cupy as cp
 
@@ -121,10 +166,12 @@ def validate_neighbor_packet(packet, state, *, consumer, checked_internal=False)
             )
     if idx_i.shape != idx_j.shape:
         raise ValueError(f"{consumer} neighbor index arrays must have identical shapes")
+    offset_types = (cp.float64, cp.float32) if allow_fp32_offsets else (cp.float64,)
     if (not isinstance(offsets, cp.ndarray) or offsets.shape != (idx_i.size, 3)
-            or offsets.dtype != cp.float64 or offsets.device.id != device):
+            or offsets.dtype not in offset_types or offsets.device.id != device):
+        expected = "FP32 or FP64" if allow_fp32_offsets else "FP64"
         raise ValueError(
-            f"{consumer} neighbor offsets must be an FP64 CuPy array with shape "
+            f"{consumer} neighbor offsets must be an {expected} CuPy array with shape "
             "(edges, 3) on the state device"
         )
     if not checked_internal and idx_i.size and bool(cp.any(

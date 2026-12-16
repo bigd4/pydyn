@@ -111,6 +111,10 @@ class CudaNeighborList:
         """Current per-atom neighbor capacity of the CUDA buffers."""
         return self._capacity
 
+    def validate_image_coverage(self, state):
+        """Check that the current cell permits at most one image per pair."""
+        self._validate_state(state)
+
     def _validate_state(self, state):
         """Reject incompatible states and unsupported periodic small cells."""
         if state.N != self.N:

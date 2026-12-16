@@ -117,6 +117,25 @@ with the same non-FMA FP64 arithmetic, then applies the original FP32 type-depen
 radial/angular cutoffs. It must filter the entire candidate graph (including skin
 and larger shared requests); candidate capacity remains a safe allocation bound.
 
+At initialization, positive-length `run`, direct `step`, preparation and
+after each observer callback, `Simulation` checks requests along the actual
+operator routes. Embedded MC declares its energy route through
+`force_requests()` on the updater. Wrappers pass the properties their
+children read and the current state to the optional
+`validate_neighbor_binding(properties, *, state=None)` check. A list
+restricted to one image per pair can implement `validate_image_coverage(state)`.
+The legacy CUDA list checks the cell at public entry and again at search.
+Continuous inner steps without callbacks avoid a second driver traversal.
+Providers check their own bindings at consumption, including direct calls.
+
+Custom HotPP lists must declare `list_type="full"` and `cutoff` or `rc`.
+Supply integer indices and finite FP32 or FP64 Cartesian offsets on the
+state device. External packets undergo bounds and finiteness checks before
+indexing or adding bead offsets. The provider must supply all periodic
+images in range. Filtering a wider list removes excess edges before edge
+budgets and model input construction. It cannot recover missing edges.
+Correctly sized built-in lists retain their native cutoff arithmetic.
+
 `SharedNeighborList.bind` gathers every explicit `NeighborRequest` before
 attaching views and rejects unsupported or already-running components. A
 trajectory-local master Verlet graph uses max cutoff plus skin. Exact geometry

@@ -11,7 +11,7 @@ from pydyn.dynamics.pimd.beadforce import BeadForceEvaluator, BeadView
 from pydyn.forces import ForceEvaluator
 from pydyn.forces.hotpp_force import MiaoForceModel
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
-from pydyn.neighbors import SmallCellNeighborList, VerletCudaNeighborList
+from pydyn.neighbors import SharedNeighborList, SmallCellNeighborList, VerletCudaNeighborList
 from pydyn.state import RingPolymerExtension, State
 
 PROPS = (POTENTIAL_ENERGY, FORCES, VIRIAL)
@@ -86,6 +86,97 @@ def compare(actual, expected):
         cp.testing.assert_allclose(actual.require(prop), expected.require(prop), rtol=2e-6, atol=2e-6)
 
 
+def periodic_pair():
+    state = ring(2)
+    state.box = cp.diag(cp.asarray([4., 10., 10.]))
+    state.pbc = cp.asarray([True, False, False])
+    coords = state.ring_polymer.bead_r
+    coords[:] = 0.
+    coords[:, 1, 0] = cp.asarray([1.9, 1.5])
+    state.r = coords.mean(axis=0)
+    return state
+
+
+def test_legacy_minimum_image_cell_checked_before_thermostat(model_file):
+    from pydyn import SimulationContext
+    from pydyn.dynamics import NVTBerendsen, Simulation
+
+    cuda = pytest.importorskip("pydyn.neighbors.cuda_neighbor")
+    for height, neighbors in ((6., cuda.CudaNeighborList(2, 16, 2.3)),
+                              (4., SmallCellNeighborList(2.3)),
+                              (4., cuda.CudaNeighborList(2, 16, 2.3))):
+        state = State(r=cp.asarray([[0., 0., 0.], [1.9, 0., 0.]]),
+                      p=cp.asarray([[10., 1., 2.], [-10., -1., -2.]]), m=cp.ones(2),
+                      box=cp.diag(cp.asarray([height, 10., 10.])), pbc=cp.ones(3, dtype=bool),
+                      atomic_number=cp.asarray([1, 2]))
+        model = MiaoForceModel(neighbors, model_file)
+        sim = Simulation(state, SimulationContext(target_temp=300., constraints=[]),
+                         .0001, [], NVTBerendsen(.1, ForceEvaluator.from_model(model)))
+        if height == 4. and isinstance(neighbors, cuda.CudaNeighborList):
+            r, p = state.r.copy(), state.p.copy()
+            with pytest.raises(ValueError, match="periodic cell height"):
+                sim.run(1)
+            assert sim.step_count == sim.time == 0
+            cp.testing.assert_array_equal(state.r, r)
+            cp.testing.assert_array_equal(state.p, p)
+        else:
+            sim.run(1)
+            assert sim.step_count == 1
+
+
+def test_short_hotpp_view_fails_before_search_or_forward(model_file, monkeypatch):
+    # The master and even the short radius plus skin cover the 2.1 A image.
+    # The selected view itself would omit it.
+    service = SharedNeighborList({"short": 2., "wide": 3.}, skin=.4)
+    model, evaluator = make(model_file, 2, neighbor=service.view("short"))
+    calls = count_calls(model, monkeypatch)
+    state = periodic_pair()
+    views = [BeadView(state, b) for b in range(2)]
+    with pytest.raises(ValueError, match="cutoff"):
+        model.compute(views[0], None, properties=PROPS)
+    with pytest.raises(ValueError, match="cutoff"):
+        model.compute_batch(views, None, properties=PROPS)
+    with pytest.raises(ValueError, match="cutoff"):
+        evaluator.evaluate(state)
+    assert service.geometry_count == 0 and calls == []
+
+
+@pytest.mark.parametrize("size", [1, 2])
+@pytest.mark.parametrize("source", ["matching", "wide", "verlet", "small-cell"])
+def test_hotpp_physical_images_before_edge_budget(model_file, monkeypatch, size, source):
+    model = MiaoForceModel(None, model_file, bead_batch_size=size,
+                           bead_batch_max_edges=6 if size == 2 else None)
+    if source in ("matching", "wide"):
+        service = SharedNeighborList({"matching": model.neighbor_request(), "wide": 3.})
+        model.neighbor_list = service.view(source)
+    elif source == "verlet":
+        model.neighbor_list = VerletCudaNeighborList(2, 16, 3., skin=.4)
+    else:
+        model.neighbor_list = SmallCellNeighborList(3.)
+    evaluator = BeadForceEvaluator(ForceEvaluator.from_model(model), PROPS)
+    forward = model.run_model
+    edges = []
+
+    def count_edges(data, properties):
+        edges.append(data["idx_i"].numel())
+        return forward(data, properties)
+
+    monkeypatch.setattr(model, "run_model", count_edges)
+    packet = evaluator.evaluate(periodic_pair())
+    # The 4 A period gives displacements (1.9, -2.1) and (1.5, -2.5).
+    # Only -2.5 lies outside the model radius. Each image contributes both
+    # directions with weight 0.03. The cell term is .001 * (400 + 4 + 1).
+    assert edges == ([4, 2] if size == 1 else [6])
+    squared = np.array([1.9**2 + 2.1**2, 1.5**2])
+    forces = np.zeros((2, 2, 3))
+    forces[:, 0, 0] = .06 * np.array([1.9 - 2.1, 1.5])
+    forces[:, 1, 0] = -forces[:, 0, 0]
+    virials = np.zeros((2, 3, 3))
+    virials[:, 0, 0] = -.06 * squared
+    for prop, expected in zip(PROPS, (.03 * squared + .405, forces, virials)):
+        np.testing.assert_allclose(cp.asnumpy(packet.require(prop)), expected, rtol=2e-6, atol=2e-6)
+
+
 @pytest.mark.parametrize("props", [PROPS, (FORCES,), (POTENTIAL_ENERGY,), (VIRIAL,)])
 def test_skew_partial_pbc_shapes_subsets_and_tail(model_file, monkeypatch, props):
     state = ring()
@@ -115,6 +206,20 @@ def test_eight_bead_permutation_only_reorders_outputs(model_file):
         cp.testing.assert_allclose(shuffled.require(prop), packet.require(prop)[order], rtol=2e-6, atol=2e-6)
 
 
+def borrowed_ring(p=5):
+    """Realize the borrowed provider's 2, 4, 2, 0, 4 directed edge counts."""
+    state = ring(p)
+    state.box = cp.diag(cp.asarray([4., 10., 10.]))
+    state.pbc = cp.asarray([True, False, False])
+    coords = state.ring_polymer.bead_r
+    coords[:] = 0.
+    coords[:, 1, 0] = cp.asarray([1.2, 1.9, 1.5, 0., 1.8][:p])
+    if p > 3:
+        coords[3, 1, 1] = 3.
+    state.r = coords.mean(axis=0)
+    return state
+
+
 class BorrowedEdges:
     """Return changing views into the same buffers, including two images of each pair."""
     list_type = "full"
@@ -131,14 +236,14 @@ class BorrowedEdges:
         self.i[:] = cp.asarray([0, 1, 0, 1] if bead % 2 else [1, 0, 1, 0])
         self.j[:] = 1 - self.i
         self.offset.fill(0)
-        self.offset[2:, 0] = cp.asarray([1.7, -1.7])
+        self.offset[2:, 0] = cp.asarray([-4., 4.] if bead % 2 else [4., -4.])
         return self.i[:count], self.j[:count], self.offset[:count]
 
 
 def test_edge_budget_empty_graph_borrowed_storage_and_two_streams(model_file, monkeypatch):
     torch_stream = torch.cuda.Stream()
     cupy_stream = cp.cuda.Stream(non_blocking=True)
-    state = ring()
+    state = borrowed_ring()
     _, serial = make(model_file, neighbor=BorrowedEdges())
     expected = serial.evaluate(state)
     model, batch = make(model_file, 3, neighbor=BorrowedEdges(), bead_batch_max_edges=6)
@@ -262,12 +367,12 @@ def test_budget_and_spin_configuration_errors(model_file):
         make(model_file, 2, bead_batch_max_edges=-1)
     _, model = make(model_file, 3, neighbor=BorrowedEdges(), bead_batch_max_edges=3)
     with pytest.raises(ValueError, match="bead 1 has 4 edges"):
-        model.evaluate(ring())
+        model.evaluate(borrowed_ring())
 
 
 @pytest.mark.parametrize("problem", ["local-index", "nonfinite-offset", "virial-shape", "second-forward"])
 def test_failure_keeps_scalar_results_and_no_partial_packet(model_file, monkeypatch, problem):
-    state = ring()
+    state = borrowed_ring()
     neighbors = BorrowedEdges()
     model, batch = make(model_file, 3, neighbor=neighbors)
     model.compute(BeadView(state, 0), None, list(PROPS))
@@ -293,7 +398,10 @@ def test_failure_keeps_scalar_results_and_no_partial_packet(model_file, monkeypa
     with monkeypatch.context() as changes:
         changes.setattr(neighbors, "find_neighbor", graph)
         changes.setattr(model, "run_model", forward)
-        with pytest.raises((ValueError, RuntimeError), match="atom index|virial_p|second forward"):
+        error = {"local-index": "indices are outside the state atom range",
+                 "nonfinite-offset": "offsets must be finite",
+                 "virial-shape": "virial_p", "second-forward": "second forward"}
+        with pytest.raises((ValueError, RuntimeError), match=error[problem]):
             batch.evaluate(state)
     assert calls == ([3] if problem in ("local-index", "nonfinite-offset") else [3, 2])
     assert model.results is scalar_results and model.state is scalar_state
@@ -305,5 +413,5 @@ def test_single_bead_rejects_an_oversized_scalar_graph_before_forward(model_file
     model, evaluator = make(model_file, 4, neighbor=BorrowedEdges(), bead_batch_max_edges=1)
     calls = count_calls(model, monkeypatch)
     with pytest.raises(ValueError, match="bead 0 has 2 edges, exceeding bead_batch_max_edges=1"):
-        evaluator.evaluate(ring(1))
+        evaluator.evaluate(borrowed_ring(1))
     assert calls == []

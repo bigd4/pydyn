@@ -33,6 +33,13 @@ class MonteCarloUpdater:
         evaluator = getattr(getattr(self.sampler, 'energy', None), 'force_evaluator', None)
         return () if evaluator is None else (evaluator,)
 
+    def force_requests(self):
+        """Expose the energy properties read at initialization and scheduled updates."""
+        properties = getattr(getattr(self.sampler, "energy", None), "properties", ())
+        if properties:
+            for evaluator in self.force_evaluators():
+                yield evaluator, properties
+
     def initialize(self, state: Any, conditions: Any) -> None:
         """Validate and bind the shared sampler to the Simulation state."""
         if self._initialized:

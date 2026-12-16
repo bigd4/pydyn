@@ -157,6 +157,18 @@
 
 ## Force cache invariants
 
+- Check neighbor coverage on the actual property routes before integration
+  writes at public MD entries and after observer callbacks. Recheck the bound
+  view at consumption. Its direction, image mode and radius must meet each
+  model's needs independently of the master radius and skin. Preserve the
+  NEP rounding guard. Filter wider HotPP inputs to directed physical edges
+  before counting or batching, retaining each periodic image. Check external
+  packet indices before device indexing or adding bead offsets. Updaters
+  declare their property routes via `force_requests()`. Include MC energy
+  providers even when MD only requests torques. Check current image coverage
+  for the legacy CUDA list before initialization and integration. Revalidate
+  at search when the cell may have changed.
+
 - Candidate rows and images may persist until rebuild, while distances and exact geometry validity must be refreshed against current coordinates and cell. Native NEP applies its physical cutoffs to the whole candidate graph, including skin and larger shared requests. Preserve every image edge, row capacity and current-stream ownership.
 
 - Linear force composition owns scaled totals and unscaled component snapshots.

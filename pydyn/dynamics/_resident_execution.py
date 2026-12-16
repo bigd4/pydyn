@@ -415,6 +415,7 @@ class ResidentExecution:
             for observer in due_observers(self.sim.observers, self.sim.step_count):
                 notify_observer(observer, self.sim)
                 self.plan.validate()
+                self.sim._validate_neighbor_bindings()
                 self.publish_boundary()
 
     def _run_chunk(self,nsteps):

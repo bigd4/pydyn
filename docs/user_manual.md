@@ -178,6 +178,18 @@ Other components can participate by implementing the same request/list contract.
 This changes neighbor ownership, not how physical forces are combined. The
 sampling integration and its examples are developed separately on `sampling`.
 
+Prefer `bind` when models have different cutoffs. For a manual assignment,
+check the **view** you pass to each model. A 1.1 Å view cannot serve a 2.3 Å
+HotPP model even with a 3.2 Å master list or extra skin. PyDyn rejects the
+short view before integration. Rebind using `model.neighbor_request()`,
+which includes NEP's rounding allowance. HotPP accepts a wider full list
+and filters to the model cutoff. Both models require directed edges with
+distinct periodic images. A half list or a sampling-only minimum-image view
+is incompatible. The legacy `CudaNeighborList` requires every periodic
+height to be at least twice its radius. Use `SmallCellNeighborList` for
+HotPP if several images can be in range. Embedded MC energy routes also
+need adequate coverage before MD starts, even when MD uses another model.
+
 The service builds one full candidate list at the largest requested cutoff plus
 skin. It refreshes geometry once per distinct configuration, filters on GPU for
 each cutoff/full-or-half request, and reuses identical views and CSR conversions.

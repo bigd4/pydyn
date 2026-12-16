@@ -289,3 +289,59 @@ def test_operator_owned_nep_enters_resident(make_plain, compatibility):
     for name in ('r', 'p', 'box'):
         cp.testing.assert_allclose(getattr(sim.state, name), getattr(reference.state, name),
                                    rtol=0, atol=1e-10)
+
+
+def test_nep_guard_on_shared_views_before_device_preparation():
+    """A larger master cannot substitute for the actual NEP request."""
+    from pydyn.neighbors import NeighborRequest
+
+    model = os.getenv("PYDYN_PAIRS_MODEL")
+    library = os.getenv("PYDYN_PAIRS_LIBRARY")
+    if not model or not library:
+        pytest.skip("Set PYDYN_PAIRS_MODEL and PYDYN_PAIRS_LIBRARY")
+    pytest.importorskip("pydyn.dynamics._native_device")
+    physical = NEPForceModel(model, library=library, neighbor_backend="pydyn")
+    atoms = (bulk("Si", "diamond", a=5.43, cubic=True) * (3, 3, 3)
+             if physical.symbols == ["Si"] else bulk("GaN", "wurtzite", a=3.19, c=5.19) * (5, 5, 3))
+    atoms.positions += np.random.default_rng(11).normal(0., .01, atoms.positions.shape)
+    service = SharedNeighborList({
+        "unguarded": physical.cutoff,
+        "half": NeighborRequest(physical.neighbor_cutoff, "half"),
+        "minimum": NeighborRequest(physical.neighbor_cutoff, image_mode="minimum", max_neighbors=128),
+        "nep": physical.neighbor_request(),
+        "other": physical.neighbor_cutoff + 1.,
+    })
+    state = State().from_atoms(atoms)
+    state.p = cp.asarray(np.random.default_rng(123).normal(0, 3., (len(atoms), 3)))
+    initial = state.copy()
+
+    def simulation(current, provider):
+        ensemble = NVTNoseHoover(.1, ForceEvaluator.from_model(provider))
+        return Simulation(current, SimulationContext(target_temp=300., constraints=[]), .0001, [], ensemble)
+
+    for name, reason in (("unguarded", "cutoff"), ("half", "full"), ("minimum", "images")):
+        physical.neighbor_list = service.view(name)
+        with pytest.raises(ValueError, match=reason):
+            simulation(state, physical).prepare(backend="device")
+        with pytest.raises(ValueError, match=reason):
+            physical.compute_fresh(state)
+        cp.testing.assert_array_equal(state.p, initial.p)
+        cp.testing.assert_array_equal(state.r, initial.r)
+        assert physical.evaluation_count == 0
+
+    physical.neighbor_list = service.view("nep")
+    reference = NEPForceModel(model, library=library, neighbor_backend="gpumd")
+    reference.compute(initial)
+    physical.compute(state)
+    for prop, atol in (("potential_energy", 2e-5 * state.N), ("forces", 3e-4),
+                       ("virial", 3e-5 * state.N)):
+        cp.testing.assert_allclose(physical.results[prop], reference.results[prop], rtol=0, atol=atol)
+
+    sim = simulation(state, physical)
+    control = simulation(initial, NEPForceModel(model, library=library, neighbor_backend="pydyn"))
+    report = sim.prepare(backend="device")
+    assert report["execution_type"] == "resident", report
+    sim.run(2)
+    control.run(2)
+    for field in ("r", "p"):
+        cp.testing.assert_allclose(getattr(state, field), getattr(initial, field), rtol=0, atol=1e-10)

@@ -140,6 +140,7 @@ class SamplingBinding(PhysicalBinding):
         runtime = self.bias.runtime
         return (tuple(id(function(getattr(self.bias, name))) for name in _BIAS_SIGNATURE_METHODS),
                 runtime.fingerprint, id(runtime.runner.model), runtime.config,
+                id(self.bias.neighbor_list),
                 _composition_key(self.composition))
 
     def model_signature(self):

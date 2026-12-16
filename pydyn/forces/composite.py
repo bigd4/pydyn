@@ -16,6 +16,7 @@ from ._validation import (
     declared_properties,
     evaluate_provider,
     validate_physical_packet,
+    validate_provider_neighbors,
     validate_results,
 )
 from .properties import FORCES, POTENTIAL_ENERGY, VIRIAL
@@ -146,6 +147,18 @@ class LinearCombinationForceModel(ForceModel):
 
     def _unique_components(self):
         return iter(self._providers)
+
+    def validate_neighbor_binding(self, properties, *, state=None):
+        """All children contribute, including those with zero weight."""
+        requested = self._component_properties(properties)
+        for provider in self._unique_components():
+            validate_provider_neighbors(provider, requested, state=state)
+
+    def _component_properties(self, properties):
+        requested = list(dict.fromkeys(properties))
+        if self.retain_component_energy and POTENTIAL_ENERGY not in requested:
+            requested.insert(0, POTENTIAL_ENERGY)
+        return requested
 
     def _merge_dependencies(self, attribute):
         fields = []
@@ -306,9 +319,7 @@ class LinearCombinationForceModel(ForceModel):
             self.results.clear()
             self._component_results.clear()
 
-        component_properties = list(dict.fromkeys(properties))
-        if self.retain_component_energy and POTENTIAL_ENERGY not in component_properties:
-            component_properties.insert(0, POTENTIAL_ENERGY)
+        component_properties = self._component_properties(properties)
 
         if not component_properties:
             return
@@ -372,6 +383,7 @@ class LinearCombinationForceModel(ForceModel):
 # Definition-time identities used by optional exact-class execution adapters.
 _EXECUTION_ORIGINALS = {name: getattr(LinearCombinationForceModel, name) for name in
     ('compute', 'compute_fresh', '_compute', 'need_compute', 'cache_parameter_key',
+     'validate_neighbor_binding', '_component_properties',
      'invalidate_results', 'invalidate_components', 'begin_batch', 'end_batch',
      '_notify', '_unique_components', '_discard_provider')}
 
