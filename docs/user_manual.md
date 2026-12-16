@@ -1574,7 +1574,9 @@ driver.save_checkpoint("outputs/latest.npz")
 For MD and MC, `run(n)` advances by another `n` steps or sweeps. Subtract the restored `step_count`
 when the requested target is a total. `checkpoint_every(interval, path)` saves
 at multiples of the global completed-step count. After restoring step 6 at
-interval 4, the next automatic save is at step 8. `save_checkpoint(path)`
+interval 4, the next automatic save is at step 8. If a callback enables or
+changes the interval, it applies at the end of that same step. For example,
+enabling interval 3 on step 2 saves at steps 3 and 6. `save_checkpoint(path)`
 also saves at a completed boundary between scheduled saves. Every save replaces
 the previous file atomically after writing and validating the temporary snapshot.
 

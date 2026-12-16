@@ -365,7 +365,9 @@ Public progress stays at `(k, t)` through all of these calls.
 Publish both counters once after every commit succeeds. Invoke `on_output(sim)`
 and the due observers in registration order. A pending observer checkpoint
 ends the batch so that all callbacks and deferred force checks finish before
-publication. Prepared and hybrid execution use these same boundaries. The
+publication. A change of save interval also ends the batch. Check the current
+step against the new interval before choosing the next batch length.
+Prepared and hybrid execution use these same boundaries. The
 resident loop validates each commit on device and reports the completed prefix.
 Custom updaters and hooks retain Python dispatch.
 

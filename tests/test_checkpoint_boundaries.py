@@ -156,3 +156,28 @@ def test_other_drivers_stop_on_failed_output(tmp_path, kind):
         with pytest.raises(RuntimeError):
             action()
     assert target.read_bytes() == original
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("interval", [2, 3])
+def test_enable_periodic_save_after_warmup(tmp_path, prepared, interval):
+    """A callback can enable saving for this boundary or the next multiple."""
+    from pydyn.checkpoint import read_checkpoint_frame
+    from tests.checkpoint_workers.stage1 import make_driver
+
+    sim = make_driver("nve", [])
+    target = tmp_path / "after-warmup.npz"
+    seen = []
+
+    def monitor(current):
+        if current.step_count == 2:
+            current.checkpoint_every(interval, target)
+        seen.append(read_checkpoint_frame(target).step if target.exists() else None)
+
+    sim.attach(monitor)
+    if prepared:
+        sim.prepare()
+    sim.run(7)
+    assert seen == ([None, None, 2, 2, 4, 4, 6] if interval == 2
+                    else [None, None, None, 3, 3, 3, 6])
+    assert read_checkpoint_frame(target).step == 6

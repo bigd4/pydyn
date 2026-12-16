@@ -96,6 +96,8 @@
   and resolved conditions with their own clock. Advance public progress once
   after all required commits succeed, before observation. Lock on partial
   failure and preserve that completed count and the last trusted generation.
+  End the current batch when an observer changes the checkpoint interval.
+  Apply the new cadence at this boundary before planning another native chunk.
   Replace the destination atomically. Restored built-in output uses new segments
   and the original global sampling cadence. Reserve one segment per writer,
   including outputs registered after restore, before opening or writing it.

@@ -351,3 +351,29 @@ def test_nep_guard_on_shared_views_before_device_preparation():
     control.run(2)
     for field in ("r", "p"):
         cp.testing.assert_allclose(getattr(state, field), getattr(initial, field), rtol=0, atol=1e-10)
+
+
+def test_enable_resident_saves_after_warmup(make_plain, tmp_path):
+    """A monitor can bring a save forward inside a planned native chunk."""
+    from pydyn.checkpoint import read_checkpoint_frame
+
+    sim, _ = make_plain("nhc")
+    target = tmp_path / "latest.npz"
+    snapshots = []
+
+    def monitor(current):
+        if current.step_count == 2:
+            current.checkpoint_every(3, target)
+        else:
+            snapshots.append(read_checkpoint_frame(target).step if target.exists() else None)
+
+    def log(current):
+        (tmp_path / "missing" / "temperature.tsv").write_text(str(current.time))
+
+    sim.attach(monitor, interval=2)
+    sim.attach(log, interval=7)
+    assert sim.prepare(backend="device")["execution_type"] == "resident"
+    with pytest.raises(FileNotFoundError):
+        sim.run(7)
+    assert sim.step_count == 7 and snapshots == [3, 3]
+    assert read_checkpoint_frame(target).step == 6

@@ -604,6 +604,9 @@ class Simulation(CheckpointDriver):
             self._checkpoint_after_step()
 
     def _run(self, nsteps):
+        # The batch end was chosen with this cadence. A callback can change
+        # it, including making the current boundary due for a save.
+        save_interval = self._checkpoint_interval
         # A fresh positive-length run checks once, at initialization.
         if self._initialized and nsteps > 0:
             self._validate_neighbor_bindings()
@@ -639,7 +642,7 @@ class Simulation(CheckpointDriver):
                 for _ in range(nsteps):
                     self._step_from_run = True
                     self.step()
-                    if self._pending_checkpoints:
+                    if self._pending_checkpoints or self._checkpoint_interval != save_interval:
                         break
         except BaseException as error:
             if end_run is not None:

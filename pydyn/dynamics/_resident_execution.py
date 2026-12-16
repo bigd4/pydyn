@@ -390,6 +390,7 @@ class ResidentExecution:
         return self.can_switch_pressure and self.sim.context.target_stress is not self.pressure_spec
 
     def run(self, nsteps):
+        save_interval = self.sim._checkpoint_interval
         stop = self.sim.step_count + nsteps
         while self.sim.step_count < stop:
             remaining = stop-self.sim.step_count
@@ -401,8 +402,10 @@ class ResidentExecution:
                 remaining = min(remaining,interval-self.sim.step_count % interval)
             self._run_chunk(remaining)
             self.sim._observe(native=self)
-            if self.sim._pending_checkpoints or self.pressure_changed:
-                return  # Publish pending files or validate the next pressure stage.
+            if (self.sim._pending_checkpoints or self.pressure_changed
+                    or self.sim._checkpoint_interval != save_interval):
+                # Recalculate the next save before another native chunk can cross it.
+                return
 
     def _run_chunk(self,nsteps):
         self.validate()

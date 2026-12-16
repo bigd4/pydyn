@@ -1369,6 +1369,8 @@ driver.save_checkpoint("outputs/latest.npz")
 对于 MD 和 MC，`run(n)` 继续执行 `n` 步或 sweep。目标是总步数时，减去恢复后的 `step_count`。
 `checkpoint_every(interval, path)` 在全局已完成步数达到间隔的整数倍时保存。
 例如，恢复第 6 步且间隔为 4 时，下次自动保存发生在第 8 步。
+在回调中启用或修改间隔，从当前步末尾开始生效。第 2 步启用间隔 3 时，
+将在第 3、6 步保存。
 也可以在两个周期保存点之间的完整步边界调用 `save_checkpoint(path)`。
 每次保存先完整写入临时快照并回读校验，成功后再原子替换原文件。
 
