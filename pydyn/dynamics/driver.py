@@ -357,6 +357,18 @@ class Simulation(CheckpointDriver):
                 "native_fragments": [],
                 "python_boundaries": [],
                 "readback_boundaries": [],
+                "conditional_graphs": False,
+                "blas_workspace_bytes": 0,
+                "hotpp_native_bridge": False,
+                "hotpp_motion": False,
+                "hotpp_virial_parts": None,
+                "hotpp_native_bridge_reason": "no resident HotPP graph",
+                "hotpp_cell_cache_abi": None,
+                "hotpp_cell_cache": False,
+                "hotpp_cell_cache_reason": "no resident HotPP graph",
+                "hotpp_displacement_abi": None,
+                "hotpp_displacement": False,
+                "hotpp_displacement_reason": "no resident HotPP graph",
                 "buffer_bytes": 0,
                 "prepare_seconds": time.perf_counter() - start,
             }
@@ -372,14 +384,40 @@ class Simulation(CheckpointDriver):
         self._execution_plan = plan
         has_native_loop = getattr(plan, "resident_execution", None) is not None
         if has_native_loop:
-            native_fragments = [
-                "op_list native integration", "shared neighbors", "NEP candidate CSR",
-                plan.resident_execution.sampling_implementation, "commit",
-            ]
+            native = plan.resident_execution
+            hotpp = native.hotpp
+            native_fragments = ["op_list native integration", "shared neighbors",
+                                hotpp.label if hotpp else "NEP candidate CSR"]
+            if hotpp is None or native.binding.cv_size:
+                native_fragments.append(native.sampling_implementation)
+            native_fragments.append("commit")
             python_boundaries = ["public run/step", "observers and output events"]
             readback_boundaries = [
-                "neighbor validity/rebuild/allocation", "NEP allocation status",
+                "neighbor validity/rebuild/allocation",
+                "HotPP active edge count and finite outputs" if hotpp else "NEP allocation status",
             ]
+            if hotpp and hotpp.bridge:
+                readback_boundaries[1] = "HotPP grouped status and active edge count when candidates exceed capacity"
+                native_fragments.append(f"HotPP {native.physical.runtime.backend} I/O bridge")
+                if hotpp.cell_cache:
+                    native_fragments.append("HotPP validated cell reuse")
+                    if hotpp.motion:
+                        native_fragments.append("HotPP cell and displacement packet")
+                        readback_boundaries.append("HotPP current cell and motion status")
+                    elif hotpp.displacement:
+                        native_fragments.append("HotPP fixed-cell Verlet check")
+            if not hotpp and getattr(native.program, "physical_checks", False):
+                native_fragments.append("Grouped FP64 state and physical force checks")
+                readback_boundaries.append("state, geometry and physical output status")
+                if native.program.physical_motion:
+                    native_fragments.append("Validated cell and displacement packet")
+            if native.virial_parts is not None:
+                native_fragments.append("Ordered FP64 kinetic virial")
+            if getattr(native, "blas_workspace", None) is not None:
+                native_fragments.append("Verified preallocated cuBLAS workspace")
+            if getattr(native.program, "conditional_graphs", False):
+                native_fragments.append("Conditional CUDA graphs for multi-step NPT")
+                readback_boundaries.append("combined commit, next state, geometry and neighbor status")
             if plan.resident_execution.binding.cv_size:
                 readback_boundaries.extend(["dynamic sampling pair count", "sampling output and commit validation"])
         else:
@@ -394,6 +432,23 @@ class Simulation(CheckpointDriver):
             "optimized": list(plan.optimized),
             "fallbacks": list(plan.fallbacks),
             "backend": plan.backend,
+            "conditional_graphs": bool(has_native_loop and getattr(native.program, "conditional_graphs", False)),
+            "blas_workspace_bytes": (native.blas_workspace.nbytes
+                                     if has_native_loop and getattr(native, "blas_workspace", None) is not None else 0),
+            "resident_edge_capacity": native.hotpp.capacity if has_native_loop and native.hotpp else None,
+            "hotpp_native_bridge": bool(has_native_loop and native.hotpp and native.hotpp.bridge),
+            "hotpp_motion": bool(has_native_loop and native.hotpp and native.hotpp.motion),
+            "hotpp_virial_parts": native.virial_parts if has_native_loop and native.hotpp else None,
+            "hotpp_native_bridge_reason": (native.hotpp.bridge_reason if has_native_loop and native.hotpp
+                                           else "no resident HotPP graph"),
+            "hotpp_cell_cache_abi": native.hotpp.cell_cache_abi if has_native_loop and native.hotpp else None,
+            "hotpp_cell_cache": bool(has_native_loop and native.hotpp and native.hotpp.cell_cache),
+            "hotpp_cell_cache_reason": (native.hotpp.cell_cache_reason if has_native_loop and native.hotpp
+                                        else "no resident HotPP graph"),
+            "hotpp_displacement_abi": native.hotpp.displacement_abi if has_native_loop and native.hotpp else None,
+            "hotpp_displacement": bool(has_native_loop and native.hotpp and native.hotpp.displacement),
+            "hotpp_displacement_reason": (native.hotpp.displacement_reason if has_native_loop and native.hotpp
+                                          else "no resident HotPP graph"),
             "execution_type": getattr(plan, "execution_type", "fallback"),
             "native_fragments": native_fragments,
             "python_boundaries": python_boundaries,

@@ -177,7 +177,7 @@ cache/snapshot 的分项分别为 4.227、2.036、0.684 ms，需先确认是否�
 
 11. **cell-bin 前处理融合 winding 和分箱运算。** 保留原 FP64 分数坐标和笛卡尔包裹矩阵乘法，检查内核合并有限值/范围校验与整数 winding 生成；另一内核按原顺序完成减原点、缩放、floor、clip 和 int64 cell ID 构造，并关闭 FMA。分箱内核同时将内部生成且已 clip 的 ID 计入长度受限的 int64 直方图，省去通用 bincount 的范围回读；任意外部 ID 仍需通用校验。非法分数坐标仍在发布候选图前报错，状态标量每次独立且遵循当前流。全周期边界恒为零/一，省去无用的极值归约和回读；混合及非周期晶胞仍使用实际极值。不支持的存储和 bin 范围保留原数组运算，搜索距离运算、周期像枚举、排序、cutoff、skin 和重建判据不变；第 12 项另述 count 阶段缓存及按需 fill。`tools/_cell_prepare_reference.py` 保留原前处理，用于精确候选图及轨迹对照。
 
-12. **搜索计数时缓存有界的行前缀。** 对 128–65,536 个原子，count 内核在不超过 64 MiB、当前流独占的临时数组中保留每原子前 64 条邻居/周期像记录，同时继续统计全部边。容量内的行按原扫描顺序直接写入 CSR；溢出行执行原来的精确 fill 搜索。显式周期像、FP64 cutoff 运算、带符号 int64 winding 还原、排序和重建判据不变。小体系及临时空间超预算的体系保留两遍搜索。`tools/_cell_capture_reference.py` 冻结原两遍建表，用于候选图和轨迹对照。这是以临时显存换取减少重复距离计算，不是增加邻居数上限。
+12. **搜索计数时缓存有界的行前缀。** 通用路径对 128–65,536 个原子可缓存每行前 64 条记录。三个方向都周期且搜索范围各为一格时，CuPy 和原生服务可共用 `neighbors/_warp_search.py`。CuPy 路径还要求格子总数不超过原子数。每个线程束负责一个中心，按原顺序访问 27 个格子，保留格子编号相同但周期镜像不同的记录。该路径对 128–174,762 个原子可缓存每行前 96 条记录。每条记录用 26 位存储原子编号，另外三组各 2 位存储局部镜像偏移。重建完整的 int64 周期像时仍使用原子绕胞整数。两条路径均统计全部边，当前流的临时记录不超过 64 MiB。超出容量的行重新搜索，小体系保留两遍搜索。保持 FP64 截断运算、带符号 int64 绕胞整数和原有排序。用 `tools/_cell_capture_reference.py` 对照原始行顺序。
 
 13. **采样输出统一进行流交接。** 保留原 Torch virial 重排；对当前共同 CUDA 设备上的精确类型、连续 FP64 张量，若生产流与消费流不同，在全部输出就绪后统一记录并等待一个事件。同一流无需事件。每个输出仍通过独立 DLPack capsule 持有 Torch 存储，保留 bias/force 借用别名以及重排后 virial 的独立所有权。张量子类、其他布局/dtype/设备及共轭或负视图保留逐张量通用转换。模型、有限值和 commit 校验不变，不引入主机就绪令牌或无管理指针。`tools/_output_handoff_reference.py` 保留原逐项流协商，用于测试和测速对照。
 
@@ -393,6 +393,35 @@ MC proposal 的 `metadata["changed_fields"]` 仅在接受并 commit 后汇总到
 `synchronize()` 只对声明完整精确缓存的 provider 使用普通读取，未知 adapter 强制刷新。
 
 ### Verlet 邻居服务
+
+无偏、恒定目标温压的 NPT 执行段若有两次力请求，且几何变化都在二者之间，
+`ResidentProgram` 按实际指令区间构建两张条件图。两张图从第二次力结果发布后开始。
+末步图在核对提交几何后结束。连续图还检查下一步状态，执行首个力请求前的算符，
+逐项核对力缓存的坐标和晶胞，仅在命中时继续积分至第二次力请求。未命中时从第一次
+请求恢复执行。GPU 依次决定后续写操作能否执行，主机按相同顺序处理状态码，
+仅对提交成功的步数计数。
+
+条件图只嵌入全部由核函数组成的片段。压强驱动在转换动能单位的同时复制 FP64 晶胞，
+供带主元选取的 LU 分解使用。各片段保留原有资源和最后一次发射事件。主机一次读取
+四项检查结果、下一步的位移信息和需要时预先扫描的有效边数。预扫描只写临时空间，
+力缓存失配时丢弃预读结果，邻居表重建后必须重新扫描并检查容量，之后才能写入模型
+输入。末步不预读下一步。变温变压、有偏、单步、跟踪、逐段诊断以及不兼容的图仍逐段执行。
+
+超过 9,216 个原子时，无偏压强驱动用独立输入核验 4 MiB 的 cuBLAS 私有工作区。
+每次先设置流，再绑定工作区，最后调用 GEMM。结果需与普通 CaptureBlas 和 CuPy
+逐位一致，工作区保留到最后一次图执行结束。不兼容的扩展或核验失败时保留原调用。
+
+HotPP 原生输入桥接仍对所有候选逐项做 FP64 截断判断。每个线程束写入一份位掩码和计数，
+对各组计数做前缀和，再加上当前线程之前的有效位数，得到稳定的边序号。末组多余位清零。
+重建时同时废弃前缀和与掩码，写入模型输入之前仍须确认容量。
+
+NEP 可选拓扑接口版本 1 在每次重建后转置一次已检查的 CSR。每个常驻程序独立持有
+不超过 64 MiB 的缓存，每条用 20 位存储原子编号，另三组各 4 位编码 [-7, 7] 的镜像偏移。
+超出范围的边使用保留值，回读原始 CSR 中的 int64 镜像。超出预算或旧版库保留 CSR 接口。
+位移仍按当前坐标和晶胞逐步重算。仅当每个元素的径向与角向截断半径分别相等时，
+外接 NEP 才为两类核函数复用同一份只读邻居表和位移向量。GPUMD 内部搜索保留独立存储。
+
+原生纯物理路径分别在状态、几何和输出边界合并检查。`physical_checks_abi=1` 支持将 NEP 返回的非连续力数组写入独立的 FP64 总力缓冲区，同时记录当前坐标与晶胞快照。提交时再次逐项核对几何。重建时合并读取绕胞校验结果和坐标绝对值上界，另一次回读同时取得候选边总数和最大行长。上次验证的晶胞与上次重建的参考晶胞独立保存。正对角晶胞明显高于单镜像界限时可推迟求逆，接近阈值时仍按原逆矩阵和高度判断。定胞位移检查用三种求和顺序的上下界，判断不唯一时回到原归约。无偏连续执行段在入口写入恒定温度和应力，升降温、变压和采样仍逐步更新。
 
 `VerletCudaNeighborList` 在 `cutoff + skin` 构建 GPU 全表或半表，并在每次
 返回时按请求的物理 cutoff 过滤。它支持正交和斜晶胞、混合周期性、整数镜像、
@@ -1207,6 +1236,7 @@ flowchart LR
 | `pydyn/dynamics/compiler/npt.py` | 按实际列表生成普通原子 MD 原生指令；文件名保留历史命名 |
 | `pydyn/dynamics/_hybrid_execution.py` | 原生片段、局部 Python 交接和报告 |
 | `pydyn/dynamics/_resident_execution.py` | 常驻状态与 NEP／原始静态 pyGAS 的连接 |
+| `pydyn/dynamics/resident_api.py` | 公开的可选常驻力提供者注册和绑定 |
 | `pydyn/dynamics/native/instruction_cursor.h` | 共用指令游标、暂停确认与失败状态 |
 
 新的内置适配应声明原方法身份、状态需求、读写集合和请求时点，先校验后写入；编译／捕获只用独立临时数据。任何被捕获的输入都须持有到最后一次图执行完成。跨 CuPy/Torch/NEP 的流和所有权契约不因增加原生节点而简化。修改私有二进制接口时同步 ABI 并拒绝不兼容旧扩展。
@@ -1225,10 +1255,104 @@ python -m pytest tests/gpu_checks/sampling/test_operator_registry.py     --confc
 
 ### 可选执行适配器
 
-核心动力学不会为了探测 provider/hook 而导入可选集成包。集成包注册精确类型的
-不可变信任检查和 resident binding；准备后的签名冻结注册身份。未知子类和方法
-覆盖保留经检查的 Python 边界。集成包负责模型序列化、历史发布、几何校验和日志
-调度；普通 NEP 的 model/history binding 为空。
+由维护力实现的包同时提供普通 Python 力提供者和可选常驻适配器。普通
+`ForceEvaluator` 路径使用提供者原有的运行依赖。适配器声明该提供者的哪些实例
+配置可以交给 PyDyn 设备循环，并保持等价的求力和生命周期语义。运行方先加载
+适配器，再调用 `prepare(backend="device")`。PyDyn 从注册表发现适配器，加载
+可选包由调用方负责。
+
+加载适配器时检查 `pydyn.dynamics.resident_api.RESIDENT_API_VERSION`。版本 `1`
+支持共享邻居 NEP，并可附加原始静态 `pairs_v1` TorchScript 模型。若接口模块
+缺失或版本不受支持，继续使用普通力提供者。设备准备还会检查与当前 CUDA/PyTorch
+环境配套的可选数值扩展和 LibTorch 设备扩展、NEP 候选表 ABI、经检查的共享邻居服务、全三维 PBC，以及
+支持的连续 FP64 状态和算子。在准备报告中查看 `execution_type` 和 `fallbacks`。
+
+#### 注册示例
+
+此适配器处理普通 evaluator 路由中的单个单位权重 NEP 分量，模型、hook 和分量
+发布均为空。将已配置共享邻居的精确 `NEPForceModel` 实例传给 `make_evaluator()`，
+让模拟使用返回的 evaluator 求力。
+
+```python
+from pydyn import ForceEvaluator, LinearCombinationForceModel, NEPForceModel
+from pydyn.dynamics import SimulationHook
+from pydyn.dynamics.resident_api import (
+    RESIDENT_API_VERSION, ResidentBinding, register_resident_provider,
+)
+
+def matches(model):
+    return (
+        tuple(model.components) == ("physical",)
+        and type(model.components["physical"]) is NEPForceModel
+        and model.weights["physical"] == 1.0
+        and not model.retain_component_energy
+    )
+
+
+def configuration_key(model):
+    return id(model.components["physical"]), tuple(model.weights.items())
+
+
+def build_binding(evaluator, model):
+    return ResidentBinding(ForceEvaluator.from_model(model.components["physical"]))
+
+
+def trusted_hook(hook):
+    return False  # This physical-only binding accepts an empty hook list.
+
+
+def make_evaluator(physical):
+    if RESIDENT_API_VERSION == 1:
+        register_resident_provider(
+            LinearCombinationForceModel, matches=matches, binding=build_binding,
+            key=configuration_key, hook_type=SimulationHook, trusted_hook=trusted_hook,
+        )
+    return ForceEvaluator.from_model(LinearCombinationForceModel({"physical": physical}))
+```
+
+#### 匹配与回退
+
+`matches(provider)` 检查实例配置。对于力组合，应核对分量的精确类型和身份、权重、
+求力语义及其他等价性前提。PyDyn 检查内置组合的原方法和属性，以及物理 NEP 的
+原方法，适配器负责核对自己包内的类型语义。多个包可以注册同一提供者类型。公开适配器要求有且只有
+一个匹配，内置适配器继续负责自己识别的旧配置，子类须独立注册。使用相同回调
+对象重复注册为幂等操作，同一匹配回调改绑到其他工厂、键函数或 hook 契约会报
+`ValueError`。`key(provider)` 用不可变且可安全比较的值记录匹配路由的分量身份、
+方法身份和配置，随步推进的轨迹数据直接保留在运行时。准备签名只冻结实际路由
+用到的注册项和键。无关提供者注册时计划继续有效，当前路由的配置变化后重新
+调用 `prepare()`。
+
+`build_binding(evaluator, provider)` 为普通 `ForceEvaluator` 和 `ForceRegistry`
+的唯一提供者返回 `ResidentBinding`。`base` 是只含物理 NEP 模型的普通 evaluator，
+`hooks` 是按模拟顺序列出的同一批 hook 实例。`trusted_hook(hook)` 检查精确注册类型
+的支持配置和原方法。准备和后续校验可重复调用绑定工厂及资格探测，函数应保持纯粹。
+`unsupported(sim)` 可以返回具体回退原因，`check_neighbor_service(service)` 与
+`neighbor_parameters(service)` 提供经检查的共享邻居契约。续算后首次检查式求力可按
+默认重建调度延迟创建共享服务的 Python 主邻居表，常驻计划仍然有效。实际重建调度
+变化时，计划失效。外部配置缺少可用且唯一的注册匹配时，保留 Python 求力和生命周期
+调用，受支持的数值节点可使用混合执行。内置适配器拒绝的配置走其原有的准备路径。
+
+#### 静态模型与完成步生命周期
+
+可选偏置绑定遵循现有的静态 `pairs_v1` ABI。`artifact` 提供原始 TorchScript 字节，
+`history` 提供模型的 CUDA 张量状态字典，`cv_size` 提供正的 CV 维数。原生程序填入 `positions`、
+`cell` 以及两列分别为中心和邻居的动态 `side_array`。程序在同一设备上校验有限 FP64 输出
+`cv_now`、标量 `bias`、`(N, 3)` 的 `forces` 和 9 分量的 `virial`。virial 的顺序为
+`xx, yy, zz, xy, xz, yz, yx, zx, zy`。静态模型的轨迹状态须显式保存在传入的张量中。
+`key()` 冻结绑定配置，`model_signature()` 追踪完整序列化模型，`validate(execution)` 检查执行时的
+集成约束。空模型和零 CV 维数对应仅有物理 NEP 的执行。沉积历史、使用其他输入输出
+ABI 或依赖逐步 Python hook 的模型走经检查的路径。
+
+`execution` 参数通过 `sim` 提供当前模拟，通过 `service` 提供经检查的共享邻居服务。
+执行 `publish(execution)` 时，用 `committed_step` 读取完成步号，用 `committed_values()`
+取得模型输出张量的独立副本。副本可在调用方当前设备对应的 Torch 流上使用。核心先使旧的
+Python 力缓存失效，再调用公开绑定。适配器在 observer 之前发布独立持有的历史和公开结果，
+并按正的 `log_interval` 调用 `write_logs`。
+
+`publish_boundary(execution)` 在公开边界检查适配器的精确几何快照。若坐标或晶胞变化，
+调用 `execution.refresh_at_current_step()`。PyDyn 校验计划、处理原生流和调用方流之间的
+依赖，通过 `record_calls` 记录求值，并在当前步调用 `publish`。重算期间不推进模拟时间，
+也不另行提交一条历史记录。原生刷新失败会锁定轨迹，须从保存状态重新恢复。
 
 仿射参考回退在下个图节点前将返回数组写入 resident buffer，已获取的力包只使用
 一次。chain helper 覆盖保留参考递推。CUDA 源码转换逐项验证目标文本恰好出现
@@ -1415,3 +1539,62 @@ SIB 保留两次场请求和独立预测状态。`SpinExtension.copy()` 分别�
 可选真实 HOTPP 测试使用相同权重和独立 ASE 近邻/FP64 对照。
 `tools.validate_spin_fields` 接受外部已加载模型及 ASE full 标签，明确记录 Tesla
 换算，将拟合误差与适配误差分开，仅做至多 8 步的验证。
+
+### HotPP 常驻执行
+
+用 `python -m tests.gpu_checks.hotpp_without_native` 在禁止导入 `hotpp.native_cuda` 的进程中检查图重放、诊断和重启。
+联用独立 pyGAS 的 Native CUDA 专项可单独运行
+`python -m pytest tests/gpu_checks/sampling/native_cuda_hotpp.py --confcutdir=tests/gpu_checks/sampling`。
+
+flash、fused 和 native_cuda 均可显式启用 `compensated=True`。为兼容旧版 HotPP，
+仅在开启时向推理实例传入此关键字。常驻执行签名固定该选项。
+关闭时保留旧的物理模型标识和检查点字段，存档中缺少此字段表示关闭。
+native_cuda 的径向求值可选择直接计算（`False`）或插值（`"inline"`）。
+普通与常驻私有实例均须与配置一致，两种模式不能交叉恢复。
+
+可选 LibTorch 扩展声明 `hotpp_replay_abi = 1`。仅原始 OptimizedMiaoForceModel、
+匹配的共享全向视图、固定缓冲区的短程 FP32 推理、分散补边和提供
+`raw_cuda_graph_exec()` 的图可以进入原生路径。native_cuda 通过 `fresh_native()` 共享冻结权重，
+持有独立的推理实例、输入、输出和可执行图。每个运行段启动前核对原生图句柄和缓冲区地址。
+Torch 图后端沿用独立推理实例。两种后端均在独立几何上捕获图。
+C++ 保留图的所有者，释放前等待最后一次重放事件完成。观察器可另用常规推理图。
+
+Native CUDA 的坐标和镜像偏移须匹配捕获图的几何精度。旧版使用 FP32；
+FP64 需要 `hotpp_geometry64_abi = 1`，普通回放和原生桥接都使用对应精度的打包内核，
+在模型计算相对位移之前保留双精度。安装 wheel 后，在源码目录外用 `python -I`
+运行 `tests/gpu_checks/installed_hotpp.py` 即可验证两个后端，无需私人权重。
+
+原生近邻服务按当前坐标、晶胞和整数镜像以 FP64 计算距离，按候选顺序筛选严格小于截断的边，
+常规路径回读边数。不带偏置的 Flash 和 Native CUDA 常驻路径在能量为连续 FP64、
+力及可选维里为连续 FP32 时可使用 `hotpp_native_bridge_abi = 1`，
+在原有检查位置分别合并动量和质量、几何及输出状态。每个候选边最多贡献一条物理边，
+当本次候选总数不超过容量时，打包内核可在设备读取前缀和。否则仍在写入任何图输入前
+回读并检查实际边数。`hotpp_count_readbacks` 记录成功完成打包且回读边数的次数。
+采样继续使用原有接口。所有空位都用截断外自环填充。部分推进后如遇错误，须从新实例恢复。
+
+独立的 `hotpp_cell_cache_abi = 1` 提供 `hotpp_cell_hits` 和 `hotpp_cell_refreshes` 计数。
+每次更新力都检查坐标和晶胞的有限性。将当前晶胞的九个 FP64 分量逐项与上次经主机
+验证的独立副本比较，完全相等时才复用晶胞、逆矩阵和高度。重建或筛选时才上传设备逆矩阵。
+支持 `hotpp_motion_abi` 版本 1 或 2 时，变胞路径一次回读已检查的晶胞、有限性和变化标志以及
+按重建时绕胞整数修正的最大位移平方。仅单镜像角点位移判据使用该最大值，保持原内核
+的 FP64 运算顺序和禁用 FMA 设置。版本 2 还计算对角仿射形变的位移平方上下界。
+保留原先的矩阵求解与奇异值计算。仅在求得的九个元素与预测的三个比例及零非对角元完全一致，
+且三种求和次序给出相同的重建决定时使用界限。其余情况沿用矩阵乘法与 Torch 归约。
+对角元为正、严格行对角占优且满足数值范围约束的晶胞可直接验证手性和条件数上界，
+其余仍执行原行列式和条件数检查，求逆不变。`hotpp_motion_packets` 记录实际回读次数。
+Verlet 失效判据始终基于上次邻居重建的参考几何。
+
+常驻 HotPP 压浴图在 64–9216 行范围内用独立输入比较 CaptureBlas、CuPy 和有序 FP64 点积。
+只有唯一候选在所有探针上逐位匹配才启用。每个 warp 对连续的一段原子计算九个独立分量，
+段内保持 FMA 次序，段间按下标顺序累加。速度除法、单位换算、带主元的 LU、外功与 MTK 驱动
+保持原样。选择结果仅属于本次执行计划，不写入存档。
+
+添加偏置前把能量、力和所需维里复制到轨迹独立持有的 FP64 缓冲区。数值和邻居检查保留主机回读。
+`hotpp_replays` 单独记录实际模型重放次数。模型身份和推理选项参与续跑检查，重新准备时可增加边容量。
+
+仅内置纯物理绑定可以按需发布 HotPP 缓存。失效通知之前在调用者流上保存已提交几何并
+复制物理结果，失效通知后安装独立副本。外部注册和内嵌偏置适配器仍自行负责结果发布。
+
+在已安装匹配的 HotPP 源码、独立 pyGAS 和 PyDyn 原生模块的 CUDA 环境中运行
+`python -m pytest tests/gpu_checks/hotpp_resident.py --confcutdir=tests/gpu_checks -q`。
+工程测试生成模型权重，用独立 ASE 邻居和 FP64 模型计算作参照。

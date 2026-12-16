@@ -23,6 +23,10 @@ struct Engine {
     positions(3*count), energy(count), forces(3*count), virial(9*count) {
     nep.N1 = 0;
     nep.N2 = count;
+    const auto& params=nep.pydyn_parameters();
+    nep.pydyn_shared_planes=params.num_types>0;
+    for (int t=0; t<params.num_types; ++t)
+      if (params.rc_radial[t]!=params.rc_angular[t]) nep.pydyn_shared_planes=false;
   }
 };
 __global__ void pack(int n, const double* r, double* out, Box argument) {
@@ -40,23 +44,31 @@ __global__ void pack(int n, const double* r, double* out, Box argument) {
   out[n+i] = y - box.cpu_h[3]*a - box.cpu_h[4]*b - box.cpu_h[5]*c;
   out[2*n+i] = z - box.cpu_h[6]*a - box.cpu_h[7]*b - box.cpu_h[8]*c;
 }
-template<bool integer_images>
+template<bool integer_images, bool packed = false>
 void compute_external(Engine& e, const double* positions, const int* neighbors,
   const long long* rows, const double* offsets, const long long* images,
-  const double* cell, int capacity) {
+  const double* cell, int capacity,
+  unsigned* topology = nullptr, bool refresh = false) {
   if (capacity<1 || (long long)e.n*capacity > INT_MAX/6)
     throw std::runtime_error("External NEP neighbor capacity exceeds int32 plane indexing");
   auto& data = e.nep.small_box_data;
+  const bool shared = e.nep.pydyn_shared_planes;
   if (e.nep.pydyn_external_capacity < capacity || data.NN_radial.size() != e.n) {
+    data.NN_radial.resize(e.n);
+    data.NL_radial.resize(e.n*capacity);
+    if (!shared) {
+      data.NN_angular.resize(e.n);
+      data.NL_angular.resize(e.n*capacity);
+    }
+    data.r12.resize((shared ? 3 : 6)*e.n*capacity);
     e.nep.pydyn_external_capacity = capacity;
-    data.NN_radial.resize(e.n); data.NN_angular.resize(e.n);
-    data.NL_radial.resize(e.n*capacity); data.NL_angular.resize(e.n*capacity);
-    data.r12.resize(6*e.n*capacity);
   }
-  pydyn_pack_neighbors<integer_images><<<(e.n+127)/128,128>>>(e.n, e.nep.pydyn_external_capacity,
+  if (packed && refresh)
+    pydyn_transpose_candidates<<<(e.n+127)/128,128>>>(e.n,neighbors,rows,images,topology);
+  pydyn_pack_neighbors<integer_images, packed><<<(e.n+127)/128,128>>>(e.n, e.nep.pydyn_external_capacity,
     e.nep.pydyn_parameters(), e.types.data(), positions, neighbors, rows, offsets, images, cell,
-    data.NN_radial.data(), data.NL_radial.data(), data.NN_angular.data(),
-    data.NL_angular.data(), data.r12.data());
+    data.NN_radial.data(), data.NL_radial.data(), shared ? nullptr : data.NN_angular.data(),
+    shared ? nullptr : data.NL_angular.data(), data.r12.data(), topology, shared);
   e.energy.fill(0.0); e.forces.fill(0.0); e.virial.fill(0.0);
   e.nep.pydyn_compute_external(e.box,e.types,e.positions,e.energy,e.forces,e.virial);
   CHECK(cudaGetLastError());
@@ -65,6 +77,7 @@ void compute_external(Engine& e, const double* positions, const int* neighbors,
 extern "C" {
 // Versioned pointer contract for the optional resident host executor.
 int pydyn_nep_candidates_abi_version() { return 1; }
+int pydyn_nep_topology_abi_version() { return 1; }
 const char* pydyn_nep_error() { return last_error.c_str(); }
 void* pydyn_nep_create(const char* path, int n) {
   try { return new Engine(path, n); }
@@ -88,6 +101,19 @@ int pydyn_nep_compute_candidates(void* ptr, const double* positions, const int* 
   try {
     compute_external<true>(*static_cast<Engine*>(ptr), positions, neighbors,
                            rows, nullptr, images, cell, capacity);
+    return 0;
+  } catch (const std::exception& e) { last_error=e.what(); return -1; }
+}
+// Internal, trajectory-owned topology. Storage is n*capacity 32-bit words.
+// The caller supplies a freshly checked CSR and signals each rebuild.
+int pydyn_nep_compute_resident_candidates(void* ptr, const double* positions, const int* neighbors,
+  const long long* rows, const long long* images, const double* cell, int capacity,
+  int* topology, int refresh) {
+  try {
+    auto& e=*static_cast<Engine*>(ptr);
+    if (!topology || e.n>(1<<20)) throw std::runtime_error("Invalid NEP candidate topology");
+    compute_external<true, true>(e,positions,neighbors,rows,nullptr,images,cell,capacity,
+                                      reinterpret_cast<unsigned*>(topology),refresh!=0);
     return 0;
   } catch (const std::exception& e) { last_error=e.what(); return -1; }
 }

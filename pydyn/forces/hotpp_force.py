@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import operator
+from inspect import getattr_static as _static_method
 from io import BytesIO
 import operator
 from pathlib import Path
@@ -223,6 +225,10 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
     produced by ``torch.save(model)``), not the legacy frozen TorchScript
     archive. Runtime properties are fixed at construction because CUDA Graph
     capture cannot change output/gradient structure between MD steps.
+    With a compatible HotPP build, flash and fused accept compensated=True
+    independently of radial_table. The native_cuda backend evaluates the
+    Bessel MLP directly by default. Set radial_table="inline" for interpolation.
+    Recreate the provider to change backend, interpolation or precision.
     """
 
     def neighbor_request(self):
@@ -230,6 +236,7 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
         return NeighborRequest(self.cutoff, "full")
 
     property_map = MiaoForceModel.property_map
+    resident_hotpp_abi = 1
     geometry_only = True
     cache_state_fields = GEOMETRY_FIELDS
     cache_context_fields = frozenset()
@@ -247,13 +254,44 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
         capacity_multiple=256,
         capacity_factor=1.2,
         fuse_radial=False,
+        backend="fast",
+        radial_table=False,
+        compensated=False,
+        resident_edge_capacity=None,
+        native_bridge=True,
+        native_cell_cache=True,
+        native_displacement=True,
         publish_fresh_cache=False,
     ) -> None:
         super().__init__()
         if (model is None) == (model_file is None):
             raise ValueError("Provide exactly one of model or model_file")
+        if type(native_bridge) is not bool:
+            raise TypeError("native_bridge must be a bool")
+        if type(native_cell_cache) is not bool:
+            raise TypeError("native_cell_cache must be a bool")
+        if type(native_displacement) is not bool:
+            raise TypeError("native_displacement must be a bool")
+        # Only a resident execution choice. Scientific checkpoint identity is
+        # unchanged if the optional native I/O kernels are unavailable.
+        # This is PyDyn's packing/validation bridge. Flash never imports the
+        # separate HotPP native_cuda backend to use it.
+        self.native_bridge = native_bridge and backend in ("native_cuda", "flash", "fused", "auto")
+        self.native_cell_cache = self.native_bridge and native_cell_cache
+        self.native_displacement = self.native_cell_cache and native_displacement
+        if type(compensated) is not bool:
+            raise TypeError("compensated must be a bool")
+        if compensated and backend not in ("flash", "fused", "native_cuda"):
+            raise ValueError("compensated=True requires flash, fused or native_cuda")
+        if backend == "native_cuda" and (fuse_radial or (radial_table is not False and radial_table != "inline")):
+            raise ValueError("native_cuda requires radial_table=False or 'inline' without fuse_radial")
         if getattr(neighbor_list, "list_type", "full") != "full":
             raise ValueError("HotPP requires a full directed neighbor list")
+        if resident_edge_capacity is not None:
+            if isinstance(resident_edge_capacity, bool) or not 0 < operator.index(resident_edge_capacity) <= 2**31 - 1:
+                raise ValueError("resident_edge_capacity must be a positive int32 edge count")
+            resident_edge_capacity = operator.index(resident_edge_capacity)
+        self.resident_edge_capacity = resident_edge_capacity
         self._checkpoint_model_sha256 = None
         if model_file is not None:
             artifact = Path(model_file).read_bytes()
@@ -293,6 +331,9 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
             raise ValueError(
                 f"Neighbor physical cutoff {neighbor_cutoff} differs from model cutoff {self.cutoff}"
             )
+        # PyDyn always stages variable-length inputs. HotPP auto selects Flash
+        # for this contract. Pin that choice before any optional library probe.
+        runtime_backend = "flash" if backend == "auto" else backend
         self.runtime = PreparedInference(
             model,
             compile_model=compile_model,
@@ -302,6 +343,9 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
             capacity_factor=capacity_factor,
             static_input_keys=("atomic_number", "n_atoms", "batch", "scaling"),
             staged_inputs=True,
+            **({"backend": runtime_backend, "radial_table": radial_table}
+               if backend != "fast" or radial_table else {}),
+            **({"compensated": True} if compensated else {}),
             **({"fuse_radial": True} if fuse_radial else {}),
         )
         self.model = model
@@ -312,16 +356,44 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
         self._checkpoint_inference_options = {
             "compile_model": bool(compile_model), "flatten": bool(flatten),
             "capacity_multiple": capacity_multiple, "capacity_factor": capacity_factor,
-            "fuse_radial": bool(fuse_radial),
+            "fuse_radial": bool(fuse_radial), "backend": backend, "radial_table": radial_table,
         }
         self.physical_id = (
             "hotpp:optimized-v1:"
             f"properties={','.join(model_properties)}:"
             f"compile={bool(compile_model)}:flatten={bool(flatten)}:"
-            f"radial={bool(fuse_radial)}"
+            f"radial={bool(fuse_radial)}:backend={backend}:table={radial_table}"
         )
+        # Omission means disabled, including checkpoints from earlier PyDyn builds.
+        if compensated:
+            self._checkpoint_inference_options["compensated"] = True
+            self.physical_id += ":compensated=True"
+
+        if backend == "native_cuda":
+            self._check_native_options()
+        elif getattr(self.runtime, "backend", None) == "native_cuda":
+            raise RuntimeError("HotPP native_cuda requires explicit backend selection")
+
+    def _check_native_options(self):
+        from hotpp.native_cuda import NativeInference
+
+        options = self._checkpoint_inference_options
+        rt = self.runtime
+        if (getattr(rt, "backend", None) != "native_cuda"
+                or type(getattr(rt, "native", None)) is not NativeInference
+                or rt.radial_table != options["radial_table"]
+                or getattr(rt.native, "radial_table", "inline") != options["radial_table"]
+                or rt.compensated != options.get("compensated", False)
+                or rt.native.compensated != rt.compensated
+                or tuple(rt.native.properties) != tuple(rt.properties)
+                or rt.native.device != rt.model_device or rt.native.cutoff != self.cutoff):
+            raise ValueError("HotPP native_cuda backend, radial_table or compensated setting changed")
 
     def checkpoint_identity(self):
+        if self._checkpoint_inference_options["backend"] == "native_cuda":
+            self._check_native_options()
+        if getattr(self.runtime, "compensated", False) != self._checkpoint_inference_options.get("compensated", False):
+            raise ValueError("HotPP compensated setting changed; recreate the provider")
         weights = (eager_model_fingerprint(self.model) if self._checkpoint_model_sha256 is None
                    else {"artifact_sha256": self._checkpoint_model_sha256})
         return {"weights": weights, "cutoff": self.cutoff,
@@ -356,6 +428,8 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
                 neighbor_parameter_key(self.neighbor_list), self.runtime_properties)
 
     def _validate_properties(self, properties):
+        if getattr(self, "_checkpoint_inference_options", {}).get("backend") == "native_cuda":
+            self._check_native_options()
         if set(properties) - set(self.runtime_properties):
             raise ValueError(
                 "Requested properties were not captured; construct a provider with "
@@ -384,7 +458,9 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
         if self._static_inputs is None or types_changed:
             self._static_inputs = self._build_static_inputs(state)
             self._static_numbers = state.atomic_number.copy()
-            if self.runtime.graph is not None:
+            # Native replay copies species on every call. Torch graph replay
+            # instead captures static species and needs a new graph here.
+            if getattr(self.runtime, "backend", None) != "native_cuda" and self.runtime.graph is not None:
                 self.runtime.graph = None
                 self.runtime.key = None
                 self.runtime.capacity = 0
@@ -435,3 +511,12 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
                                        self.cache_context_fields, self.cache_parameter_key())
         self.results = results
         self.evaluation_count += 1
+
+# Definition-time identities for the native physical-force route. Never
+# bypass a customized force, conversion, validation or cache implementation.
+_RESIDENT_ORIGINALS = {name: _static_method(OptimizedMiaoForceModel, name, None) for name in (
+    "compute", "compute_fresh", "_evaluate", "_build_input", "_build_static_inputs", "_check_native_options",
+    "_validate_properties", "_validate_state", "neighbor_request", "cache_parameter_key",
+    "need_compute", "cache_matches", "resolve_properties", "invalidate_results",
+    "begin_batch", "end_batch", "cupy_to_torch", "torch_to_result_array",
+)}

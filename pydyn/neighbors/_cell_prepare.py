@@ -3,8 +3,12 @@ import math
 import numpy as np
 import cupy as cp
 
-_wind = cp.RawKernel(r'''extern "C" __global__ void prepare_wind(
- const double* f, long long size, int periodic, long long* images, unsigned int* status) {
+_WIND_SOURCE = r'''extern "C" __global__ void prepare_wind(
+ const double* f, long long size, int periodic, long long* images, unsigned int* status
+#ifdef WIND_STATS
+ , const double* coordinates, unsigned long long* maximum
+#endif
+) {
  long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;
  bool valid=true;
  if(i<size) {
@@ -14,7 +18,16 @@ _wind = cp.RawKernel(r'''extern "C" __global__ void prepare_wind(
  }
  int bad=__syncthreads_or(!valid);
  if(threadIdx.x==0 && bad) atomicOr(status,1u);
-}''', 'prepare_wind', options=('--fmad=false',))
+#ifdef WIND_STATS
+ // The native rebuild needs both the winding guard and max(abs(r)).
+ // The geometry boundary already checked every coordinate for finiteness.
+ double v=i<size ? fabs(coordinates[i]) : 0.;
+ for(int step=16;step;step/=2) v=fmax(v,__shfl_down_sync(0xffffffff,v,step));
+ if((threadIdx.x&31)==0) atomicMax(maximum,(unsigned long long)__double_as_longlong(v));
+#endif
+}'''
+_wind = cp.RawKernel(_WIND_SOURCE, 'prepare_wind', options=('--fmad=false',))
+_wind_stats = cp.RawKernel(_WIND_SOURCE, 'prepare_wind', options=('--fmad=false', '-DWIND_STATS'))
 
 _bins = cp.RawKernel(r'''extern "C" __global__ void prepare_bins(
  const double* f, long long n, double ox, double oy, double oz,

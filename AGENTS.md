@@ -132,6 +132,9 @@
 - Real HotPP integration checks run as standalone scripts under
   `tests/gpu_checks/`: the shared pytest fixtures mock Torch. Compare identical
   weights and retain an independent ASE-neighbor/FP64 reference for E/F/virial.
+  Match native_cuda coordinate and image-offset precision to the captured graph
+  in both packing paths. Require the geometry64 extension ABI for FP64 inputs.
+  Verify installed wheels outside the checkout with isolated Python imports.
 
 - Keep reproducible tests under `tests/` for public behavior, scientific definitions, and meaningful regressions.
 - During development and PR review, batch related edits and run only the tests covering the affected behavior. Record the results in the PR and reuse passing results until relevant changes or new evidence warrant a rerun.
@@ -210,6 +213,15 @@
 
 - Search may capture a bounded prefix per row during the count pass, but the count must include every image edge. Preserve original scan order, FP64 distance arithmetic and signed int64 winding reconstruction. Rows exceeding capture capacity must use the exact fill search without truncation or deduplication. Scratch is per-call/current-stream owned and bounded; small systems and sizes beyond the scratch budget retain two-pass search. Frozen two-pass references belong to tests/benchmarks only.
 
+- The shared warp search requires full periodicity and unit stencil reach in every dimension. Keep all 27 stencil visits even when bin IDs repeat. Preserve center order and the order within each bin. Bound the 96-record scratch by 64 MiB and use the general traversal outside its supported domain. The packed search stores only local ternary shifts and a 26-bit atom ID. Reconstruct signed int64 images from the original windings. Distinguish packed and legacy scratch layouts by kernel key. Native winding and magnitude checks share one readback and retain the original FP64 matrix products.
+
+- A resident NEP topology view is private to one program and keyed by the
+  neighbor rebuild counter. Preserve the complete candidate CSR for wide
+  images and unsupported sizes. Recompute displacements and both cutoffs
+  from the live cell and positions. Only identical per-species radial and
+  angular cutoffs permit sharing read-only NEP neighbor and vector planes.
+  Older bridges retain the original candidate ABI.
+
 - Cell-bin preparation may fuse checked FP64 winding and bin/ID arithmetic, but retain matrix-product arithmetic, the strict finite and |fractional| < 2**40 guard, floor/subtract/scale/clip order, signed integer images, and current-stream status ownership. Fixed-length histogram counting is allowed only for internally generated, clipped IDs with a proven allocation bound; arbitrary IDs retain generic validation. Fully periodic bounds are constants; mixed/nonperiodic bounds still use coordinate extrema. Unsupported storage or bin ranges retain the generic path. Search, skin and rebuild rules remain independent.
 
 - Exact geometry status reductions use per-call, current-stream-owned flags. Preserve numeric FP64 equality (NaN misses and signed-zero equality), every coordinate/cell/species element, integer widths, generic-storage fallback, and independent PBC/parameter checks. Frozen mask reductions belong only to test/benchmark tooling.
@@ -284,12 +296,19 @@
   capture; old CUDA resource destructors must run outside capture. Restore
   the caller's GC setting on success, begin/end errors and body failures.
 
-- Optional execution integrations register immutable exact-class adapters from
-  their own package. Core provider/hook probes must not import optional packages.
-  Freeze registrations in prepared signatures; unknown overrides retain checked
-  Python execution. Resident reference fallbacks preserve owned storage and
-  consume acquired force packets once. Partial native/hybrid failures require
-  fresh restoration; native counters advance only after commit validation.
+- Optional execution integrations use `pydyn.dynamics.resident_api` to register
+  immutable exact-class adapters from their own package. Select only one public
+  instance match and preserve embedded adapter ownership. Core provider/hook
+  probes must not import optional packages. Freeze relevant registrations in
+  instance-local signatures. Unknown overrides and public adapters rejected by
+  resident preparation retain checked Python boundaries, including hybrid where
+  supported. Match resident hook objects by identity. Invalidate stale host
+  results before publishing through a public binding. Resident reference
+  fallbacks preserve owned storage and consume acquired force packets once.
+  Freeze the effective neighbor rebuild schedule so a checked query can create
+  a default master at a public boundary without invalidating the plan. Partial
+  native/hybrid failures require fresh restoration; native counters advance
+  only after commit validation.
 
 - Preparation is instance-local. Until the S06 policy is implemented, keep preparation explicit. Under S06, automatic and explicit preparation share a plan. Only P18-qualified defaults may be selected automatically. Preserve live state views under automatic selection, honor checked execution and reject unsupported strict resident requests before advancement.
 - Freeze operator structure and routing, but keep numeric arrays and thermodynamic targets live. Revalidate at public run/direct-step entry and after opaque callbacks; preserve request scopes, operation order, geometry notifications, failure locking and checkpoint restoration without plans. Trust built-in operators only against definition-time method identities; class and instance overrides must remain checked boundaries before subsequent work.
@@ -455,3 +474,63 @@
   so earlier direction or geometry calls cannot drop later radial derivatives.
   Real Torch spin-field tests run separately under tests/gpu_checks/spin_fields
   to avoid Torch mocks.
+
+
+- The native HotPP replay ABI is independent of the operator plan and NEP ABI.
+  Only explicit native_cuda requests may probe or load HotPP's native library.
+  Keep staged auto on Flash and native-only tests out of default sampling collection.
+  Freeze compensated projections in resident signatures and distinguish
+  enabled compensation in physical IDs and checkpoint identity. Preserve
+  legacy disabled identities and omit the optional keyword when disabled.
+  Keep the exact built-in staged provider, checked shared full view and model
+  identity guards. Capture a private replay on independent geometry, own it
+  through the last launch and allow checked observer inference to recapture
+  independently. Native CUDA replay uses fresh_native() and keeps the private
+  executable owner alive. Validate its handle and buffer identities at chunk
+  boundaries. Compact all current FP64 physical image edges stably, pad
+  every unused slot beyond cutoff and reject overflow before input writes.
+  Only omit the count readback if the current candidate count proves the
+  bound. Group checks within their existing boundaries only. Keep optional
+  native I/O independent of biased execution and restart identity.
+  Share PyDyn packing and grouped checks with compatible Flash layouts
+  without importing HotPP Native CUDA. Variable-cell packets own the tested
+  box and reduce FP64 winding-corrected motion against the rebuild geometry.
+  Use this maximum only for the single-image corner rule. Keep the affine
+  fallback and invalidate the device inverse whenever cell metadata changes.
+  Consume diagonal affine bounds only on an exact match to the original
+  solve and an unambiguous reduction decision. Keep the original singular
+  values and threshold. Native pressure graphs may specialize the FP64
+  kinetic virial only after unique bitwise scratch agreement with both
+  CaptureBlas and CuPy for the active row count. Retain BLAS on mismatch.
+  Publish optional fresh HotPP results only from the plain physical binding
+  with owned copies and an exact input snapshot at the completed boundary.
+  Reuse validated cell metadata only on a complete FP64 device comparison.
+  Keep the most recent validated cell separate from the Verlet build reference.
+  Copy results into owned FP64 buffers. Never serialize CUDA graph handles.
+  Rebuild after restore and verify energy, force and virial against same-weight
+  FP64 inference with independently generated ASE neighbors.
+
+- Native physical-only checks must retain the independent state, geometry,
+  output and commit boundaries. Publish owned FP64 totals from strided
+  physical forces. Delay the inverse only when the cell was validated and
+  the current decision does not require it. Preserve the full sampling
+  height check and materialize the current inverse before search or selection.
+  Reload constant targets at every native chunk entry. Resolve ramps every
+  step and keep model hooks on their original validation path.
+
+- Conditional NPT graphs derive both force boundaries from the lowered
+  instructions. Only embed kernel-only captures and keep the original
+  DeviceGraph events and storage alive. Guard the force consumers, commit,
+  next state and force reuse in program order. End the final graph at the
+  chunk boundary. A combined host read may include a read-only motion and
+  edge preview. Discard it on a cache miss and discard its scan on rebuild.
+  Never pack inputs before capacity validation or retry a partial launch.
+  Count only committed graph steps. Per-stage diagnostics use checked
+  dispatch and do not measure conditional graph throughput.
+
+- Bind a trajectory-owned cuBLAS workspace after setting the stream. Require
+  bitwise agreement with both the original GEMM and CuPy on independent
+  inputs at the active size. Keep the owner alive through pressure graph
+  completion. HotPP input compaction may scan per-warp counts only with
+  stable lane ranks, the original FP64 predicate and zero tail bits. Drop
+  both prefix and masks on rebuild and check capacity before input writes.

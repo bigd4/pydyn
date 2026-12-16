@@ -51,13 +51,15 @@ def test_native_program_uses_actual_composition(factory, variant):
     compiled[0].step=forbidden
     reference[0].run(4); compiled[0].run(2); compiled[0].run(2)
     compare(reference,compiled)
-    assert compiled[0]._execution_plan.resident_execution.program.instruction_dispatches==4*len(instructions)
+    program=compiled[0]._execution_plan.resident_execution.program
+    assert program.instruction_dispatches==4*len(instructions)
+    assert not report['conditional_graphs']  # Biased trajectories keep checked dispatch.
 
 
 def test_native_program_checkpoint_and_layout_boundary(factory,tmp_path):
     reference, compiled = factory(ramp=True), factory(ramp=True)
     for current in (reference,compiled): edit(current[0],'split_position')
-    compiled[0].prepare(backend='device')
+    assert not compiled[0].prepare(backend='device')['conditional_graphs']
     reference[0].run(3);compiled[0].run(3)
     path=save_checkpoint(compiled[0],compiled[1],tmp_path/'plan.json',physical_id='native-plan-fixture')
     restored=factory(ramp=True);edit(restored[0],'split_position')

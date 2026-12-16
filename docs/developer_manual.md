@@ -222,7 +222,7 @@ adding costs. The native complete-step timing uses a different probe setup.
 
 11. **Cell-bin preparation fuses winding and bin arithmetic.** The existing FP64 fractional-coordinate and Cartesian wrapping matrix products are retained. A checked kernel combines finite/range validation with integer winding generation, then a separate kernel preserves subtraction, scaling, floor, clipping and int64 cell-ID packing with FMA disabled. The bin kernel also counts internally generated, clipped IDs into a bounded int64 histogram, avoiding generic bincount range readbacks; arbitrary IDs retain generic validation. Invalid fractional coordinates still fail before a graph is published; status storage belongs to each call and the current stream. Fully periodic bounds are constant zero/one, so unused extrema need no device reduction/readback; mixed and nonperiodic cells retain actual extrema. Unsupported storage and bin ranges use the original array operations. Search distance arithmetic, periodic-image enumeration, sorting, cutoffs, skin and rebuild rules are unchanged; item 12 describes count-pass capture and conditional fill. `tools/_cell_prepare_reference.py` retains the original preparation for exact graph and trajectory comparisons.
 
-12. **Search captures a bounded row prefix during counting.** For 128–65,536 atoms, the count kernel retains up to 64 neighbor/image records per atom in at most 64 MiB of current-stream scratch while continuing to count every edge. Rows within capacity are packed directly into CSR in the original scan order; overflowing rows use the original exact fill search. Explicit images, FP64 cutoff arithmetic, signed int64 winding reconstruction, sorting and rebuild rules are unchanged. Smaller systems and larger scratch requirements retain two-pass search. `tools/_cell_capture_reference.py` freezes the prior two-pass builder for exact graph and trajectory checks. This trades temporary memory for avoiding repeated distance calculations; it does not introduce a neighbor-count limit.
+12. **Search captures a bounded row prefix during counting.** The general traversal can save 64 records per row for 128–65,536 atoms. The CuPy and native services also share `neighbors/_warp_search.py` for fully periodic cells with reach one on every axis. The CuPy route uses this kernel when there are at most as many bins as atoms. One warp follows each row in stencil and bin order, including distinct images of the same bin. This route saves up to 96 four-byte records per row for 128–174,762 atoms. Each record holds a 26-bit atom index and three two-bit local stencil shifts. Reconstruct signed int64 images with the full atom windings. Both paths count every edge, cap current-stream scratch at 64 MiB and repeat the exact fill search on overflow. Small systems use two passes. Keep FP64 cutoff arithmetic, signed int64 winding reconstruction and the original sort. Compare raw rows against `tools/_cell_capture_reference.py`.
 
 13. **Sampling output stream handoff is grouped.** After the existing Torch virial reorder, exact contiguous FP64 tensors on the current shared CUDA device establish one producer-to-consumer event dependency if the streams differ. Each output then transfers through its own DLPack capsule, retaining Torch storage ownership, borrowed bias/force aliases and independently owned reordered virial. Equal streams need no event. Tensor subclasses, alternate layouts/dtypes/devices and conjugate/negative views retain the generic per-tensor conversion. Model, finite-value and commit checks are unchanged; no host readiness token or unmanaged pointer is introduced. `tools/_output_handoff_reference.py` retains individual stream negotiation for controlled tests and benchmarks.
 
@@ -1252,6 +1252,48 @@ Generated pointwise regions run through the prepared dispatcher. The device back
 
 ### Effect-bearing native NPT instruction IR
 
+For a plain constant-target NPT chunk with two force requests separated by
+geometry changes, `ResidentProgram` builds two conditional graphs from the
+actual instruction ranges. Both start after the second force publication.
+The final graph stops at the commit check. The continuing graph also validates
+the next state, executes the next prefix, compares the exact force geometry
+and executes the remaining drift only on a cache hit. A miss resumes at the
+first force request. Each check gates subsequent writes on the GPU. The host
+processes the four results in order and advances only successful commits.
+
+Only kernel-only segments can be embedded. The pressure drive copies the
+FP64 cell for pivoted LU while converting kinetic units. Each embedded
+segment keeps its original owner and last-launch event. The host reads
+the checks together with the next motion packet and, when needed, a count
+from a tentative edge scan. That scan cannot write model inputs. Rebuilding
+invalidates the scan and requires a new capacity check. The last graph has
+no lookahead. Ramps, bias, single steps, tracing, stage diagnostics and
+unsupported captures keep separate submissions.
+
+Above 9,216 atoms an unbiased pressure drive probes a private 4 MiB cuBLAS
+workspace on independent data. After setting the stream, bind that workspace
+before GEMM. Its result must agree bitwise with ordinary CaptureBlas and CuPy.
+The drive keeps the workspace alive until the last graph event. Older builds
+and mismatches keep regular cuBLAS. Only kernel-only captures can be embedded.
+
+The HotPP bridge evaluates the same FP64 predicate for every candidate. A
+warp writes a ballot mask and a count. An exclusive offset for each word plus
+a lane-local population count gives the original stable rank. A rebuild
+discards both arrays. The last partial word contributes no padding edges.
+The existing count check precedes all writes to model inputs.
+
+The optional NEP topology ABI 1 transposes a checked CSR once per rebuild
+into a program-owned buffer limited to 64 MiB. A word holds a 20-bit atom
+index and three shifts in [-7, 7]. A reserved word selects the original CSR
+values for wider images. Oversized domains and legacy libraries use CSR.
+Both paths recompute displacements from the live cell and coordinates.
+When each species has equal radial and angular cutoffs the two ordered
+neighbor lists and vector planes coincide. External NEP can pass the same
+read-only storage to both sets of kernels. Internal GPUMD search keeps
+separate storage.
+
+The native physical-only path groups checks at the state, geometry and output boundaries. `physical_checks_abi=1` allows the NEP route to publish strided forces into independent FP64 totals while recording exact geometry snapshots. Commit still checks the current geometry. The native neighbor service combines winding validation with the maximum coordinate magnitude and reads the candidate count and maximum row length together. The most recently validated cell and the rebuild reference have distinct lifetimes. A positive diagonal cell well above the single-image limit can defer inversion until a rebuild. Near the limit the original inverse and heights decide. A fixed-cell displacement reduction uses upper and lower bounds across all three summation orders and falls back to the original reduction if they disagree. Constant temperature and stress targets are loaded at each plain chunk entry. Ramps and sampling paths retain per-step updates.
+
 `compiler/npt.py` lowers each recognized original operator to an immutable instruction carrying source indices and actual substep lengths. It does not match the MTTK ten-entry sequence. Momentum and position remain separate instructions; a prepare-time pass coalesces known NEP/static-bias requests within a geometry lifetime. Explicit geometry instructions invalidate the native packet; force instructions retain exact coordinate/cell checks. The C++ `ResidentProgram` executes validated opcodes without invoking Python operators inside a chunk. Graph slots, pressure-chain time arrays and drive coefficients are built from the actual list, including repeated entries and asymmetric pressure subloops. Global reductions retain the original CuPy capture order, unit conversions and per-substep kinetic recomputation.
 
 The optional device extension exposes `operator_plan_abi=4`; incompatible installed extensions require rebuilding. `configure_plan` validates opcodes/resources once and refuses replacement after installation or execution. Compilation/warmup uses independent scratch data, capture does not replay live state, and failures never replay a partially executed reference path. Native storage, model identity, stream handoff and checkpoint contracts remain those of the resident backend. Definition-time operator and barostat method identities prevent an override from silently taking a compiled route; rejected eligibility must not be bypassed by the legacy fixed-pattern resident route. That compatibility route is retained for unsupported integration combinations and test-only baseline comparisons, not exposed as a production performance switch.
@@ -1454,7 +1496,8 @@ Reductions, chains, spins and force adapters remain built-in implementations, ou
 | `pydyn/dynamics/compiler/codegen.py` | Ordered FP64 generation, layout preflight and launch |
 | `pydyn/dynamics/compiler/npt.py` | Actual-list atomic MD instruction lowering; historical filename |
 | `pydyn/dynamics/_hybrid_execution.py` | Numerical segments, Python boundaries and reports |
-| `pydyn/dynamics/_resident_execution.py` | Resident state and NEP/original static pyGAS connection |
+| `pydyn/dynamics/_resident_execution.py` | Resident state, NEP and optional static model connection |
+| `pydyn/dynamics/resident_api.py` | Public optional resident provider registration and binding |
 | `pydyn/dynamics/native/instruction_cursor.h` | Shared cursor, boundary acknowledgment and failure |
 
 Declare original implementation identities, state requirements, effects and request timing. Validate before mutation; compile/capture only independent scratch. Own captured inputs through the final graph event. Preserve CuPy/Torch/NEP stream and output ownership contracts. Version private binary interfaces when changed and reject incompatible extensions.
@@ -1474,11 +1517,126 @@ For throughput, alternate five fresh-process pairs on one GPU with 20 warmup and
 
 ### Optional execution adapters
 
-Core dynamics does not import optional integration packages to discover providers or hooks.
-Exact-class adapters register immutable trust checks and resident bindings; registrations
-are frozen in prepared signatures. Unknown subclasses and method overrides keep checked
-Python boundaries. Integrations own model serialization, history publication, geometry
-validation and log scheduling. Physical resident NEP has an empty model/history binding.
+Put the ordinary Python force provider and its optional resident adapter in the
+package that owns the force implementation. The ordinary `ForceEvaluator` path
+uses the provider's usual runtime dependencies. The adapter declares
+which of that provider's configurations the PyDyn device loop can execute with
+equivalent force and lifecycle semantics. Load the adapter before calling
+`prepare(backend="device")`. PyDyn discovers adapters through registration and
+leaves loading the optional package to the caller.
+
+Check the `pydyn.dynamics.resident_api.RESIDENT_API_VERSION` capability when
+loading an adapter. Version `1` means the current shared-neighbor NEP path with
+an optional static `pairs_v1` TorchScript artifact. If the module is absent or
+the capability is unsupported, use the ordinary provider. Device preparation
+still checks the optional numerical and LibTorch device extensions for the current
+CUDA/PyTorch environment, the NEP candidate ABI, the checked shared neighbor service, full 3D PBC and
+supported contiguous FP64 state and operators. Inspect `execution_type` and
+`fallbacks` in the preparation report.
+
+#### Registration example
+
+This package adapter handles a single unit-weight NEP component used through an
+ordinary evaluator. It has no bias model, hooks or component publication. Pass
+an existing exact `NEPForceModel` with the usual shared-neighbor configuration
+to `make_evaluator()` and use that evaluator for the simulation's force route.
+
+```python
+from pydyn import ForceEvaluator, LinearCombinationForceModel, NEPForceModel
+from pydyn.dynamics import SimulationHook
+from pydyn.dynamics.resident_api import (
+    RESIDENT_API_VERSION, ResidentBinding, register_resident_provider,
+)
+
+def matches(model):
+    return (
+        tuple(model.components) == ("physical",)
+        and type(model.components["physical"]) is NEPForceModel
+        and model.weights["physical"] == 1.0
+        and not model.retain_component_energy
+    )
+
+
+def configuration_key(model):
+    return id(model.components["physical"]), tuple(model.weights.items())
+
+
+def build_binding(evaluator, model):
+    return ResidentBinding(ForceEvaluator.from_model(model.components["physical"]))
+
+
+def trusted_hook(hook):
+    return False  # This physical-only binding accepts an empty hook list.
+
+
+def make_evaluator(physical):
+    if RESIDENT_API_VERSION == 1:
+        register_resident_provider(
+            LinearCombinationForceModel, matches=matches, binding=build_binding,
+            key=configuration_key, hook_type=SimulationHook, trusted_hook=trusted_hook,
+        )
+    return ForceEvaluator.from_model(LinearCombinationForceModel({"physical": physical}))
+```
+
+#### Selection and fallback
+
+`matches(provider)` accepts the supported instance configuration. For a composition,
+check the exact component types and identities, weights, force semantics and any other
+conditions needed for equivalence. PyDyn checks original methods and properties on its
+built-in composition and physical NEP methods. The adapter checks the semantics of
+classes owned by its package. Several packages can register against the same provider
+class. PyDyn selects a public adapter only when exactly one predicate matches, and preserves
+embedded ownership of its legacy layouts. A subclass must register its own adapter.
+Repeating a registration with the same callback objects is idempotent. Reusing the
+same predicate with a different factory, key or hook contract raises `ValueError`.
+`key(provider)` returns an immutable, equality-safe snapshot of the selected
+component identities, method identities and configuration. Keep evolving trajectory data out
+of this key. Prepared signatures freeze the registrations and keys used by their routes.
+A plan stays valid when an unrelated provider registers. Changes affecting its own
+configuration require another `prepare()`.
+
+`build_binding(evaluator, provider)` returns a `ResidentBinding` for the single
+provider of an ordinary `ForceEvaluator` and `ForceRegistry`. The result supplies
+`base`, an ordinary evaluator for the physical NEP model alone, and `hooks`, the
+same hook objects supplied to the simulation in the same order. `trusted_hook(hook)`
+checks the supported configuration and original methods of the exact registered
+hook class. Keep the factory and eligibility probes pure, since preparation and
+later checks can call them more than once. `unsupported(sim)` can return a fallback reason.
+`check_neighbor_service(service)` and `neighbor_parameters(service)` provide the checked
+shared-neighbor contract. A checked force query after restoration can lazily create the
+shared service's Python master under its default rebuild schedule, and the resident plan
+remains valid. A change to the effective rebuild schedule invalidates the plan. External
+configurations without a usable, unambiguous registration keep Python force and lifecycle
+calls, using hybrid numerical nodes when available. The embedded adapter continues to
+route its rejected layouts through the legacy prepared path.
+
+#### Static model and completed-step lifecycle
+
+An optional bias binding implements the existing static `pairs_v1` ABI. Set `artifact` to the
+original TorchScript bytes, `history` to the model's CUDA tensor-state mapping, and `cv_size`
+to its positive CV dimension. The native program fills `positions`, `cell` and dynamic `side_array`
+with center and neighbor columns. It
+validates `cv_now`, scalar `bias`, `(N, 3)` `forces` and 9-component `virial` as finite FP64
+outputs on the resident device. The virial order is `xx, yy, zz, xy, xz, yz, yx, zx, zy`.
+The static model must keep its trajectory state explicit in the supplied inputs. `key()` freezes
+bound configuration and `model_signature()` tracks the full serialized model.
+`validate(execution)` checks live integration invariants. An empty artifact and a zero CV
+dimension select physical-only NEP. Models that deposit history, use a different input or
+output ABI, or rely on per-step Python hooks require their checked route.
+
+The execution argument exposes `sim` for the live simulation and `service` for its checked
+shared-neighbor service. During `publish(execution)`, `committed_step` gives the completed
+step number, and `committed_values()` returns independent copies of the resident model's
+output tensors on the caller's Torch stream for the resident device. The host clears stale
+Python force caches before publication. Publish independently owned history and public
+results before observers and write logs when the positive `log_interval` is due.
+
+`publish_boundary(execution)` checks the adapter's exact geometry snapshot after a public
+boundary. If coordinates or cell changed, call `execution.refresh_at_current_step()`.
+PyDyn validates the plan, orders native and caller streams, accounts for work through
+`record_calls`, and calls `publish` for the current step without advancing simulation time
+or committing another history record. A failed native refresh locks the trajectory until
+fresh restoration.
 
 Reference affine fallbacks copy returned arrays into resident buffers before the next
 captured node, and consume an acquired force packet once. Chain helper overrides keep
@@ -1731,3 +1889,95 @@ The optional real HOTPP tests use identical weights with independent ASE neighbo
 and FP64 evaluation. `tools.validate_spin_fields` accepts external loaded models
 and full ASE labels, records explicit Tesla conversion, separates fitting error
 from adapter parity, and bounds dynamics to at most eight validation steps.
+
+### HotPP resident execution
+
+Run `python -m tests.gpu_checks.hotpp_without_native` to exercise ordinary
+replay, diagnostics and restart with imports of `hotpp.native_cuda` blocked.
+Run `python -m pytest tests/gpu_checks/sampling/native_cuda_hotpp.py --confcutdir=tests/gpu_checks/sampling`
+explicitly for optional Native CUDA plus standalone pyGAS coverage. Use the
+[checkpoint-aware pyGAS adapter](https://github.com/tensor4627/pygas/commit/8ad5164d9ff75153aefb0824d4a6efe9edef47ea).
+
+`compensated=True` is opt-in for flash, fused and native_cuda. Forward the
+keyword only when enabled so older HotPP versions still load. The runtime
+signature freezes the flag. Preserve the original physical ID and checkpoint
+keys when disabled. A missing checkpoint key means compensation was off.
+The native_cuda radial mode is either direct evaluation (`False`) or
+interpolation (`"inline"`). Both checked and private replay owners must
+match the configured mode. Restore rejects a change in either direction.
+
+The optional LibTorch device module advertises `hotpp_replay_abi = 1`.
+Only the original OptimizedMiaoForceModel with a matching full shared view,
+staged short-range FP32 inference, distributed padding and a graph exposing
+`raw_cuda_graph_exec()` can use the direct replay path. For native_cuda,
+`fresh_native()` supplies an independent executable owner sharing frozen
+weights. The private runtime must keep its original handle and buffer
+addresses for the life of the plan. Validate them before launching each
+chunk. Torch graph backends use a private runtime shell. Each runtime
+captures using independent geometry and retains the original HotPP
+model, its input tensors, outputs and executable separately from the checked
+provider's graph. C++ holds the replay owner and waits for the last replay
+event before releasing it. An observer may use the checked graph independently.
+
+Native CUDA coordinates and image offsets must match the captured geometry
+dtype. Legacy buffers use FP32. FP64 requires `hotpp_geometry64_abi = 1` and
+matching pack kernels in both bridge and ordinary replay. Keep displacement
+inputs in FP64 until the model performs the subtraction. Run
+`tests/gpu_checks/installed_hotpp.py` with `python -I` against installed
+wheels outside the checkout to verify both backends without private weights.
+
+The native neighbor service computes current FP64 integer-image distances,
+compacts strict-cutoff edges in candidate order, and normally reads back their count.
+The optional `hotpp_native_bridge_abi = 1` groups output and state checks on
+unbiased Flash and Native CUDA runs with contiguous FP64 energy and FP32
+force and optional virial buffers. It still verifies finite values, positive masses and
+exact geometry at the original boundaries. When the current candidate count
+fits the graph, each 0/1 mask entry contributes at most one edge, so the pack
+kernel can read the prefix total on device. Otherwise read and check the total
+before writing any graph input. `hotpp_count_readbacks` counts successful
+stages using this host check. Sampling retains the original interface.
+
+The independent `hotpp_cell_cache_abi = 1` tracks `hotpp_cell_hits` and
+`hotpp_cell_refreshes`. Each force update checks all positions and cell entries
+for finiteness and compares all nine FP64 cell entries with an owned copy of
+the last host-validated box. Only a complete match reuses the host cell,
+inverse and heights. Upload the device inverse lazily on rebuild or selection.
+With `hotpp_motion_abi` 1 or 2, pressure plans can read the tested cell, finite and
+change flags and maximum winding-corrected displacement squared in one packet.
+Only the single-image corner-motion policy consumes the winding-corrected maximum.
+ABI 2 additionally bounds squared displacements for diagonal affine deformation.
+Keep the original solve and singular values. Match the whole solved matrix
+against the three predicted scales and zero off-diagonals exactly. Use bounds
+only when every three-term sum ordering yields the same rebuild decision.
+Otherwise retain the original matrix product and Torch reduction. The packet
+uses the same FP64 operation order and disabled FMA as the displacement kernel.
+Bounded positive row dominance certifies handedness and conditioning. Otherwise
+use the original determinant and condition checks. Inversion stays unchanged.
+Count actual packets with `hotpp_motion_packets`. Always evaluate Verlet expiry with respect
+to the last neighbor rebuild, which can predate the cached box.
+
+For HotPP pressure graphs with 64–9216 rows, probe the installed CaptureBlas
+and CuPy results against ordered FP64 dot products before capture. Accept
+only a unique bitwise match on all scratch probes. A warp computes nine
+independent entries over one contiguous partition. Preserve ordered FMAs
+within partitions and add partials from first to last. Keep the original
+velocity division, unit conversion, pivoted LU, external work and MTK drive.
+Probe results belong to this plan only and are never checkpoint data.
+
+Every unused edge is a legal self-loop beyond the cutoff. Reject overflow before
+writing graph inputs. A failed chunk requires fresh restoration. The loop copies
+the energy, force and required virial into trajectory-owned FP64 storage before
+adding the optional bias. Numeric validation and neighbor status still require
+host reads. Report actual `hotpp_replays` separately from integrator graph counts.
+Only model content and inference choices participate in restart identity.
+A replacement plan may reserve more directed edges.
+
+Only the built-in physical binding can publish a HotPP fresh cache. Snapshot
+the committed geometry and copy physical arrays on the caller stream before
+invalidation, then install the owned packet after invalidation. Registered
+and embedded bias adapters retain their own publication contracts.
+
+Run `python -m pytest tests/gpu_checks/hotpp_resident.py --confcutdir=tests/gpu_checks -q`
+in a CUDA environment with the matching HotPP source, standalone pyGAS and
+native PyDyn modules. This uses generated engineering weights and independent
+ASE neighbors with FP64 model evaluation.

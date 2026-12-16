@@ -49,6 +49,18 @@ def stress_schedules(target):
     return {} if target is None else target._schedules
 
 
+_DEFAULT_REBUILD_SCHEDULE = (0, 1, True, True)
+
+
+def neighbor_rebuild_schedule(service):
+    # A checked query can lazily allocate the Python master while a resident
+    # plan is active. Allocation alone does not change its rebuild policy.
+    master = service._master
+    if master is None:
+        return _DEFAULT_REBUILD_SCHEDULE
+    return master.delay, master.every, master.check, master.safety_check
+
+
 def native_support(sim, instructions=None):
     evaluator, reason = resident_evaluator(sim.ensemble)
     if reason:
@@ -56,11 +68,12 @@ def native_support(sim, instructions=None):
     from ._atomic_nodes import thermal_methods_supported
     if not thermal_methods_supported(sim):
         return "Custom temperature/DOF semantics retain Python execution"
-    from ._execution import trusted_evaluator
-    from ._execution_adapters import resident_binding
+    from ._execution import function, trusted_evaluator
+    from ._execution_adapters import (
+        public_registry_supported, resident_binding, resident_hooks_are_trusted,
+    )
     from ..state import State
     from ..context import SimulationContext, TargetStress, _RESIDENT_RESOLVERS
-    from ._execution import function
     if type(sim.state) is not State or type(sim.context) is not SimulationContext or 'resolve' in vars(sim.context):
         return 'Custom state/context execution retains Python boundaries'
     target = sim.context.target_stress
@@ -71,16 +84,25 @@ def native_support(sim, instructions=None):
     # Plain providers must not import the optional sampling/Torch stack merely
     # to discover that the native NEP adapter does not apply.
     from ..forces.nep_force import NEPForceModel
-    binding = resident_binding(evaluator)
-    if binding is None or not trusted_evaluator(evaluator):
+    if not trusted_evaluator(evaluator, resident=True):
         return 'Unknown force evaluator retains checked Python execution'
-    if type(binding.base.registry.default_model) is not NEPForceModel:
+    binding, public = resident_binding(evaluator)
+    if binding is None:
+        return 'Unknown force evaluator retains checked Python execution'
+    base = binding.base
+    from ._hotpp_resident import is_hotpp, unsupported
+    hotpp = is_hotpp(base.registry.default_model) if public_registry_supported(base) else False
+    if public is not None and (not public_registry_supported(base) or not trusted_evaluator(base, resident=hotpp)):
+        return 'Public resident binding requires an ordinary physical evaluator'
+    if not hotpp and type(base.registry.default_model) is not NEPForceModel:
         return 'Native loop requires one NEP provider; use checked Python boundaries'
     reason = binding.unsupported(sim)
     if reason:
         return reason
     pbc = None if sim.state.pbc is None else cp.asarray(sim.state.pbc)
     if pbc is None or pbc.shape != (3,) or not bool(cp.all(pbc)):
+        if hotpp:
+            return "Native HotPP neighbor loop requires full three-dimensional PBC"
         return 'Native NEP neighbor loop requires full three-dimensional PBC'
     from ..neighbors.shared import NeighborView, SharedNeighborList
     from cupyx import geterr
@@ -94,7 +116,9 @@ def native_support(sim, instructions=None):
     if instructions is None:
         return 'Resident execution requires a compiled operator program'
     from ..constraints import RemoveCOMMomentum, _RESIDENT_COM_APPLY
-    if (sim.hooks != binding.hooks or sim.updaters
+    if (len(sim.hooks) != len(binding.hooks)
+            or any(hook is not bound for hook, bound in zip(sim.hooks, binding.hooks))
+            or not resident_hooks_are_trusted(evaluator, sim.hooks) or sim.updaters
             or any(type(c) is not RemoveCOMMomentum or function(c.apply) is not _RESIDENT_COM_APPLY for c in sim.context.constraints)):
         return 'Custom hooks/updaters/constraints retain Python execution'
     from ..schedules import Constant, LinearRamp, as_schedule, _RESIDENT_SCHEDULE_VALUES
@@ -110,28 +134,31 @@ def native_support(sim, instructions=None):
         # Native chunks skip Python step entry. Certify the current built-in
         # curves even when the caller replaced them after initialization.
         config.validate_specification(sim.context)
-    base = binding.base
     physical = base.registry.default_model
-    if type(physical) is not NEPForceModel or any(v is not physical for v in base.registry._providers.values()):
-        return 'Native loop requires one NEP provider'
-    from ..forces.nep_force import _RESIDENT_ORIGINALS as nep_methods
-    if any(function(getattr(physical,k)) is not v for k,v in nep_methods.items()):
-        return 'Overridden NEP methods retain Python execution'
-    abi=getattr(physical._lib,'pydyn_nep_candidates_abi_version',None)
-    if abi is None:
-        return 'NEP library has no versioned candidate ABI; rebuild the optional bridge'
-    abi.argtypes=[];abi.restype=ct.c_int
-    if abi()!=1:
-        raise RuntimeError('Incompatible NEP candidate ABI version')
-    if physical._candidates is None or physical.neighbor_backend != 'pydyn':
-        return 'Native loop requires NEP candidate CSR support'
+    if hotpp:
+        reason = unsupported(physical, sim)
+        if reason:
+            return reason
+    else:
+        if type(physical) is not NEPForceModel or any(v is not physical for v in base.registry._providers.values()):
+            return 'Native loop requires one NEP provider'
+        from ..forces.nep_force import _RESIDENT_ORIGINALS as nep_methods
+        if any(function(getattr(physical,k,None)) is not v for k,v in nep_methods.items()):
+            return 'Overridden NEP methods retain Python execution'
+        abi=getattr(physical._lib,'pydyn_nep_candidates_abi_version',None)
+        if abi is None:
+            return 'NEP library has no versioned candidate ABI; rebuild the optional bridge'
+        abi.argtypes=[];abi.restype=ct.c_int
+        if abi()!=1:
+            raise RuntimeError('Incompatible NEP candidate ABI version')
+        if physical._candidates is None or physical.neighbor_backend != 'pydyn':
+            return 'Native loop requires NEP candidate CSR support'
     if type(physical.neighbor_list) is not NeighborView:
         return 'Native loop requires shared checked neighbor views'
     service = physical.neighbor_list.service
     if type(service) is not SharedNeighborList or not binding.check_neighbor_service(service):
         return 'Native loop requires one shared neighbor service'
-    master=service._master
-    if master is not None and (master.delay,master.every,master.check,master.safety_check)!=(0,1,True,True):
+    if neighbor_rebuild_schedule(service) != _DEFAULT_REBUILD_SCHEDULE:
         return 'Custom neighbor rebuild schedules retain Python execution'
     return None
 
@@ -151,7 +178,8 @@ class ResidentExecution:
         instructions = getattr(plan, "native_operator_program", None)
         from .compiler.npt import BAROSTAT, THERMOSTAT, DRIVE, POINTWISE, ATOMIC_POSITION, ATOMIC_MOMENTUM, BERENDSEN
         from ._execution_adapters import resident_binding
-        self.binding = resident_binding(evaluator)
+        self.evaluator = evaluator
+        self.binding, self.public_adapter = resident_binding(evaluator)
         self.physical = self.binding.base.registry.default_model
         service = self.physical.neighbor_list.service
         self.service = service
@@ -175,17 +203,27 @@ class ResidentExecution:
         else:
             shared_parameters = thermal[0].parameters if thermal else cp.asarray([3.*state.N,.026,1.])
             arrays.update(thermal0=shared_parameters,thermal1=shared_parameters)
-        self.engine = self.physical._new_engine(state.N, state.r.device.id)
-        elements = np.asarray([atomic_numbers[s] for s in self.physical.symbols])
-        numbers = cp.asnumpy(state.atomic_number)
-        if not np.isin(numbers,elements).all():
-            raise ValueError('State contains species absent from NEP')
-        order = np.argsort(elements)
-        types = np.ascontiguousarray(order[np.searchsorted(elements[order],numbers)],dtype=np.int32)
-        self.physical._check(self.physical._lib.pydyn_nep_configure_types(self.engine.ptr,types.ctypes.data))
-        self.energy = self.engine.array(0,(state.N,))
-        self.force = self.engine.array(1,(3,state.N)).T
-        self.virial = self.engine.array(2,(9,state.N))
+        from ._hotpp_resident import HotPPGraph, is_hotpp
+        self.hotpp = None
+        if is_hotpp(self.physical):
+            if getattr(module, "hotpp_replay_abi", None) != 1:
+                raise RuntimeError("Rebuild _native_device with HotPP replay ABI 1")
+            self.hotpp = HotPPGraph(self.physical, state.copy())
+            if self.hotpp.geometry64 and getattr(module, "hotpp_geometry64_abi", None) != 1:
+                raise RuntimeError("Rebuild _native_device for HotPP FP64 geometry")
+            self.buffers["physical_force"] = self.force = cp.empty_like(state.r)
+        else:
+            self.engine = self.physical._new_engine(state.N, state.r.device.id)
+            elements = np.asarray([atomic_numbers[s] for s in self.physical.symbols])
+            numbers = cp.asnumpy(state.atomic_number)
+            if not np.isin(numbers,elements).all():
+                raise ValueError('State contains species absent from NEP')
+            order = np.argsort(elements)
+            types = np.ascontiguousarray(order[np.searchsorted(elements[order],numbers)],dtype=np.int32)
+            self.physical._check(self.physical._lib.pydyn_nep_configure_types(self.engine.ptr,types.ctypes.data))
+            self.energy = self.engine.array(0,(state.N,))
+            self.force = self.engine.array(1,(3,state.N)).T
+            self.virial = self.engine.array(2,(9,state.N))
         arrays['physical_force'] = self.force
         if instructions is None:
             op,scale = sim.ensemble.op_list[0]
@@ -201,6 +239,34 @@ class ResidentExecution:
         self.arrays = arrays
         self.tensors = {k:tensor(a) for k,a in arrays.items()}
         kernels,self.kernel_owners = kernel_packet()
+        if self.hotpp is not None:
+            from ._hotpp_resident import add_kernels, select_bridge, select_cell_cache, select_displacement
+            self.tensors.update(self.hotpp.tensors)
+            self.hotpp.bridge, self.hotpp.bridge_reason = select_bridge(
+                module, self.physical, self.binding.cv_size, self.hotpp.tensors)
+            self.hotpp.cell_cache, self.hotpp.cell_cache_reason = select_cell_cache(
+                module, self.physical, self.hotpp.bridge)
+            self.hotpp.cell_cache_abi = getattr(module, "hotpp_cell_cache_abi", None)
+            self.hotpp.displacement, self.hotpp.displacement_reason = select_displacement(
+                module, self.physical, self.hotpp.cell_cache)
+            self.hotpp.displacement_abi = getattr(module, "hotpp_displacement_abi", None)
+            add_kernels(self.kernel_owners, self.hotpp.bridge, self.hotpp.cell_cache,
+                        self.hotpp.displacement, geometry64=self.hotpp.geometry64)
+            motion_abi = getattr(module, "hotpp_motion_abi", None)
+            self.hotpp.motion = (config is not None and self.hotpp.displacement
+                                  and service.skin > 0 and motion_abi in (1, 2))
+            if self.hotpp.motion:
+                from ._resident_motion import motion_kernel
+                self.kernel_owners["hotpp_motion"] = motion_kernel(affine=motion_abi == 2)
+            kernels.update({k: v.kernel.ptr for k, v in self.kernel_owners.items() if k.startswith("hotpp_")})
+        elif not self.binding.cv_size and getattr(module, "physical_checks_abi", None) == 1:
+            from ._resident_checks import physical_kernels
+            from ._resident_motion import motion_kernel
+            checks = physical_kernels()
+            if service.skin > 0:
+                checks["resident_motion"] = motion_kernel(affine=True, fixed=True)
+            self.kernel_owners.update(checks)
+            kernels.update({name: kernel.kernel.ptr for name, kernel in checks.items()})
         self.neighbors = module.NativeNeighbors(self.tensors['r'],self.tensors['h'],service.cutoff,service.skin,
             *self.binding.neighbor_parameters(service),kernels)
         self.neighbors.set_policy({'lammps':0,'deformation':1,'rebuild':2}[service.cell_policy])
@@ -209,8 +275,17 @@ class ResidentExecution:
         dummy = state.copy()
         dummy_barostat = dummy.get_extension('mttk_barostat')
         zero_virial = cp.zeros((3,3))
+        self.virial_parts = None
+        self.blas_workspace = None
         if config is not None:
             self.blas = _native_npt.CaptureBlas()
+            if self.hotpp is not None or not self.binding.cv_size:
+                from . import _resident_virial
+                self.virial_parts = _resident_virial.select(self.blas, state.N)
+                if not self.binding.cv_size and self.virial_parts is None:
+                    self.blas_workspace = _resident_virial.verified_workspace(self.blas, state.N)
+                    if self.blas_workspace is not None:
+                        self.buffers["blas_workspace"] = self.blas_workspace
             # Reuse fixed BLAS/LU scratch so pointer-array setup is outside capture.
             self.blas_scratch = (cp.empty((3,3)),cp.empty(3,dtype=cp.int32),cp.empty((),dtype=cp.int32))
             lu,piv,info=self.blas_scratch
@@ -225,9 +300,19 @@ class ResidentExecution:
             velocity=s.p/s.m[:,None]
             raw=cp.empty((3,3))
             stream=cp.cuda.get_current_stream().ptr
-            self.blas.kinetic(s.p.data.ptr,velocity.data.ptr,raw.data.ptr,s.N,stream)
-            kinetic=raw*Constants.mv2_to_e
-            cp.copyto(lu,s.box)
+            if self.blas_workspace is not None:
+                self.blas.kinetic_workspace(s.p.data.ptr,velocity.data.ptr,raw.data.ptr,s.N,stream,
+                                            self.blas_workspace.data.ptr,self.blas_workspace.nbytes)
+            elif self.virial_parts is None:
+                self.blas.kinetic(s.p.data.ptr,velocity.data.ptr,raw.data.ptr,s.N,stream)
+            else:
+                _resident_virial.kinetic(s.p, velocity, raw, self.virial_parts)
+            if self.binding.cv_size:
+                kinetic=raw*Constants.mv2_to_e
+                cp.copyto(lu,s.box)
+            else:
+                kinetic=cp.empty_like(raw)
+                _resident_virial.prepare_drive(raw,s.box,Constants.mv2_to_e,kinetic,lu)
             self.blas.lu(self.lu_addresses.data.ptr,piv.data.ptr,info.data.ptr,stream)
             work=b.static_external_work()
             if active_stress_is_static(sim.conditions, config.components) and work is not None:
@@ -245,7 +330,7 @@ class ResidentExecution:
                 self.dynamic_drive((1,),(1,),(v,kinetic,v,volume,b.box_p,np.int32(active),np.int32(coupled),
                     np.int64(s.N),np.float64(dt),np.int32(1),np.int32(1),self.buffers['stress']))
                 gradient=volume
-            return velocity,raw,kinetic,gradient
+            return velocity,raw,kinetic,gradient,self.blas_workspace
         drive_times = [sim.dt*.5]*2 if instructions is None else [node.dt for node in instructions if node.kind == DRIVE]
         self.drive_segments = [CapturedSegment(_native_npt,lambda dt=dt:drive(dummy,dummy_barostat,zero_virial,dt),
               lambda dt=dt:drive(state,barostat,self.buffers['virial'],dt)) for dt in drive_times]
@@ -255,13 +340,16 @@ class ResidentExecution:
             cp.copyto(self.buffers['energy'],energy)
             cp.copyto(self.buffers['physical_virial'],virial)
             return energy,virial,virial_order
-        self.reduction = CapturedSegment(_native_npt,lambda:reduce(cp.zeros_like(self.energy),cp.zeros_like(self.virial)),
+        self.reduction = None if self.hotpp is not None else CapturedSegment(_native_npt,lambda:reduce(cp.zeros_like(self.energy),cp.zeros_like(self.virial)),
                                         lambda:reduce(self.energy,self.virial))
         thermal = plan.device_executors
         for segment in thermal:
             segment.parameters[:] = cp.asarray([sim.conditions.particle_dof(state),Constants.kB*sim.conditions.target_temp,Constants.mv2_to_e])
-        graphlist = [t.graph for t in thermal]+[t.graph for t in self.drive_segments]+[self.reduction.graph]
-        reduction_slot = len(graphlist)-1
+        graphlist = [t.graph for t in thermal]+[t.graph for t in self.drive_segments]
+        reduction_slot = -1
+        if self.reduction is not None:
+            reduction_slot = len(graphlist)
+            graphlist.append(self.reduction.graph)
         self.pointwise_segments = {}
         pointwise_slots = {}
         if instructions is not None:
@@ -271,7 +359,7 @@ class ResidentExecution:
                     continue
                 index = node.indices[0]
                 from .compiler.planner import lower
-                program, reason = lower(sim.ensemble.op_list[index][0])
+                program, reason = lower(sim.ensemble.op_list[index][0], resident=True)
                 if program is None:
                     raise RuntimeError(reason)
                 region = CompiledRegion([program])
@@ -307,15 +395,33 @@ class ResidentExecution:
                     constraint.apply(s,sim.conditions)
             self.constraint_segment=CapturedSegment(_native_npt,lambda:constrain(dummy),lambda:constrain(state))
             graphlist.append(self.constraint_segment.graph)
-        bridge = [ct.cast(self.physical._candidates,ct.c_void_p).value,
+        bridge = [] if self.hotpp is not None else [ct.cast(self.physical._candidates,ct.c_void_p).value,
                   ct.cast(self.physical._lib.pydyn_nep_error,ct.c_void_p).value,self.engine.ptr]
+        if bridge and not self.binding.cv_size and getattr(module, "nep_topology_abi", None) == 1:
+            lib = self.physical._lib
+            version = getattr(lib, "pydyn_nep_topology_abi_version", None)
+            if (version is not None and self.physical._candidates is lib.pydyn_nep_compute_candidates
+                    and version() == 1):
+                bridge.append(ct.cast(lib.pydyn_nep_compute_resident_candidates, ct.c_void_p).value)
         axes = [config.components.index(a) if config is not None and a in config.components else -1 for a in ('x','y','z')]
         self.sampling_implementation = self.binding.implementation
+        if self.hotpp is not None and not self.binding.cv_size:
+            self.sampling_implementation = self.hotpp.label
         self.program = module.ResidentProgram(self.tensors,self.binding.history or {},graphlist,self.neighbors,
             self.binding.artifact,bridge,axes,sim.dt,Constants.e_to_mv2,Constants.kB*(sim.conditions.target_temp if sim.conditions.target_temp is not None else 1.),
             sim.conditions.particle_dof(state),Constants.mv2_to_e,
             barostat.pressure_dof if barostat is not None else 0.,len(barostat.R)-1 if barostat is not None else 0,
             self.binding.cv_size)
+        if self.hotpp is not None:
+            self.program.configure_hotpp(self.hotpp.replay, self.physical.cutoff**2)
+            if self.hotpp.bridge:
+                # configure_hotpp keeps the private owner through the last event.
+                self.hotpp.replay.kernel_owners = self.kernel_owners
+                self.program.enable_hotpp_native_bridge()
+                if self.hotpp.cell_cache:
+                    self.program.enable_hotpp_cell_cache()
+                    if self.hotpp.displacement:
+                        self.program.enable_hotpp_displacement()
         if instructions is not None:
             thermal_slots = {g.operator_index:i for i,g in enumerate(thermal)}
             drive_slots = iter(range(len(thermal),len(thermal)+len(self.drive_segments)))
@@ -338,7 +444,7 @@ class ResidentExecution:
         self.model_signature = self._model_signature()
         self.frozen = self.key()
         self.last_calls = 0
-        self.buffer_bytes = sum(a.nbytes for a in self.buffers.values())+sum(x.pool.total_bytes() for x in self.drive_segments+[self.reduction]+list(self.pointwise_segments.values())+list(self.berendsen_segments.values()))
+        self.buffer_bytes = sum(a.nbytes for a in self.buffers.values())+sum(x.pool.total_bytes() for x in self.drive_segments+[self.reduction]+list(self.pointwise_segments.values())+list(self.berendsen_segments.values()) if x is not None)
         cp.cuda.get_current_stream().synchronize()
 
     def schedules(self):
@@ -357,14 +463,20 @@ class ResidentExecution:
         p=self.physical; s=self.service
         from ..forces.nep_force import _RESIDENT_ORIGINALS as nep_methods
         from ._execution import function
+        from ._hotpp_resident import is_hotpp, signature
+        if is_hotpp(p):
+            physical_key = signature(p)
+        else:
+            physical_key = (tuple(id(function(getattr(p,k,None))) for k in nep_methods), id(p._candidates),
+                            id(p._lib), id(getattr(p._lib, "pydyn_nep_compute_resident_candidates", None)))
         # Still validate the methods and values baked into the captured graphs.
         # A replacement target is handled before launching another chunk.
         target = self.pressure_spec if self.can_switch_pressure else self.sim.context.target_stress
         return (runtime_methods(self.sim,target),self.sim.context.target_temp,repr(stress_schedules(target)),
-                tuple(id(function(getattr(p,k))) for k in nep_methods),
+                physical_key,
                 self.binding.key(),
-                (s._master.delay,s._master.every,s._master.check,s._master.safety_check) if s._master is not None else None,
-                p.cache_parameter_key(),id(p._candidates), s.cutoff,s.skin,s.cell_policy,
+                neighbor_rebuild_schedule(s),
+                p.cache_parameter_key(), s.cutoff,s.skin,s.cell_policy,
                 self.barostat.reference_hydrostatic_pressure if self.barostat is not None else None,
                 tuple((name,tuple((k,repr(v)) for k,v in sorted(vars(ext).items())
                                  if not isinstance(v,cp.ndarray))) for name,ext in self.sim.state.iter_extensions()),
@@ -379,6 +491,20 @@ class ResidentExecution:
             raise RuntimeError("Temperature/DOF semantics changed; call prepare() again")
         if cp.cuda.runtime.getDevice()!=self.sim.state.r.device.id:
             raise RuntimeError("Current CUDA device differs from resident state")
+        if self.hotpp is not None:
+            from ._hotpp_resident import unsupported
+            if unsupported(self.physical, self.sim):
+                raise RuntimeError("HotPP resident configuration changed; call prepare() again")
+            self.hotpp.validate()
+        if self.public_adapter is not None:
+            from ._execution import trusted_evaluator
+            from ._execution_adapters import public_registry_supported, public_resident_provider
+            public = public_resident_provider(self.evaluator)
+            if (public is None or public[1] is not self.public_adapter
+                    or not public_registry_supported(self.binding.base)
+                    or not trusted_evaluator(self.binding.base, resident=self.hotpp is not None)
+                    or not self.public_adapter.trusts_hooks(self.sim.hooks)):
+                raise RuntimeError('Resident provider or hook configuration changed; call prepare() again')
         if self._model_signature() != self.model_signature:
             raise RuntimeError('Native sampling model/configuration changed; call prepare() again')
         if self.key()!=self.frozen:
@@ -435,10 +561,7 @@ class ResidentExecution:
             self.sim.step_count=self.program.step_count
             self.sim.time=self.program.time
             done=cp.cuda.Stream.null.record();origin.wait_event(done)
-            delta=self.program.force_calls-self.last_calls
-            self.physical.evaluation_count+=delta
-            self.binding.record_calls(delta)
-            self.last_calls=self.program.force_calls
+            self._record_force_calls()
             if failure is not None:
                 self.sim._hook_error(failure)
                 self.sim._failed = True
@@ -447,9 +570,75 @@ class ResidentExecution:
             self.sim.conditions=self.sim.context.resolve(step=self.sim.step_count-1,time=self.program.last_time)
             self.sim._conditions_clock = (self.sim.step_count - 1, self.program.last_time)
 
+    def _record_force_calls(self):
+        calls = self.program.force_calls
+        delta = calls - self.last_calls
+        self.physical.evaluation_count += delta
+        self.binding.record_calls(delta)
+        self.last_calls = calls
+
     def _publish(self):
-        self.binding.publish(self)
-        self.sim.invalidate_caches()
+        if self.public_adapter is not None:
+            self.sim.invalidate_caches()
+            self.binding.publish(self)
+        else:
+            from .resident_api import ResidentBinding
+            packet = None
+            if (type(self.binding) is ResidentBinding and self.hotpp is not None
+                    and self.physical.publish_fresh_cache):
+                from ._hotpp_resident import boundary_packet
+                # Snapshot before invalidation callbacks. Never republish
+                # a borrowed replay buffer or a composed force as physical.
+                packet = boundary_packet(self.physical, self.sim.state, self.arrays)
+            self.binding.publish(self)
+            self.sim.invalidate_caches()
+            if packet is not None:
+                self.physical.state, self.physical.results = packet
+
+    @property
+    def committed_step(self):
+        """Completed step number for the packet available to publish()."""
+        return self.program.committed_step
+
+    def committed_values(self):
+        """Return independent model outputs ready on the caller's Torch stream."""
+        import torch
+
+        device = self.sim.state.r.device.id
+        producer = torch.cuda.default_stream(device)
+        consumer = torch.cuda.current_stream(device)
+        if consumer == producer:
+            return self.program.values()
+        consumer.wait_stream(producer)
+        try:
+            return self.program.values()
+        finally:
+            # Keep native source tensors alive through the copy without recording
+            # future allocator work on a caller-owned stream that may be destroyed.
+            producer.wait_stream(consumer)
+
+    def refresh_at_current_step(self):
+        """Refresh changed geometry at a public boundary without advancing MD.
+
+        The binding calls this from publish_boundary() after finding a change
+        in its geometry snapshot. This method validates the plan, uses the
+        current clock, and republishes the refreshed packet through publish().
+        """
+        self.plan.validate()
+        origin = cp.cuda.get_current_stream()
+        native = cp.cuda.Stream.null
+        native.wait_event(origin.record())
+        try:
+            try:
+                self.program.refresh(self.sim.step_count, self.sim.time)
+            finally:
+                origin.wait_event(native.record())
+                self._record_force_calls()
+            self._publish()
+        except BaseException as error:
+            self.sim._hook_error(error)
+            self.sim._failed = True
+            raise
 
     def publish_boundary(self):
         self.binding.publish_boundary(self)

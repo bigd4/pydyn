@@ -11,7 +11,14 @@ public:
     CaptureBlas(){check(cublasCreate(&handle));}
     ~CaptureBlas(){cublasDestroy(handle);}
     void kinetic(uintptr_t p,uintptr_t velocity,uintptr_t out,int n,uintptr_t stream){
+        kinetic_workspace(p,velocity,out,n,stream,0,0);
+    }
+    void kinetic_workspace(uintptr_t p,uintptr_t velocity,uintptr_t out,int n,uintptr_t stream,
+                           uintptr_t workspace,size_t bytes){
         check(cublasSetStream(handle,reinterpret_cast<cudaStream_t>(stream)));
+        // Setting the stream resets the workspace. Bind the trajectory-owned
+        // allocation afterwards on every call, including graph capture.
+        if(workspace)check(cublasSetWorkspace(handle,reinterpret_cast<void*>(workspace),bytes));
         double one=1.,zero=0.;
         check(cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_T,3,3,n,&one,
             reinterpret_cast<void*>(velocity),CUDA_R_64F,3,reinterpret_cast<void*>(p),CUDA_R_64F,3,
@@ -23,4 +30,9 @@ public:
             reinterpret_cast<int*>(piv),reinterpret_cast<int*>(info),1));
     }
 };
-void bind_capture_blas(py::module_& m){py::class_<CaptureBlas>(m,"CaptureBlas").def(py::init<>()).def("kinetic",&CaptureBlas::kinetic).def("lu",&CaptureBlas::lu);}
+void bind_capture_blas(py::module_& m){
+    py::class_<CaptureBlas>(m,"CaptureBlas").def(py::init<>())
+        .def("kinetic",&CaptureBlas::kinetic)
+        .def("kinetic_workspace",&CaptureBlas::kinetic_workspace)
+        .def("lu",&CaptureBlas::lu);
+}

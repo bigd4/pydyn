@@ -36,6 +36,149 @@ PyDyn 支持 Python 3.10 及更高版本，并需要匹配的 CuPy/CUDA 环境�
 
 ## 加速 HotPP 简明教程
 
+在 Linux x86-64 集群上可直接安装，无需 Windows 或 WSL。先在已分配的 GPU 节点上
+加载 CUDA Toolkit 12.8 或 12.9（含 nvcc）、兼容的 GCC 和 g++。还需可用的 NVIDIA
+驱动和 curl。脚本根据 PATH 中的 nvcc 选择对应的 PyTorch 2.11.0 和安装目录。
+在本分支根目录运行
+
+```bash
+bash install.sh
+source .venv-cu129/activate-pydyn  # CUDA 12.8 用 .venv/activate-pydyn
+```
+
+脚本优先探测 PATH 中的 CPython 3.10–3.12（含 venv、ensurepip 和开发头文件）。
+找不到时会下载并校验 uv，再安装 Python 3.10。指定解释器可用 `PYTHON=python3.10 bash install.sh`。
+已有环境会沿用原 Python 版本，换版本请指定新的 `PYDYN_ENV`。
+
+如果计算节点无法联网，可分两步完成。登录节点和计算节点需要使用相同的 Linux 环境，
+并共享源码、Python 安装路径、虚拟环境和缓存目录（包括 `XDG_CACHE_HOME` 和 `UV_CACHE_DIR`）。
+
+```bash
+# 联网的登录节点，加载与计算节点相同的 CUDA 模块，无需 GPU
+bash install.sh --prepare
+# 已分配的 GPU 节点，加载相同的 Python 模块及 CUDA、编译器后执行
+bash install.sh --offline
+source .venv-cu129/activate-pydyn  # CUDA 12.8 用 .venv/activate-pydyn
+```
+
+若登录节点没有 nvcc，默认准备 12.8。准备 12.9 时请用 `PYDYN_CUDA=12.9 bash install.sh --prepare`。
+首次安装完成后，后续作业加载相同模块并激活环境即可。在不同 GPU 架构的节点上首次安装时，
+建议分别指定环境目录。不要从多个作业同时写入同一环境。
+
+脚本下载并校验指定版本的 HotPP，安装 CUDA 版 PyTorch 和 CuPy，按所有可见 GPU
+的计算能力编译 PyDyn。在第一张可见 GPU 上，脚本用同一份临时 GaN 测试权重分别跑
+Flash 和 Native CUDA 常驻 NPT，核对 CUDA Graph 回放以及能量、力、维里与 FP64
+参考结果的误差。看到两行 `PASS` 和 `Ready` 后再使用。Native CUDA 首次使用某个
+架构时会自动编译并缓存。测试无需用户模型，生产前仍需验证实际权重。
+
+已有其他虚拟环境时可用 `PYDYN_ENV=$HOME/venvs/pydyn bash install.sh`，
+随后执行 `source "$HOME/venvs/pydyn/activate-pydyn"`。新终端也需激活。
+用 `CUDA_VISIBLE_DEVICES` 选择 GPU，用 `CUDA_HOME` 指定工具包。
+可用 `HOTPP_SOURCE=../HotPP` 改用自己信任的本地源码，此时跳过下载和版本校验。
+安装的是 wheel，源码改动后需重新执行安装。普通 PyDyn 用户可跳过此流程。
+
+[H–He NPT 样例](../examples/dynamics/npt-hotpp-hhe/README.md) 要求 Flash 常驻执行。
+用 `--temperature-K` 和 `--pressure-GPa` 指定温压，`--stop-after-equil` 在平衡终点存档，
+检查后用同一任务目录和 `--resume` 进入生产段。
+
+在下方示例命令中增加 `--resident --backend flash` 可要求原生常驻执行，也可选择 `fused` 或 `fast`。
+示例在常驻 NVE 下使用标准 Velocity Verlet。Flash 的 `--inline-radial` 和 `--compensated`
+分别启用径向插值和补偿式矩阵乘法。两个选项相互独立，默认关闭。启用前请用自己的权重核对数值误差。
+同时启用的 Python 写法如下。
+
+```python
+provider = OptimizedMiaoForceModel(
+    None, model_file="model.eager.pt", backend="flash",
+    radial_table="inline", compensated=True,
+)
+```
+
+HotPP Native CUDA 是可选后端。默认仍为 `fast`，PyDyn 使用固定输入缓冲区时，
+`backend="auto"` 直接选择 Flash。仅显式指定 `native_cuda` 时才加载该后端。
+使用 Flash resident 仍需编译 PyDyn 自身的设备扩展。
+
+安装支持原生 CUDA 后端的 HotPP 和含 nvcc 的 CUDA 工具包后，短程 MiaoNet 的冻结模型
+可选择 `backend="native_cuda"`。默认 `radial_table=False, compensated=False`，
+直接在 CUDA 上计算 Bessel 基函数和径向网络。通用示例中用 `--backend native_cuda`
+选择该后端。需要插值时另加 `--inline-radial` 或设置 `radial_table="inline"`。
+该后端不接受 `radial_table=True` 和 `fuse_radial=True`。
+另加 `--resident` 要求使用原生常驻积分循环。
+不带偏置的 Flash（含 fused 和选中 Flash 的 auto）及 Native CUDA 常驻执行默认启用
+`native_bridge=True`。这是 PyDyn 的数据传输优化，使用 Flash 时无需加载 HotPP 的
+Native CUDA 库。扩展和图缓冲区布局支持时会合并
+输入输出复制和校验，准备报告的 `hotpp_native_bridge` 与 `hotpp_native_bridge_reason`
+会注明实际选择和原因。设置 `native_bridge=False` 可使用原有的图重放接口。
+当扩展支持且九个晶胞分量均未改变时，默认复用已验证的晶胞信息。准备报告的
+`hotpp_cell_cache` 和 `hotpp_cell_cache_reason` 记录选择和原因。可用
+`native_cell_cache=False` 单独关闭此优化。每次更新几何仍检查坐标和物理边。
+正 skin 的变胞模拟中，`hotpp_motion=True` 表示支持合并回读晶胞和位移检查信息。
+用 `native_displacement=False` 可单独回到分开的检查路径。
+
+在无偏 NPT 模拟中，恒定目标温压、正 skin 和受支持的 NEP 或 HotPP 接口可启用
+CUDA 条件图。扩展需要用 CUDA 12.4 或更高版本编译，驱动和图节点也要支持。
+`sim.prepare(backend="device")` 返回的 `conditional_graphs=True` 表示可跨步执行积分。
+调用 `sim.run(steps)` 连续运行多步即可使用。回调与输出仍按原计划切分执行段，
+单步和不支持的配置保留原有检查路径。邻居表判定和重建仍有 CPU 参与。
+
+大体系 NPT 在准备时核验独立的 4 MiB cuBLAS 工作区。准备报告中的
+`blas_workspace_bytes` 为 4194304 表示已启用，为 0 表示沿用原路径。
+升级时需重新编译 PyDyn 的两个设备扩展。Flash 与 native_cuda 使用相同的
+周期邻居搜索和原生输入边压缩，无需改动 HotPP 模型或权重。
+使用 NEP 时，还可用 `tools/build_nep_backend.py` 重编外接库，以便在邻居表
+两次重建之间复用候选编号和镜像。已有的候选图接口仍可使用。
+
+按体系规模比较常驻 NPT 完整步耗时和各模块诊断时，在已激活的安装环境运行
+
+```bash
+python tools/benchmark_hotpp_resident.py --model model.pt --structure POSCAR \
+  --backend flash --inline-radial --compensated --temperature 5000 --pressure-gpa 100 \
+  --dt-fs 0.1 --output flash.json
+```
+
+温压仅为示例。替换结构或后端时分别保存 JSON。对照 `--no-bridge` 或
+`--no-displacement` 时保持模型、插值、补偿、skin 和边容量相同。
+`windows` 是连续运行的同步墙钟计时，不含准备和文件输出。随后单独测量的
+`synchronized_diagnostic` 会在模块间额外同步，用于定位开销，不可相加推算吞吐。
+在不同架构间比较时检查 JSON 中的包路径、扩展指纹和重建次数。
+测速 JSON 中的 `conditional_graphs` 表示准备时是否启用条件图，各窗口的
+`conditional_steps` 记录实际通过条件图提交的步数。分模块计时会切回逐段执行。
+具备 CUDA 性能分析权限时，可加 `--sync-steps 32`，在计时窗口外另跑 32 步。
+比较同样长度下的 `synchronization_trace.cuda_runtime.cudaStreamSynchronize`
+调用次数时，同时核对邻居表重建次数。
+
+单测 PyDyn 和接口时，用 `--interface-steps 32` 代替 `--sync-steps`。
+工具先用真实 HotPP 记录初始帧及后续 32 步的能量、力和维里，再在另一条模拟中
+按相同种子、输入布局和容量回放。每个窗口均核对末态和实际打包输入。计时包含
+邻居检查、输入打包、结果复制与发布和积分，单位为 ms/步。测完整 MD 吞吐请用常规模式。
+接口模式使用原生输入桥接，先预热一个回放窗口，再按 `--windows` 重复测量。
+记录和回放需要额外显存，随原子数和记录步数增长。
+
+HotPP 常驻 NPT 在准备时用独立输入检查当前 GPU 上的 FP64 动能维里计算。
+`hotpp_virial_parts`（测速 JSON 的 `virial_parts`）为 1 或 5 表示匹配的有序归约分段数。
+没有匹配时保留 cuBLAS。变胞路径的 `affine_hits` 统计小晶胞等仿射场景中，
+直接从位移界限判定是否重建的次数。启用这一项需要重新编译 PyDyn 设备扩展。
+两项均不改变径向函数设置。测速时用 `--inline-radial` 固定插值基线；
+Flash 若使用补偿矩阵，前后均应加 `--compensated`。
+
+频繁记录热力学量时，可给无偏置的 `OptimizedMiaoForceModel` 设置
+`publish_fresh_cache=True`。每次常驻执行段结束时，PyDyn 为普通读取保留一份独立的
+物理结果和输入快照。几何与参数匹配时无需另建诊断图，改变坐标或晶胞后仍重新计算。
+这会增加每段末尾的复制成本，无需读取结果时可保持默认关闭。
+
+续跑时保持后端名称、插值和精度选项与存档时一致。
+用 `--checkpoint-every 1000` 定期存档，续跑加 `--resume previous/latest.npz --outdir new-run`，
+保持模型选项相同，步数表示新增步数。请使用新的输出目录。
+
+常驻路径需要冻结的短程 FP32 eager 模型、支持分散补边和固定输入缓冲区的 HotPP、
+全周期 FP64 状态及通过 `PYDYN_WITH_TORCH=ON` 构建的匹配扩展。
+用 `model_file=` 可按文件内容识别模型。内存模型要支持完整重启，需提供 `checkpoint_identity()`。
+在构建力计算器前调用 `SharedNeighborList.bind({"physical": provider}, skin=0.5)`。
+执行 `sim.prepare(backend="device")` 后检查 `execution_type == "resident"` 和 HotPP 片段。
+有向边容量默认按准备时的邻居数、HotPP 扩容系数和对齐要求确定，运行时固定。
+可通过 `resident_edge_capacity=` 或 `--edge-capacity` 增大容量。超限后从完整存档用更大容量恢复。
+联用静态 pyGAS 时选支持 HotPP replay ABI 1 的独立包，两个分量权重均为 1，共享近邻，
+请求能量、力和维里，唯一 hook 为同一个静态 pairs_v1 TorchScript 偏置。
+
 ### 1. 准备环境和模型
 
 需要同一个 Python 环境能导入 CUDA 版 PyTorch、CuPy、ASE、PyDyn 和带
@@ -1202,9 +1345,15 @@ sim.run(100)
 
 ### 普通原子 MD 的原生执行
 
-`prepare(backend="device")` 也支持内置 `VelocityVerlet`、`NVTNoseHoover` 和 `NVTBerendsen` 的算子列表及受支持的拆分、重排组合。它们与 NPT 共用原生指令循环，使用共享邻居 NEP，可选原始静态 `pairs_v1` pyGAS；NVE/NVT 无需压力链扩展。常量及线性温度调度仍是运行时输入。`auto` 不变，不支持或自定义实现保留原路径。可选设备扩展需重编译至指令 ABI 4。
+`prepare(backend="device")` 也支持内置 `VelocityVerlet`、`NVTNoseHoover` 和 `NVTBerendsen` 的算子列表及受支持的拆分、重排组合。它们与 NPT 共用原生指令循环，使用共享邻居 NEP，并可使用适配器提供的静态 `pairs_v1` 模型。NVE/NVT 无需压力链扩展，常量及线性温度调度仍是运行时输入。默认 `auto` 使用本地准备路径。可选设备扩展需重编译至指令 ABI 4。
 
 准备报告区分连续常驻执行与含 Python 交接的路径。普通 MD 保留精确几何检查、独立物理力／偏置力、回调顺序及 sampling 跨模式 checkpoint。公开边界上的同布局数组替换会导入后端存储；替换 State 扩展对象需要重新准备。
+
+### 注册可选常驻力提供者
+
+可选力提供者包可以通过 `pydyn.dynamics.resident_api.register_resident_provider` 注册自己的适配器。在调用 `prepare(backend="device")` 前加载该包的适配器，并按包的说明构造 evaluator 和 hook。PyDyn 要求提供者类型与注册类型完全一致，且实例配置通过匹配。`RESIDENT_API_VERSION = 1` 支持一条使用共享邻居的 NEP 路由，可附加一个静态 `pairs_v1` TorchScript 模型。实现细节见[适配器契约](developer_manual_zh.md#可选执行适配器)。
+
+准备报告中的 `execution_type` 与 `fallbacks` 给出实际执行路径和回退原因。公开适配器无法进入常驻循环时，力计算和生命周期 hook 走原有的 Python 检查路径，受支持的数值操作仍可走 `hybrid`。内置适配器拒绝的配置走其原有的准备路径。
 
 ### 自旋算子计划
 
@@ -1218,7 +1367,7 @@ sim.run(100)
 
 `pydyn.dynamics.compiler.register_pointwise(MyOperator, program)` 将一个精确算子类注册为静态、仅访问状态的 `PointwiseProgram`。类须声明 `planning_mode="read_then_write"`，`modifies` 与程序写集合一致，属性请求与扩展请求为空。注册者保证原 `apply()` 对所有实例与 IR 等价；当前不支持从可变实例参数生成代码，含参数算子可直接构造独立的 `PointwiseOp`。子类不继承注册，覆盖方法或元数据回退，重新注册使已有准备计划失效。注册不接受 CUDA/Python 源码字符串。
 
-设备混合计划中的未知算子现在保留为局部 Python 节点，其前后受支持节点继续原生执行。未知节点阻断属性预取，调用前后对提供者执行完整结果失效，保留原时间系数、几何通知和数组替换导入；校验成功后才继续下一条指令。中途异常锁定轨迹，不允许清除计划后重放。自定义整步方法、被采样适配器拒绝的配置以及全列表均不可编译时仍保留原路径。此功能不代表任意 Python 自动编译，也不保证混合执行更快。
+设备混合计划中的未知算子保留为局部 Python 节点，其前后受支持节点继续原生执行。未知节点阻断属性预取，调用前后清除提供者缓存，保留原时间系数、几何通知及数组替换导入。校验成功后继续下一条指令。中途异常锁定轨迹。自定义整步方法或全列表均不可编译时沿用原路径。性能取决于完整步实测。
 
 用 `format_execution_plan(sim.prepare(backend="device"))` 查看原生／Python 节点、回退原因、提供者路由、指令区间与图提交数。指令区间右端不包含在内；图提交数不是 CUDA 核数量，也不是测速。连续 NEP 路径与混合路径使用同一个逐原子注册定义，原生复杂归约与自旋适配仍由内置实现维护。本轮不恢复此前没有收益的跨节点融合。
 

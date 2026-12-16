@@ -227,6 +227,147 @@ def test_resident_npt_partial_and_full_pressure_updates(make_plain, reprepare):
                                 getattr(before, name).state_dict(before, accepted))
 
 
+def test_plain_packet_owns_totals_and_rechecks_displacement(make_plain):
+    sim, _ = make_plain("nve")
+    sim.prepare(backend="device")
+    plan = sim._execution_plan.resident_execution
+    assert plan.program.physical_checks and plan.program.physical_motion
+    assert not plan.program.hotpp_native_bridge
+    plan.refresh_at_current_step()
+    builds = plan.neighbors.rebuild_count
+    current = sim.state.r.copy()
+    for move, rebuilds in ((.01, 0), (.149, 0), (.151, 1), (.16, 1)):
+        sim.state.r[:] = current
+        sim.state.r[0, 0] += move
+        plan.refresh_at_current_step()
+        assert plan.neighbors.rebuild_count == builds + rebuilds
+        for key in ("force", "virial"):
+            physical = plan.arrays["physical_" + key]
+            total = plan.arrays[key]
+            assert total.data.ptr != physical.data.ptr
+            cp.testing.assert_array_equal(total, physical)
+    sim.finalize()
+
+
+def test_resident_topology_tracks_rebuilds_and_full_width_images(make_plain):
+    sim, physical = make_plain("nve")
+    if not hasattr(physical._lib, "pydyn_nep_topology_abi_version"):
+        pytest.skip("requires the optional packed NEP library")
+    _, checked = make_plain("nve")
+    sim.prepare(backend="device")
+    plan = sim._execution_plan.resident_execution
+    if not hasattr(plan.program, "nep_topology_builds"):
+        pytest.skip("requires the resident topology extension")
+    origin = sim.state.r.copy()
+    starts = []
+    for step, displacement in enumerate((0., .025, .2, .21, .22)):
+        sim.state.r[:] = origin
+        sim.state.r[0, 1] += displacement
+        if step >= 3:
+            # This image cannot be encoded in four bits. Its original signed
+            # int64 CSR shift must remain in use after a subsequent cache hit.
+            sim.state.r[1] -= 21 * sim.state.box[0]
+        plan.refresh_at_current_step()
+        checked.compute_fresh(sim.state)
+        for prop, key in (("forces", "physical_force"), ("virial", "physical_virial"),
+                          ("potential_energy", "energy")):
+            cp.testing.assert_allclose(plan.arrays[key], checked.results[prop], rtol=0, atol=1e-9)
+        starts.append(plan.program.nep_topology_builds)
+        assert starts[-1] == plan.neighbors.rebuild_count
+    assert starts == [1, 1, 2, 3, 3]
+    sim.finalize()
+
+
+def _plain_npt(make_plain):
+    from pydyn.dynamics import BarostatConfig, MTTKNPT
+
+    sim, _ = make_plain("nve")
+    sim.ensemble = MTTKNPT(.1, BarostatConfig.iso(1.), sim.ensemble.force_evaluator)
+    sim.context.target_stress = TargetStress.constant(dict.fromkeys(("x", "y", "z"), 0.), unit="GPa")
+    return sim
+
+
+@pytest.mark.parametrize("field,committed,message", [
+    ("r", 0, "Unnotified resident geometry mutation"),
+    ("p", 1, "Non-finite resident momenta"),
+])
+def test_conditional_failure_stops_before_next_writer(make_plain, monkeypatch, field, committed, message):
+    """Inject a device fault after the constraint, between the two force requests."""
+    from pydyn.constraints import RemoveCOMMomentum
+    from pydyn.dynamics import _resident_execution as resident
+
+    sim = _plain_npt(make_plain)
+    sim.context.constraints = [RemoveCOMMomentum()]
+    original = resident.CapturedSegment
+    # Only the constraint capture returns None in this plan. Append one
+    # device write there without changing any public operator or schedule.
+    def fault(array):
+        cp.add(array, 1. if field == "r" else np.nan, out=array)
+
+    fault(cp.zeros_like(sim.state.r))
+
+    def capture_segment(module, warm, capture):
+        def capture_with_fault():
+            result = capture()
+            if result is None:
+                fault(getattr(sim.state, field))
+            return result
+        return original(module, warm, capture_with_fault)
+
+    monkeypatch.setattr(resident, "CapturedSegment", capture_segment)
+    report = sim.prepare(backend="device")
+    if not report["conditional_graphs"]:
+        pytest.skip("requires CUDA conditional graphs and kernel-only captures")
+    plan = sim._execution_plan.resident_execution
+    plan.refresh_at_current_step()
+    initial_calls = plan.program.force_calls
+    with pytest.raises(RuntimeError, match=message):
+        sim.run(4)
+    assert sim._failed
+    assert sim.step_count == plan.program.committed_step == plan.program.conditional_steps == committed
+    assert sim.time == committed * sim.dt
+    assert plan.program.force_calls == initial_calls + 1
+    with pytest.raises(RuntimeError, match="fresh"):
+        sim.run(1)
+
+
+@pytest.mark.parametrize("split_position", [False, True])
+def test_conditional_chunk_stops_at_callbacks(make_plain, split_position):
+    reference, native = _plain_npt(make_plain), _plain_npt(make_plain)
+    seen = []
+
+    def observe(current):
+        if current is native:
+            seen.append(current.step_count)
+        current.state.r[0, 0] += .2
+
+    for sim in (reference, native):
+        if split_position:
+            ops = sim.ensemble.op_list
+            op, _ = ops[4]
+            ops[4:5] = [(op, .4), (op, .6)]
+        sim.attach(observe, interval=3)
+    report = native.prepare(backend="device")
+    assert report["execution_type"] == "resident", report
+    reference.run(7)
+    native.run(7)
+    assert seen == [3, 6]
+    assert native.step_count == reference.step_count == 7
+    for field in ("r", "p", "box"):
+        cp.testing.assert_allclose(getattr(native.state, field), getattr(reference.state, field),
+                                   rtol=0, atol=1e-10)
+    for (_, a), (_, b) in zip(native.state.iter_extensions(), reference.state.iter_extensions()):
+        for name, value in vars(a).items():
+            if isinstance(value, cp.ndarray):
+                cp.testing.assert_allclose(value, getattr(b, name), rtol=0, atol=1e-10)
+    plan = native._execution_plan
+    program = plan.resident_execution.program
+    assert program.instruction_dispatches == 7 * len(plan.native_operator_program)
+    if report["conditional_graphs"]:
+        # Two three-step graphs and a checked final single step.
+        assert program.conditional_steps == 6
+
+
 def test_midstep_native_failure_locks_without_advancing_counters(make_plain):
     from pydyn.dynamics.compiler import PointwiseOp, PointwiseProgram, Store
     from pydyn.dynamics.compiler.ir import literal
