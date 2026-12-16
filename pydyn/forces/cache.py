@@ -109,4 +109,4 @@ class InputSnapshot:
 
 def neighbor_parameter_key(neighbor):
     return (id(neighbor), getattr(neighbor, 'cutoff', getattr(neighbor, 'rc', None)),
-            getattr(neighbor, 'list_type', None))
+            getattr(neighbor, 'list_type', None), getattr(neighbor, 'image_mode', None))

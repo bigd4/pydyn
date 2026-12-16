@@ -1193,10 +1193,15 @@ class TestLandauHeisenbergForceModel:
 
         counter.inner.cutoff = 1.1
         proposal = self._spin_delta_proposal(state, 0, cp.asarray([0.3, 0.3, 0.0]))
+        with pytest.raises(ValueError, match="does not cover"):
+            model.delta_energy(state, proposal, SimulationContext(), MAGNETIC_ENERGY)
+        assert counter.calls == 2
+
+        counter.inner.cutoff = 2.6
         model.delta_energy(state, proposal, SimulationContext(), MAGNETIC_ENERGY)
         assert counter.calls == 3
 
-        replacement = CountingNeighborList(cutoff=1.1)
+        replacement = CountingNeighborList(cutoff=2.6)
         model.neighbor_list = replacement
         proposal = self._spin_delta_proposal(state, 2, cp.asarray([0.0, 0.5, 0.5]))
         model.delta_energy(state, proposal, SimulationContext(), MAGNETIC_ENERGY)

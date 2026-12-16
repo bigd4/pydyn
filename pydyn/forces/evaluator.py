@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..protocols import ForceProviderLike
+from ._validation import validate_provider_neighbors
 from .base import ForceModel
 from .cache import fields_intersect, normalize_fields
 
@@ -125,6 +126,18 @@ class ForceEvaluator:
     def validate_properties(self, properties: Iterable[str]) -> None:
         """Validate that this evaluator can provide all requested properties."""
         self.registry.validate_properties(properties)
+
+    def validate_neighbor_binding(self, properties: Iterable[str]) -> None:
+        """Check just the providers selected by ordinary property routing."""
+        # Preflight spans multiple operators. Equal providers may have different
+        # neighbor bindings even when the operators make separate requests.
+        routes = {}
+        for prop in properties:
+            provider = self.registry.model_for(prop)
+            _, requested = routes.setdefault(id(provider), (provider, []))
+            requested.append(prop)
+        for provider, requested in routes.values():
+            validate_provider_neighbors(provider, requested)
 
     def compute(
         self,
@@ -283,7 +296,7 @@ class ForceEvaluator:
 # Preserve original evaluator behavior when optional execution bypasses Python.
 _EXECUTION_ORIGINALS = {name: getattr(ForceEvaluator, name) for name in
     ('compute', 'compute_fresh', '_compute', 'planned_requests', 'invalidate',
-     'validate_properties', 'begin_batch', 'end_batch', '_evaluate_model',
+     'validate_properties', 'validate_neighbor_binding', 'begin_batch', 'end_batch', '_evaluate_model',
      '_compute_method', '_validate_results', 'providers', '_notify_batch')}
 
 _FRESH_ROUTING_METHODS = tuple(

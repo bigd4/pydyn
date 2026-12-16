@@ -100,3 +100,23 @@ def test_unknown_provider_and_public_runtime_remain_checked():
     invalid = pairs.clone(); invalid[0, 0] = 100
     with pytest.raises(ValueError, match='bounds'):
         bias.runtime.evaluate(pos, cell, invalid, step=0)
+
+
+@pytest.mark.parametrize("direction, radius, diagnostic", [
+    ("half", 3., "full"),
+    ("full", 2.5, "cutoff"),
+])
+def test_sampling_rejects_wrong_view_before_initial_deposition(direction, radius, diagnostic):
+    from pydyn.neighbors import NeighborRequest
+
+    sim, bias, _ = make("metad", ensemble="berendsen")
+    service = SharedNeighborList({
+        "selected": NeighborRequest(radius, direction), "other": 4.0,
+    })
+    bias.neighbor_list = service.view("selected")
+    initial = sim.state.p.copy()
+    calls = bias.runtime.model_calls
+    with pytest.raises(ValueError, match=diagnostic):
+        sim.run(1)
+    assert sim.step_count == 0 and bias.runtime.model_calls == calls
+    cp.testing.assert_array_equal(sim.state.p, initial)

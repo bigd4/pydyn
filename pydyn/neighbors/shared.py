@@ -198,6 +198,10 @@ class NeighborView:
     def list_type(self):
         return self._request.list_type
 
+    @property
+    def image_mode(self):
+        return self._request.image_mode
+
     def invalidate(self, reason="explicit"):
         self.service.invalidate(reason)
 

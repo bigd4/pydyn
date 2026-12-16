@@ -16,6 +16,7 @@ Reference:
 import cupy as cp
 from typing import Optional, List, Tuple
 from .base import ForceModel
+from ._validation import validate_neighbor_coverage
 from .checkpoint import neighbor_identity
 from .cache import GEOMETRY_FIELDS, neighbor_parameter_key
 from .properties import MAGNETIC_ENERGY, SPIN_TORQUES
@@ -91,6 +92,12 @@ class HeisenbergForceModel(ForceModel):
         self.cutoff = cutoff
         self.neighbor_list = neighbor_list
     
+    def validate_neighbor_binding(self, properties=()):
+        if self.neighbor_list is not None:
+            # Exchange reduces either direction convention to undirected pairs.
+            validate_neighbor_coverage(self.neighbor_list, self.cutoff, consumer="Heisenberg",
+                                       list_type=None, require_cutoff=False)
+
     def compute(self, state, context, properties: Optional[List[str]] = None):
         """Compute spin torques and energy for Heisenberg model.
         计算海森堡模型的自旋扭矩和能量。
@@ -116,6 +123,7 @@ class HeisenbergForceModel(ForceModel):
         
         # Build or use neighbor list
         if self.neighbor_list is not None:
+            self.validate_neighbor_binding(properties)
             idx_i, idx_j, offsets = self.neighbor_list.find_neighbor(state)
             displacements = state.r[idx_j] - state.r[idx_i] + offsets
             mask = cp.linalg.norm(displacements, axis=1) < self.cutoff

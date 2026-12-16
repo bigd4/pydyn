@@ -39,6 +39,7 @@ import cupy as cp
 import numpy as np
 from ase import Atoms
 
+from ...forces._validation import validate_provider_neighbors
 from ...forces.cache import copy_key, exact_equal
 from ...forces.checkpoint import evaluator_identity
 from ...forces.evaluator import (
@@ -463,6 +464,10 @@ class BeadForceEvaluator:
                 f"superset {sorted(self.properties)}"
             )
         self._evaluator.validate_properties(list(requested))
+
+    def validate_neighbor_binding(self, properties):
+        """A kick requests forces but compute() fills the configured superset."""
+        validate_provider_neighbors(self._evaluator, self.properties)
 
     def _provider_routes(self, properties, *, check_capabilities=False):
         registry, routes = describe_force_routes(

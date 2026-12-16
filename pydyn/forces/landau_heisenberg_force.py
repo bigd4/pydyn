@@ -6,6 +6,7 @@ import cupy as cp
 import numpy as np
 
 from .base import ForceModel
+from ._validation import validate_neighbor_coverage
 from .checkpoint import neighbor_identity
 from .cache import GEOMETRY_FIELDS, neighbor_parameter_key
 from .heisenberg_force import HeisenbergForceModel
@@ -48,6 +49,11 @@ class LandauHeisenbergForceModel(ForceModel):
         self.neighbor_list = neighbor_list
         self._topology_cache = None
         self._adjacency_cache = None
+
+    def validate_neighbor_binding(self, properties=()):
+        if self.J != 0 and self.neighbor_list is not None:
+            validate_neighbor_coverage(self.neighbor_list, self.cutoff, consumer="Landau-Heisenberg",
+                                       list_type=None, require_cutoff=False)
 
     def checkpoint_identity(self):
         return {"a": self.a, "b": self.b, "J": self.J, "cutoff": self.cutoff,
@@ -169,6 +175,7 @@ class LandauHeisenbergForceModel(ForceModel):
             return cache[7], cache[8]
 
         if self.neighbor_list is not None:
+            self.validate_neighbor_binding()
             raw_i, raw_j, offsets = self.neighbor_list.find_neighbor(state)
             displacements = state.r[raw_j] - state.r[raw_i] + offsets
             mask = cp.linalg.norm(displacements, axis=1) < self.cutoff

@@ -17,7 +17,7 @@ import cupy as cp
 from ..constants import Constants
 from .._validation import _validate_positive_real
 from ..neighbors import NeighborRequest
-from ._validation import validate_external_half_images, validate_neighbor_packet
+from ._validation import validate_external_half_images, validate_neighbor_coverage, validate_neighbor_packet
 from .base import ForceModel
 from .checkpoint import neighbor_identity
 from .cache import GEOMETRY_FIELDS, InputSnapshot, neighbor_parameter_key
@@ -85,9 +85,9 @@ class UFMForceModel(ForceModel):
                 raise TypeError("UFM values must be UFMParameter instances")
             parameters[key] = value
         self.cutoff = max(value.cutoff for value in parameters.values())
-        if neighbor_list is not None:
-            self._validate_neighbor_contract(neighbor_list)
         self.neighbor_list = neighbor_list
+        if neighbor_list is not None:
+            self.validate_neighbor_binding()
         self.pair_parameters = MappingProxyType(parameters)
         self._species_snapshot = None
 
@@ -99,18 +99,11 @@ class UFMForceModel(ForceModel):
             "neighbors": neighbor_identity(self.neighbor_list),
         }
 
-    def _validate_neighbor_contract(self, neighbor_list):
-        if getattr(neighbor_list, "list_type", None) != "half":
-            raise ValueError("UFMForceModel requires a half neighbor list")
-        try:
-            neighbor_cutoff = float(neighbor_list.cutoff)
-        except (AttributeError, TypeError, ValueError) as exc:
-            raise ValueError("UFM neighbor list must declare a finite cutoff") from exc
-        if not math.isfinite(neighbor_cutoff) or neighbor_cutoff < self.cutoff:
-            raise ValueError(
-                f"UFM neighbor cutoff {neighbor_cutoff!r} does not cover "
-                f"the physical cutoff {self.cutoff}"
-            )
+    def validate_neighbor_binding(self, properties=()):
+        if self.neighbor_list is None:
+            raise ValueError("UFMForceModel requires a bound half neighbor list")
+        validate_neighbor_coverage(self.neighbor_list, self.cutoff,
+                                   consumer="UFMForceModel", list_type="half")
 
     def _validate_state_species(self, state):
         """Reject a state whose species have no explicit pair parameters.
@@ -161,9 +154,7 @@ class UFMForceModel(ForceModel):
         properties, should_compute = self.begin_compute(state, context, properties)
         if not should_compute:
             return
-        if self.neighbor_list is None:
-            raise ValueError("UFMForceModel requires a bound half neighbor list")
-        self._validate_neighbor_contract(self.neighbor_list)
+        self.validate_neighbor_binding(properties)
         self._validate_state_species(state)
 
         packet = self.neighbor_list.find_neighbor(state)

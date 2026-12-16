@@ -7,6 +7,7 @@ import cupy as cp
 import torch
 
 from ..neighbors._rebuild_policy import check_independent_geometries
+from .hotpp_force import _hotpp_neighbors
 from .properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 
 
@@ -31,10 +32,9 @@ class _Graph(NamedTuple):
     centers: cp.ndarray
     neighbors: cp.ndarray
     offsets: cp.ndarray
-    invalid: cp.ndarray
 
 
-def _graph(state, neighbor_list, n, device):
+def _graph(state, provider, n, device):
     if (state.N != n or state.r.shape != (n, 3) or state.atomic_number.shape != (n,)
             or state.box is None or state.box.shape != (3, 3)):
         raise ValueError("HotPP bead states require matching atom counts, positions and 3x3 cells")
@@ -43,20 +43,13 @@ def _graph(state, neighbor_list, n, device):
         raise ValueError("HotPP bead inputs must be CuPy arrays on the current CUDA device")
     if state.atomic_number.dtype.kind not in "iu":
         raise ValueError("HotPP bead atomic numbers must be integers")
-    centers, neighbors, offsets = neighbor_list.find_neighbor(state)
-    if not all(isinstance(a, cp.ndarray) and a.device.id == device for a in (centers, neighbors, offsets)):
-        raise ValueError("HotPP neighbor arrays must reside on the bead CUDA device")
-    if (centers.ndim != 1 or neighbors.shape != centers.shape or offsets.shape != (centers.size, 3)
-            or centers.dtype.kind not in "iu" or neighbors.dtype.kind not in "iu"
-            or offsets.dtype.kind != "f"):
-        raise ValueError("HotPP requires integer edge indices and one Cartesian offset per edge")
+    centers, neighbors, offsets = _hotpp_neighbors(provider, state)
 
     # A later query may overwrite all three borrowed arrays, even at a new geometry.
     centers = centers.astype(cp.int64, copy=True)
     neighbors = neighbors.astype(cp.int64, copy=True)
     offsets = offsets.copy()
-    invalid = cp.any((centers < 0) | (centers >= n) | (neighbors < 0) | (neighbors >= n))
-    return _Graph(state, centers, neighbors, offsets, invalid | ~cp.isfinite(offsets).all())
+    return _Graph(state, centers, neighbors, offsets)
 
 
 def _groups(provider, states, n, device):
@@ -64,7 +57,7 @@ def _groups(provider, states, n, device):
     edges = 0
     limit = provider.bead_batch_max_edges
     for index, state in enumerate(states):
-        graph = _graph(state, provider.neighbor_list, n, device)
+        graph = _graph(state, provider, n, device)
         count = graph.centers.size
         provider._check_bead_edge_count(count, index)
         if group and limit is not None and edges + count > limit:
@@ -80,10 +73,6 @@ def _groups(provider, states, n, device):
 
 
 def _inputs(provider, group, n, device):
-    # Check local indices before applying graph offsets. A bad index could otherwise
-    # refer to a real atom in the next graph and silently change both sets of forces.
-    if bool(cp.stack([g.invalid for g in group]).any()):
-        raise ValueError("HotPP bead graph has an out-of-range atom index or non-finite image offset")
     size = len(group)
     return {
         "idx_i": provider.cupy_to_torch(cp.concatenate([g.centers + i * n for i, g in enumerate(group)])),
@@ -134,8 +123,7 @@ def _fill_group(provider, group, n, device, model_properties, result, start):
 
 
 def evaluate_beads(provider, states, properties):
-    if getattr(provider.neighbor_list, "list_type", "full") != "full":
-        raise ValueError("HotPP requires a full directed neighbor list")
+    provider.validate_neighbor_binding()
     n = states[0].N
     tails = {POTENTIAL_ENERGY: (), FORCES: (n, 3), VIRIAL: (3, 3)}
     props = tuple(dict.fromkeys(properties))

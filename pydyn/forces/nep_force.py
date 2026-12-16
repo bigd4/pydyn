@@ -13,6 +13,7 @@ import numpy as np
 from ase.data import atomic_numbers
 
 from .base import ForceModel
+from ._validation import validate_neighbor_coverage
 from .checkpoint import neighbor_identity
 from .cache import GEOMETRY_FIELDS, InputSnapshot, exact_equal, neighbor_parameter_key
 from .properties import FORCES, POTENTIAL_ENERGY, VIRIAL
@@ -167,14 +168,17 @@ class NEPForceModel(ForceModel):
         return (self.model_file, id(self._lib), tuple(self.symbols), self.neighbor_backend,
                 neighbor_parameter_key(self.neighbor_list))
 
+    def validate_neighbor_binding(self, properties=()):
+        # None is valid here. The external backend allocates its own guarded
+        # Verlet list lazily, and the GPUMD backend owns its entire search.
+        if self.neighbor_backend == "pydyn" and self.neighbor_list is not None:
+            validate_neighbor_coverage(self.neighbor_list, self.neighbor_cutoff, consumer="NEP")
+
     def _compute_external(self, state):
         if self.neighbor_list is None:
             from pydyn.neighbors import VerletCudaNeighborList
             self.neighbor_list = VerletCudaNeighborList(state.N, 128, self.neighbor_cutoff, skin=0.3)
             self._auto_neighbor_list = self.neighbor_list
-        if (getattr(self.neighbor_list, "list_type", "full") != "full"
-                or float(getattr(self.neighbor_list, "cutoff", 0)) < self.neighbor_cutoff):
-            raise ValueError("NEP requires a full image-aware list covering neighbor_cutoff")
         if self._external_numbers is None or not exact_equal(self._external_numbers, state.atomic_number):
             numbers = cp.asnumpy(state.atomic_number)
             elements = np.asarray([atomic_numbers[s] for s in self.symbols])
@@ -311,6 +315,7 @@ class NEPForceModel(ForceModel):
         properties = self.resolve_properties(properties)
         if set(properties) - set(self.implemented_properties):
             raise ValueError("Unsupported NEP property request")
+        self.validate_neighbor_binding(properties)
         if cp.cuda.get_current_stream().ptr != 0:
             raise ValueError("NEP requires CuPy's legacy default stream")
         if (not isinstance(state.r, cp.ndarray) or state.r.shape != (state.N, 3)
@@ -360,4 +365,4 @@ class NEPForceModel(ForceModel):
 
 # Private native-loop selection must never bypass overridden provider methods.
 _RESIDENT_ORIGINALS = {name: getattr(NEPForceModel, name) for name in
-                       ('compute', '_evaluate', '_compute_external', 'neighbor_request', 'cache_parameter_key')}
+                       ('compute', '_evaluate', '_compute_external', 'neighbor_request', 'validate_neighbor_binding', 'cache_parameter_key')}

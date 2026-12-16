@@ -4,6 +4,7 @@ import hashlib
 from io import BytesIO
 import operator
 from pathlib import Path
+import sys
 
 import cupy as cp
 import numpy as np
@@ -12,6 +13,7 @@ import torch
 from .ml import TorchMLForceModel
 from .checkpoint import eager_model_fingerprint, neighbor_identity
 from .cache import GEOMETRY_FIELDS, InputSnapshot, neighbor_parameter_key
+from ._validation import validate_neighbor_coverage, validate_neighbor_packet
 from .properties import (
     FORCES,
     MAGNETIC_ENERGY,
@@ -20,6 +22,45 @@ from .properties import (
     SPIN_TORQUES,
     VIRIAL,
 )
+
+
+def _hotpp_coverage(neighbors, cutoff):
+    if neighbors is not None and getattr(neighbors, "list_type", None) != "full":
+        raise ValueError("HotPP requires a full directed neighbor list")
+    return validate_neighbor_coverage(neighbors, cutoff, consumer="HotPP")
+
+
+def _hotpp_neighbors(provider, state):
+    """Return directed edges at the physical radius, preserving order and images."""
+    from ..neighbors import SmallCellNeighborList, VerletCudaNeighborList
+    from ..neighbors.shared import NeighborView
+
+    radius = provider.validate_neighbor_binding()
+    neighbors = provider.neighbor_list
+    cutoff = provider.cutoff
+    if type(neighbors) is VerletCudaNeighborList and radius > cutoff:
+        # Apply the model cutoff in the original FP64 candidate filtering pass.
+        packet = neighbors.find_neighbor(state, cutoff=cutoff)
+        radius = cutoff
+    else:
+        packet = neighbors.find_neighbor(state)
+    # Check unknown packets before indexing or filtering, including each bead's
+    # local indices before the batch adds inter-graph offsets.
+    # The legacy CUDA wrapper already filters in FP32. A second FP64 pass at
+    # the same radius could change that boundary. Don't load its optional .so.
+    cuda_list = getattr(sys.modules.get("pydyn.neighbors.cuda_neighbor"), "CudaNeighborList", None)
+    internal = type(neighbors) in (NeighborView, SmallCellNeighborList, VerletCudaNeighborList, cuda_list)
+    packet = validate_neighbor_packet(
+        packet, state, consumer="HotPP", checked_internal=internal, allow_fp32_offsets=True)
+    if internal and radius == cutoff:
+        return packet
+    i, j, offsets = packet
+    if not i.size:
+        return packet
+    r = cp.asarray(state.r, dtype=cp.float64)
+    displacement = r[j] - r[i] + offsets
+    selected = cp.flatnonzero(cp.sum(displacement * displacement, axis=1) < cutoff * cutoff)
+    return i[selected], j[selected], offsets[selected]
 
 
 class MiaoForceModel(TorchMLForceModel):
@@ -31,6 +72,13 @@ class MiaoForceModel(TorchMLForceModel):
     def neighbor_request(self):
         from pydyn.neighbors import NeighborRequest
         return NeighborRequest(self.cutoff, "full")
+
+    def validate_neighbor_binding(self, properties=()):
+        # A custom input builder may supply its own graph or need no neighbors.
+        if (self.neighbor_list is None and
+                getattr(self.build_input, "__func__", None) is not _MIAO_SCALAR_METHODS["build_input"]):
+            return None
+        return _hotpp_coverage(self.neighbor_list, self.cutoff)
 
     property_map = {
         POTENTIAL_ENERGY: "energy",
@@ -155,9 +203,7 @@ class MiaoForceModel(TorchMLForceModel):
         return key
 
     def build_input(self, state, context, properties):
-        if getattr(self.neighbor_list, "list_type", "full") != "full":
-            raise ValueError("HotPP requires a full directed neighbor list")
-        idx_i, idx_j, offset = self.neighbor_list.find_neighbor(state)
+        idx_i, idx_j, offset = _hotpp_neighbors(self, state)
         if self.bead_batch_max_edges is not None:
             self._check_bead_edge_count(idx_i.size, getattr(state, "bead_index", None))
         data = {
@@ -229,6 +275,9 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
         from pydyn.neighbors import NeighborRequest
         return NeighborRequest(self.cutoff, "full")
 
+    def validate_neighbor_binding(self, properties=()):
+        return _hotpp_coverage(self.neighbor_list, self.cutoff)
+
     property_map = MiaoForceModel.property_map
     geometry_only = True
     cache_state_fields = GEOMETRY_FIELDS
@@ -286,13 +335,8 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
         self.implemented_properties = list(self.runtime_properties)
         self.neighbor_list = neighbor_list
         self.cutoff = float(model.cutoff)
-        neighbor_cutoff = getattr(
-            neighbor_list, "cutoff", getattr(neighbor_list, "rc", None)
-        )
-        if neighbor_cutoff is not None and abs(float(neighbor_cutoff) - self.cutoff) > 1e-7:
-            raise ValueError(
-                f"Neighbor physical cutoff {neighbor_cutoff} differs from model cutoff {self.cutoff}"
-            )
+        if neighbor_list is not None:
+            self.validate_neighbor_binding()
         self.runtime = PreparedInference(
             model,
             compile_model=compile_model,
@@ -375,8 +419,7 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
         }
 
     def _build_input(self, state):
-        if getattr(self.neighbor_list, "list_type", "full") != "full":
-            raise ValueError("HotPP requires a full directed neighbor list")
+        idx_i, idx_j, offset = _hotpp_neighbors(self, state)
         types_changed = (
             self._static_numbers is None
             or not bool(cp.array_equal(state.atomic_number, self._static_numbers))
@@ -388,7 +431,6 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
                 self.runtime.graph = None
                 self.runtime.key = None
                 self.runtime.capacity = 0
-        idx_i, idx_j, offset = self.neighbor_list.find_neighbor(state)
         return {
             **self._static_inputs,
             # Staged HotPP inputs cast directly into persistent graph buffers;

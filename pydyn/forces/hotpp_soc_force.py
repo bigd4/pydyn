@@ -12,7 +12,7 @@ import torch
 from .ml import TorchMLForceModel
 from .checkpoint import eager_model_fingerprint, neighbor_identity
 from ._fixed_spin import fixed_spin_inputs, validate_spin_geometry, validate_spin_packet
-from ._validation import validate_neighbor_packet
+from .hotpp_force import _hotpp_coverage, _hotpp_neighbors
 from .properties import MAGNETIC_ENERGY, MAGNETIC_FORCES, POTENTIAL_ENERGY, SPIN_TORQUES
 
 
@@ -47,7 +47,7 @@ class EagerSOCMiaoForceModel(TorchMLForceModel):
         super().__init__()
         if (model is None) == (model_file is None):
             raise ValueError("Provide exactly one of model or model_file")
-        if getattr(neighbor_list, "list_type", None) != "full":
+        if neighbor_list is not None and getattr(neighbor_list, "list_type", None) != "full":
             raise ValueError("Eager HOTPP SOC requires a full directed neighbor list")
         self._checkpoint_model_sha256 = None
         if model_file is not None:
@@ -84,14 +84,11 @@ class EagerSOCMiaoForceModel(TorchMLForceModel):
         from pydyn.neighbors import NeighborRequest
         return NeighborRequest(self.cutoff, "full")
 
+    def validate_neighbor_binding(self, properties=()):
+        return _hotpp_coverage(self.neighbor_list, self.cutoff)
+
     def _build_fresh_input(self, state, spin):
-        i, j, offset = validate_neighbor_packet(
-            self.neighbor_list.find_neighbor(state), state, consumer="Eager HOTPP SOC")
-        if i.size:
-            displacement = state.r[j] - state.r[i] + offset
-            squared_distance = cp.sum(displacement * displacement, axis=1)
-            inside = squared_distance < self.cutoff * self.cutoff
-            i, j, offset = i[inside], j[inside], offset[inside]
+        i, j, offset = _hotpp_neighbors(self, state)
 
         def owned(value, dtype):
             return self.cupy_to_torch(value, dtype=dtype).detach().clone()
@@ -126,11 +123,6 @@ class EagerSOCMiaoForceModel(TorchMLForceModel):
             spin, _ = fixed_spin_inputs(state, self.magnetic_mask)
             if state.N < 1 or state.r.device.id != self.device or torch.cuda.current_device() != self.device:
                 raise ValueError("State and eager SOC model must share the current CUDA device and be nonempty")
-            if getattr(self.neighbor_list, "list_type", None) != "full":
-                raise ValueError("Eager HOTPP SOC requires a full directed neighbor list")
-            neighbor_cutoff = getattr(self.neighbor_list, "cutoff", getattr(self.neighbor_list, "rc", None))
-            if neighbor_cutoff is None or not math.isfinite(float(neighbor_cutoff)) or float(neighbor_cutoff) < self.cutoff:
-                raise ValueError("Neighbor cutoff must cover the HOTPP model cutoff")
             # Parameter freezing is independent of autograd on fresh m. This
             # also supports callers whose surrounding context uses no_grad.
             with torch.inference_mode(False), torch.enable_grad(), torch.autocast("cuda", enabled=False):
