@@ -243,6 +243,11 @@ deferred validation or saving fails after commit, they include the committed
 step. Either failure locks the simulation, with or without hooks, on every
 execution path. Arrays and histories may already have changed.
 
+After a failed resident chunk, use `sim.step_count` and `sim.time` to diagnose
+how far execution progressed. A static bias's Python results and
+`bias.runtime.last_step` can still describe the preceding successful chunk.
+Only a published checkpoint is suitable for recovery.
+
 After fixing the cause, create a fresh simulation and restore the last
 successful checkpoint, or start again from the original inputs if none exists.
 The failed instance rejects `run`, `step`, `prepare` (including `prepare(False)`)

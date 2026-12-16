@@ -369,6 +369,11 @@ publication. Prepared and hybrid execution use these same boundaries. The
 resident loop validates each commit on device and reports the completed prefix.
 Custom updaters and hooks retain Python dispatch.
 
+If a resident chunk fails after some device commits, report the completed
+count and time without publishing the in-flight buffers. Static bias results
+and their Python clock stay together at the last successful publication.
+Advancing that clock alone would label an older force packet as current.
+
 A failure during initialization writes, propagation, update, commit, output or
 deferred validation calls `_mark_failed(error)` even with no hooks. Lock before
 notifying each `on_error(sim, error)` once. Preserve the original exception
