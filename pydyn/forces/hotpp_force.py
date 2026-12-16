@@ -24,10 +24,10 @@ from .properties import (
 )
 
 
-def _hotpp_coverage(neighbors, cutoff):
+def _hotpp_coverage(neighbors, cutoff, *, state=None):
     if neighbors is not None and getattr(neighbors, "list_type", None) != "full":
         raise ValueError("HotPP requires a full directed neighbor list")
-    return validate_neighbor_coverage(neighbors, cutoff, consumer="HotPP")
+    return validate_neighbor_coverage(neighbors, cutoff, consumer="HotPP", state=state)
 
 
 def _hotpp_neighbors(provider, state):
@@ -73,12 +73,12 @@ class MiaoForceModel(TorchMLForceModel):
         from pydyn.neighbors import NeighborRequest
         return NeighborRequest(self.cutoff, "full")
 
-    def validate_neighbor_binding(self, properties=()):
+    def validate_neighbor_binding(self, properties=(), *, state=None):
         # A custom input builder may supply its own graph or need no neighbors.
         if (self.neighbor_list is None and
                 getattr(self.build_input, "__func__", None) is not _MIAO_SCALAR_METHODS["build_input"]):
             return None
-        return _hotpp_coverage(self.neighbor_list, self.cutoff)
+        return _hotpp_coverage(self.neighbor_list, self.cutoff, state=state)
 
     property_map = {
         POTENTIAL_ENERGY: "energy",
@@ -275,8 +275,8 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
         from pydyn.neighbors import NeighborRequest
         return NeighborRequest(self.cutoff, "full")
 
-    def validate_neighbor_binding(self, properties=()):
-        return _hotpp_coverage(self.neighbor_list, self.cutoff)
+    def validate_neighbor_binding(self, properties=(), *, state=None):
+        return _hotpp_coverage(self.neighbor_list, self.cutoff, state=state)
 
     property_map = MiaoForceModel.property_map
     geometry_only = True

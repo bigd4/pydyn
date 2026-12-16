@@ -148,11 +148,11 @@ class LinearCombinationForceModel(ForceModel):
     def _unique_components(self):
         return iter(self._providers)
 
-    def validate_neighbor_binding(self, properties):
+    def validate_neighbor_binding(self, properties, *, state=None):
         """All children contribute, including those with zero weight."""
         requested = self._component_properties(properties)
         for provider in self._unique_components():
-            validate_provider_neighbors(provider, requested)
+            validate_provider_neighbors(provider, requested, state=state)
 
     def _component_properties(self, properties):
         requested = list(dict.fromkeys(properties))

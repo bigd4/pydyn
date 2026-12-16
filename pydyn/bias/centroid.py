@@ -150,8 +150,8 @@ class CentroidBiasBeadEvaluator:
     def validate_properties(self, properties=None):
         self._evaluator.validate_properties(properties)
 
-    def validate_neighbor_binding(self, properties):
-        self._evaluator.validate_neighbor_binding(properties)
+    def validate_neighbor_binding(self, properties, *, state=None):
+        self._evaluator.validate_neighbor_binding(properties, state=state)
 
     def invalidate(self, fields=None, *, state=None, context=None):
         self._last = None

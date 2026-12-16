@@ -7,15 +7,15 @@ from .base import ForceModel
 from .properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 
 
-def validate_provider_neighbors(provider, properties):
+def validate_provider_neighbors(provider, properties, *, state):
     """Preflight the selected route without evaluating it or importing a backend."""
     validate = getattr(provider, "validate_neighbor_binding", None)
     if callable(validate):
-        validate(properties)
+        validate(properties, state=state)
 
 
 def validate_neighbor_coverage(neighbor_list, cutoff, *, consumer, list_type="full",
-                               require_cutoff=True, explicit_images=True):
+                               require_cutoff=True, explicit_images=True, state=None):
     """Check the bound view, never its master radius or rebuild skin.
 
     Some legacy spin providers supply just a pair iterator. For those providers
@@ -41,6 +41,12 @@ def validate_neighbor_coverage(neighbor_list, cutoff, *, consumer, list_type="fu
         raise ValueError(
             f"{consumer} neighbor cutoff {radius!r} does not cover required cutoff {cutoff}"
         )
+    if state is not None:
+        # Some lists only support one image per pair. Validate the present
+        # cell before integration and still check the actual cell at search.
+        check_images = getattr(neighbor_list, "validate_image_coverage", None)
+        if callable(check_images):
+            check_images(state)
     return radius
 
 

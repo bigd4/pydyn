@@ -99,11 +99,11 @@ class UFMForceModel(ForceModel):
             "neighbors": neighbor_identity(self.neighbor_list),
         }
 
-    def validate_neighbor_binding(self, properties=()):
+    def validate_neighbor_binding(self, properties=(), *, state=None):
         if self.neighbor_list is None:
             raise ValueError("UFMForceModel requires a bound half neighbor list")
         validate_neighbor_coverage(self.neighbor_list, self.cutoff,
-                                   consumer="UFMForceModel", list_type="half")
+                                   consumer="UFMForceModel", list_type="half", state=state)
 
     def _validate_state_species(self, state):
         """Reject a state whose species have no explicit pair parameters.

@@ -97,6 +97,33 @@ def periodic_pair():
     return state
 
 
+def test_legacy_minimum_image_cell_checked_before_thermostat(model_file):
+    from pydyn import SimulationContext
+    from pydyn.dynamics import NVTBerendsen, Simulation
+
+    cuda = pytest.importorskip("pydyn.neighbors.cuda_neighbor")
+    for height, neighbors in ((6., cuda.CudaNeighborList(2, 16, 2.3)),
+                              (4., SmallCellNeighborList(2.3)),
+                              (4., cuda.CudaNeighborList(2, 16, 2.3))):
+        state = State(r=cp.asarray([[0., 0., 0.], [1.9, 0., 0.]]),
+                      p=cp.asarray([[10., 1., 2.], [-10., -1., -2.]]), m=cp.ones(2),
+                      box=cp.diag(cp.asarray([height, 10., 10.])), pbc=cp.ones(3, dtype=bool),
+                      atomic_number=cp.asarray([1, 2]))
+        model = MiaoForceModel(neighbors, model_file)
+        sim = Simulation(state, SimulationContext(target_temp=300., constraints=[]),
+                         .0001, [], NVTBerendsen(.1, ForceEvaluator.from_model(model)))
+        if height == 4. and isinstance(neighbors, cuda.CudaNeighborList):
+            r, p = state.r.copy(), state.p.copy()
+            with pytest.raises(ValueError, match="periodic cell height"):
+                sim.run(1)
+            assert sim.step_count == sim.time == 0
+            cp.testing.assert_array_equal(state.r, r)
+            cp.testing.assert_array_equal(state.p, p)
+        else:
+            sim.run(1)
+            assert sim.step_count == 1
+
+
 def test_short_hotpp_view_fails_before_search_or_forward(model_file, monkeypatch):
     # The master and even the short radius plus skin cover the 2.1 A image.
     # The selected view itself would omit it.

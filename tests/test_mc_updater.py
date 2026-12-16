@@ -6,7 +6,7 @@ import pytest
 
 from pydyn.context import SimulationContext
 from pydyn.dynamics.ensembles.tspin import TSPINNVT
-from pydyn.forces.evaluator import ForceEvaluator
+from pydyn.forces.evaluator import ForceEvaluator, ForceRegistry
 from pydyn.forces.landau_heisenberg_force import LandauHeisenbergForceModel
 from pydyn.forces.properties import MAGNETIC_ENERGY
 from pydyn.mc.energy import ForceEvaluatorEnergy
@@ -116,6 +116,42 @@ def spin_sampler(model, seed=17):
         target=CanonicalTarget(),
         seed=seed,
     )
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_mc_energy_neighbor_binding_checked_before_spin_updates(initialized):
+    from pydyn.dynamics import TSPINMaxwellBoltzmannDistribution
+    from pydyn.neighbors import SharedNeighborList
+
+    state = hybrid_state()
+    service = SharedNeighborList({"short": 4., "full": 6.})
+    # Same Hamiltonian. Only the MC updater requests the energy route.
+    def model():
+        return LandauHeisenbergForceModel(
+            a=.05, b=.1, J=.005, cutoff=5.5, neighbor_list=service.view("full")
+        )
+
+    energy = model()
+    evaluator = ForceEvaluator(ForceRegistry({MAGNETIC_ENERGY: energy}, default_model=model()))
+    sampler = MetropolisSampler(
+        moves=[CartesianSpinMove(.05)],
+        energy=ForceEvaluatorEnergy(evaluator, [MAGNETIC_ENERGY]),
+        target=CanonicalTarget(), seed=29,
+    )
+    sim = Simulation(
+        state, SimulationContext(target_temp=300., constraints=[]), .0005,
+        [TSPINMaxwellBoltzmannDistribution()], TSPINNVT(.08, evaluator),
+        updaters=[MonteCarloUpdater(sampler, interval=1, attempts=2)],
+    )
+    if initialized:
+        sim.initialize()
+    spins, momenta = state.spin.spins.copy(), state.spin.momenta.copy()
+    energy.neighbor_list = service.view("short")
+    with pytest.raises(ValueError, match="cutoff"):
+        sim.run(1)
+    assert sim.step_count == sim.time == sampler.attempt_count == 0
+    cp.testing.assert_array_equal(state.spin.spins, spins)
+    cp.testing.assert_array_equal(state.spin.momenta, momenta)
 
 
 def test_real_tspin_mc_hybrid_preserves_clock_and_exposes_mc_state_to_next_force():

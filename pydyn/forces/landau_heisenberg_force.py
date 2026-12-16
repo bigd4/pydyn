@@ -50,10 +50,10 @@ class LandauHeisenbergForceModel(ForceModel):
         self._topology_cache = None
         self._adjacency_cache = None
 
-    def validate_neighbor_binding(self, properties=()):
+    def validate_neighbor_binding(self, properties=(), *, state=None):
         if self.J != 0 and self.neighbor_list is not None:
             validate_neighbor_coverage(self.neighbor_list, self.cutoff, consumer="Landau-Heisenberg",
-                                       list_type=None, require_cutoff=False)
+                                       list_type=None, require_cutoff=False, state=state)
 
     def checkpoint_identity(self):
         return {"a": self.a, "b": self.b, "J": self.J, "cutoff": self.cutoff,

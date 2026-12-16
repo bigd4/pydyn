@@ -119,8 +119,12 @@ and larger shared requests); candidate capacity remains a safe allocation bound.
 
 At initialization, positive-length `run`, direct `step`, preparation and
 after each observer callback, `Simulation` checks requests along the actual
-operator routes. `validate_neighbor_binding(properties)` is an optional
-metadata check. Wrappers pass on the properties their children really read.
+operator routes. Embedded MC declares its energy route through
+`force_requests()` on the updater. Wrappers pass the properties their
+children read and the current state to the optional
+`validate_neighbor_binding(properties, *, state=None)` check. A list
+restricted to one image per pair can implement `validate_image_coverage(state)`.
+The legacy CUDA list checks the cell at public entry and again at search.
 Continuous inner steps without callbacks avoid a second driver traversal.
 Providers check their own bindings at consumption, including direct calls.
 

@@ -92,11 +92,11 @@ class HeisenbergForceModel(ForceModel):
         self.cutoff = cutoff
         self.neighbor_list = neighbor_list
     
-    def validate_neighbor_binding(self, properties=()):
+    def validate_neighbor_binding(self, properties=(), *, state=None):
         if self.neighbor_list is not None:
             # Exchange reduces either direction convention to undirected pairs.
             validate_neighbor_coverage(self.neighbor_list, self.cutoff, consumer="Heisenberg",
-                                       list_type=None, require_cutoff=False)
+                                       list_type=None, require_cutoff=False, state=state)
 
     def compute(self, state, context, properties: Optional[List[str]] = None):
         """Compute spin torques and energy for Heisenberg model.

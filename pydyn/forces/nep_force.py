@@ -168,11 +168,12 @@ class NEPForceModel(ForceModel):
         return (self.model_file, id(self._lib), tuple(self.symbols), self.neighbor_backend,
                 neighbor_parameter_key(self.neighbor_list))
 
-    def validate_neighbor_binding(self, properties=()):
+    def validate_neighbor_binding(self, properties=(), *, state=None):
         # None is valid here. The external backend allocates its own guarded
         # Verlet list lazily, and the GPUMD backend owns its entire search.
         if self.neighbor_backend == "pydyn" and self.neighbor_list is not None:
-            validate_neighbor_coverage(self.neighbor_list, self.neighbor_cutoff, consumer="NEP")
+            validate_neighbor_coverage(self.neighbor_list, self.neighbor_cutoff,
+                                       consumer="NEP", state=state)
 
     def _compute_external(self, state):
         if self.neighbor_list is None:

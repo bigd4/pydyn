@@ -199,7 +199,9 @@ neighbors = SharedNeighborList.bind({"nep": nep, "hotpp": hotpp}, skin=0.3)
 覆盖 3.2 Å 或增大 skin，PyDyn 也会在积分前拒绝。请按 `model.neighbor_request()`
 重新绑定，该请求已包含 NEP 所需的舍入余量。HotPP 接受更宽的完整邻居表，
 并按模型截断半径筛选。两种模型都需要保留不同周期像的有向边，不能使用半表
-或采样专用的最小像视图。
+或采样专用的最小像视图。旧 `CudaNeighborList` 要求每个周期方向的盒高至少为
+半径的两倍。HotPP 在范围内可能有多个周期像时可选 `SmallCellNeighborList`。
+即使 MD 使用另一个模型，嵌入式 MC 的能量模型也须在 MD 启动前获得足够的邻居覆盖。
 
 服务按最大 cutoff 加 skin 建立完整候选表，同一构型只刷新一次几何，再在 GPU
 按各 cutoff 和 full／half 要求筛选；相同需求复用视图及 CSR 转换。

@@ -84,8 +84,8 @@ class EagerSOCMiaoForceModel(TorchMLForceModel):
         from pydyn.neighbors import NeighborRequest
         return NeighborRequest(self.cutoff, "full")
 
-    def validate_neighbor_binding(self, properties=()):
-        return _hotpp_coverage(self.neighbor_list, self.cutoff)
+    def validate_neighbor_binding(self, properties=(), *, state=None):
+        return _hotpp_coverage(self.neighbor_list, self.cutoff, state=state)
 
     def _build_fresh_input(self, state, spin):
         i, j, offset = _hotpp_neighbors(self, state)

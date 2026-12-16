@@ -61,12 +61,15 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
         self._packet_step = -1
         self._owned_evaluators = ()
 
-    def validate_neighbor_binding(self, properties=()):
+    def validate_neighbor_binding(self, properties=(), *, state=None):
         required = self.runtime.config.neighbor_rc
         radius = validate_neighbor_coverage(
-            self.neighbor_list, required, consumer="Sampling", explicit_images=False)
+            self.neighbor_list, required, consumer="Sampling", explicit_images=False, state=state)
         if not math.isclose(radius, required, rel_tol=0, abs_tol=1e-12):
             raise ValueError("Sampling neighbor cutoff must equal the declared neighbor_rc")
+        if state is not None and self._sim is None:
+            # Reject unsupported starting cells before initialization writes.
+            self._check_cell(state)
 
     def start_output_segment(self):
         if self.runtime.log_dir is not None:
@@ -242,6 +245,10 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
             raise ValueError("Atom count/order/species differs from SamplingConfig")
         if checked_neighbors:
             return  # The exact built-in view checks current PBC/cell/images below.
+        self._check_cell(state)
+
+    def _check_cell(self, state):
+        cfg = self.runtime.config
         if not bool(cp.all(cp.asarray(state.pbc))) or cp.asarray(state.pbc).shape != (3,):
             raise ValueError("pyGAS ABI v1 bridge requires full three-dimensional PBC")
         box = state.box
@@ -371,8 +378,8 @@ class _RoutedForceModel(ForceModel):
         self.evaluator = evaluator
         self._refresh_routing()
 
-    def validate_neighbor_binding(self, properties):
-        self.evaluator.validate_neighbor_binding(properties)
+    def validate_neighbor_binding(self, properties, *, state=None):
+        self.evaluator.validate_neighbor_binding(properties, state=state)
 
     def _refresh_routing(self):
         # The legacy registry is mutable outside prepared execution. Its
@@ -504,7 +511,7 @@ _RESIDENT_ORIGINALS = {name: getattr(PyGASForceModel, name) for name in
     ('validate', 'validate_neighbor_binding', 'on_initialize', 'before_step', 'after_step',
      'force_evaluators', 'state_dict', 'load_state_dict', 'cache_parameter_key', 'invalidate_results',
      'geometry_changed', 'compute', '_evaluate',
-     '_inputs', '_check_geometry', '_assert_geometry', '_set_results')}
+     '_inputs', '_check_geometry', '_check_cell', '_assert_geometry', '_set_results')}
 
 
 # Error hooks run at the checked failure boundary, rather than in native MD.

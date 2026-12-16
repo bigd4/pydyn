@@ -102,9 +102,12 @@ Python 候选 cutoff 略向外扩以覆盖 FP32 边界误差，物理 cutoff 由
 必须筛选整个候选图，包括 skin 和其他组件更大的 cutoff，候选最大行数仍是容量上界。
 
 `Simulation` 在初始化、正步数 `run`、直接调用 `step`、准备执行和每次观测
-回调返回后，沿算子的实际属性请求路径检查邻居绑定。可选方法
-`validate_neighbor_binding(properties)` 只核对元数据。包装层转发子组件实际
-读取的属性。没有回调的连续内部步省去驱动层重复遍历。提供者在使用邻居表时
+回调返回后，沿算子的实际属性请求路径检查邻居绑定。嵌入式 MC 由更新器通过
+`force_requests()` 声明能量路径。包装层向可选的
+`validate_neighbor_binding(properties, *, state=None)` 传递子组件实际读取的
+属性和当前状态。每对原子只能返回一个像的邻居表可实现 `validate_image_coverage(state)`。
+旧 CUDA 表在公共入口和搜索时分别检查盒子。
+没有回调的连续内部步省去驱动层重复遍历。提供者在使用邻居表时
 仍检查各自的绑定，覆盖直接调用。
 
 自定义 HotPP 邻居表须声明 `list_type="full"` 和 `cutoff` 或 `rc`。索引使用

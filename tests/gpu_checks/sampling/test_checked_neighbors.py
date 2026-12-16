@@ -102,6 +102,18 @@ def test_unknown_provider_and_public_runtime_remain_checked():
         bias.runtime.evaluate(pos, cell, invalid, step=0)
 
 
+def test_minimum_image_sampling_rejects_small_cell_before_constraints():
+    sim, bias, _ = make("metad", ensemble="berendsen")
+    # A nonzero global momentum would change under RemoveCOMMomentum.
+    sim.state.p[0, 0] += .1
+    sim.state.box = cp.eye(3) * 5.5
+    initial = sim.state.p.copy()
+    with pytest.raises(ValueError, match="heights"):
+        sim.run(1)
+    cp.testing.assert_array_equal(sim.state.p, initial)
+    assert sim.step_count == bias.runtime.model_calls == 0
+
+
 @pytest.mark.parametrize("direction, radius, diagnostic", [
     ("half", 3., "full"),
     ("full", 2.5, "cutoff"),

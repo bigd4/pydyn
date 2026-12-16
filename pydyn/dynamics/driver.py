@@ -190,6 +190,10 @@ class Simulation(CheckpointDriver):
 
     def _force_requests(self):
         """Use the same routes for neighbor preflight and property validation."""
+        for updater in self.updaters:
+            requests = getattr(updater, "force_requests", None)
+            if callable(requests):
+                yield from requests()
         operators = getattr(self.ensemble, "op_list", ())
         if not operators:
             evaluator = getattr(self.ensemble, "force_evaluator", None)
@@ -212,7 +216,7 @@ class Simulation(CheckpointDriver):
                 _, requested = requests.setdefault(id(evaluator), (evaluator, []))
                 requested.extend(properties)
         for evaluator, properties in requests.values():
-            validate_provider_neighbors(evaluator, tuple(dict.fromkeys(properties)))
+            validate_provider_neighbors(evaluator, tuple(dict.fromkeys(properties)), state=self.state)
 
     def _check_step_entry(self, state, conditions):
         if self._execution_plan is not None:

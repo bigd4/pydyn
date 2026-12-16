@@ -127,7 +127,7 @@ class ForceEvaluator:
         """Validate that this evaluator can provide all requested properties."""
         self.registry.validate_properties(properties)
 
-    def validate_neighbor_binding(self, properties: Iterable[str]) -> None:
+    def validate_neighbor_binding(self, properties: Iterable[str], *, state=None) -> None:
         """Check just the providers selected by ordinary property routing."""
         # Preflight spans multiple operators. Equal providers may have different
         # neighbor bindings even when the operators make separate requests.
@@ -137,7 +137,7 @@ class ForceEvaluator:
             _, requested = routes.setdefault(id(provider), (provider, []))
             requested.append(prop)
         for provider, requested in routes.values():
-            validate_provider_neighbors(provider, requested)
+            validate_provider_neighbors(provider, requested, state=state)
 
     def compute(
         self,

@@ -465,9 +465,9 @@ class BeadForceEvaluator:
             )
         self._evaluator.validate_properties(list(requested))
 
-    def validate_neighbor_binding(self, properties):
+    def validate_neighbor_binding(self, properties, *, state=None):
         """A kick requests forces but compute() fills the configured superset."""
-        validate_provider_neighbors(self._evaluator, self.properties)
+        validate_provider_neighbors(self._evaluator, self.properties, state=state)
 
     def _provider_routes(self, properties, *, check_capabilities=False):
         registry, routes = describe_force_routes(
