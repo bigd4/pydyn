@@ -150,9 +150,9 @@ compare the applied load, reference cell, first resumed step and next
 deposition with uninterrupted controls. Loading must consume no model
 evaluation or deposition.
 
-For P02, run the following MetaD cases with both unified NPZ and paired MD
-checkpoints. Save the NPT production run at step 4 with deposition every
-two steps. Start each production run in one of three ways.
+For P02, run the following classical `MTTKNPT` cases with MetaD using
+both unified NPZ and paired MD checkpoints. Save the production run at
+step 4 with deposition every two steps. Start each run in one of three ways.
 
 - Start NPT directly as a control.
 - Run Nosé–Hoover NVT and pass `state.copy()` to NPT with a compatible
@@ -231,10 +231,11 @@ a fresh configured driver. Use the same continuous control for both.
 
 1. Check format and producer versions, scientific configuration, field
    metadata, payload sizes and integrity. Compare cell, periodicity, units
-   and atom fields by global ID. Verify one history per owner, named slots and aliases,
-   independent storage and exact scientific operation order. For NPT,
-   restore from the [three production starts](#nonhydrostatic-npt-restart)
-   without replaying equilibration. Exercise pending and applied pressure
+   and atom fields by global ID. Verify one history per owner, named slots
+   and aliases, independent storage and exact scientific operation order.
+   For classical `MTTKNPT`, restore from the
+   [three production starts](#nonhydrostatic-npt-restart) without replaying
+   equilibration. For pressure control, exercise pending and applied
    changes separately.
 2. Compare the saved boundary, first resumed step, next scheduled event
    and short-window endpoint. Check driver and conditions clocks, counters,
