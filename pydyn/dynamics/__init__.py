@@ -8,6 +8,7 @@ _LAZY_EXPORTS = {name: ".ensembles" for name in _ensemble_exports}
 _LAZY_EXPORTS.update({
     "Simulation": ".driver",
     "SimulationHook": ".hooks",
+    "StepCandidate": ".hooks",
     "VelocityInitializer": ".initializer",
     "MaxwellBoltzmannDistribution": ".initializer",
     "TSPINMaxwellBoltzmannDistribution": ".initializer",

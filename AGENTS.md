@@ -10,9 +10,13 @@
   dirty worktree as the upstream source. Review local adapter changes separately.
 - Keep generic upstream `base`, `tools` and `entrypoints` out of the global
   import namespace. `import pydyn.bias` remains lightweight.
-- Dynamics hooks expose lifecycle/geometry events only; pyGAS owns histories.
-  Evaluate candidates without committing, commit once after a completed step,
-  before observers, and stop a failed hooked trajectory until fresh restoration.
+- Dynamics hooks expose lifecycle and geometry events. pyGAS owns histories.
+  Keep initialization separate. Pass one frozen `StepCandidate` with end step,
+  end time, propagation conditions and their start clock to `update(state, candidate)`
+  and `after_step(sim, candidate)`. Invalidate after each update and commit every
+  history once before publishing either counter. Defer pyGAS logs to `on_output`
+  before observers. Lock even hook-free trajectories on partial or output failure.
+  Notify each error handler once and preserve the first exception.
 - Bias force addition must not mutate borrowed physical force arrays. Use the
   provider invalidation API, including metadata bindings, and retain independent
   neighbor safety contracts, directly or through matching built-in checked views.
@@ -77,6 +81,12 @@
   settings and versioned rule. Check the candidate against reader requirements
   before replacing a file or publishing a shard manifest. On failure stop the
   trajectory and preserve the last trusted generation.
+- Read back the completed temporary NPZ and stage its configuration, core and
+  driver progress before replacement. Never run live owner load methods to
+  validate a save. Defer observer-requested component and paired manifests
+  until required output and deferred force checks succeed. A failed save
+  disables stepping, preparation and further saves. Notify each registered
+  error handler once, retaining the first exception across cleanup.
 - Keep atomic frame extraction independent of the driver, ensemble, force model
   and GPU runtime. Read only the shared core arrays and step. Preserve physical
   units and missing momenta or masses when exposing velocities or converting to ASE.

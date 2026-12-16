@@ -40,7 +40,7 @@ def collect(driver):
             "forces": driver.current_forces, "converged": driver.converged, "extensions": extensions}
 
 
-def restore(driver, step, core, progress, model_states=()):
+def validate_progress(driver, step, core, progress):
     size = driver.adapter.n_dof()
     def vector(key):
         data = progress[key]
@@ -58,6 +58,13 @@ def restore(driver, step, core, progress, model_states=()):
     extensions = extension_slots(driver.state)
     if len(extensions) != len(progress["extensions"]):
         raise ValueError("FIRE checkpoint extension layout mismatch")
+    if type(progress["converged"]) is not bool:
+        raise ValueError("Invalid FIRE convergence status")
+    return velocity, forces, dt, alpha, positive, extensions
+
+
+def restore(driver, step, core, progress, model_states=()):
+    velocity, forces, dt, alpha, positive, extensions = validate_progress(driver, step, core, progress)
     try:
         vars(driver.state).update(core)
         for (ext, _), data in zip(extensions, progress["extensions"]):
@@ -65,8 +72,8 @@ def restore(driver, step, core, progress, model_states=()):
         for model, payload in model_states:
             model.load_state_dict(payload, driver.state, driver.context)
         driver.force_evaluator.invalidate()
-    except BaseException:
-        driver._failed = True
+    except BaseException as error:
+        driver._mark_failed(error)
         raise
     opt = driver.optimizer
     opt._v, opt.dt, opt.alpha, opt._N_pos = velocity, dt, alpha, positive

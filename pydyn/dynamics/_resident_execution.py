@@ -385,23 +385,13 @@ class ResidentExecution:
             raise RuntimeError('Native configuration changed; call prepare() again')
         self.binding.validate(self)
 
-    def run(self,nsteps):
-        from operator import index
-        from ..observers import due_observers, notify_observer
-        nsteps = index(nsteps)
-        if nsteps <= 0:
-            return
+    @property
+    def pressure_changed(self):
+        return self.can_switch_pressure and self.sim.context.target_stress is not self.pressure_spec
+
+    def run(self, nsteps):
         stop = self.sim.step_count + nsteps
         while self.sim.step_count < stop:
-            if self.can_switch_pressure and self.sim.context.target_stress is not self.pressure_spec:
-                # The captured drive binds a reference stress tensor or a
-                # specific pressure schedule. Resume from the published state
-                # using the ordinary step entry to validate and bind the stage.
-                self.sim._clear_execution_plan()
-                for _ in range(stop - self.sim.step_count):
-                    self.sim._step_from_run = True
-                    self.sim.step()
-                return
             remaining = stop-self.sim.step_count
             for observer in self.sim.observers:
                 interval = observer_interval(observer) or 1
@@ -410,43 +400,39 @@ class ResidentExecution:
             if interval is not None:
                 remaining = min(remaining,interval-self.sim.step_count % interval)
             self._run_chunk(remaining)
-            if interval is not None and self.sim.step_count % interval == 0:
-                self.binding.write_logs()
-            for observer in due_observers(self.sim.observers, self.sim.step_count):
-                notify_observer(observer, self.sim)
-                self.plan.validate()
-                self.sim._validate_neighbor_bindings()
-                self.publish_boundary()
+            self.sim._observe(native=self)
+            if self.sim._pending_checkpoints or self.pressure_changed:
+                return  # Publish pending files or validate the next pressure stage.
 
     def _run_chunk(self,nsteps):
-        import torch
         self.validate()
         origin=cp.cuda.get_current_stream()
-        ready=origin.record()
-        cp.cuda.Stream.null.wait_event(ready)
-        failure = None
+        cp.cuda.Stream.null.wait_event(origin.record())
         try:
             self.program.run(nsteps,self.sim.step_count,self.sim.time)
-        except BaseException as error:
-            failure = error
+        except BaseException:
+            # A failed CUDA operation can also fail the stream handoff. Keep
+            # the native error and expose only the successfully committed prefix.
+            try:
+                self._finish_chunk(origin)
+            except BaseException:
+                pass
             raise
-        finally:
-            # Only successfully committed steps advance public counters. Arrays
-            # may contain a partial failed step; fresh restoration is required.
-            self.sim.step_count=self.program.step_count
-            self.sim.time=self.program.time
-            done=cp.cuda.Stream.null.record();origin.wait_event(done)
-            delta=self.program.force_calls-self.last_calls
-            self.physical.evaluation_count+=delta
-            self.binding.record_calls(delta)
-            self.last_calls=self.program.force_calls
-            if failure is not None:
-                self.sim._hook_error(failure)
-                self.sim._failed = True
-        if nsteps:
-            self._publish()
-            self.sim.conditions=self.sim.context.resolve(step=self.sim.step_count-1,time=self.program.last_time)
-            self.sim._conditions_clock = (self.sim.step_count - 1, self.program.last_time)
+        self._finish_chunk(origin)
+        self._publish()
+        self.sim.conditions=self.sim.context.resolve(step=self.sim.step_count-1,time=self.program.last_time)
+        self.sim._conditions_clock = (self.sim.step_count - 1, self.program.last_time)
+
+    def _finish_chunk(self, origin):
+        # The native loop advances these counters only after commit validation.
+        # A launch error before entry must not reset a restored clock.
+        if self.program.step_count > self.sim.step_count:
+            self.sim.step_count, self.sim.time = self.program.step_count, self.program.time
+        origin.wait_event(cp.cuda.Stream.null.record())
+        delta=self.program.force_calls-self.last_calls
+        self.physical.evaluation_count+=delta
+        self.binding.record_calls(delta)
+        self.last_calls=self.program.force_calls
 
     def _publish(self):
         self.binding.publish(self)

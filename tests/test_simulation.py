@@ -104,8 +104,8 @@ class EventUpdater:
     def initialize(self, state, conditions):
         self.initialize_calls += 1
 
-    def update(self, state, conditions, completed_step):
-        self.events.append(f"updater:{completed_step}")
+    def update(self, state, candidate):
+        self.events.append(f"updater:{candidate.step}")
 
     def finalize(self):
         self.finalize_calls += 1
@@ -391,6 +391,14 @@ class TestSimulationInitialize:
 
         with pytest.raises(ValueError, match="spin_torques"):
             sim.initialize()
+
+        # No initializers or extension writers have run. Supply the missing
+        # magnetic route and continue with the same state and simulation.
+        from pydyn.forces.heisenberg_force import HeisenbergForceModel
+        from pydyn.forces.properties import SPIN_TORQUES
+        ensemble.force_evaluator.registry.register(SPIN_TORQUES, HeisenbergForceModel())
+        sim.initialize()
+        assert sim.step_count == 0
 
     def test_initialize_validates_coupled_target_schedules(
         self,

@@ -14,7 +14,7 @@ from pydyn.mc.moves import CartesianSpinMove
 from pydyn.mc.sampler import MetropolisSampler
 from pydyn.mc.targets import CanonicalTarget
 from pydyn.mc.updater import MonteCarloUpdater
-from pydyn.dynamics.driver import Simulation
+from pydyn.dynamics import Simulation, StepCandidate
 from pydyn.state import CanonicalSpinExtension, State
 
 
@@ -42,7 +42,9 @@ def test_monte_carlo_updater_runs_at_completed_step_cadence():
     updater.initialize(state, conditions)
 
     for completed_step in range(1, 7):
-        updater.update(state, conditions, completed_step)
+        updater.update(state, StepCandidate(
+            completed_step, completed_step * .001, conditions, (completed_step - 1, (completed_step - 1) * .001)
+        ))
 
     assert len(sampler.initialize_calls) == 1
     assert len(sampler.synchronize_calls) == 2
@@ -77,11 +79,11 @@ def test_monte_carlo_updater_rejects_invalid_integer_configuration(
         MonteCarloUpdater(**arguments)
 
 
-def test_monte_carlo_updater_rejects_invalid_completed_step():
+def test_monte_carlo_updater_rejects_invalid_candidate_step():
     updater = MonteCarloUpdater(RecordingSampler(), interval=1, attempts=1)
 
-    with pytest.raises((TypeError, ValueError), match="completed_step"):
-        updater.update(object(), SimpleNamespace(), True)
+    with pytest.raises((TypeError, ValueError), match="candidate.step"):
+        updater.update(object(), StepCandidate(True, .001, SimpleNamespace(), (0, 0.)))
 
 
 def hybrid_state():
@@ -250,7 +252,7 @@ def test_updater_and_direct_sampler_generate_same_attempt_sequence():
     updater.initialize(updater_state, conditions)
 
     direct_decisions = direct.run_attempts(direct_state, conditions, 10)
-    updater.update(updater_state, conditions, completed_step=1)
+    updater.update(updater_state, StepCandidate(1, .001, conditions, (0, 0.)))
 
     cp.testing.assert_array_equal(
         direct_state.spin.spins, updater_state.spin.spins
@@ -403,3 +405,64 @@ def test_updater_checkpoint_rejects_malformed_snapshot():
         fresh_updater.load_state_dict(
             dict(snapshot, version=999), simulation.state.copy(), conditions
         )
+
+
+def test_rejected_spin_trial_consumes_attempt_without_committing_model_history(mock_state):
+    """A full-energy trial visits a displaced spin but the MD history excludes it."""
+    from pydyn.dynamics import TSPINNVE
+    from pydyn.mc.random import AttemptRandomStream
+
+    class HistoryModel(LandauHeisenbergForceModel):
+        delta_energy = None  # Use the supported full-energy path.
+
+        def __init__(self):
+            super().__init__(a=1.0, b=0.0, J=0.0)
+            self.evaluations = []
+            self.history = []
+
+        def compute(self, state, context, properties=None):
+            self.evaluations.append(state.spin.spins.copy())
+            super().compute(state, context, properties)
+
+        def after_step(self, sim, candidate):
+            self.history.append((candidate.step, sim.state.spin.spins.copy()))
+
+    attempts = []
+
+    class RecordedStream(AttemptRandomStream):
+        def generator(self, attempt_index):
+            rng = super().generator(attempt_index)
+            attempts.append((attempt_index, rng))
+            return rng
+
+    # Start at the onsite minimum. The seeded uphill proposal is rejected at 300 K.
+    initial = cp.zeros_like(mock_state.r)
+    mock_state.register_extension(CanonicalSpinExtension(spins=initial, inertias=1.))
+    model = HistoryModel()
+    evaluator = ForceEvaluator.from_model(model)
+    move = CartesianSpinMove(.25)
+    sampler = MetropolisSampler([move], ForceEvaluatorEnergy(evaluator, [MAGNETIC_ENERGY]),
+                                CanonicalTarget(), random_stream=RecordedStream(42))
+    sim = Simulation(mock_state, SimulationContext(target_temp=300.), .001, [],
+                     TSPINNVE(evaluator), hooks=[model],
+                     updaters=[MonteCarloUpdater(sampler, interval=1, attempts=1)])
+    sim.step()
+
+    expected = np.random.default_rng(np.random.SeedSequence([42, 0]))
+    expected.choice(1, p=[1.])  # Move selection, site, displacement, acceptance.
+    site = expected.choice(np.arange(mock_state.N))
+    proposal = initial.copy()
+    proposal[site] = cp.asarray(move.width * expected.normal(size=3))
+    expected.uniform()
+    cp.testing.assert_array_equal(model.evaluations[-1], proposal)
+    assert sampler.statistics[move.name].rejected == sampler.attempt_count == 1
+    assert attempts[0][1].bit_generator.state == expected.bit_generator.state
+    assert sampler.current_energy == 0.
+    cp.testing.assert_array_equal(mock_state.spin.spins, initial)
+    (step, committed), = model.history
+    assert step == 1
+    cp.testing.assert_array_equal(committed, initial)
+
+    sim.step()
+    assert [index for index, _ in attempts] == [0, 1]
+    assert sampler.attempt_count == 2

@@ -236,11 +236,18 @@ currently require the verified CuPy 13.6.0 FP64 LU interface. Other versions,
 unknown interfaces and explicit linalg error checking retain checked Python/CuPy
 execution; ordinary MD remains available.
 
-A preparation preflight error, or an observer error after a complete step without
-hooks, can be corrected before re-preparing. A failure inside a native or hybrid
-step requires a new simulation restored from an independent checkpoint. Preparing
-again cannot repair a partial step. Native counters count only steps that passed
-commit validation; a failure does not roll back mutated arrays.
+You can correct a configuration rejected before any writes on the same
+simulation. Once propagation starts, a force, update or history failure leaves
+`step_count` and `time` at the previous completed step. If observation, logging,
+deferred validation or saving fails after commit, they include the committed
+step. Either failure locks the simulation, with or without hooks, on every
+execution path. Arrays and histories may already have changed.
+
+After fixing the cause, create a fresh simulation and restore the last
+successful checkpoint, or start again from the original inputs if none exists.
+The failed instance rejects `run`, `step`, `prepare` (including `prepare(False)`)
+and saves. Each registered `on_error(sim, error)` handler receives the original
+exception once.
 
 ## Dynamics imports
 
@@ -266,6 +273,21 @@ compatibility forwarding. All former `pydyn.ensembles.*` implementation modules
 now live under `pydyn.dynamics.ensembles.*`; class names and arguments are
 unchanged. Shared objects such as `State`, `SimulationContext`, and
 `ForceEvaluator` retain their current imports.
+
+## Custom MD updaters and hooks
+
+Migrate `update(state, conditions, completed_step)` to `update(state, candidate)`
+and `after_step(sim)` to `after_step(sim, candidate)`. Both receive the same
+`StepCandidate` from `pydyn.dynamics`. Use `candidate.step` and `candidate.time`
+for the proposed end of the step, in steps and ps. `candidate.conditions` holds
+the propagation targets and `candidate.conditions_clock` gives their
+`(step, time)` at the start of propagation.
+
+For example, during step 10 with `dt=0.001` ps, the candidate clock is
+`(10, 0.010)` and the conditions clock is `(9, 0.009)`. Public progress remains
+at step 9 until every update and history commit succeeds. Use the optional
+`on_output(sim)` hook for writing results at step 10, or register an observer
+with `sim.attach`. Keep startup work in `on_initialize(sim)`.
 
 ## Caching and external state edits
 
@@ -991,8 +1013,8 @@ on an in-memory `State.copy()`, remove the old `mttk_barostat` extension from th
 initialize a fresh piston.
 
 When registering only `RingPolymerExtension(P=4)`, include a `RingPolymerInitializer` in
-`sim.initializer`. If initialization reports missing bead arrays in a simulation without trajectory
-hooks, append the initializer and call `sim.initialize()` again on the same simulation. A state with populated bead
+`sim.initializer`. If the preflight check finds missing bead arrays with an empty initializer
+list, append the initializer and call `sim.initialize()` again on the same simulation. A state with populated bead
 coordinates and momenta can start directly. To resample a copy while keeping its piston,
 use the bound reference temperature. The initializer uses its explicit `target_temp`
 when supplied and otherwise takes the current bath target.
@@ -1126,10 +1148,10 @@ simulation = Simulation(
 )
 ```
 
-The updater runs after a complete MD step and before observers. It first
-synchronizes the sampler energy with the MD-modified state. MC attempts do not
-advance `Simulation.time` or `Simulation.step_count`; the next force evaluation
-and the observers see accepted spin changes.
+After propagation the updater checks `candidate.step` and synchronizes the
+sampler energy with the MD-modified state on due steps. MC attempts leave
+`Simulation.time` and `Simulation.step_count` unchanged. The next force
+evaluation and the observers see accepted spin changes.
 
 The correctness fallback recomputes total energy for every trial. A force
 provider may supply an exact local `delta_energy`, as
@@ -1278,7 +1300,10 @@ paired format uses `save_checkpoint(sim, bias, path, physical_id=...)` and
 `load_checkpoint` from `pydyn.bias`. Identify the actual physical potential/parameters, preferably by
 SHA256. Restore fresh objects with `initializer=[]` and the same settings. Checkpoints
 pair MD state, thermostat/barostat state, committed history and current force packet.
-Use a fresh log directory per restart. `GASCVlog.txt` keeps bias/CV/mean-force columns;
+Use a fresh log directory per restart. `PairedCheckpointWriter` requests a save
+during observation. The manifest is published after all callbacks and deferred
+checks for the step succeed, even if the writer was registered first.
+`GASCVlog.txt` keeps bias/CV/mean-force columns;
 `GASCVsteps.txt` supplies their step numbers. Hills alone are not a complete restart.
 
 `pydyn-sampling gui` (or `python -m pydyn.bias gui`) launches the bundled graph
@@ -1371,7 +1396,7 @@ Spin timing fixtures are explicit: `benchmark_layered_spin --fixture bulk32` use
 
 `pydyn.dynamics.compiler.register_pointwise(MyOperator, program)` registers an exact class with a static state-only `PointwiseProgram`. Declare `planning_mode="read_then_write"`, matching `modifies`, and empty property/extension requests. The registrant guarantees equivalence to `apply()` for every instance. Mutable instance parameter lowering is not supported; construct individual `PointwiseOp` programs instead. Subclasses do not inherit registration. Overridden implementations/effects fall back, and re-registration invalidates prepared plans. No user CUDA/Python source strings are compiled.
 
-An unknown operator in a device hybrid plan becomes a local Python node while supported neighbors remain native. The node blocks property lookahead, fully invalidates provider results before/after invocation, retains time coefficients and geometry notifications, and imports supported array replacements before resuming. Partial failures lock the trajectory even if the plan is subsequently cleared. Custom whole-step methods, sampling configurations rejected by their adapter, and lists with no native nodes retain their original route. Local fallback is neither arbitrary Python compilation nor a speedup guarantee.
+An unknown operator in a device hybrid plan becomes a local Python node while supported neighbors remain native. The node blocks property lookahead, fully invalidates provider results before/after invocation, retains time coefficients and geometry notifications, and imports supported array replacements before resuming. A partial failure locks the trajectory and prevents clearing the plan. Custom whole-step methods, sampling configurations rejected by their adapter, and lists with no native nodes retain their original route. Local fallback is neither arbitrary Python compilation nor a speedup guarantee.
 
 Use `format_execution_plan(sim.prepare(backend="device"))` to inspect native/Python nodes, reasons, provider routes, half-open instruction ranges and graph submission counts. Graph counts are not CUDA kernel counts or timings. Continuous NEP and hybrid execution share the pointwise registry; complex reduction/spin adapters remain built-in. Previously rejected cross-node fusion is not restored.
 
@@ -1546,7 +1571,14 @@ when the requested target is a total. `checkpoint_every(interval, path)` saves
 at multiples of the global completed-step count. After restoring step 6 at
 interval 4, the next automatic save is at step 8. `save_checkpoint(path)`
 also saves at a completed boundary between scheduled saves. Every save replaces
-the previous file atomically after writing a complete new snapshot.
+the previous file atomically after writing and validating the temporary snapshot.
+
+If validation, writing or replacement fails, the driver stops at the completed
+count. This applies to MD, Monte Carlo sweeps and FIRE iterations. Repair the
+destination, construct a fresh driver with the original force backend, and
+restore the last published file. For example, if step 8 fails to save and
+step 4 is the last good file, rerun steps 5–8. Keep the new output segment
+for those steps. If no checkpoint was published, start from the original inputs.
 
 The fresh driver must match the saved timestep, scientific configuration,
 system layout, and force provider identities, including force routes and

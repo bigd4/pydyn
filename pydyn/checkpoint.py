@@ -203,8 +203,7 @@ def restore_component_state(sim, saved, *, model_states=()):
             component.load_state_dict(payload, sim.state, sim.conditions)
         sim.invalidate_caches()
     except BaseException as error:
-        sim._hook_error(error)
-        sim._failed = True
+        sim._mark_failed(error)
         raise
 
 
@@ -242,10 +241,18 @@ def _digest(path):
 
 
 def save_component_checkpoint(sim, filename, *, file_format='extxyz'):
-    """Publish a frame/component generation, then update the latest atomic frame."""
-    from ase.io import write
-    payload = collect_component_state(sim)
+    """Publish a complete companion manifest after all required step output."""
     target = Path(filename).resolve()
+    sim._save_or_defer(_write_component_checkpoint, sim, target, file_format)
+    return target.with_name(target.name + '.components.json')
+
+
+def _write_component_checkpoint(sim, target, file_format):
+    from ase.io import write
+    from ._driver_checkpoint import core_payload, validate_core
+
+    validate_core(sim.state, core_payload(sim.state))
+    payload = collect_component_state(sim)
     target.parent.mkdir(parents=True, exist_ok=True)
     generation = target.parent / '.pydyn-checkpoints' / target.name / uuid.uuid4().hex
     generation.mkdir(parents=True)
@@ -263,16 +270,19 @@ def save_component_checkpoint(sim, filename, *, file_format='extxyz'):
                 'files': {name: {'path': str(path.relative_to(target.parent)),
                                  'sha256': _digest(path)}
                           for name, path in (('frame', frame), ('components', state))}}
+    _read_component_generation(manifest, target.parent)
     publish = generation / 'publish.json'
     with publish.open('w', encoding='utf-8') as handle:
         json.dump(manifest, handle, indent=2, allow_nan=False)
         handle.flush()
         os.fsync(handle.fileno())
     manifest_path = target.with_name(target.name + '.components.json')
-    os.replace(publish, manifest_path)
+    # The companion reader follows the immutable frame in this manifest.
+    # The convenience frame must be ready before the manifest commit.
     latest = generation / ('latest' + target.suffix)
     shutil.copyfile(frame, latest)
     os.replace(latest, target)
+    os.replace(publish, manifest_path)
     return manifest_path
 
 
@@ -280,13 +290,17 @@ def read_component_checkpoint(path):
     """Read and verify an immutable generation, using NumPy without pickle."""
     target = Path(path).resolve()
     manifest = json.loads(target.read_text(encoding='utf-8'))
+    return _read_component_generation(manifest, target.parent)
+
+
+def _read_component_generation(manifest, directory):
     if manifest.get('schema') != 'pydyn-component-companion-v1':
         raise ValueError('Unknown component companion schema')
     files = {}
     for name in ('frame', 'components'):
         entry = manifest['files'][name]
-        file = (target.parent / entry['path']).resolve()
-        if not file.is_relative_to(target.parent) or _digest(file) != entry['sha256']:
+        file = (directory / entry['path']).resolve()
+        if not file.is_relative_to(directory) or _digest(file) != entry['sha256']:
             raise ValueError('Component checkpoint path/hash mismatch')
         files[name] = file
     with np.load(files['components'], allow_pickle=False) as arrays:

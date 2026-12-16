@@ -145,7 +145,9 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
             if isinstance(value, dict):
                 return {key: portable(item) for key, item in value.items()}
             return value
-        return portable(self.runtime.state_dict())
+        snapshot = self.runtime.state_dict()
+        self.runtime._stage_checkpoint(snapshot)
+        return portable(snapshot)
 
     def load_state_dict(self, payload, state, conditions):
         """Restore a fresh provider; Simulation initialization binds its clock."""
@@ -216,14 +218,17 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
         self._dirty = True
         self._packet_step = self._sim.step_count + 1
 
-    def after_step(self, sim):
+    def after_step(self, sim, candidate):
         if self._pending is None or self._dirty:
             raise RuntimeError("No final-geometry bias evaluation was produced for this step")
         self._assert_geometry(sim.state)
-        if self._pending.step != sim.step_count:
-            raise ValueError("Candidate bias step differs from the completed MD step")
-        self.runtime.commit(self._pending)
+        if self._pending.step != candidate.step:
+            raise ValueError("Candidate bias step differs from the proposed MD step")
+        self.runtime.commit(self._pending, write_logs=False)
         self._active, self._pending = False, None
+
+    def on_output(self, sim):
+        self.runtime._write_logs(self.runtime.current)
 
     def on_error(self, sim, error):
         self._pending = None
@@ -508,7 +513,7 @@ _LEGACY_EVALUATOR_ORIGINALS = dict(_BASE_EVALUATOR_ORIGINALS,
 
 
 _RESIDENT_ORIGINALS = {name: getattr(PyGASForceModel, name) for name in
-    ('validate', 'validate_neighbor_binding', 'on_initialize', 'before_step', 'after_step',
+    ('validate', 'validate_neighbor_binding', 'on_initialize', 'before_step', 'after_step', 'on_output',
      'force_evaluators', 'state_dict', 'load_state_dict', 'cache_parameter_key', 'invalidate_results',
      'geometry_changed', 'compute', '_evaluate',
      '_inputs', '_check_geometry', '_check_cell', '_assert_geometry', '_set_results')}

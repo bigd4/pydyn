@@ -15,8 +15,8 @@ class ShiftUpdater:
     def initialize(self, state, context):
         pass
 
-    def update(self, state, context, completed_step):
-        if completed_step == 1:
+    def update(self, state, candidate):
+        if candidate.step == 1:
             state.r[0, 0] += 0.2
             return frozenset(('r',))
         return frozenset()
@@ -42,7 +42,7 @@ def test_geometry_updater_matches_standard_verlet(mock_state):
 @pytest.mark.parametrize('fields', [frozenset(), frozenset(('p',)), frozenset(('spin.spins',))])
 def test_unrelated_updater_preserves_force_budget(mock_state, fields):
     class Updater(ShiftUpdater):
-        def update(self, state, context, completed_step):
+        def update(self, state, candidate):
             return fields
     sim, model = make_sim(mock_state, True, [Updater()])
     sim.run(3)
@@ -68,7 +68,7 @@ def test_explicit_unknown_invalidation_refreshes(mock_state):
 
 def test_updater_exception_discards_pre_update_forces(mock_state):
     class Broken(ShiftUpdater):
-        def update(self, state, context, completed_step):
+        def update(self, state, candidate):
             state.r += 0.1
             raise RuntimeError('updater failed')
     sim, model = make_sim(mock_state, True, [Broken()])
@@ -81,8 +81,8 @@ def test_updater_exception_discards_pre_update_forces(mock_state):
 def test_next_updater_observes_previous_mutation(mock_state):
     sim, model = make_sim(mock_state, True, [])
     class ReadUpdater(ShiftUpdater):
-        def update(self, state, context, completed_step):
-            result = sim.ensemble.force_evaluator.compute(state, context, [FORCES])
+        def update(self, state, candidate):
+            result = sim.ensemble.force_evaluator.compute(state, candidate.conditions, [FORCES])
             cp.testing.assert_array_equal(result[FORCES], -state.r)
             return frozenset()
     sim.updaters = [ShiftUpdater(), ReadUpdater()]
@@ -103,7 +103,7 @@ def test_parameter_change_refreshes_saved_verlet_force(mock_state):
     assert len(model.calls) == 4
 
 
-def test_failed_fresh_does_not_reuse_pre_drift_force(mock_state):
+def test_failed_fresh_blocks_reuse_of_pre_drift_force(mock_state):
     sim, model = make_sim(mock_state, True, [])
     sim.step()
     evaluator = sim.ensemble.force_evaluator
@@ -115,5 +115,6 @@ def test_failed_fresh_does_not_reuse_pre_drift_force(mock_state):
         sim.step()
     evaluator.compute_fresh = fresh
     before = len(model.calls)
-    sim.step()
-    assert len(model.calls) == before + 2
+    with pytest.raises(RuntimeError, match="fresh checkpoint"):
+        sim.step()
+    assert len(model.calls) == before and sim.step_count == 1

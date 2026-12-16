@@ -303,7 +303,8 @@ class BiasRuntime:
         return self._evaluate(positions, cell, pairs, step=step, check_inputs=False,
                               pair_mask=mask, pair_count=count)
 
-    def commit(self, evaluation: BiasEvaluation):
+    def commit(self, evaluation: BiasEvaluation, *, write_logs=True):
+        """Commit once. The MD bridge defers logging until all hooks succeed."""
         if evaluation.owner is not self._owner or evaluation.revision != self.revision:
             raise ValueError("stale, duplicate, or foreign sampling evaluation")
         if evaluation.step != self.last_step + 1:
@@ -326,7 +327,8 @@ class BiasRuntime:
         self.current = _clone({key: value for key, value in values.items() if key not in OPES_STATE_NAMES})
         self.last_step = evaluation.step
         self.revision += 1
-        self._write_logs(values)
+        if write_logs:
+            self._write_logs(values)
 
     def state_dict(self):
         return {"schema": "pygas-runtime-v1", "fingerprint": self.fingerprint,
@@ -334,7 +336,8 @@ class BiasRuntime:
                 "neighbor_protocol": self.neighbor_protocol,
                 "state": _clone(self.state, "cpu"), "current": _clone(self.current, "cpu")}
 
-    def load_state_dict(self, payload):
+    def _stage_checkpoint(self, payload):
+        """Validate a saved snapshot without invalidating active evaluations."""
         if payload.get("neighbor_protocol", "pairs_v1") != self.neighbor_protocol:
             raise ValueError("checkpoint neighbor protocol mismatch")
         if payload.get("schema") != "pygas-runtime-v1" or payload.get("fingerprint") != self.fingerprint:
@@ -349,8 +352,10 @@ class BiasRuntime:
             self._validate_values(current)
         elif current:
             raise ValueError("uninitialized checkpoint cannot contain force results")
-        self.state, self.current = state, current
-        self.last_step, self.revision = last_step, revision
+        return state, current, last_step, revision
+
+    def load_state_dict(self, payload):
+        self.state, self.current, self.last_step, self.revision = self._stage_checkpoint(payload)
         self._owner = object()  # Invalidate outstanding evaluations, including pre-restore ones.
 
     def check_log_directory(self):

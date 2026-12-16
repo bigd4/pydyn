@@ -115,6 +115,14 @@ def save_checkpoint(sim, bias, path, *, physical_id):
     """Save a pair at a complete step; path names the published JSON manifest."""
     if bias._sim is not sim or not sim._initialized or sim._failed or bias._failed or bias._active or bias._pending is not None:
         raise RuntimeError("Checkpoint requires an initialized, successful complete MD step")
+    target = Path(path).resolve()
+    sim._save_or_defer(_save_pair, sim, bias, target, physical_id)
+    return target
+
+
+def _save_pair(sim, bias, target, physical_id):
+    from pydyn._driver_checkpoint import validate_core
+
     if sim.step_count != bias.runtime.last_step:
         raise ValueError("Cannot checkpoint mismatched MD/sampling clocks")
     bias._assert_geometry(sim.state)
@@ -128,13 +136,23 @@ def save_checkpoint(sim, bias, path, *, physical_id):
           "step": sim.step_count, "time": sim.time,
           "state": {key: _cpu(getattr(sim.state, key)) for key in _STATE_FIELDS},
           "extensions": extensions, "components": _cpu(collect_component_state(sim))}
-    target = Path(path).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     generation = target.parent / (target.stem + "." + uuid.uuid4().hex)
     generation.mkdir()
     md_path, bias_path = generation / "md.pt", generation / "sampling.pt"
-    torch.save(md, md_path)
-    torch.save(bias.runtime.state_dict(), bias_path)
+    for data, file in ((md, md_path), (bias.runtime.state_dict(), bias_path)):
+        with file.open("wb") as handle:
+            torch.save(data, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+    # Exercise the same reader before the manifest can name this generation.
+    saved = torch.load(md_path, map_location="cpu", weights_only=True)
+    validate_core(sim.state, {key: value.numpy() if isinstance(value, torch.Tensor) else value
+                              for key, value in saved["state"].items()})
+    sampling = torch.load(bias_path, map_location="cpu", weights_only=True)
+    if saved["step"] != sim.step_count or sampling["last_step"] != sim.step_count:
+        raise ValueError("Paired checkpoint steps differ")
+    bias.runtime._stage_checkpoint(sampling)
     manifest = {"schema": "pydyn-pygas-pair-v1", "step": sim.step_count,
                 "files": {name: {"path": str(file.relative_to(target.parent)), "sha256": _digest(file)}
                           for name, file in (("md", md_path), ("sampling", bias_path))}}
@@ -149,8 +167,9 @@ def save_checkpoint(sim, bias, path, *, physical_id):
 
 def load_checkpoint(sim, bias, path, *, physical_id):
     """Restore into a fresh configured Simulation with initializer=[]; no force update."""
-    if sim._initialized or sim._failed or sim.initializer or bias.runtime.last_step != -1:
+    if sim._checkpoint_started or sim._initialized or sim._failed or sim.initializer or bias.runtime.last_step != -1:
         raise ValueError("Restore requires a fresh simulation/runtime and initializer=[]")
+    sim._check_commit_callbacks()
     bias.validate(sim)
     target = Path(path).resolve()
     manifest = json.loads(target.read_text(encoding="utf-8"))
@@ -186,19 +205,21 @@ def load_checkpoint(sim, bias, path, *, physical_id):
             raise ValueError(f"Unknown restart extension: {name}")
         restored.register_extension(_EXTENSIONS[name](**_gpu(values)), name=name)
     bias._check_geometry(restored)
-    sim._execution_plan = None
-    sim.state, sim.step_count, sim.time = restored, md["step"], md["time"]
-    if "components" in md:
-        sim._resolve_conditions()
-        restore_component_state(sim, _gpu(md["components"]))
-        # The legacy sampling file remains readable by older checkpoint tools;
-        # the component payload is authoritative and loads each bias once.
-        if bias.runtime.last_step != md["step"]:
-            sim._failed = True
-            raise ValueError("Component bias and MD checkpoint steps differ")
-    else:
-        bias.runtime.load_state_dict(sampling)
-        bias._restore_p = restored.p.copy()
+    sim._checkpoint_started = True
+    try:
+        sim.state, sim.step_count, sim.time = restored, md["step"], md["time"]
+        if "components" in md:
+            sim._resolve_conditions()
+            restore_component_state(sim, _gpu(md["components"]))
+            # The component payload is authoritative and loads each bias once.
+            if bias.runtime.last_step != md["step"]:
+                raise ValueError("Component bias and MD checkpoint steps differ")
+        else:
+            bias.runtime.load_state_dict(sampling)
+            bias._restore_p = restored.p.copy()
+    except BaseException as error:
+        sim._mark_failed(error)
+        raise
     return sim
 
 

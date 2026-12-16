@@ -27,10 +27,13 @@ def test_resumed_outputs_preserve_original_files(tmp_path, kind, registration):
     assert segments == ["atoms.part001.xyz", "md.part001.tsv"]
 
 
-def test_earlier_checkpoint_survives_interrupted_write_and_resumes_in_new_segment(tmp_path):
+@pytest.mark.parametrize("failure", ["validation", "write", "replace"])
+@pytest.mark.parametrize("logger", [False, True])
+def test_earlier_checkpoint_survives_failed_save_and_resumes_in_new_segment(tmp_path, failure, logger):
     root = Path(__file__).resolve().parents[1]
     for leg in ("first", "restart"):
-        subprocess.run([sys.executable, "-m", "tests.checkpoint_workers.boundaries", str(tmp_path), leg],
+        subprocess.run([sys.executable, "-m", "tests.checkpoint_workers.boundaries",
+                        str(tmp_path), leg, failure, *(["--logger"] if logger else [])],
                        check=True, cwd=root, timeout=180)
 
 
@@ -127,3 +130,29 @@ def test_fire_restores_observer_before_step_and_run(tmp_path):
     assert len(history.samples) == 4
     assert history.samples[:3] == reference.samples
     assert (tmp_path / "fire.part001.tsv").read_text().splitlines() == ["Step", "3", "4"]
+
+
+@pytest.mark.parametrize("kind", ["fire", "mc"])
+def test_other_drivers_stop_on_failed_output(tmp_path, kind):
+    """A failed log after a completed sweep or FIRE update blocks a periodic save."""
+    from tests.checkpoint_workers.sampling import make_mc
+    from tests.checkpoint_workers.stage1 import make_driver
+
+    driver = make_mc("mc", [], [])[0] if kind == "mc" else make_driver("fire", [])
+    target = tmp_path / "last.npz"
+    driver.checkpoint_every(1, target)
+    driver.step()
+    original = target.read_bytes()
+    failure = OSError("no space for log")
+
+    def write_log(current):
+        raise failure
+
+    driver.observers.append(write_log)
+    with pytest.raises(OSError) as caught:
+        driver.step()
+    assert caught.value is failure and driver.step_count == 2
+    for action in (driver.step, lambda: driver.run(1), lambda: driver.save_checkpoint(target)):
+        with pytest.raises(RuntimeError):
+            action()
+    assert target.read_bytes() == original

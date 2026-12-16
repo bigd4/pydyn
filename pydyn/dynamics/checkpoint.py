@@ -230,7 +230,8 @@ def _stage_layout(sim, core, saved, conditions):
             if not sim.state.has_extension(name)}
 
 
-def restore(sim, step, core, progress, model_states=()):
+def validate_progress(sim, step, core, progress):
+    """Stage the candidate's clocks, extension templates and evaluator layout."""
     time = progress["time"]
     if type(time) not in (float, int) or not math.isfinite(time) or time < 0:
         raise ValueError("Invalid MD checkpoint time")
@@ -271,6 +272,15 @@ def restore(sim, step, core, progress, model_states=()):
         if (load is None and payload is not None) or (load is not None and not isinstance(payload, dict)):
             raise ValueError("Invalid MD evaluator checkpoint payload")
 
+    return time, clock, conditions, new_extensions, loads, evaluator_payloads
+
+
+def restore(sim, step, core, progress, model_states=()):
+    time, clock, conditions, new_extensions, loads, evaluator_payloads = validate_progress(
+        sim, step, core, progress
+    )
+    saved = progress["components"]
+    sim._check_commit_callbacks()
     try:
         vars(sim.state).update(core)
         for name, ext in new_extensions.items():
@@ -292,6 +302,5 @@ def restore(sim, step, core, progress, model_states=()):
         sim._call_hooks("on_initialize", sim)
         sim._initialized = True
     except BaseException as error:
-        sim._hook_error(error)
-        sim._failed = True
+        sim._mark_failed(error)
         raise

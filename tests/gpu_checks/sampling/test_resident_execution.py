@@ -1,4 +1,5 @@
 """True Torch/CuPy/native checks; private NEP artifacts are supplied externally."""
+import json
 import os
 import gc
 import cupy as cp
@@ -21,11 +22,13 @@ def factory():
     model=os.getenv('PYDYN_PAIRS_MODEL');library=os.getenv('PYDYN_PAIRS_LIBRARY')
     if not model or not library:pytest.skip('Set PYDYN_PAIRS_MODEL and PYDYN_PAIRS_LIBRARY')
     pytest.importorskip('pydyn.dynamics._native_device')
-    atoms=bulk('GaN','wurtzite',a=3.19,c=5.19)*(5,5,3)
+
     def make(*, ramp=False, artifact=None, cv_size=1):
+        physical=NEPForceModel(model,library=library,neighbor_backend='pydyn')
+        atoms = (bulk("Si", "diamond", a=5.43, cubic=True) * (3, 3, 3)
+                 if physical.symbols == ["Si"] else bulk("GaN", "wurtzite", a=3.19, c=5.19) * (5, 5, 3))
         state=State().from_atoms(atoms)
         state.p=cp.asarray(np.random.default_rng(123).normal(0,3.,(len(atoms),3)))
-        physical=NEPForceModel(model,library=library,neighbor_backend='pydyn')
         cfg=SamplingConfig('static',tuple(map(int,atoms.numbers)),cv_size,3.,64)
         bias=PyGASForceModel(MeanDistanceUmbrella(2.,.2) if artifact is None else artifact,cfg,CudaNeighborList(len(atoms),64,3.))
         SharedNeighborList.bind({'nep':physical,'bias':bias},skin=.3)
@@ -147,6 +150,7 @@ def test_native_geometry_edits_publish_before_observers_and_clear(factory,tmp_pa
     sim.observers=[move,read]
     sim.prepare(backend='device');sim.run(2)
     assert calls==[1,2] and bias.runtime.revision==3
+    assert json.loads((tmp_path/'callback.json').read_text())['step'] == 2
     sim.state.r[0,0]+=.003
     sim.prepare(False)
     sim.observers=[]

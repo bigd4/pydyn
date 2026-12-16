@@ -22,12 +22,13 @@ def make_plain():
     if not model or not library:
         pytest.skip("Set PYDYN_PAIRS_MODEL and PYDYN_PAIRS_LIBRARY")
     pytest.importorskip("pydyn.dynamics._native_device")
-    atoms = bulk("GaN", "wurtzite", a=3.19, c=5.19) * (5, 5, 3)
 
     def make(kind):
+        physical = NEPForceModel(model, library=library, neighbor_backend="pydyn")
+        atoms = (bulk("Si", "diamond", a=5.43, cubic=True) * (3, 3, 3)
+                 if physical.symbols == ["Si"] else bulk("GaN", "wurtzite", a=3.19, c=5.19) * (5, 5, 3))
         state = State().from_atoms(atoms)
         state.p = cp.asarray(np.random.default_rng(123).normal(0, 3., (len(atoms), 3)))
-        physical = NEPForceModel(model, library=library, neighbor_backend="pydyn")
         SharedNeighborList.bind({"nep": physical}, skin=.3)
         evaluator = ForceEvaluator.from_model(physical)
         ensemble = VelocityVerlet(evaluator) if kind == "nve" else NVTNoseHoover(.1, evaluator)
@@ -225,6 +226,11 @@ def test_resident_npt_partial_and_full_pressure_updates(make_plain, reprepare):
     for name in ("mttk_barostat", "nh_thermostat"):
         np.testing.assert_equal(getattr(native.state, name).state_dict(native.state, accepted),
                                 getattr(before, name).state_dict(before, accepted))
+
+    # Correct the incomplete input on the same simulation before any new step.
+    native.context.target_stress = TargetStress({"x": x, "y": y}, unit="GPa")
+    native.step()
+    assert native.step_count == clock[0] + 1
 
 
 def test_midstep_native_failure_locks_without_advancing_counters(make_plain):

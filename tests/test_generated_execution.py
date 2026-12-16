@@ -23,7 +23,7 @@ def test_known_hook_decisions_are_prebound():
     class Hook:
         def before_step(self,sim):events.append('before')
         def geometry_changed(self,*args):events.append('geometry')
-        def after_step(self,sim):events.append('after')
+        def after_step(self,sim,candidate):events.append('after')
     sim=make(hooks=[Hook()]);sim.prepare()
     with patch.object(_execution,'trusted_hook',side_effect=AssertionError('runtime decision')):
         sim.run(2)

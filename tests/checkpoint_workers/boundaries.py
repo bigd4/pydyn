@@ -1,12 +1,14 @@
 """Exercise interruption and rollback at ordinary scheduled MD boundaries."""
 import argparse
 from pathlib import Path
+from zipfile import BadZipFile
 from unittest.mock import patch
 
 import cupy as cp
 import numpy as np
 from ase.io import read
 
+from pydyn.checkpoint import read_checkpoint_frame
 from pydyn.observers import TableLogger, TrajectoryWriter
 from .stage1 import make_driver
 
@@ -37,6 +39,21 @@ class MissingCheckpointState:
         sim.state.p[:, 0] *= 1.0 - 0.01 * self.calls
 
 
+class ErrorLog:
+    """An optional error logger can itself encounter a full filesystem."""
+    checkpoint_stateless = True
+
+    def __init__(self):
+        self.errors = []
+
+    def checkpoint_config(self):
+        return {}
+
+    def on_error(self, sim, error):
+        self.errors.append((sim.step_count, error))
+        raise OSError("failed to write error log")
+
+
 def build(directory):
     driver = make_driver("nve", [])
     driver.observers = [
@@ -63,6 +80,40 @@ def check_missing_state(directory):
     else:
         raise AssertionError("scientific callback without state export was accepted")
     assert not path.exists()
+    check_locked(driver, path)
+
+
+def check_locked(driver, path):
+    for action in (driver.step, lambda: driver.run(1), driver.prepare,
+                   lambda: driver.save_checkpoint(path)):
+        try:
+            action()
+        except RuntimeError:
+            continue
+        raise AssertionError("failed trajectory accepted work")
+
+
+def filesystem_fault(kind, target):
+    write = np.savez_compressed
+
+    def disk_full(handle, **arrays):
+        handle.write(b"partial archive")
+        raise OSError("out of disk space")
+
+    def incomplete(handle, **arrays):
+        # A short write leaves an unreadable archive despite a normal return.
+        write(handle, **arrays)
+        handle.truncate(handle.tell() - 8)
+
+    def replace(source, destination):
+        assert destination == target and read_checkpoint_frame(source).step == 8
+        raise PermissionError("cannot replace target")
+
+    if kind == "replace":
+        return patch("os.replace", replace), PermissionError, "cannot replace target"
+    if kind == "validation":
+        return patch("numpy.savez_compressed", incomplete), BadZipFile, None
+    return patch("numpy.savez_compressed", disk_full), OSError, "out of disk space"
 
 
 def samples(directory, suffix):
@@ -78,27 +129,34 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     parser.add_argument("leg", choices=("first", "restart"))
+    parser.add_argument("failure", choices=("validation", "write", "replace"))
+    parser.add_argument("--logger", action="store_true")
     args = parser.parse_args()
     directory = args.directory
     cp.random.seed(27)
     driver, adjust = build(directory)
+    logger = ErrorLog()
+    if args.logger:
+        driver.hooks.append(logger)
     path = directory / "latest.npz"
     if args.leg == "first":
         driver.prepare()
         driver.run(4)
         assert adjust.calls == 3
         first = path.read_bytes()
-        def disk_full(handle, **arrays):
-            handle.write(b"partial archive")
-            raise OSError("simulated out of disk space")
-        with patch("numpy.savez_compressed", disk_full):
+        fault, error_type, message = filesystem_fault(args.failure, path)
+        with fault:
             try:
                 driver.run(4)
-            except OSError as exc:
-                assert "disk space" in str(exc)
+            except error_type as exc:
+                failure = exc
+                if message:
+                    assert str(exc) == message
             else:
                 raise AssertionError("expected periodic checkpoint write to fail")
         assert driver.step_count == 8
+        check_locked(driver, path)
+        assert logger.errors == ([(8, failure)] if args.logger else [])
         assert path.read_bytes() == first
         assert not list(directory.glob(".latest.npz.*"))
         assert samples(directory, "") == [3, 6]

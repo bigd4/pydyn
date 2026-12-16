@@ -284,19 +284,30 @@ checkpoint 格式不变。非连续或非 FP64 链数组仍走原 CuPy 递推；
 `Simulation.initialize()` 按以下顺序执行：
 
 1. 如果系综提供 `validate_context`，则验证系综的模拟上下文。
-2. 将调度解析为 `ResolvedSimulationContext`。
+2. 将调度解析为 `ResolvedSimulationContext`，验证钩子和提交方法签名。
 3. 运行初始化器。
 4. 让每个算子扩展状态。
 5. 验证必需的状态扩展。
 6. 验证必需的力属性。
 7. 应用约束。
 8. 初始化可选 updater。
-9. 初始化观察器。
+9. 调用 `on_initialize(sim)` 并初始化观察器。
 
-`Simulation.step()` 会针对当前时钟再次解析模拟上下文，调用
-`ensemble.step(state, conditions, dt)`，推进时间与步数计数，运行可选 updater，然后通知观察器。
+在完成步 `k`，`Simulation.step()` 按 `(k, t)` 解析本步传播条件。`before_step` 和
+传播结束后，冻结的 `pydyn.dynamics.StepCandidate` 保存 `step=k+1`、`time=t+dt`
+（ps）、`conditions` 和 `conditions_clock=(k, t)`。依次将它传入
+`update(state, candidate)`，每次更新后立即使受影响的力结果失效。接着对每个历史
+钩子调用一次 `after_step(sim, candidate)`。这一过程中公开进度保持在 `(k, t)`。
 
-这意味着调度的目标应力会在每一步求值，而状态扩展在每个 `Simulation` 实例中只初始化一次。
+全部提交成功后一次性更新两个计数器。先调用 `on_output(sim)`，再按注册顺序调用
+到期的观察器。观察阶段收到保存请求时，先结束当前批次，完成所有回调和力的延迟校验，
+再发布检查点。预备和混合执行沿用这些边界。常驻循环在设备上逐步验证提交，并报告
+已完成的连续步数。自定义更新器和钩子保留 Python 调用。
+
+初始化写入、传播、更新、提交、输出或延迟校验失败时，即使没有钩子也调用
+`_mark_failed(error)`。先锁定，再对每个 `on_error(sim, error)` 通知一次。
+清理时保留原始异常，禁止重放部分执行的步骤。提交失败时不观察、不保存。
+输出失败时保留已完成进度，丢弃待保存请求。纯配置错误在写入前被拒绝时可在同一实例上修正。
 
 ## 力属性协议
 
@@ -610,8 +621,8 @@ patch 类伪装 GCMC。
 `MonteCarlo` 解析静态 canonical conditions，拥有 sweep 计数和 observer 调用，
 但没有 `time` 字段。`MonteCarloUpdater` 在 `Simulation` 中复用相同 sampler。
 Simulation 在 ensemble state extension、状态验证、力属性检查和 constraint 之后
-初始化 updater。每个 updater 在完整 MD step 的时间/步数计数更新后、observer
-之前运行。不添加 updater 时，原有 conditions 解析和轨迹路径保持不变。
+初始化 updater。更新器按 `candidate.step` 判断是否到期，并将 `candidate.conditions`
+传给采样器。拒绝一次试探仍消耗该次尝试编号及随机抽样。历史钩子看到回退后的状态。
 
 首版只提供 canonical Cartesian spin 位移和固定长度旋转 move。总能量重算始终
 是规范回退路径；局部差分和静态邻居拓扑只能改善模型开销，不能成为正确性要求。
@@ -933,8 +944,10 @@ S10 的[科学验收](../TESTING.md#scientific-acceptance)由 P05/P06 定标。�
 Python 模型被独立复制并在内存中 script，序列化内容参与检查点身份。
 BiasRuntime 拥有历史/OPES 状态，evaluate 生成带 owner/revision 的候选，commit
 仅推进一个完整步。初始化产生 step 0 力包但不沉积 MetaD。几何通知保持算子顺序，
-位置和盒子变化合并到下一个力请求再求值。积分完成后、observer 前提交；失败后冻结
-带 hook 的轨迹。driver 不导入采样算法。偏置加和不修改物理力数组，失效走提供器 API。
+位置和盒子变化合并到下一个力请求再求值。适配器按 `candidate.step` 核对待提交的
+求值结果，并以 `write_logs=False` 提交。全部历史提交成功后，`on_output` 在观察器
+之前写出已提交的结果。独立 runtime 提交和单独的初始化事件仍直接写日志。
+驱动器不导入采样算法。偏置加和不修改物理力数组，失效走提供器 API。
 配对检查点以最后发布的 SHA256 manifest 绑定 MD/采样 generation，包含旧历史对应力包。
 重复查询与重启不重复沉积。未知扩展、不支持的积分器、嵌入 updater 和改几何约束明确拒绝。
 原生 NEP 仍要求默认 CUDA 流，采样桥不会放宽该限制。
@@ -1052,7 +1065,7 @@ PyDyn 全量套件通过子进程调用前者。先初始化 workspace，再运�
 | `TSPINNoseHooverChainThermostatOp` | TSPINNVT (hybrid) | 活动域／链校验 |
 | `SIBSpinOp` | SpinLLG/SpinNVT/SpinNPT (hybrid) | 一次 RNG、两次磁力请求、独立预测态 |
 
-`_hybrid_execution` 按实际 `op_list` 顺序绑定数值图，再由连续执行器共用的指令游标提交节点，直到遇到 Python 边界。边界记录包含原算子索引、属性请求及真实态／预测态。Python 在原属性规划作用域内调用受检查提供者接口，导入允许的数组替换、检查冻结结构后确认边界。失败锁定游标和轨迹，不重放参考路径。时间／步数更新、updater、采样提交和 observer 仅在整步结束后沿用驱动原顺序。未知算子、方法覆盖及自定义 ensemble.step 保留原实现。
+`_hybrid_execution` 按实际 `op_list` 顺序绑定数值图，再由连续执行器共用的指令游标提交节点，直到遇到 Python 边界。边界记录包含原算子索引、属性请求及真实态／预测态。Python 在原属性规划作用域内调用受检查提供者接口，导入允许的数组替换、检查冻结结构后确认边界。失败锁定游标和轨迹，不重放参考路径。传播结束后驱动依次执行更新器、提交历史、发布进度并通知观察器。未知算子、方法覆盖及自定义 ensemble.step 保留原实现。
 
 Canonical spin 的活动掩码和活动自由度被冻结，修改后须重新准备；自旋坐标、动量以及受检查的正有限惯量仍是运行时输入。活动行保留原升序，非活动行不变，每个恒温链子步重新执行原动能归约。SIB 保留原分量公式、一次 `cupy.random.randn(N, 3)`，两次磁力求值复用同一份噪声；预测态采用独立 `State.copy()`，不替换成另一种归一化公式。捕获的前因子、噪声及预测缓冲区始终由执行器持有。保存的裸常驻数组是实时视图，保留历史必须复制。
 
@@ -1205,7 +1218,7 @@ flowchart LR
     D --> F
 ```
 
-步内交接不更新时间／步数、不提交历史、不触发整步 observer；这些仍在整步完成后执行。部分执行失败后不能通过 `prepare(False)` 解除轨迹锁定。常驻数组是实时视图，保存历史用 `.copy()` 或 `State.copy()`；不允许其他线程或流并发修改。图、指针和游标位置不写入 checkpoint。
+步内交接不更新时间／步数、不提交历史、不触发整步 observer；这些仍在整步完成后执行。部分执行失败后禁止准备或清除计划。常驻数组是实时视图，保存历史用 `.copy()` 或 `State.copy()`；不允许其他线程或流并发修改。图、指针和游标位置不写入 checkpoint。
 
 局部回退有适用范围：自定义整个 `ensemble.step()`、被采样适配器拒绝的配置、全列表无原生节点和不支持的状态布局仍保留原路径。混合交接有检查与调度成本，小体系可能变慢；功能覆盖不代表性能收益。
 
@@ -1314,6 +1327,17 @@ StatefulComponent 是成对方法的可选协议。`pydyn.checkpoint` 保存稳�
 完整的核心 State 数组及各驱动器的进度状态。读取使用 `allow_pickle=False`。
 外部模型路径和可执行类由调用方配置的对象决定。输出配置和目标运行长度
 独立于科学配置签名。
+
+在保存边界，刷新并同步临时 NPZ 后关闭文件。原子替换前，用恢复所用的解码器
+读取该文件，校验配置、核心数组的有限性、回调布局和驱动器进度。MD 校验时钟和
+扩展模板，MC 校验尝试统计与随机流元数据，FIRE 校验向量和优化器历史。
+校验不能修改当前运行实例。自定义组件负责自身载荷的科学语义。
+这些额外检查只在保存时执行。
+
+MD 观察期间，组件和配对检查点写入器先登记请求。所有必需输出和延迟力校验
+成功后，才依次处理这些请求。各清单最后发布。即便存在更新的便捷结构帧，
+恢复仍以组件清单指向的不可变存档为准。不同目的地各自独立发布。
+一旦失败，丢弃待处理请求，先锁定驱动器再通知错误处理器，并保留原始异常。
 
 标量温度和 FIRE 的实数控制参数按精确数值匹配，支持等值的 Python 和 NumPy 标量。
 数组仍校验 dtype，整型控制参数和布尔标志仍校验类型。

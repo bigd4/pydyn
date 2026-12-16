@@ -248,9 +248,14 @@ winding，整晶胞运动仍会触发安全检查。
 CuPy 13.6.0 FP64 LU 接口；其他版本、未知接口或开启 linalg 错误检查时保留
 经检查的 Python/CuPy 路径。该限制不影响普通 MD 的使用。
 
-执行前的配置检查失败，或完整步之后的无 hook 观察器异常，可以修正后重新
-`prepare()`。原生/混合步中途失败需要从独立检查点新建模拟；重新 prepare
-不能修复半步状态。原生计数器只记录成功完成提交校验的步，失败不会回滚数组。
+配置在任何写入前被拒绝时，可在同一模拟上修正。传播开始后，如果力计算、更新或
+历史提交失败，`step_count` 和 `time` 保留在上一个完成步。如果提交后观察、日志、
+延迟校验或保存失败，计数和时间包含已提交的当前步。两类失败都会锁定模拟。
+这一规则适用所有执行路径，也适用于没有钩子的模拟。数组和历史可能已经改变。
+
+修复原因后，请新建模拟并从上一次成功保存的检查点恢复。没有可用检查点时，
+请从原始输入重新开始。失败的实例拒绝 `run`、`step`、`prepare`（包括
+`prepare(False)`）和保存。每个已注册的 `on_error(sim, error)` 只接收一次原始异常。
 
 ## 动力学导入入口
 
@@ -275,6 +280,19 @@ from pydyn.dynamics import Simulation, VelocityVerlet, MaxwellBoltzmannDistribut
 `pydyn.ensembles.*` 实现模块迁入 `pydyn.dynamics.ensembles.*`；
 类名和参数保持不变。`State`、`SimulationContext`、`ForceEvaluator`
 等共享对象沿用原有导入方式。
+
+## 自定义 MD 更新器与钩子
+
+将 `update(state, conditions, completed_step)` 改为 `update(state, candidate)`，
+将 `after_step(sim)` 改为 `after_step(sim, candidate)`。二者接收同一个
+`pydyn.dynamics.StepCandidate`。`candidate.step` 和 `candidate.time` 给出本步
+拟提交的步数和时间（ps）。`candidate.conditions` 保存传播时使用的目标值，
+`candidate.conditions_clock` 给出传播起点的 `(step, time)`。
+
+例如 `dt=0.001` ps 时，第 10 步的候选时钟为 `(10, 0.010)`，条件时钟为
+`(9, 0.009)`。全部更新和历史提交成功前，公开进度保持在第 9 步。要在第 10 步
+提交后写出结果，可使用可选的 `on_output(sim)` 钩子，或用 `sim.attach` 注册
+观察器。启动时的操作仍放在 `on_initialize(sim)` 中。
 
 ## 缓存与外部状态修改
 
@@ -870,7 +888,7 @@ print(ensemble.get_pressure(state, sim.conditions), float(state.volume))  # GPa,
 
 每个受控分量的惯量为 `P * N * kB * T_ref * p_tau**2`，其中 `P` 为珠数，`N` 为原子数，`T_ref` 为物理参考温度（K）。已初始化的环给出 `T_ref` 时使用该值，否则取热浴的初始参考温度。运行中更改热浴目标温度会保留该惯量。在内存中的 `State.copy()` 上切换经典与环聚合物控压时，应从副本移除已有的 `mttk_barostat` 扩展，以初始化新的活塞。
 
-只注册 `RingPolymerExtension(P=4)` 时，请在 `sim.initializer` 中加入 `RingPolymerInitializer`。对于未注册轨迹钩子的模拟，如果 `sim.initialize()` 提示缺少珠数组，可以补上初始化器，在同一个模拟对象上再次调用 `sim.initialize()`。珠坐标和珠动量已填好的状态可以直接启动。在副本上保留活塞并重新采样时，采样温度须与活塞绑定的参考温度相同。初始化器优先使用显式设置的 `target_temp`，省略时取当前热浴目标温度。
+只注册 `RingPolymerExtension(P=4)` 时，请在 `sim.initializer` 中加入 `RingPolymerInitializer`。如果初始化器列表为空，预检查提示缺少珠数组，可补上初始化器，在同一个模拟对象上再次调用 `sim.initialize()`。珠坐标和珠动量已填好的状态可以直接启动。在副本上保留活塞并重新采样时，采样温度须与活塞绑定的参考温度相同。初始化器优先使用显式设置的 `target_temp`，省略时取当前热浴目标温度。
 
 ### 等焓控压
 
@@ -990,9 +1008,9 @@ simulation = Simulation(
 )
 ```
 
-updater 在一个完整 MD step 结束后、observer 之前运行，并先将 sampler 能量
-与 MD 修改后的状态同步。MC attempts 不推进 `Simulation.time` 或
-`Simulation.step_count`；下一次力计算和 observer 都能看到接受后的自旋变化。
+传播结束后，更新器按 `candidate.step` 判断本步是否执行 MC。到期时先将采样器能量
+与 MD 修改后的状态同步。MC 尝试不推进 `Simulation.time` 或 `Simulation.step_count`。
+下一次力计算和观察器都能看到接受后的自旋变化。
 
 正确性回退路径对每个 trial 重算总能量。力 provider 可以提供精确的局部
 `delta_energy`；`LandauHeisenbergForceModel` 已对单个 canonical spin 提供该
@@ -1123,7 +1141,9 @@ MTTK NPT。MetaD/WTMetaD 必须显式给出 deposit_interval；OPES 的 pace 等
 新任务使用[完整检查点](#保存与续跑完整任务)。成对格式使用 `pydyn.bias` 的
 `save_checkpoint(sim, bias, path, physical_id=...)` 和 `load_checkpoint`。physical_id 应标识实际势和参数，推荐 SHA256。用全新对象、
 `initializer=[]` 和相同配置恢复。检查点配对保存 MD、恒温/恒压扩展、已提交历史与当前力包。
-每个 restart segment 使用新日志目录。`GASCVlog.txt` 保留 bias/CV/mean-force 列，
+每个重启分段使用新日志目录。`PairedCheckpointWriter` 在观察阶段请求保存。
+即使最先注册这个写入器，也要在该步所有回调和延迟校验成功后才发布 manifest。
+`GASCVlog.txt` 保留 bias/CV/mean-force 列，
 对应完整步号位于 `GASCVsteps.txt`；单独高斯日志不是完整重启。
 
 `pydyn-sampling gui`（或 `python -m pydyn.bias gui`）启动内置图编辑器，
@@ -1227,7 +1247,7 @@ sim.run(100)
 
 `pydyn.dynamics.compiler.register_pointwise(MyOperator, program)` 将一个精确算子类注册为静态、仅访问状态的 `PointwiseProgram`。类须声明 `planning_mode="read_then_write"`，`modifies` 与程序写集合一致，属性请求与扩展请求为空。注册者保证原 `apply()` 对所有实例与 IR 等价；当前不支持从可变实例参数生成代码，含参数算子可直接构造独立的 `PointwiseOp`。子类不继承注册，覆盖方法或元数据回退，重新注册使已有准备计划失效。注册不接受 CUDA/Python 源码字符串。
 
-设备混合计划中的未知算子现在保留为局部 Python 节点，其前后受支持节点继续原生执行。未知节点阻断属性预取，调用前后对提供者执行完整结果失效，保留原时间系数、几何通知和数组替换导入；校验成功后才继续下一条指令。中途异常锁定轨迹，不允许清除计划后重放。自定义整步方法、被采样适配器拒绝的配置以及全列表均不可编译时仍保留原路径。此功能不代表任意 Python 自动编译，也不保证混合执行更快。
+设备混合计划中的未知算子现在保留为局部 Python 节点，其前后受支持节点继续原生执行。未知节点阻断属性预取，调用前后对提供者执行完整结果失效，保留原时间系数、几何通知和数组替换导入；校验成功后才继续下一条指令。中途异常锁定轨迹，禁止清除计划和重放。自定义整步方法、被采样适配器拒绝的配置以及全列表均不可编译时仍保留原路径。此功能不代表任意 Python 自动编译，也不保证混合执行更快。
 
 用 `format_execution_plan(sim.prepare(backend="device"))` 查看原生／Python 节点、回退原因、提供者路由、指令区间与图提交数。指令区间右端不包含在内；图提交数不是 CUDA 核数量，也不是测速。连续 NEP 路径与混合路径使用同一个逐原子注册定义，原生复杂归约与自旋适配仍由内置实现维护。本轮不恢复此前没有收益的跨节点融合。
 
@@ -1346,7 +1366,13 @@ driver.save_checkpoint("outputs/latest.npz")
 `checkpoint_every(interval, path)` 在全局已完成步数达到间隔的整数倍时保存。
 例如，恢复第 6 步且间隔为 4 时，下次自动保存发生在第 8 步。
 也可以在两个周期保存点之间的完整步边界调用 `save_checkpoint(path)`。
-每次保存先完整写入新快照，再原子替换之前的文件。
+每次保存先完整写入临时快照并回读校验，成功后再原子替换原文件。
+
+校验、写入或替换失败时，驱动器保留已完成的计数并停止。这条规则同样适用于
+MD、蒙特卡洛扫描和 FIRE 迭代。修复存储问题后，使用原力场后端创建新驱动器，
+从最后成功发布的文件恢复。例如第 8 步保存失败，最近可信存档在第 4 步，
+就从第 5 步重新推进到第 8 步，合并结果时对这些步采用新输出分段。
+若从未成功发布存档，则从初始输入重新开始。
 
 新驱动器的时间步长、科学配置、系统布局和力模型身份须与检查点相匹配，
 包括力路由和组合权重。模型内容须相同，目录和文件名可以不同。

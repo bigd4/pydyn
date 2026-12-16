@@ -27,8 +27,8 @@ class Hook:
     def geometry_changed(self, state, context, fields):
         self.events.append(("geometry", fields))
 
-    def after_step(self, sim):
-        self.events.append(("end", sim.step_count))
+    def after_step(self, sim, candidate):
+        self.events.append(("end", candidate.step))
 
     def on_error(self, sim, error):
         self.events.append(("error", type(error).__name__))

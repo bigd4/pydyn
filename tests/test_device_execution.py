@@ -98,7 +98,7 @@ def test_graph_failure_never_replays_reference(native, monkeypatch):
         sim.prepare(backend='device')
 
 
-def test_completed_step_observer_failure_can_reprepare(native):
+def test_completed_step_observer_failure_locks_device_plan(native):
     require_verified_pressure_capture()
     sim = simulation()
     calls = []
@@ -110,10 +110,12 @@ def test_completed_step_observer_failure_can_reprepare(native):
     sim.prepare(backend='device')
     with pytest.raises(RuntimeError, match='observer failed'):
         sim.step()
-    assert not sim._failed and sim.step_count == 1
-    sim.prepare(backend='device')
-    sim.step()
-    assert calls == [1, 2]
+    assert sim.step_count == 1
+    with pytest.raises(RuntimeError, match="fresh checkpoint"):
+        sim.prepare(backend='device')
+    with pytest.raises(RuntimeError, match="fresh checkpoint"):
+        sim.step()
+    assert calls == [1]
 
 
 def test_resident_graph_async_clear(native):
