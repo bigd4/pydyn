@@ -109,6 +109,8 @@ class MonteCarlo(CheckpointDriver):
     def step(self) -> None:
         """Run one sweep, increment the sweep counter, and notify observers."""
         self._check_entry()
+        if not self._initialized:
+            self.initialize()
         self._checkpoint_busy = True
         try:
             self._sweep()
@@ -121,8 +123,6 @@ class MonteCarlo(CheckpointDriver):
         self._checkpoint_after_step()
 
     def _sweep(self):
-        if not self._initialized:
-            self.initialize()
         conditions = self._resolve_conditions()
         assert self.attempts_per_sweep is not None
         self.sampler.run_attempts(

@@ -292,13 +292,14 @@ class Simulation(CheckpointDriver):
         self._check_commit_callbacks()
 
         initializers = self.initializer
+        # Check the original sequence before seeding wraps it in a generator.
+        check_initializers = getattr(self.ensemble, "check_initializers", None)
+        if check_initializers is not None:
+            check_initializers(self.state, initializers)
         if self._trajectory_seed is not None:
             seeded_initializers = getattr(self.ensemble, "_trajectory_initializers", None)
             if seeded_initializers is not None:
                 initializers = seeded_initializers(initializers, self._trajectory_seed)
-        check_initializers = getattr(self.ensemble, "check_initializers", None)
-        if check_initializers is not None:
-            check_initializers(self.state, initializers)
         # Without initializers or extension setup, validation still precedes
         # any writes. A missing extension or force route can then be corrected.
         writes_started = False
