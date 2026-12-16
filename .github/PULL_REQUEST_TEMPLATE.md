@@ -1,7 +1,8 @@
 ## Change and scope
 
-<!-- Link the issue and roadmap ID if applicable. Describe a user operation,
-the result before and after this change, exclusions and prerequisites.
+<!-- Link the issue, roadmap ID and relevant architecture sections if applicable.
+Describe a user operation and the result before and after this change.
+Include exclusions and prerequisites.
 Credit source authors and commits for reused work. -->
 
 ## Verification
@@ -13,7 +14,9 @@ For other changes, follow the testing matrix. For docs, check content and diff. 
 ## Scientific and performance evidence
 
 <!-- Delete this section if inapplicable. Identify the reference, model,
-precision, tolerances, device count and execution path. Separate observations
+precision, predeclared limits, device count and actual execution path.
+For roadmap work, cite the applicable checks in TESTING.md, affected
+combinations and outstanding qualification. Separate observations
 from inferences and full-step measurements from kernel or batch throughput.
 Include new-process restart checks when state or output can change. -->
 

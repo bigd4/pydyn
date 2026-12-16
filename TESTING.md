@@ -1,35 +1,58 @@
 # PyDyn Test Suite
 
-A comprehensive test suite for the PyDyn molecular dynamics project using pytest.
+Use [CONTRIBUTING.md](CONTRIBUTING.md) for review and GPU scheduling,
+the [developer testing matrix](docs/developer_manual.md#testing-matrix)
+([中文](docs/developer_manual_zh.md#测试矩阵)) to select checks, and
+[roadmap acceptance](#roadmap-acceptance) for planned capabilities.
 
-## Overview
+## Test environment
 
-The test suite contains **179 tests** organized across 10 test modules, covering all major components of the PyDyn library. The tests require CuPy/CUDA and do not fall back to NumPy.
+Use Python 3.10 or later, pytest, the [project dependencies](pyproject.toml),
+a working CUDA GPU and matching CuPy. Check the imported PyDyn path and
+build native extensions for the tested sources and environment. Isolated
+NumPy fixtures do not provide a CPU simulation backend.
 
-## Test Structure
+The shared [pytest fixtures](tests/conftest.py) replace Torch with a mock.
+Use real Torch in isolated processes for model and sampling checks. The
+suite invokes the sampling checks in a subprocess. To run them alone use
+`python -m pytest tests/gpu_checks/sampling --confcutdir=tests/gpu_checks/sampling -q`.
+Run [HotPP consistency checks](tests/gpu_checks/hotpp_consistency.py)
+separately with matching external weights. Keep private inputs untracked.
+Reserve GPUs centrally, with shared/default CUDA compute mode inside the
+exclusive job allocation so child processes can create CUDA contexts.
+Report missing devices, libraries, weights and incomplete runs explicitly.
+A skipped or blocked check provides no passing evidence.
+
+## Selected test modules
+
+This directory excerpt lists common entry points. Check the [test tree](tests/)
+for additional workflows, including checkpoint workers and GPU checks.
 
 ```
 tests/
 ├── __init__.py                  # Test package initialization
 ├── conftest.py                  # Shared pytest fixtures and configuration
-├── test_constants.py            # Physical constants verification (21 tests)
-├── test_state.py                # State class and extensions (31 tests)
-├── test_constraints.py          # Constraint behavior (7 tests)
-├── test_context.py              # SimulationContext units (4 tests)
-├── test_initializer.py          # Velocity initialization (8 tests)
-├── test_simulation.py           # Simulation runner (17 tests)
-├── test_ensembles.py            # Ensemble integration (22 tests)
-├── test_forces.py               # Force models and routing (39 tests)
-├── test_minimize.py             # Minimization architecture (4 tests)
-└── test_plugins.py              # Plugin system (26 tests)
+├── test_constants.py            # Physical constants verification
+├── test_state.py                # State class and extensions
+├── test_constraints.py          # Constraint behavior
+├── test_context.py              # SimulationContext units
+├── test_initializer.py          # Velocity initialization
+├── test_simulation.py           # Simulation runner
+├── test_ensembles.py            # Ensemble integration
+├── test_forces.py               # Force models and routing
+├── test_minimize.py             # Minimization architecture
+└── test_plugins.py              # Plugin system
 ```
 
 ## Running Tests
 
-During development and PR review, run the tests covering the current change.
+During development and PR review, batch related edits and exercise affected
+public workflows, including likely configuration errors. Exclude artificial
+failures that require corrupting internals or violating an API contract.
 For [roadmap](docs/roadmap.md) code PRs, run `python -m pytest tests/ -q` once
-on the candidate before requesting formal review. After fixes, run affected
-checks and repeat the full suite only for broader regression risk.
+on each candidate before formal review, including State sub-PRs and their
+aggregate PR. After fixes, rerun affected checks and repeat the full suite
+only for broader regression risk. Cite the tested commit when reusing evidence.
 Documentation and GitHub template changes alone need content and diff checks.
 
 For other PRs, use the [developer testing matrix](docs/developer_manual.md#testing-matrix) to
@@ -64,9 +87,103 @@ python -m pytest tests/test_constants.py::TestBoltzmannConstant::test_kb_value -
 python -m pytest tests/ --cov=pydyn --cov-report=html
 ```
 
+## Roadmap acceptance
+
+These are acceptance criteria for the [roadmap](docs/roadmap.md) under
+the [architecture specification](docs/architecture.md). They describe
+what an implementation must demonstrate. Track actual support and results
+by revision. Select costly checks by the affected workflows, including
+shared callers, separately from the full-suite requirement above.
+
+### Scientific acceptance
+
+In P05/P06, first characterize repeat variation on the corrected reference
+for each model and precision. Before examining candidates, record the
+reference revision, backend, model and library fingerprints, hardware,
+initial state, timestep, events, run lengths, comparison windows, numerical
+tolerances, statistical criteria, memory limits and maximum performance
+regression. Quantitative limits await calibration. Do not loosen them to
+pass an observed result. Document and independently review changes to
+limits. Record missing evidence as open.
+
+1. **Event identity and order.** Match the physical program, clocks, control
+   phases, attempts, random event identities, commit counts and rank
+   agreement exactly. Check unique ownership and complete global ID
+   coverage per layout. Verify each output against its configured cadence
+   and compare shared schedules. Check failure boundaries and rejection of
+   a backend change. Preserve bitwise guarantees wherever specified.
+2. **Substeps and short trajectories.** Compare image-resolved edges, energy,
+   force components, full virial, positions, momenta, cell, relevant piston
+   and chain variables at the applicable substeps
+   with a reference independent of the production IR, planner and kernels
+   under test. For restart, compare a continuous run with save, exit and
+   fresh-process restore on the original force backend. Check the first
+   resumed step, the next scheduled control, random or deposition event as
+   applicable, and the end of the predefined short window. Measure added
+   deviation against same-route repeat variation.
+3. **Long trajectories and production cost.** Check NVE energy drift and
+   timestep convergence. For NVT and NPT compare equilibrated distributions
+   of temperature and, where applicable, pressure and volume. Report
+   equilibration, autocorrelation, effective sample size and uncertainty.
+   For NPH, spin or biased dynamics select the relevant conserved quantities
+   or observables. Long chaotic trajectories can separate atom by atom.
+   Statistical agreement cannot excuse a wrong event or short-window error.
+
+For production defaults, interleave matched runs of **one large system**.
+Compare no output, production cadence and frequent observation. Include
+output completion and at least two successful checkpoint publications in
+the long production timing. Verify fresh-process continuation and rehearse
+rollback under the applicable S11 budget. Report complete-step wall time,
+simulated time per day, dispersion, per-GPU peak memory, calls by purpose,
+bytes copied, host and communication waits, rebuilds and ordinary steps.
+For multi-GPU timing use the slowest rank's synchronized elapsed time.
+Separate startup, profiling, kernel timings and independent-system
+throughput. Small cells and empirical potentials remain useful for fast
+correctness checks.
+
+### Nonhydrostatic NPT restart
+
+P06 establishes the reference for R05 and R06c. Follow the
+[directional NPT workflow](docs/user_manual.md#directional-npt) with
+independent constant x and y targets (`couple="none"`). After the cell
+has deformed, at a completed step change only x, for example with
+`sim.context.update_target_stress({"x": 5.0}, unit="GPa")` from 1 GPa.
+Keep y at −0.5 GPa. Start both variants from the same boundary.
+
+| Before saving | Expected pressure state at the save boundary |
+| --- | --- |
+| Save immediately | The previous piston load and reference remain bound. The new target is pending for the next step. |
+| Call `sim.prepare()` and then save | Bind the new load to the current cell without advancing the clock. |
+
+For **each variant**, use a real file and a fresh process. Compare with
+its own uninterrupted control performing the same target change and
+preparation choice. The two files can represent different binding phases.
+Check the conditions clock, bound and pending targets, unchanged axes,
+reference cell, external work gradient, first piston half-step and
+subsequent cell. Verify exactly one binding of the changed load. Repeat with
+only an equivalent unit change from 0.3 GPa to 3000 bar. The original
+reference cell must survive both paths.
+
+### Checks by task
+
+Apply the following cases when their contracts change. Record which public
+operation is exercised, its expected outcome, observations and limitations.
+
+| Tasks | Workflow and required checks |
+| --- | --- |
+| R05, R06c | Attach a stateless momentum control every 100 steps. Save at 80 and compare step 81, step 100 and the following force. Verify stable identity, rule version, parameters, phase, relative order and cadence independently of private history. Check repeated registrations of a shared owner and one history save and restore per owner. Missing registration, interval 200 or reordered dependent operations must fail before restore writes. Allow a changed read-only log. Allow ordinary runs with opaque callbacks. If their effects or required identities are unknown, reject full checkpointing before writing a candidate. |
+| P02, R02, R04, P15 | Co-schedule deposition, observation and save. Give updaters and history hooks the candidate step `k + 1`, time `t + dt` and resolved conditions with their own clock. Public progress stays at `k`, `t` until all commits succeed. Verify a single deposition before observation and a single publication after required output. Commit failure suppresses observation and save. Output failure preserves completed progress. Both lock the trajectory and require fresh recovery from the last trusted file. Cover bundled sampling through cutover. Extra NVT logging or a rejected MC trial must leave committed model history unchanged. The rejected attempt still consumes its draws and attempt number. |
+| R02, R03, R05, M03, M04, M06 | Verify `sim.get_forces()` returns an independent weighted total on the sole or declared default route. Check explicit `route`, unscaled named `component`, ambiguity rejection and valid pre-deposition packet reuse without reevaluation or deposition. At startup match model identity, numerical settings, timestep and event order across ranks. All ranks join reads that may trigger evaluation in the same order. Move one boundary atom between runs without rebuilding. First use a validated communication reference, then repeat with each real model. Compare owned forces by global ID and global pressure with one GPU for NEP and HotPP separately. A single writer consumes delivered snapshots only. |
+| P07a1–P07a5, R06a | Check `state.local.n_owned` for atom storage, `state.n_global` for global normalization and distinct model input counts. Use the core field description for ownership, axes, aliases and cache dependencies. Check one backing store during migration, independent copies with shared slots preserved, binding, invalidation and same-layout restart. Verify the aggregate without forwarding aliases or communication setup. |
+| P05, R01, R02, R03 | Run the same single-GPU large-cell NVE Verlet sequence with real NEP and a real HotPP backend. Compare each to its own corrected baseline and independent numerical reference. Include normal output, a save and fresh-process restart on the verified route, model calls, copies, waits and complete steps. Freeze the shared boundary only after both pass without rewriting the integrator. This early check leaves formal model qualification to P10 and P12–P14. Check `2n` force uses and `n + 1` evaluations only under the [S10 cold-start assumptions](docs/architecture.md#s10-evidence-and-release-decisions). |
+| P07a, P08, M01, M02 | Retain the State handle and reacquire arrays and slices at callback entry, after direct steps, first and segmented runs, prepare, clearing, restoration and rebinding. Compare automatic and explicit preparation, supported public edits and independent snapshots. Check unequal owned counts and relocate atoms by ID after equal-size migration. |
+| R07b–R07e | For `auto`, `performance` and `memory`, screen known infeasibility before initialization draws, step-zero history or restore writes. Confirm at binding. Under the same per-GPU budget, track cold start, warmup, capture, ordinary steps, rebuild, save, fresh same-backend and same-layout restart through the first resumed step, clearing, replanning and exit. Count simultaneous allocations per phase, including old and new buffers. Report costs outside the estimate. Verify actual transitions separately from execution policy. Lock after partial failures. Record a safe stop separately from a successful fallback. |
+| P18 | Record a decision for each affected combination of model, force backend, precision, ensemble, hardware, topology, execution path, storage plan and enabled optimizations. Verify the actual selected path and each supported restart transition. Preserve the validated reference when a dependent path fails. Follow the [five-stage workflow](CONTRIBUTING.md#coordinate-across-sessions). |
+| P05, P06, R05, R06c, P18 | Apply all relevant levels of [scientific acceptance](#scientific-acceptance). Include [both pressure binding phases](#nonhydrostatic-npt-restart) for affected NPT paths. |
+
 ## Test Modules
 
-### test_constants.py (21 tests)
+### test_constants.py
 Verifies physical constants against CODATA 2018 values and checks unit conversion factors:
 - Boltzmann constant (k_B = 8.617333262145e-5 eV/K)
 - Planck constants (h, ℏ)
@@ -77,7 +194,7 @@ Verifies physical constants against CODATA 2018 values and checks unit conversio
 - Mathematical constant (π)
 - Roundtrip conversion consistency
 
-### test_state.py (31 tests)
+### test_state.py
 Tests State class functionality:
 - State creation and initialization
 - Kinetic energy calculations (correct formula, mass-dependence)
@@ -87,7 +204,7 @@ Tests State class functionality:
 - Configuration comparison
 - Kinetic virial tensor
 
-### test_constraints.py (7 tests)
+### test_constraints.py
 Verifies constraint behavior:
 - RemoveCOMMomentum removes 3 degrees of freedom
 - Total momentum is zeroed correctly
@@ -95,14 +212,14 @@ Verifies constraint behavior:
 - Multiple applications are idempotent
 - Center-of-mass velocity calculation
 
-### test_context.py (4 tests)
+### test_context.py
 Verifies simulation context unit handling:
 - Target pressure is stored internally in eV/Angstrom^3
 - Boundary pressure inputs can be supplied in GPa
 - Internal pressure unit aliases are accepted
 - Unknown pressure units are rejected
 
-### test_initializer.py (8 tests)
+### test_initializer.py
 Tests velocity initialization with Maxwell-Boltzmann distribution:
 - Distribution statistics (mean ≈ 0, correct variance)
 - Temperature dependence (higher T → larger momenta)
@@ -110,7 +227,7 @@ Tests velocity initialization with Maxwell-Boltzmann distribution:
 - Context temperature fallback
 - Kinetic energy matches equipartition theorem
 
-### test_simulation.py (17 tests)
+### test_simulation.py
 Verifies Simulation runner behavior:
 - Initialization (calls initializers, observers)
 - Ensemble state extension validation during initialization
@@ -121,7 +238,7 @@ Verifies Simulation runner behavior:
 - Complete simulation workflow
 - Idempotent initialization
 
-### test_ensembles.py (22 tests)
+### test_ensembles.py
 Tests ensemble integration:
 - Operator metadata (`required_properties`, `required_extensions`, `modifies`)
 - Velocity Verlet operator structure and ordering
@@ -132,7 +249,7 @@ Tests ensemble integration:
 - MomentumOp (p' = p + dt*F)
 - Conserved energy and pressure methods
 
-### test_forces.py (39 tests)
+### test_forces.py
 Tests force model interface, property routing, and caching:
 - Canonical force property names
 - Property/result protocol consistency
@@ -147,14 +264,14 @@ Tests force model interface, property routing, and caching:
 - ForceEvaluator result completeness validation
 - Abstract method enforcement
 
-### test_minimize.py (4 tests)
+### test_minimize.py
 Tests minimization architecture:
 - Composite DOF state consistency
 - Driver convergence uses updated-position forces
 - Force property validation for minimization adapters
 - FIRE optimizer is independent of force models
 
-### test_plugins.py (26 tests)
+### test_plugins.py
 Tests plugin registration and retrieval:
 - Force and ensemble plugin registration
 - Duplicate detection
@@ -204,18 +321,11 @@ The following pytest fixtures are provided:
 
 ## Bilingual Documentation
 
-All test functions include bilingual docstrings (English/Chinese) explaining:
+Use bilingual docstrings (English/Chinese) to cover three points.
+
 - What is being tested
 - Why it matters (correctness verification)
 - Expected behavior
-
-## GPU Backend
-
-The test suite requires CuPy and exercises the same GPU array backend as the
-runtime code:
-- Uses CuPy arrays in fixtures and tests
-- Does not fall back to NumPy arrays
-- Mocks missing optional dependencies (torch)
 
 ## Directional NPT Matrix
 
@@ -268,17 +378,9 @@ Key areas covered:
 
 ## Test Results
 
-The full suite requires a working CuPy/CUDA environment.
-
-```bash
-python -m pytest tests/ -q
-```
-
-The suite includes unit conversion, schedule resolution, pressure and particle
-DOF accounting, operator-level tensor projection, runtime examples, and the
-EMT physical trend matrix above.
-
-Current verification: `269 passed` on the CuPy/CUDA test environment.
+Record the exact revision, imported package and binaries, environment,
+commands, results, skipped cases and unresolved failures in the PR. Keep
+machine-specific logs outside the repository.
 
 ## Development Notes
 
@@ -288,4 +390,4 @@ Current verification: `269 passed` on the CuPy/CUDA test environment.
 - Clear, descriptive test names
 - Comprehensive docstrings with rationale
 - Mock objects for isolation (MockForceModel, MockObserver)
-- No external dependencies beyond pytest and ASE
+- Use the [test environment](#test-environment) for the affected path.

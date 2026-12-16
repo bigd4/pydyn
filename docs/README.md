@@ -2,6 +2,9 @@
 
 This directory contains the project-level manuals for PyDyn.
 
+- Architecture specification: [English](architecture.md) |
+  [中文](architecture_zh.md) — cross-module contracts and acceptance criteria
+  for refactoring.
 - User manual: [English](user_manual.md) | [中文](user_manual_zh.md) —
   installation, core concepts, common workflows, examples, outputs, and
   troubleshooting.

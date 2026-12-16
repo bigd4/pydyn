@@ -17,7 +17,7 @@ body:
     id: scope
     attributes:
       label: Scope and dependencies
-      description: Identify affected interfaces, exclusions, prerequisites and related issues or source PRs.
+      description: Identify affected interfaces, architecture section IDs (such as S05), exclusions, prerequisites and related issues or source PRs.
     validations:
       required: true
   - type: textarea
