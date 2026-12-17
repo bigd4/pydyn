@@ -41,6 +41,16 @@ Device preparation collects distinct evaluator identities from `op_list`. The op
 
 The optional resident backend owns device state buffers, performs independent warmup, and captures only supported built-in graph nodes. Plain providers must remain eligible without importing `pydyn.bias` or Torch merely for eligibility checks. The shared NEP candidate adapter requires full 3D periodicity and versioned ABI; unsupported providers retain checked Python requests. Native reports distinguish actual executed regions, hybrid boundaries and fallback, and graph submissions must not be described as CUDA kernel counts. Checkpoint restoration creates a new plan rather than restoring graph pointers. Verify ordinary and native complete steps, continuation and provider cache behavior separately.
 
+The resident NEP loop and ordinary Python reads use separate engines.
+`SharedNeighborList` creates its Python Verlet list on demand. Both
+`native_support()` and `ResidentExecution.key()` use the effective
+`(delay, every, check, safety_check)` schedule, initially `(0, 1, True, True)`.
+Keep the actual settings in the signature once the list exists. Validate
+after opaque callbacks even when they read diagnostics. Observation requests
+run outside operator request scopes and may fill the Python force cache.
+Count any extra physical evaluations separately and preserve the committed
+pre-deposition bias packet for the next kick.
+
 For `_native_npt`, build with `PYDYN_BUILD_NATIVE_NPT=1` and a GPU-specific `CUDA_ARCHES`. `_native_device` is an additional optional CMake build with `PYDYN_WITH_TORCH=ON`; use the active Python/Torch toolchain and a fresh build directory after source changes. Binaries and benchmark results stay untracked. Default installation does not require the sampling package.
 
 ## Native NEP backend

@@ -19,6 +19,15 @@ Preparation initializes an uninitialized simulation using its normal initializer
 
 Prepared execution freezes operator order, time coefficients, timestep, provider routing, callback identities, specialization configuration and state array layouts. After changing these, call `prepare()` again; stale plans raise before continuing. Coordinates, momenta, cell, forces and supported thermodynamic target values remain runtime inputs, including exact validation of in-place geometry changes. Public `run()` validates structure at entry; standalone `step()` validates each call; opaque callback boundaries are checked again. Prefer `run(nsteps)` when measuring prepared throughput.
 
+For `NVTNoseHoover` or `MTTKNPT`, call
+`sim.ensemble.get_conserved_energy(sim.state, sim.conditions)` between runs
+or inside a registered callback. Reading the value preserves a valid plan
+and leaves the step count and sampling history unchanged. With resident NEP,
+the first Python read at a new geometry may build a neighbor list and run
+the physical model again. Count these evaluations separately from integration.
+Changing a callback interval or replacing a neighbor binding still requires
+another `prepare()`.
+
 Custom operators, ensemble overrides, shear barostats and unsupported arrays keep generic execution where needed. The first fused fragment requires built-in NEP/EMT providers (optionally wrapped by the built-in sampling bridge); arbitrary Python force providers remain checked barriers. Existing safety checks and sampling commit order are retained. Plans are not serialized: restore a checkpoint into a fresh simulation, then call `prepare()` again. This is an opt-in experimental execution mode, not a general Python JIT or a promise of native performance.
 
 PyDyn requires Python 3.10 or later and a compatible CuPy/CUDA runtime.

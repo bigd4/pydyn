@@ -44,6 +44,14 @@ device 准备按 `op_list` 收集并按身份去重 evaluator。可选的系综�
 
 可选 resident 后端拥有设备状态缓冲区，使用独立数据预热，仅捕获受支持的内置 graph 节点。普通力提供者的资格检查不得为此导入 `pydyn.bias` 或 Torch。共享 NEP 候选邻居适配器要求三维全周期和版本化 ABI；不受支持的 provider 继续执行受检 Python 请求。报告应区分实际执行的原生区域、hybrid 边界及 fallback；graph 提交数不能写成 CUDA kernel 数。checkpoint 恢复后重新建立计划，不恢复 graph 指针。分别验证普通与原生完整步骤、续算和 provider 缓存。
 
+NEP 驻留循环与普通 Python 读取分别使用独立的引擎。`SharedNeighborList`
+按需创建 Python 端的 Verlet 邻居表。`native_support()` 与 `ResidentExecution.key()`
+统一使用生效的 `(delay, every, check, safety_check)` 重建调度，初始值为
+`(0, 1, True, True)`。建表后签名使用实际设置。即使回调读取诊断量，
+仍需在不透明回调返回后复核计划。观测请求在算子请求作用域之外执行，
+可能填充 Python 端的力缓存。单独统计额外的物理求值，保留已经提交的沉积前
+偏置结果供下一次动量更新使用。
+
 `_native_npt` 需设置 `PYDYN_BUILD_NATIVE_NPT=1` 和对应 GPU 的 `CUDA_ARCHES` 构建。`_native_device` 还需使用当前 Python/Torch 工具链，通过 `PYDYN_WITH_TORCH=ON` 单独 CMake 构建；源码变化后使用全新构建目录。二进制与测速结果不纳入版本库。默认安装不依赖 sampling 包。
 
 ## 原生 NEP 后端约定
