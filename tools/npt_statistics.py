@@ -42,7 +42,7 @@ def estimate(x):
     se = max(sd * np.sqrt(g / n), batch_se)
     return dict(mean=x.mean(), sd=sd, q05_q50_q95=np.quantile(x, [.05, .5, .95]).tolist(),
                 lag_one=rho[1], tau_int_steps=g * STRIDE / 2, batch_se=batch_se,
-                ess=(sd / se)**2, mean_se=se)
+                ess=min(float(n), (sd / se)**2), mean_se=se)
 
 
 def difference(a, b):
@@ -50,18 +50,43 @@ def difference(a, b):
     return abs(a["mean"] - b["mean"]) / np.hypot(a["mean_se"], b["mean_se"])
 
 
-def summarize(rows):
-    """Screen the fixed production window and compare its two halves."""
-    expected = np.arange(STRIDE, BURN_STEPS + SAMPLE_STEPS + 1, STRIDE)
+def summarize(rows, *, sample_steps=SAMPLE_STEPS):
+    """Estimate mean and variance uncertainty with separate correlation scales."""
+    expected = np.arange(STRIDE, BURN_STEPS + sample_steps + 1, STRIDE)
     np.testing.assert_array_equal(rows[:, 0], expected)
     if not np.isfinite(rows).all() or np.any(rows[:, [1, 3]] <= 0):
         raise ValueError("Invalid temperature, pressure or volume record")
+
+    def squared(x):
+        # The variance influence series up to a constant. Center each window
+        # separately so a change in the mean cannot inflate a half's spread.
+        return (x - x.mean())**2
+
+    def stats(x, left, right):
+        return {**estimate(x), "split_z": difference(estimate(left), estimate(right))}
+
     result = {}
     for j, name in enumerate(COLUMNS, 1):
         observed = rows[expected > BURN_STEPS, j]
         a, b = np.split(observed, 2)
-        result[name] = {**estimate(observed), "split_z": difference(estimate(a), estimate(b))}
+        result[name] = stats(observed, a, b)
+        result[name]["centered_square"] = stats(squared(observed), squared(a), squared(b))
     return result
+
+
+def screen(first, second, *, variance=False):
+    """Compare one moment across seeds and across each seed's two halves."""
+    replica_z = {}
+    passed = True
+    for name in COLUMNS:
+        a, b = first[name], second[name]
+        if variance:
+            a, b = a["centered_square"], b["centered_square"]
+        replica_z[name] = difference(a, b)
+        passed &= replica_z[name] <= 5 and all(
+            s["ess"] >= 50 and s["split_z"] <= 5 for s in (a, b)
+        )
+    return replica_z, bool(passed)
 
 
 def digest(path):
@@ -125,7 +150,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "library", "output"):
         parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument("--sample-steps", type=int, default=SAMPLE_STEPS,
+                        help="MD steps after the fixed 20 ps burn-in (default 80000)")
     args = parser.parse_args()
+    # Each half-window needs twenty equal batches of at least two samples.
+    block = 2 * 20 * STRIDE
+    if args.sample_steps < 2 * block or args.sample_steps % block:
+        parser.error(f"sample steps must be a multiple of {block} and at least {2 * block}")
     import ase
     import cupy as cp
     import pydyn
@@ -145,7 +176,7 @@ def main():
         backend="resident", state_precision="float64", atoms=216, ensemble="MTTKNPT",
         lattice_A=5.43, thermostat_ps=.1, barostat_ps=1., skin_A=.3, remove_com=True,
         target_K=300., target_GPa=[1., 1., -.5], couple="xy", dt_ps=DT_PS,
-        burn_steps=BURN_STEPS, sample_steps=SAMPLE_STEPS, stride=STRIDE,
+        burn_steps=BURN_STEPS, sample_steps=args.sample_steps, stride=STRIDE,
         columns=["step", *COLUMNS], replicas={},
     )
     reference = observe_nep(args.model, args.library, SEEDS[0], REPEAT_STEPS)
@@ -153,20 +184,24 @@ def main():
     np.testing.assert_array_equal(repeat[:, 0], np.arange(STRIDE, REPEAT_STEPS + 1, STRIDE))
     np.save(args.output / "repeat.npy", repeat)
     for seed in SEEDS:
-        rows, state_hash = observe_nep(args.model, args.library, seed, BURN_STEPS + SAMPLE_STEPS,
+        rows, state_hash = observe_nep(args.model, args.library, seed, BURN_STEPS + args.sample_steps,
                                        reference=reference if seed == SEEDS[0] else None)
         np.save(args.output / f"seed-{seed}.npy", rows)
         if seed == SEEDS[0]:
             report["max_repeat_delta"] = np.abs(repeat - rows[:len(repeat)]).max(axis=0).tolist()
-        report["replicas"][seed] = dict(initial_sha256=state_hash, statistics=summarize(rows))
+        report["replicas"][seed] = dict(
+            initial_sha256=state_hash, statistics=summarize(rows, sample_steps=args.sample_steps)
+        )
     if len({r["initial_sha256"] for r in report["replicas"].values()}) != len(SEEDS):
         raise RuntimeError("Identical initial state across distinct seeds")
     first, second = [replica["statistics"] for replica in report["replicas"].values()]
-    report["replica_z"] = {k: difference(first[k], second[k]) for k in COLUMNS}
-    report["screen_passed"] = bool(
+    report["replica_z"], report["mean_screen_passed"] = screen(first, second)
+    report["variance_replica_z"], report["variance_screen_passed"] = screen(
+        first, second, variance=True
+    )
+    report["screen_passed"] = (
         max(report["max_repeat_delta"]) <= 1e-10
-        and all(s["ess"] >= 50 and s["split_z"] <= 5 for r in (first, second) for s in r.values())
-        and max(report["replica_z"].values()) <= 5
+        and report["mean_screen_passed"] and report["variance_screen_passed"]
     )
     (args.output / "statistics.json").write_text(json.dumps(report, allow_nan=False, indent=2) + "\n")
     if not report["screen_passed"]:

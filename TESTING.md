@@ -624,32 +624,47 @@ python -m tests.checkpoint_workers.pressure "$second_dir" continuous
 ```
 
 The longer reference needs an external Si NEP model and resident device
-support. Use a new output directory outside the checkout. Retain the model
-and library fingerprints together with the raw series and `statistics.json`.
+support. Run each command separately, with a new output directory outside
+the checkout. Retain the model and library fingerprints together with the
+raw series and `statistics.json`.
 
 ```bash
-python -m tools.npt_statistics --model "$SI_NEP" --library "$PYDYN_NEP_LIBRARY" --output "$output"
+python -m tools.npt_statistics --model "$SI_NEP" --library "$PYDYN_NEP_LIBRARY" \
+    --sample-steps 80000 --output "$output_80ps"
+python -m tools.npt_statistics --model "$SI_NEP" --library "$PYDYN_NEP_LIBRARY" \
+    --sample-steps 320000 --output "$output_320ps"
 ```
 
 Use 216 Si atoms at 300 K, a 1 fs step and static x=y=1 and z=−0.5 GPa
 with xy coupling. Set the CuPy seed before classical Maxwell initialization.
 Repeat the first 100 steps for seed 157. For seeds 157 and 283, discard
-20 ps and analyze the next 80 ps at 10-step cadence.
+20 ps and analyze the next 80 ps or 320 ps at 10-step cadence. The
+windows overlap. Report them separately without pooling the samples.
 Report temperature, volume, diagonal pressures and their trace divided by
 three, positive in compression. Interpret pressure using the reference-cell
 work as the cell deforms.
 
-Each series includes quantiles, lag-one autocorrelation, integrated
-autocorrelation time in MD steps (half the statistical inefficiency times
-the stride) and mean standard error. Use the larger error from the initial
-positive monotone sequence of autocorrelation pairs and 20 batch means,
-with effective sample size capped at the observation count. Require finite
-data, a maximum repeat difference of `1e-10`, at least 50 effective samples
-per observable per seed, and agreement of production-window halves and
-seeds within five combined standard errors. Treat a failed sampling check
-as reason to investigate or extend sampling. Passing this screen supports
-the chosen analysis window only. Production timing, memory and larger
-systems need separate measurements.
+Check both the mean and the variance of all six observables. For the
+variance, form the squared deviations from each window's own mean,
+including separate centers for its two halves. In `statistics.json`,
+`centered_square.mean` is this second central moment (denominator n).
+Its `mean_se` and `ess` describe uncertainty in the variance. The raw
+series also reports its sample standard deviation (denominator n−1).
+
+For each raw and squared series, report quantiles, lag-one autocorrelation
+and integrated autocorrelation time in steps (half the statistical
+inefficiency times the stride). Use the larger standard error from the
+initial positive monotone sequence of autocorrelation pairs and 20 batch
+means. Effective sample size is the squared ratio of the series' standard
+deviation to that error, capped at the observation count. Require finite
+data and a maximum repeat difference of `1e-10`. For each moment require
+at least 50 effective samples per observable per seed and agreement of
+window halves and seeds within five combined standard errors. Report
+`mean_screen_passed` and `variance_screen_passed` separately. If either
+screen fails, the tool saves the statistics and exits with nonzero status.
+Agreement of the means alone leaves the distribution check open. Investigate
+or extend sampling on failure. Production timing, memory and larger systems
+need separate measurements.
 
 ## Test Coverage
 

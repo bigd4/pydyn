@@ -11,7 +11,7 @@ import pytest
 from ase import Atoms
 from ase.calculators.emt import EMT
 
-from tools.npt_statistics import estimate
+from tools.npt_statistics import BURN_STEPS, STRIDE, estimate, screen, summarize
 
 
 # The reference uses the documented PyDyn constants and a host-only, diagonal cell.
@@ -218,3 +218,38 @@ def test_correlated_records_reduce_effective_count():
     assert correlated["mean_se"] >= .8 * independent["mean_se"]
     with pytest.raises(ValueError):
         estimate(np.ones(400))
+
+
+def test_pressure_variance_uses_its_own_correlation_time():
+    """Similar mean pressures may hide different, slowly varying fluctuations.
+    压力均值一致时仍需单独评估慢变波动的自相关和方差差异。
+    """
+    # Oscillations about a fixed mean with an amplitude that persists across
+    # many observations. The signed series and the squared series decorrelate
+    # on different scales.
+    rng = np.random.default_rng(283)
+    n = 32_000
+    amplitude = np.repeat(rng.uniform(.1, .4, n // 20), 20)
+    oscillation = np.tile([-1., 1.], n // 2) * amplitude
+    steps = np.arange(STRIDE, BURN_STEPS + n * STRIDE + 1, STRIDE)
+
+    def analyze(offset, scale):
+        signal = np.zeros(len(steps))
+        signal[-n:] = offset + scale * oscillation
+        rows = np.column_stack((steps, 300 + signal, .5 + signal, 4382 - signal,
+                                1 + signal, 1 + signal, -.5 + signal))
+        return summarize(rows, sample_steps=n * STRIDE)
+
+    first = analyze(0, 1)
+    second = analyze(0, 2)
+    pressure = first["pressure_GPa"]
+    squared = pressure["centered_square"]
+    check(squared["mean"], np.mean(oscillation**2))
+    assert squared["ess"] < pressure["ess"] / 5
+    assert screen(first, second)[1]
+    z, passed = screen(first, second, variance=True)
+    assert not passed and z["pressure_GPa"] > 5
+    # Recenter each half independently when their means differ.
+    shifted = analyze(np.repeat([-.2, .2], n // 2), 1)["pressure_GPa"]
+    assert shifted["split_z"] > 5
+    check(shifted["centered_square"]["split_z"], squared["split_z"])
