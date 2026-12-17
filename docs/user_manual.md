@@ -1562,9 +1562,15 @@ the trajectory. No classes or prepared plans are created from a checkpoint.
 
 The specialized paired biased-MD format uses `pydyn.bias.save_checkpoint` and
 `load_checkpoint` with fresh configured objects, `initializer=[]`, and the
-physical-potential identity. Their complete MD generation now includes the
-common component payload and force routing/weights, supports independent bias
-histories, and keeps reading the former single-bias checkpoint format.
+physical-potential identity. A pair includes common component state, force
+routing and weights, and independent bias histories.
+
+If an attached callback keeps history, such as the index of a pressure
+schedule, choose `sim.save_checkpoint(path)` or `sim.checkpoint_every(n, path)`
+with a driver NPZ from the outset. Restore with `sim.restore_checkpoint(path)`.
+Paired saving and loading reject registered stateful callbacks. A failed
+save locks the trajectory. An older pair cannot tell you that such a
+callback was omitted. Removing the callback cannot recover its history.
 
 For a new paired NPT save, rebuild with the pressure requested at the end
 of the saved step. If a callback changed the target from 0 to 1 GPa, use
@@ -1695,6 +1701,18 @@ recovers the saved velocities to the precision of the text file.
 | `Simulation` with pyGAS or embedded MC | Supported native pyGAS in classical NVE/NVT/MTK NPT keeps its committed history and force packet. Embedded MC uses the built-in Metropolis sampler and restartable move configuration. |
 | `MonteCarlo` | `MetropolisSampler` with `ForceEvaluatorEnergy`, the built-in canonical target and attempt random stream, and `CartesianSpinMove` or `SpinRotationMove`. The progress count is measured in sweeps. |
 | `Minimization` | FIRE with matching atomic, cell, spin or composite DOF layouts. Registered State extensions need portable state methods. A call to `run(max_steps, fmax=...)` can stop earlier at convergence. |
+
+An existing MTK piston keeps the masses set when it was built. For example,
+classical NPH can continue at a zero piston bath or on a ramp starting at
+zero after cooling. Creating a new piston still requires a positive reference
+temperature. A pre-filled PIMD ring can keep `T_ref=None` across a bath change.
+Complete MTK restarts require the original mass references in the file.
+
+For multiple embedded MC updaters, recreate the same sharing of samplers
+and attempt random streams. Two independent samplers must remain independent.
+Older checkpoints missing these ownership records or required MTK references
+are rejected. For older files verify the original configuration and
+restart behavior with the producing revision before continuing.
 
 Use the same CuPy version when restoring a saved CUDA random stream. PILE
 supports its built-in seeded stream and supported NumPy or CuPy generators.

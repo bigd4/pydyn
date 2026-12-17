@@ -1663,13 +1663,25 @@ with the saved piston before manifest publication and again before restore.
 Validate the applied load without rebinding. Only the next pressure entry
 may bind a pending target. The paired adapter still owns the sampling file,
 physical identity, routing checks and output directories.
+Both paired readers and the writer check the driver's observer declarations
+before applying state or creating files. They reject private callback history
+because neither paired payload records it. Driver NPZ collects that history.
+
+An updater can expose a pure `checkpoint_owners()` mapping of stable names
+to its live nested objects. Compare first-use ordinals in the component
+layout before writes. Embedded MC declares both its sampler and its attempt
+stream. Its existing updater payloads still carry their own snapshots.
 
 For NPZ and paired MD v2, match exact built-in extensions by their full
 set of named slots, type and state contract. Align each payload with its
 owner for both staging and in-place restore. Keep operators, hooks, updaters
 and unknown owners in order. At publication, rebuild unaliased built-in
-chains and pistons from their operators on a private copy. Preserve
-caller-supplied extensions and shared slots.
+chains and pistons on a private copy. Preserve caller-supplied extensions
+and shared slots. Check the actual MTK `W` and `R` against the operator layout
+and original `chain_reference_temp`. PIMD uses `ring_inertia` for `W` and the
+chain reference for `R`. Keep an unspecified ring temperature unset. A later
+bath target cannot supply missing mass references. Check the applied load
+and chain dummy independently.
 
 Check the original PIMD initializer list before wrapping it for seeded
 execution. Check standalone MC's initial temperature before entering the

@@ -1358,8 +1358,13 @@ checkpoint 不实例化任意类，也不保存 prepared plan。
 
 偏置 MD 的专用成对格式使用 `pydyn.bias.save_checkpoint/load_checkpoint`，
 在新的配置对象、`initializer=[]` 和同一物理势标识下恢复完整 MD 状态。
-该入口现已收集共同组件状态，核对力路由及权重，支持多个独立偏置历史，
-并保留读取旧单偏置格式的能力。
+该入口收集共同组件状态，核对力路由及权重，支持多个独立偏置历史。
+
+若挂载的回调有自己的历史，例如分阶段调压的下标，请从一开始就使用
+`sim.save_checkpoint(path)` 或 `sim.checkpoint_every(n, path)` 保存统一 NPZ，
+用 `sim.restore_checkpoint(path)` 恢复。配对存档的写入和读取均会拒绝已登记的
+有状态回调。保存失败会锁定轨迹。旧配对文件本身无法指出曾遗漏哪些回调，
+删除回调也无法找回其历史。
 
 恢复新保存的 NPT 配对存档时，按存档步结束时请求的目标压力构造模拟。若回调将
 0 GPa 改为 1 GPa，即使活塞仍绑定 0 GPa 的参考晶胞，也要配置 1 GPa。下一步
@@ -1469,6 +1474,14 @@ write("frame.extxyz", frame.to_atoms())
 | pyGAS 或嵌入 MC 的 `Simulation` | 受支持的经典 NVE/NVT/MTK NPT 原生 pyGAS 保存已提交历史和力包。嵌入 MC 使用内置 Metropolis 采样器与支持续跑的 move 配置。 |
 | `MonteCarlo` | `MetropolisSampler` 搭配 `ForceEvaluatorEnergy`、内置正则目标和 attempt 随机流，以及 `CartesianSpinMove` 或 `SpinRotationMove`。进度按 sweep 计数。 |
 | `Minimization` | FIRE 支持原子、晶胞、自旋或组合自由度，恢复时 DOF 布局须匹配。注册的 State 扩展须提供可移植状态方法。`run(max_steps, fmax=...)` 可能在收敛时提前结束。 |
+
+已有 MTK 活塞保留创建时确定的惯量。例如经典 NPH 降温后可在零温活塞热浴下继续，
+也可从零开始升温。新建活塞仍需正参考温度。预填珠的 PIMD 环在改变浴温后可保留
+`T_ref=None`。完整 MTK 续跑要求文件包含惯量的原始参考信息。
+
+多个嵌入式 MC 更新器必须保留采样器和尝试随机流的共享关系。原本独立的采样器
+仍须相互独立。缺少这些所有权记录或必要 MTK 参考信息的旧存档将被拒绝。
+对旧文件，请先用写入时的版本验证原配置和实际续跑行为。
 
 恢复已保存的 CUDA 随机流时须使用相同版本的 CuPy。PILE 支持内置种子流和
 受支持的 NumPy 或 CuPy 随机数发生器。例如，`PIMDNVT(forces, rng=np.random.default_rng(42))`

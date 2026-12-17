@@ -95,6 +95,12 @@
   aligned through staging and restore. Preserve operator, hook, updater and
   unknown-owner order. Stage unaliased generated chains and pistons on a
   private State as a fresh reader would.
+- Check built-in MTK masses against the saved chain reference temperature
+  and, for bead pistons, the independent ring inertia binding. Never infer
+  either from a later bath. Keep new-piston temperature guards.
+- Paired MD cannot carry observer callback history. Reject such registrations
+  before writing any pair candidate or applying a pair. Use driver NPZ instead.
+  Match embedded MC sampler and attempt-stream sharing before loading history.
 - Preserve the first exception in frontend examples. Clear the execution
   plan only on success. Cleanup errors still propagate after successful work.
 - Check PIMD initializer presence before seeded wrapping and standalone MC
