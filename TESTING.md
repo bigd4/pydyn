@@ -55,6 +55,12 @@ aggregate PR. After fixes, rerun affected checks and repeat the full suite
 only for broader regression risk. Cite the tested commit when reusing evidence.
 Documentation and GitHub template changes alone need content and diff checks.
 
+Use the [review scope and stopping rule](CONTRIBUTING.md#review-scope-and-stopping-rule)
+before adding review tests. Tie each check to a current acceptance criterion,
+an affected workflow or concrete evidence of a regression. Report any missing
+required check separately from tests scheduled for later roadmap tasks.
+After a fix, extend coverage only where the change or new evidence warrants it.
+
 For other PRs, use the [developer testing matrix](docs/developer_manual.md#testing-matrix) to
 select merge tests. Small changes need a public entry-point check and the closest
 existing regression. For changes confined to one subsystem, exercise its affected

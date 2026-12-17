@@ -27,5 +27,10 @@ Keep private inputs, credentials and machine-specific logs out of the PR. -->
 
 ## Review handoff
 
-<!-- For roadmap work, identify the independent reviewer, current revision,
-outstanding checks and next action. The project owner performs the merge. -->
+<!-- Follow "Review scope and stopping rule" in CONTRIBUTING.md.
+Name the independent reviewer, base and head, criteria due now and verdict.
+Separate merge blockers and missing required checks from accepted limitations
+and later tasks. For a follow-up, cite the previous review and what changed.
+Record a clean review explicitly when all required checks are satisfied
+and no blocker remains.
+The project owner performs the merge. -->

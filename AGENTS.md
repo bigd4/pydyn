@@ -1,5 +1,20 @@
 # Repository Instructions
 
+## Independent PR review
+
+- Follow the [review scope and stopping rule](CONTRIBUTING.md#review-scope-and-stopping-rule).
+  Check the actual base and head, the task's acceptance criteria, current
+  guarantees and affected callers. Apply future requirements at their assigned
+  stage. Pass the same scope and stopping rule to delegated reviewers.
+- Block on an unmet current requirement or a regression. Include existing
+  defects that defeat the task. Identify the supported trigger, evidence and
+  impact. Report missing required evidence separately. Record permitted safe
+  limits, unrelated defects and later work separately from blockers.
+- After fixes, recheck the findings, the changes since review and affected
+  workflows. Once required checks are satisfied and no blocker remains,
+  report that conclusion and stop. Zero findings is a valid outcome.
+  Expand only for relevant changes, new evidence or an explicit wider review.
+
 ## Sampling branch and portable skills
 
 - Native sampling lives in `pydyn.bias`; use `agents/skills/pydyn-sampling`
@@ -52,12 +67,13 @@
 
 ## Complete driver checkpoints
 
-- Keep the configured-driver and paired readers as P02 baselines during
-  migration. In R06, `resume` reconstructs the saved program in a new
-  private driver. Optional expectations only check intent. Prepare and
-  recapture must preserve all scientific state, including pending loads.
-  Use the owners' live fields, one history per owner and the S08 protocol
-  for immutable blocks, publication and output retention.
+- P02 keeps the configured-driver and paired readers and tests the current
+  pressure binding behavior. Under R04a and R05, preparation and recapture
+  preserve all scientific state, including pending loads. In R06,
+  `resume` reconstructs the saved program in a new
+  private driver. Optional expectations only check intent. Use the owners'
+  live fields, one history per owner and the S08 protocol for immutable
+  blocks, publication and output retention.
 - For current single-file checkpoints use versioned NPZ, typed arrays and JSON.
   Compare force routes, model contents, scientific configuration and shared slots
   before applying the saved state. Use the existing paired component methods.
