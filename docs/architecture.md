@@ -595,6 +595,27 @@ after 900 in the old segment as superseded when assembling the resumed
 trajectory. Do not reuse a partial frame or advance the failed instance to
 1001. With no trusted checkpoint, restart from the original inputs.
 
+### P02. Driver NPZ checkpoints
+
+P02 uses one driver NPZ for complete restart, including enhanced sampling.
+Save at a completed boundary with `sim.save_checkpoint(path)` or schedule
+`sim.checkpoint_every(interval, path)`. In a fresh process, configure a
+matching driver on the original force backend, register the biases and
+controllers again and call `sim.restore_checkpoint(path)` before startup.
+Remove the dedicated paired MD and sampling checkpoint API and its manifest
+reader. Atomic frames and their component companions remain available for
+partial exports.
+
+PyDyn validates and publishes the entire trajectory snapshot. pyGAS
+exports and restores its own committed history and the force packet
+needed for the next kick. Include declared physical model history and
+controller progress in the same NPZ. Reject missing required history.
+Preserve shared extension slots. Before changing live state, check bias
+identities in hook order and any explicit ring reference `T_ref` against
+the saved configuration. Restore skips initializers, so their targets
+cannot override a conflicting reference. Loading must neither evaluate
+the model nor deposit.
+
 ### R06. Self-describing checkpoints
 
 A complete checkpoint must describe the scientific configuration and
@@ -631,9 +652,8 @@ An atomic frame alone is insufficient.
 
 #### Starting, resuming, branching and inspecting
 
-R06 has one strict resume operation. These names illustrate the target
-interface. P02 still tests the existing configured-driver readers during
-migration. Replace in-place recovery when adopting R06.
+R06 replaces the P02 configured-driver restore with one strict resume
+operation. These names illustrate the target interface.
 
 | Intent | Contract |
 | --- | --- |

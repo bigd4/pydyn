@@ -67,13 +67,17 @@
 
 ## Complete driver checkpoints
 
-- P02 keeps the configured-driver and paired readers and tests the current
-  pressure binding behavior. Under R04a and R05, preparation and recapture
-  preserve all scientific state, including pending loads. In R06,
-  `resume` reconstructs the saved program in a new
-  private driver. Optional expectations only check intent. Use the owners'
-  live fields, one history per owner and the S08 protocol for immutable
-  blocks, publication and output retention.
+- P02 uses [one driver NPZ](docs/architecture.md#p02-driver-npz-checkpoints)
+  for complete restart, including enhanced sampling. Remove the separate
+  paired MD and sampling reader and writer. Keep pyGAS history and its
+  force packet with declared physical model and controller state. Check
+  bias hook order and explicit ring `T_ref` before changing live state.
+  Retain current pressure binding behavior until the R05 change.
+- Under R04a and R05, preparation and recapture preserve all scientific
+  state, including pending loads. In R06, `resume` reconstructs the saved
+  program in a new private driver. Optional expectations only check intent.
+  Use the owners' live fields, one history per owner and the S08 protocol
+  for immutable blocks, publication and output retention.
 - For current single-file checkpoints use versioned NPZ, typed arrays and JSON.
   Compare force routes, model contents, scientific configuration and shared slots
   before applying the saved state. Use the existing paired component methods.

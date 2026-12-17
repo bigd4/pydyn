@@ -23,6 +23,11 @@ IDs are stable references, independent of GitHub numbers.
   compatibility layer are outside this roadmap.
 - Public APIs may change. Update callers, both language versions of the
   manuals and examples together. Describe how to migrate.
+- P02 unifies complete restarts on the driver NPZ, including biased MD.
+  Retire the separate paired API and manifest format without a compatibility
+  reader. Keep the atomic frame and component companion exports. PyDyn owns
+  publication and pyGAS supplies its bias history and force packet through
+  the same component contract before and after plugin extraction.
 - R06 replaces loading into a caller's driver with one strict `resume`.
   A fresh process reconstructs the archived program and its registered
   state from versioned records and verified external bindings. Separate
@@ -77,13 +82,15 @@ interactions or reference results cannot be verified.
 | --- | --- | --- |
 | P11 | Independent | Build optional modules reproducibly. Verify the installed package and separate missing modules from broken installations. |
 
-P02 retains the configured-driver NPZ and paired MD baselines through
-migration. Check pressure changes at deposition boundaries. Distinguish
-the applied load, requested target and the controller's next action.
-For the paired format preserve all required controller history or reject
-an unsupported combination before writing. Cover established piston and
-chain masses after bath changes and check nested sampler sharing before
-applying saved state. P06 expands [pressure restart checks](../TESTING.md#nonhydrostatic-npt-restart)
+P02 migrates the bundled adapter, examples, manuals and tests to the
+[driver NPZ](architecture.md#p02-driver-npz-checkpoints). Compare
+[enhanced sampling restarts](../TESTING.md#p02-driver-npz-checkpoints)
+with continuous controls across deposition, output and pressure changes.
+Preserve physical model history, controller progress, the committed bias
+packet, shared thermostat slots and output cadence. Check bias hook order,
+explicit ring reference temperatures and nested sampler sharing before
+applying saved state. Verify established piston and chain masses after
+bath changes. P06 expands [pressure restart checks](../TESTING.md#nonhydrostatic-npt-restart)
 to directional loads and equivalent units.
 
 P02 also covers two correctable startup errors. Supply a missing bead

@@ -106,9 +106,9 @@ scope and any previous findings. A broader audit is a separate assignment.
 
 For each blocker, cite the requirement, user action or configuration,
 observed failure or decisive code path, and consequence. Mark inferred
-effects explicitly. For example, P02 must prevent silent loss of controller
-history. It may reject an unsupported paired save before writing. Automatic
-reconstruction of the controller is due in R06.
+effects explicitly. For example, P02 must restore a registered pressure
+controller's progress from the driver NPZ on a fresh, matching configuration.
+Automatic reconstruction of the controller is due in R06.
 
 After fixes, check the new head against the reviewed revision, recheck
 the original findings and cover affected callers. Reuse valid evidence.

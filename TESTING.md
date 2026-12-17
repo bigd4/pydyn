@@ -147,26 +147,42 @@ Separate startup, profiling, kernel timings and independent-system
 throughput. Small cells and empirical potentials remain useful for fast
 correctness checks.
 
-### Nonhydrostatic NPT restart
+### P02. Driver NPZ checkpoints
 
-**Current P02 readers.** Co-schedule a paired MD and sampling save, a
-deposition and a pressure change. Test both callback orders and save after
-`sim.prepare()`. In a new process, configure the requested target and
-compare the applied load, reference cell, first resumed step and next
-deposition with uninterrupted controls. Loading must consume no model
-evaluation or deposition.
+Use the [driver NPZ](docs/architecture.md#p02-driver-npz-checkpoints)
+for enhanced sampling. Test manual `sim.save_checkpoint(path)` and
+periodic `sim.checkpoint_every(interval, path)`. After process exit,
+rebuild the matching driver and call `sim.restore_checkpoint(path)`
+before initialization. Compare to uninterrupted execution on the same
+force backend. Check the saved history and the pre-deposition force packet
+needed at the next kick. Loading consumes no model evaluation or deposition.
+Migrate the supported sampling workflows to NPZ. The retired paired
+format requires no compatibility checks. Keep tests for atomic frames
+and component companions.
 
-For a stateful controller every two steps, start at 1.0 GPa and
-increase by 0.5 GPa per event. Save at step 4. In the pending case check
-the controller index 2, applied 1.5 GPa and requested 2.0 GPa. Check
-application of 2.0 at step 5, a request for 2.5 at step 6 and application
-at step 7. If the paired reader cannot recover that controller, reject the
-combination before writing a candidate or applying an incomplete record.
-Keep ordinary supported paired cases below enabled.
+**Pressure control and output.** Schedule an NPZ save at step 4 with
+MetaD deposition and a stateful pressure update. Publish after all required
+output and deferred checks. Start at 1.0 GPa and increase by 0.5 GPa every
+two steps. Recreate the controller and configure the requested target.
+At step 4 verify controller index 2, applied 1.5 GPa and requested 2.0 GPa.
+Verify application of 2.0 at step 5, a request for 2.5 and a third hill at
+step 6, then application of 2.5 at step 7. Separately save after the current
+`sim.prepare()` binds 2.0 GPa at step 4. Compare the conditions clock and
+reference cell to each case's own control. Register built-in table logs
+before and after restore. Read the new segments and verify one row per
+due global step with the previous segment unchanged.
 
-For P02, run the following classical `MTTKNPT` cases with MetaD using
-both unified NPZ and paired MD checkpoints. Save the production run at
-step 4 with deposition every two steps. Start each run in one of three ways.
+**Physical history and bias identity.** Combine a first-frame restraint
+with a physical potential and MetaD in NVE. Compare the restored reference
+coordinates, next momenta and next deposited CV against the control. Saving
+and loading must retain the declared physical history. With MetaD and
+WTMetaD, restore both histories in the original hook order. Swap only the
+hooks, keeping force routes and weights fixed. Require rejection before
+changing progress, arrays, extensions or bias histories.
+
+**Thermostat and piston.** Run the following classical `MTTKNPT` cases
+with MetaD. Save the production run at step 4 with deposition every two
+steps. Start each run in one of three ways.
 
 - Start NPT directly as a control.
 - Run Nosé–Hoover NVT and pass `state.copy()` to NPT with a compatible
@@ -181,6 +197,18 @@ NPT file on a fresh driver with a compatible thermostat copied from a
 separate NVT run. Match temperature, degrees of freedom and chain settings.
 Compare the saved state and step 5 against each workflow's continuous
 control. Verify exactly one new deposition at step 6.
+When one built-in thermostat is registered under two names, register those
+names in reverse order on restore. Verify that both refer to the same
+object. Omitting one name must fail before applying saved state.
+
+**PIMD identity.** Save four beads with ring reference `T_ref` of 375 K.
+Rebuild with an explicit 300 K ring and a 375 K initializer. Reject the
+conflict before changing coordinates, bead state, clocks or extensions.
+Check matching and unspecified ring references against the saved run.
+Skip initialization and preserve the saved reference even if the current
+bath has changed.
+
+### Nonhydrostatic NPT restart
 
 **P06 pressure reference.** Follow the
 [directional NPT workflow](docs/user_manual.md#directional-npt) with
@@ -285,8 +313,9 @@ attempt, and optimizer iteration semantics independently.
    imports. Supply only verified bindings and execution settings to
    `resume`. Require a new private driver. Repeat with matching `expect`,
    trajectory ID and generation. Confirm both reconstruct the archived
-   program. Resume the [three NPT production starts](#nonhydrostatic-npt-restart)
-   without replaying equilibration. Use `fork` to test explicit transfers
+   program. Repeat the [three NPT production starts](#p02-driver-npz-checkpoints)
+   with R06 checkpoints and resume without replaying equilibration.
+   Use `fork` to test explicit transfers
    of compatible piston, chain and reference state versus a new piston.
    Check the new trajectory ID, parent and unchanged original.
 2. Verify schema and producer versions, units, physical cell, periodicity,
@@ -313,7 +342,9 @@ attempt, and optimizer iteration semantics independently.
 
 #### Scientific controls and stopping
 
-- Apply [all pressure cases](#nonhydrostatic-npt-restart) and the S10
+- Repeat the [stateful pressure updates](#p02-driver-npz-checkpoints) with
+  R06 checkpoints. Apply the R05 binding rules, the
+  [directional pressure cases](#nonhydrostatic-npt-restart) and the S10
   weight example. Read at 0.2, change to 0.6 and read again before saving.
   With `expect` specifying initial 0.2, resume at 0.6 and check the next
   control. Verify a pending external command and a previously consumed
@@ -384,7 +415,7 @@ operation is exercised, its expected outcome, observations and limitations.
 | P07a, P08, M01, M02 | Retain the State handle within each driver. Reacquire arrays and slices at callback entry, after direct steps, first and segmented runs, prepare, clearing, restoration and rebinding. Compare automatic and explicit preparation, supported public edits and independent snapshots. Check unequal owned counts and relocate atoms by ID after equal-size migration. |
 | R07b–R07e | For `auto`, `performance` and `memory`, screen known infeasibility before initialization draws, step-zero history or restore writes. Confirm at binding. Under the same per-GPU budget, track cold start, warmup, capture, ordinary steps, rebuild, save, fresh same-backend and same-layout restart through the first resumed step, clearing, replanning and exit. Count simultaneous allocations per phase, including old and new buffers. Report costs outside the estimate. Verify actual transitions separately from execution policy. Lock after partial failures. Record a safe stop separately from a successful fallback. |
 | P18 | Record a decision for each affected combination of model, force backend, precision, ensemble, hardware, topology, execution path, storage plan and enabled optimizations. Verify the actual selected path and each supported restart transition. Preserve the validated reference when a dependent path fails. Follow the [five-stage workflow](CONTRIBUTING.md#coordinate-across-sessions). |
-| P05, P06, R05, R06c, P18 | Apply all relevant levels of [scientific acceptance](#scientific-acceptance). Use the [pressure cases for the relevant stage](#nonhydrostatic-npt-restart) on affected NPT paths. |
+| P05, P06, R05, R06c, P18 | Apply all relevant levels of [scientific acceptance](#scientific-acceptance). Use the [P02 pressure controls](#p02-driver-npz-checkpoints) and [nonhydrostatic pressure cases](#nonhydrostatic-npt-restart) for the relevant stage on affected NPT paths. |
 
 ## Test Modules
 
