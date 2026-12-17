@@ -36,9 +36,8 @@ def spin_system():
     return state, ForceEvaluator.from_model(model)
 
 
-def make_mc(kind, proposals, history, *, attempts=None, changed=False):
-    state, evaluator = spin_system()
-    move = CartesianSpinMove(0.20 if changed and kind == "mc" else 0.25)
+def recorded_move(proposals, width=0.25):
+    move = CartesianSpinMove(width)
     propose = move.propose
 
     def observe_proposal(state, conditions, rng):
@@ -47,6 +46,12 @@ def make_mc(kind, proposals, history, *, attempts=None, changed=False):
         return proposal
 
     move.propose = observe_proposal
+    return move
+
+
+def make_mc(kind, proposals, history, *, attempts=None, changed=False):
+    state, evaluator = spin_system()
+    move = recorded_move(proposals, 0.20 if changed and kind == "mc" else 0.25)
     sampler = MetropolisSampler(
         [move], ForceEvaluatorEnergy(evaluator, [MAGNETIC_ENERGY]), CanonicalTarget(), seed=23
     )
@@ -97,23 +102,26 @@ def run_mc(kind, leg, directory):
     driver.run(steps)
     if leg == "prefix":
         driver.save_checkpoint(checkpoint)
+    data = {key: np.stack([frame[key] for frame in history]) for key in history[0]}
+    np.savez(directory / f"{leg}.npz", **data, **proposal_trace(proposals))
+
+
+def proposal_trace(proposals):
     for proposal in proposals:
         assert proposal.status in ("committed", "reverted")
-    data = {key: np.stack([frame[key] for frame in history]) for key in history[0]}
-    data.update({
+    return {
         "proposal_site": np.asarray([proposal.patches[0].index for proposal in proposals]),
         "proposal_spin": np.stack([cp.asnumpy(proposal.patches[0].new_value) for proposal in proposals]),
         "decision": np.asarray([proposal.status == "committed" for proposal in proposals]),
-    })
-    np.savez(directory / f"{leg}.npz", **data)
+    }
 
 
-def make_two_updaters(sharing):
+def make_two_updaters(sharing, proposals):
     state, evaluator = spin_system()
 
     def sampler(seed, stream=None):
         return MetropolisSampler(
-            [CartesianSpinMove(0.25)], ForceEvaluatorEnergy(evaluator, [MAGNETIC_ENERGY]),
+            [recorded_move(proposals)], ForceEvaluatorEnergy(evaluator, [MAGNETIC_ENERGY]),
             CanonicalTarget(), seed=seed, random_stream=stream,
         )
 
@@ -134,12 +142,13 @@ def run_mc_owners(leg, directory):
     traces = {}
     for sharing in layouts:
         checkpoint = directory / f"{sharing}.npz"
-        driver, samplers = make_two_updaters(sharing)
+        proposals = []
+        driver, samplers = make_two_updaters(sharing, proposals)
         if leg == "resume":
             for other in layouts:
                 if other == sharing:
                     continue
-                wrong, owners = make_two_updaters(other)
+                wrong, owners = make_two_updaters(other, [])
                 spins = wrong.state.spin.spins.copy()
                 seeds = [s.random_stream.seed for s in owners]
                 assert_rejected(wrong, checkpoint, ".owners.")
@@ -147,7 +156,7 @@ def run_mc_owners(leg, directory):
                 assert [s.random_stream.seed for s in owners] == seeds
                 assert all(s.attempt_count == 0 for s in owners)
             driver.restore_checkpoint(checkpoint)
-            assert driver.step_count == 2
+            assert driver.step_count == 2 and not proposals
         spins, attempts = [], []
         for _ in range({"continuous": 6, "prefix": 2, "resume": 4}[leg]):
             driver.step()
@@ -155,6 +164,9 @@ def run_mc_owners(leg, directory):
             attempts.append([s.attempt_count for s in samplers])
         if leg == "prefix":
             driver.save_checkpoint(checkpoint)
+        assert len(proposals) == {"continuous": 9, "prefix": 3, "resume": 6}[leg]
+        for name, values in proposal_trace(proposals).items():
+            traces[f"{sharing}_{name}"] = values
         traces[f"{sharing}_spins"] = np.stack(spins)
         traces[f"{sharing}_attempts"] = np.asarray(attempts)
         driver.finalize()
