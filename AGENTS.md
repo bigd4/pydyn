@@ -52,7 +52,13 @@
 
 ## Complete driver checkpoints
 
-- Use a versioned NPZ with typed arrays and JSON for single-file checkpoints.
+- Keep the configured-driver and paired readers as P02 baselines during
+  migration. In R06, `resume` reconstructs the saved program in a new
+  private driver. Optional expectations only check intent. Prepare and
+  recapture must preserve all scientific state, including pending loads.
+  Use the owners' live fields, one history per owner and the S08 protocol
+  for immutable blocks, publication and output retention.
+- For current single-file checkpoints use versioned NPZ, typed arrays and JSON.
   Compare force routes, model contents, scientific configuration and shared slots
   before applying the saved state. Use the existing paired component methods.
   Save stateful physical providers once across all their routes and reject
@@ -65,7 +71,7 @@
   request before writing and mismatches before applying saved state.
   FIRE initializes observers before restoring their history. Match fixed
   real-valued controls and controller initial settings by exact value.
-  Preserve State identity, fail closed after a partial component load, and skip
+  Preserve State identity within one driver, stop on partial load and skip
   startup initializers on restore. The file must never choose executable code.
 - Under S08, keep the original force backend and scientific settings on
   restart. Allow only qualified changes of execution mode, fusion or memory
@@ -89,7 +95,8 @@
   Replace the destination atomically. Restored built-in output uses new segments
   and the original global sampling cadence. Reserve one segment per writer,
   including outputs registered after restore, before opening or writing it.
-  Reopen the same segment across FIRE runs. Preserve specialized restart APIs.
+  Reopen the same segment across FIRE runs. Keep specialized exports
+  distinct from a complete R06 restart.
 - Verify continuation using a real file and a fresh interpreter against a
   continuous trajectory. Check the first continued step, the predefined
   short-window endpoint and the next control, random or deposition event

@@ -1,6 +1,6 @@
 # PyDyn refactoring roadmap
 
-**Version 1 · Final · 2026-12-16**
+**Version 1 · Final · 2026-12-17**
 
 The production goal is to advance **one large molecular system** for a long
 physical time with NEP, HotPP or another machine-learned potential. Measure
@@ -23,9 +23,10 @@ IDs are stable references, independent of GitHub numbers.
   compatibility layer are outside this roadmap.
 - Public APIs may change. Update callers, both language versions of the
   manuals and examples together. Describe how to migrate.
-- R06 makes complete checkpoints self-describing. A fresh process can rebuild
-  the supported scientific configuration from versioned records and verified
-  external bindings. Retain restore on a caller-configured driver.
+- R06 replaces loading into a caller's driver with one strict `resume`.
+  A fresh process reconstructs the archived program and its registered
+  state from versioned records and verified external bindings. Separate
+  `start`, `fork` with explicit transfers and offline `inspect` from resume.
   Readers may drop legacy checkpoint formats. Reject unsupported versions
   before mutating live state. The first refactored release requires the original
   force backend for each route. Qualify changes to the dynamics execution
@@ -76,9 +77,13 @@ interactions or reference results cannot be verified.
 | --- | --- | --- |
 | P11 | Independent | Build optional modules reproducibly. Verify the installed package and separate missing modules from broken installations. |
 
-P02 checks a paired MD and sampling save when a callback changes pressure
-at a deposition boundary. Preserve the applied load and the requested target
-separately. P06 expands [pressure restart checks](../TESTING.md#nonhydrostatic-npt-restart)
+P02 retains the configured-driver NPZ and paired MD baselines through
+migration. Check pressure changes at deposition boundaries. Distinguish
+the applied load, requested target and the controller's next action.
+For the paired format preserve all required controller history or reject
+an unsupported combination before writing. Cover established piston and
+chain masses after bath changes and check nested sampler sharing before
+applying saved state. P06 expands [pressure restart checks](../TESTING.md#nonhydrostatic-npt-restart)
 to directional loads and equivalent units.
 
 P02 also covers two correctable startup errors. Supply a missing bead
@@ -105,13 +110,15 @@ candidate results. Document and independently review any revision.
    cannot excuse a first-step error. Long-run atom-by-atom agreement is
    required only where promised.
 
-For P06 and the NPT cases in R06c, deform a nonhydrostatic cell and change
-one independent static pressure target with `update_target_stress` at a completed step.
-Save immediately and, in a separate run, after `sim.prepare()` without
-advancing. Compare each fresh-process restart with its matching continuous
-control. Check pending and bound loads, untouched targets, reference cell,
-external-work gradient, next piston half-step and subsequent cell.
-Expressing the same pressure in other units must preserve the reference.
+P06 records the current reference for a deformed nonhydrostatic cell.
+Change one independent static pressure target with `update_target_stress`
+at a completed step. Capture the pending load and the applied load, which
+current `sim.prepare()` can bind. Compare both disk restarts to their
+matching uninterrupted controls. Verify clocks, untouched targets,
+reference cell, external-work gradient, next piston half-step and
+subsequent cell. Equivalent units must preserve the reference.
+Use that applied-load reference for the **explicit** operation in R05.
+Preparation alone must then match the pending case.
 
 ## Phase 2. Migrate State on one GPU
 
@@ -130,7 +137,7 @@ Review P07b and P07c separately.
 
 | Part | Depends on | Deliverable and acceptance |
 | --- | --- | --- |
-| P07a1 | P01, P02, P03, P04 | Bring forward the core of R06a. Give S01–S02 fields stable IDs, versions, units, axes, owners, aliases and cache dependency names. Trace each core field through copy, binding, invalidation and recovery. |
+| P07a1 | P01, P02, P03, P04 | Bring forward the core of R06a. Give S01–S02 fields stable IDs, versions, units, axes, owners, aliases, persistence rules and cache dependency names. Trace one authoritative live value per field through copy, binding, invalidation and recovery. |
 | P07a2 | P07a1 | Put positions, momenta and masses under `state.local`. Check `state.local.n_owned` equals `state.n_global` and `state.box` remains shared. Temporary aliases must follow the same storage even after rebinding. |
 | P07a3 | P07a2 | Drive copy, restore, device binding and force dependencies from those declarations. Verify independent copies of initialized states, shared slots within each copy, same-layout replacements, force invalidation after edits and valid forces after restart. |
 | P07a4 | P07a3 | Use separate PRs for dynamics, models and neighbors, MC and minimization, the sampling adapter, examples and tools. Migrate tests with each module. For each use of `state.N` select the relevant owned count, global count or model extent. Compare each module with its reference. |
@@ -144,7 +151,8 @@ Review P07b and P07c separately.
 
 For P07a and P08 check the first run, segmented runs, direct steps,
 callbacks, explicit preparation, clearing and restore. The `State` handle
-is stable. Reacquire local arrays and slices on callback entry and after
+is stable within each driver. R06 resume creates a new driver and handle.
+Reacquire local arrays and slices on callback entry and after
 each such operation or rebind. Preserve supported edits made during valid
 access. Check Verlet and NPT against independent historical copies. Apply
 the same rule to `auto` and relocate atoms by global ID after migration.
@@ -170,6 +178,7 @@ can proceed while the interfaces are provisional.
 
 P09 supplies the capacity checks for R03. R04 can progress in parallel.
 R06a extends the early field declarations as soon as P07a lands.
+This early start leaves full R06c recovery acceptance in Phase 4.
 
 | ID | Depends on | Deliverable and acceptance |
 | --- | --- | --- |
@@ -177,8 +186,8 @@ R06a extends the early field declarations as soon as P07a lands.
 | R02 | P07b | Separate model definitions, trajectory bindings and results (S04). Interleave two trajectories using one definition. Verify the public reads and history cases below. Check explicit borrowing across nonblocking streams, output bindings and fallback without a second evaluation. |
 | P09 | P05, P07, R02 | Distinguish owned atoms, contributing centers, input slots, active edges, row limits and allocated capacity. Diagnose capacity failures before unsafe writes. |
 | R03 | R01, R02, P05, P09 | Pass valid results between consumers (S04–S05). Only under S10 cold-start assumptions require `2n` force uses and `n + 1` evaluations for `n` Verlet steps. Compare forces, energies and full virials after public edits, weight changes and cutoff crossings. Measure public snapshots separately from internal copies and waits. Keep exact checks at untrusted boundaries. |
-| R04 | R01, P02 | Give the trajectory sole authority over commit and failure (S03, S08). Schedule an update, bundled bias deposition, observation, callback and save together. Compare direct, segmented and prepared runs. Verify one deposition, the observed clock, first error and last trusted file in the P02 cases. |
-| R04a | R01, P02 | Apply [three startup stages](architecture.md#r04a-fresh-trajectory-startup) to MD, standalone MC and minimization (S03, S07, S08). Verify safe correction, resource cleanup, locking after possible scientific effects and restore without reinitialization. |
+| R04 | R01, P02 | Give the trajectory sole authority over commit and failure (S03, S08). Queue saves until required work completes and distinguish edits at the same step by revision. Schedule an update, bundled bias deposition, observation, callback and save together. Compare direct, segmented and prepared runs. Verify one deposition, the observed clock, first error and last trusted generation in the P02 cases. |
+| R04a | R01, P02 | Apply [three startup stages](architecture.md#r04a-fresh-trajectory-startup) to MD, standalone MC and minimization (S03, S07, S08). Isolate initialization from resource preparation. Verify safe correction, cleanup, locking after possible scientific effects and restore without reinitialization. |
 
 **R04a acceptance.** Complete this part of R04 in its own implementation
 PR with independent review of the [startup checks](../TESTING.md#r04a-fresh-trajectory-startup).
@@ -215,9 +224,16 @@ Keep unsupported routes disabled and retain a qualified fallback if available.
 
 | ID | Depends on | Deliverable and acceptance |
 | --- | --- | --- |
-| R05 | R03, R04, P04, P06 for pressure control | Separate read-only observables, controllers and writers (S03). Check S10 reads before and after weight changes and, where applicable, pressure changes. R06c verifies continuation. Coalesce reads only within unchanged dependencies. Verify snapshot independence after reuse, bounded buffering and stop on write failure. Declare controlled values and their initial settings. |
+| R05 | R03, R04, P04, P06 for pressure control | Separate read-only observables, controllers and writers (S03). Declare initial settings and typed updates, order conflicting writes explicitly and coalesce reads only within unchanged dependencies. Verify snapshot independence, bounded buffering, writer confirmation and stop on failure. Check the S10 weight and pressure cases below. R06c verifies continuation. |
 | R06 | P07a, R04 | Deliver [self-describing checkpoints](architecture.md#r06-self-describing-checkpoints) and fresh-process reconstruction (S02, S07–S09). Share field descriptions across copies, migration and restart. Address draws by physical event and qualify streams for every supported stochastic route. |
 | R07 | P07b, R06a | Derive required copies and safe storage reuse from the program and current bindings ([S11](architecture.md#s11-automatic-gpu-memory-planning)). Apply per-GPU budgets to all three memory modes. Complete and qualify the applicable parts below. Preserve a checked path with separate storage. |
+
+Apply weights immediately. Bind a pending static pressure at the next
+propagation entry or explicitly at a completed boundary. Preserve the
+reference on withdrawal before binding. Reversing an applied load is a
+new change. Rebind dependent plans safely. Require repeated preparation,
+clearing and recapture on started or resumed trajectories to leave
+controls and scientific history unchanged.
 
 For R05 and R06c, allow opaque Python callbacks in checked runs. A
 complete restart requires declared effects and stable identities for all
@@ -227,31 +243,45 @@ history once per owner where needed. Reject unsupported complete saves
 before writing a candidate.
 
 Use `sim.attach` to rescale momentum every 100 steps and save at step 80.
-Compare steps 81 and 100 and the following force evaluation. Omission, an
-interval of 200 or reversed dependent operations must fail before applying
-state. Permit changed read-only logging.
+Compare steps 81 and 100 and the following force evaluation. Resume without
+manual reattachment. Reject missing implementations and an explicit
+expected program with an omitted control, interval 200 or reversed
+dependent operations before applying state. Permit changed read-only logging.
 
 Review R06 by part. Start deterministic NVE work on R06c without controllers after
 R06a and R04. Add R05 for controllers, R06b for stochastic routes and
-P06 for pressure control.
+both P06 and R05 for pressure control.
 
-Use the R06a field declarations to describe the system, units, logical
-owners and distribution. Bind per-atom data to global IDs. Record format
-and producer versions. M07 qualifies distributed recovery under S09.
+**R06a field ownership.** Reference the actual live fields across the
+driver, extensions, controllers, samplers and plugins. Resolve nested
+owners across roles once while preserving every ordered operation.
+Keep registered persistent fields by default. Use R01 read dependencies
+when available to audit missing inputs and justify omissions under S02.
+Bind each atom axis to ordered global IDs. M07 qualifies distributed
+recovery and tests redistribution separately where supported.
 
-R06c must reconstruct the ordered scientific program, schedules and
-continuation state without replaying the original setup. Resolve known
-types through trusted registered factories and verify caller-supplied
-models and explicit bindings. Never execute code from the file. Apply the
-same identity and integrity checks to [both restore paths](../TESTING.md#r06-self-describing-checkpoints).
-Preserve execution order and sharing independently of incidental extension
-registration order.
+**R06c reconstruction.** Recover the archived program, schedules and
+registered state in a new private instance through trusted local factories.
+Verify immutable model contents and bindings. Never execute file-supplied
+code or reuse an external mutable runtime. Optional `expect` checks the
+original program and its initial rules. Support trajectory and generation
+checks for replicas. Prove separation of startup, strict resume, branching
+and inspection with the [R06 checks](../TESTING.md#r06-self-describing-checkpoints).
+Cover boundary revisions, external input position, FIRE stopping criteria
+versus budgets and verified transfers of compatible state.
+
+**R06c storage.** Start with synchronous bounded blocks in a local directory,
+one publisher and one set of scientific checks. Account for staging before
+export, including dynamic history, even before the R07 planner is available.
+Check sizes and digests independently. Apply S08 publication, retention
+and rollback rules. Verify stale-writer rejection, output prefix
+selection and normal output closure beyond the last checkpoint.
 
 | Part | Depends on | Deliverable and acceptance |
 | --- | --- | --- |
 | R06a | P07a | Register stable component and field IDs, types, schema versions, slots, owners, aliases, units, axes, shapes, dtypes, sizes and copy, migration and recovery rules. Verify an independent copy with shared slots, a non-leading atom axis and a replicated field. |
 | R06b | R06a, R01 | Use versioned counter-based draws for layout-independent stochastic routes. Compare by atom ID. For every supported generator verify segmented execution, distributions, correlations, distinct PILE half-steps and shared noise within each SIB call where applicable. Include rejected attempts in MC progress. |
-| R06c | R06a, R04, R06b for stochastic routes, R05 for controller events, P06 for pressure control | Save continuation state once per logical owner. Compare continuous execution with save, exit and fresh-process restart by both paths. Check the first resumed step, next scheduled action and next draw or deposition where applicable. Run the S10 publication cases. Add weight control for controller paths and both pressure binding cases for NPT. Reject missing or incompatible identities before mutation. For each supported execution change, verify the actual source and destination routes on the same force backend. |
+| R06c | R06a, R04, R06b for stochastic routes, R05 for controller events, P06 and R05 for pressure control | Save once per logical owner. Compare continuous, save-only, fresh-process resume and repeated save/resume. Verify first use, next control, draw or deposition where applicable. Exercise S10 publication, immediate weights and all three pressure cases. Reject identity conflicts before mutation. Verify actual source and destination routes for each qualified transition on the original force backend. |
 
 Before enabling a combination by default, exercise its applicable R01–R07
 parts together on an actual trajectory. Verify the supported S10
@@ -308,7 +338,10 @@ Measure cold input through the first step, warmup and capture,
 ordinary and rebuild steps, growth, output and saving, fresh-process
 restore through the first resumed step, replanning and clearing. Verify
 a safe exit. Claim recoverable capacity only for the size and budget
-that also pass restart.
+that also pass restart. For checkpoints, compare declared export workspace
+and measured GPU, host, pinned and disk peaks. Include block transfers,
+candidate validation and publication stalls in R07e. Verify producer,
+transfer and final consumer completion under R07c.
 
 Use separate storage to establish P08, P09 and M03 independently of R07.
 Apply only the relevant checks within each part. A single GPU needs no
@@ -369,7 +402,7 @@ were unchanged.
 | M04 | M03, P10 | Run two-GPU NEP NVE. Count each center once and verify forces, virials and energy drift across migrations. |
 | M05 | M04 or M06, P06 for pressure control | On unequal partitions compare the applicable substep reductions, thermostat chains, pressure tensors, piston masses, MTK corrections and cell updates with single-device results. |
 | M06 | M03, P12, (P13 or P14) | Run two-GPU HotPP NVE. Verify complete dependencies or layer-wise feature and reverse gradient exchange. Compare boundary forces, energies, virials and migration steps with the same model and backend on one GPU. |
-| M07 | M04 or M06, R06c, M05 for temperature or pressure control, P15 for distributed bias | Publish a manifest only after all shards and their shared generation pass S08. Check a single shard validation or write failure and failed manifest publication after all shards succeed. Stop the group and restore the previous generation in a fresh run. Verify same-layout restart on the original backend. Each rank reads its assigned shards directly from the published manifest. Verify generation agreement before applying state and avoid full-system GPU staging. Test repartitioning and GPU-count changes separately when supported. Check next draws by ID for stochastic routes. For distributed bias restore the saved packet by ID and commit history once globally. |
+| M07 | M04 or M06, R06c, M05 for temperature or pressure control, P15 for distributed bias | Qualify storage on the deployed filesystem. Allow parallel shards and a single publication after S08 verification. Include empty partitions, ordered atom axes, replicated fields, partition version and clocks. Fail one shard or final publication, stop all ranks and resume the last trusted generation on the original backend and layout. Each rank reads assigned shards directly. Agree before applying state. Avoid full-system GPU staging. Qualify changed layouts and GPU counts separately. Verify next draws and retained packets by ID and a single global history commit where applicable. |
 | M08 | M07, P05, applicable model and ensemble | Qualify the requested topology. At target size repeat both S09 cold starts. For each, measure elapsed time and per-device peak memory from input through the first step. Check first-step fields by ID and global observables. For a multi-node claim compare two GPUs on one node with one GPU on each of two nodes. Scale to four and eight where supported. Record restart, complete-step time, communication waits and per-device peak memory. |
 
 When enabling velocity initialization or center-of-mass projection on a

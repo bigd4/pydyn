@@ -1,6 +1,6 @@
 # PyDyn architecture specification
 
-English | [中文](architecture_zh.md) · **Version 1 · Final · 2026-12-16**
+English | [中文](architecture_zh.md) · **Version 1 · Final · 2026-12-17**
 
 **Scope.** This specification defines the contracts that refactoring changes
 must preserve or establish. The [roadmap](roadmap.md) orders the work.
@@ -53,6 +53,7 @@ the implementation or before it. Update both languages together.
 | Memory planner | Storage assignments, required copies and release conditions within an execution plan | Respect declared owners, actual aliases and the last use of each value. |
 | Execution plan and executors | Structural bindings, buffers, kernels, graphs and progress through a program | Preserve the declared operations, visible events and failure boundaries. |
 | Hooks, updaters and observers | Component history, declared changes and scheduled observations | A trial evaluation cannot advance the driver clock or commit sampling history. |
+| Checkpoint service | Field and owner registry, validated snapshots and publication | Read the same fields that the driver and components advance. Rebuild execution resources locally. |
 
 `pydyn.dynamics` advances physical time. `pydyn.mc` owns attempts and sweeps.
 `pydyn.minimize` owns iterations and convergence. These drivers share state,
@@ -118,6 +119,26 @@ within a copy while isolating it from the source. Distinguish persistent
 scientific fields, derived values and transient workspaces. A component may
 supply its own scientific validation and restoration logic.
 
+**One authoritative value per field.** From startup, each owner updates
+its registered scientific fields directly. For example, a controller's
+stage index lives with that controller. Keep the physical fields in
+`State` and extensions, and keep the sampler's history with the sampler.
+The registry links these values without a second mutable copy. Record
+each operation in order and resolve owners recursively across roles.
+Two registrations may share a single controller. Distinct samplers
+retain distinct IDs even when configured identically. Preserve the
+declared sharing or independence of their random streams separately.
+Build the registry at setup and refresh it on structural changes.
+Ordinary GPU steps require no registry traversal in Python, model
+hashing or snapshot copy.
+
+Save registered persistent fields by default. Use the ordered program
+(S06) to audit reads across steps and branches. Identify each read
+without a source by operation and field. Omit a value only with
+evidence of equivalent reconstruction or complete overwrite before any
+possible read. Explicitly declare external inputs. Analysis cannot infer
+private state in arbitrary Python callbacks. Apply S03 for unknown effects.
+
 - Simulation arrays stay on the GPU. Keep CuPy state and specialized CUDA
   kernels, with Torch tensors at the model boundary. Host metadata and offline
   frame readers are allowed. Declare any precision conversion explicitly.
@@ -148,8 +169,8 @@ before their first dependent writes, including initializers, constraints,
 callbacks and hooks. Direct steps and runs follow the same rules. Preparing
 or clearing an optimization plan leaves the scope intact.
 
-On a fresh trajectory, `initialize()`, `sim.prepare()` and implicit startup
-through `step()` or `run()` follow [S08](#r04a-fresh-trajectory-startup).
+Use [S08](#r04a-fresh-trajectory-startup) for `start` and for any
+transitional explicit or implicit startup through existing driver methods.
 Finish initialization once before propagation. Keep startup checks out of
 ordinary steps. They require no per-step state copy or device-wide wait.
 
@@ -182,7 +203,9 @@ observable even when one native submission advances several steps.
 5. **Publish.** Complete required output, state-changing callbacks and
    deferred checks before taking a checkpoint candidate. Stop native chunks
    at required boundaries. Only successful publication advances the trusted
-   generation.
+   generation. Queue callback save requests until this boundary.
+   Track edits between steps by a boundary revision even at the same
+   completed step. Never resume halfway through a step or graph.
 
 P02 and R04 apply this order to the bundled pyGAS adapter before plugin
 extraction. A step-zero event belongs to initialization. A failed commit
@@ -203,6 +226,20 @@ its effects and acts in its assigned phase. Within a phase, preserve
 registration order. Combine compatible reads only at the same instant
 with unchanged dependencies. A restartable controller declares which
 values it manages, their initial settings and its versioned update rule.
+Controllers return typed updates to their registered state and
+targets. Validate and apply them in program order, with explicit precedence
+when multiple controllers write the same field. A weight change affects
+the next read immediately, even within the same step.
+
+A static pressure request normally binds at the next propagation entry.
+An explicit load application at a completed boundary binds a pending
+load once to the current cell without advancing the trajectory or
+running other controls. Record the binding with its own clock. Repeating
+it without a new request has no effect. Withdrawing a request before
+binding preserves the old reference. Reversing an applied change is a
+new load change. Equivalent units preserve the reference. Invalidate
+or rebind dependent plans before using a changed load.
+
 Batch scalar transfers where safe. A `Writer` consumes an owned snapshot.
 Bound buffering and wait for space without dropping frames.
 Confirm the required output before advancing past that event. Failure locks
@@ -436,8 +473,10 @@ is required. Allow users to disable costly optional compilation.
 
 An optional `sim.prepare()` applies the same policy before a run and reports
 the selected route, preparation cost, array rebinding, Python boundaries
-and rejection reasons. It can initialize a fresh trajectory without
-advancing the MD clock. Report actual coverage at runtime.
+and rejection reasons. Preparation, automatic planning, clearing and
+graph recapture on started or resumed trajectories preserve scientific
+state, including the conditions clock, pending requests, pressure
+binding, random streams and history. Check actual coverage at runtime.
 `checked` bypasses execution optimizations for
 debugging. `resident` requires native integration between scheduled
 events. Preserve callbacks, output and saves. Before advancing, reject
@@ -513,8 +552,11 @@ step-zero history once.
 
 MD, standalone MC and minimization share three internal stages. Each
 driver keeps its own progress unit and stopping rules for MD steps,
-MC sweeps or optimization iterations. The public `sim.prepare()` can
-trigger all three stages.
+MC sweeps or optimization iterations. In the target interface, `start`
+owns startup and `prepare()` only prepares resources. During migration,
+`initialize()`, first `step()` or `run()`, and a first `sim.prepare()`
+that starts a fresh trajectory follow the same three stages. Attribute
+initialization effects only to the last stage.
 
 | Stage | Allowed work | On failure |
 | --- | --- | --- |
@@ -559,18 +601,21 @@ A complete checkpoint must describe the scientific configuration and
 saved state needed to resume a supported trajectory in a new process.
 For example, after NVT equilibration followed by NPT production, a user
 can resume NPT without replaying NVT or preinstalling its thermostat.
+With the same future inputs on a qualified route, resume must preserve
+event order, first uses of history and stopping decisions under S10.
 An atomic frame alone is insufficient.
 
 - **Format and system.** Identify the format version, producing PyDyn
   version and unit system. Preserve global atom IDs, species, masses,
   coordinates, momenta, cell and periodic boundaries where applicable.
-  Describe field distribution and map per-atom data by global ID,
-  independently of temporary device indices.
+  Describe field distribution. Bind each atom axis to its ordered global
+  IDs, including bead fields and force packets. Realign by ID before use.
 - **Scientific identity.** Record a versioned configuration with the driver
   kind, ensemble, constraints, timestep, ordered operators and coefficients,
-  force routes, model fingerprints, backends, parameters and schedules.
-  Preserve the order of hooks, updaters and scientific callbacks within
-  their phases.
+  force routes, model fingerprints, backends, parameters, schedules and
+  stopping rules. Fix the program and declared input channels for the
+  stage. Preserve the order of hooks, updaters and scientific callbacks
+  within their phases.
 - **Components and fields.** Use stable IDs, declared types and schema
   versions. Map named slots and aliases to their logical owners. Record
   units, axes, shape, dtype and payload size for each persistent field.
@@ -580,19 +625,41 @@ An atomic frame alone is insufficient.
   progress and event counters, pending and applied controls, random streams,
   committed history and force packets needed for the next update. Exclude
   transient caches, pointers, GPU resources, execution plans and graphs.
+- **Publication record.** Link the trajectory ID, generation, scientific
+  parent, boundary revision, program and field descriptions, actual
+  execution route and confirmed output ranges.
 
-Retain `driver.restore_checkpoint(path)` on a fresh, caller-configured
-driver. R06 also requires automatic reconstruction from these records.
-`Simulation.from_checkpoint(path, models=..., device=...)` illustrates a
-proposed interface. The caller supplies required external models and
-explicit bindings for components that cannot be reconstructed automatically.
-Verify their identities, including model content, regardless of file path.
+#### Starting, resuming, branching and inspecting
 
-Both paths validate the same records before mutating live state. Automatic
-reconstruction uses only known types and trusted factories already
-registered by PyDyn or the application. Reject missing identities,
-unsupported schemas and unresolved or incompatible bindings. Never import
-a class named by the file, unpickle objects or execute supplied code.
+R06 has one strict resume operation. These names illustrate the target
+interface. P02 still tests the existing configured-driver readers during
+migration. Replace in-place recovery when adopting R06.
+
+| Intent | Contract |
+| --- | --- |
+| `start` | Start a new trajectory under R04a. |
+| `resume(ref, bindings=..., device=..., expect=...)` | Return a fresh driver for a published generation, using its program and verified bindings. Rebuild registered operations without asking the user to attach them again. |
+| `fork` | Record a new trajectory ID, parent and explicit transfers for a changed program, potential, ensemble or stopping rule. Validate compatible groups such as piston, chain and reference cell together or explicitly initialize new ones. |
+| `inspect` | Read metadata, dependencies and memory requirements offline. Keep frame extraction independent of GPU and model imports. A frame or a component export cannot authorize strict resume. |
+
+An optional `expect` checks the intended program, including initial rules,
+against the archive. It cannot replace that program. Also accept expected
+trajectory and generation IDs to distinguish replicas of the same job.
+Identify mismatches by operation or field. Changing output location or
+extending the run budget alone may retain trajectory identity.
+
+Before applying state, verify integrity, versions, required fields,
+budgets, identities and bindings, including actual model content
+regardless of path. Reject missing or incompatible inputs and schemas.
+Use only trusted factories registered locally for known types. Never
+import a class named by a file, unpickle objects or run code from it.
+Share only verified immutable resources. Allocate private mutable owners,
+random streams, caches and output handles. Reject plugins whose side
+effects cannot be isolated. Decode into private storage, validate layout,
+clocks, driver and component relationships, then bind execution resources
+and open new output segments. Discard a failed candidate without changing
+the caller's objects. Skip startup draws, initializers, callbacks, external
+notifications and step-zero commits on resume.
 
 ### Checkpoint identity and publication
 
@@ -620,6 +687,8 @@ a class named by the file, unpickle objects or execute supplied code.
 - Store the committed bias history and the pre-deposition packet needed
   for the next kick in one generation. Record the packet's phase and
   allowed consumer. Restoring that packet must not reevaluate the model.
+  Verify the saved geometry, parameter dependencies and history stage
+  before consumption. pyGAS interprets its own history and packets.
 - **Controlled values.** Recreate a restartable controller with its original
   configuration. Match its declared fields, initial settings, update rule
   and version. Validate the saved effective values, clock, progress and next
@@ -630,26 +699,72 @@ a class named by the file, unpickle objects or execute supplied code.
 - Save resolved conditions and their clock. Keep a requested pressure
   change separate from the applied load and its reference cell. Restore
   the binding phase so a pending change takes effect once.
+- **Event position.** Derive fixed due steps from the program and clock.
+  Save adaptive triggers, pending external commands, the last consumed
+  command sequence number and any waiting state. Wait for missing future
+  inputs. Never replay a command or guess the next one.
+- **Piston and chain state.** Keep actual `W` and `R` and their respective
+  creation conditions, including temperature, atom and bead counts, and
+  whether a ring reference was explicit. Validate active masses, degrees
+  of freedom, coupling, chain layout and references against those bindings.
+  The current bath may differ. Never reinitialize from it or infer the
+  original settings from rounded masses. New masses still require a valid
+  positive reference temperature.
+- **Stopping.** Distinguish a run budget from a scientific stopping rule.
+  For FIRE preserve the generalized force definition, active degrees of
+  freedom, scaling, units, norm, threshold, comparison, last decision and
+  stop reason. A direct `step()` may have no criterion yet. Require an
+  explicit choice before a convergence run in that case. Extra budget
+  cannot restart a converged optimizer. A changed criterion starts a new
+  stage with explicitly validated transfers of optimizer state.
 - Persist the random algorithm, version, distribution transform, effective
   seed and event position or complete stream state, including applicable
   layout restrictions. Check these independently of force-backend identity
   before applying saved data.
-- **Validate before publication.** Apply the reader's checks to the candidate
-  snapshot independently of the writer's live extension registry. Check
-  version, required fields, layout, clocks, finiteness of core physical
-  arrays and declared history invariants. Verify metadata and payload
-  integrity, including sizes and checksums, before publication and on
-  read. These checks require no additional per-step device synchronization.
-- Atomically replace a single file only after validation and a complete
-  temporary write. For multiple files, write a new generation separately.
-  Validate every shard and agree on generation, clock and complete global
-  ID coverage before publishing the manifest last. Any failure preserves
-  the previous trusted generation. Readers may reject legacy formats.
-- Restore before initialization, preparation, stepping or running. Validate
-  version, driver kind, layout, clocks, model and component configuration
-  before applying state. Rebuild runtime resources from restored state.
-  Skip startup initializers and draws, never repeat a step-zero commit or
-  initial deposition, and preserve global cadence across new output segments.
+
+#### Publishing a generation
+
+The first R06 storage implementation uses synchronous publication in a
+local directory. Version the scientific records, block layout and
+publication protocol separately. Any future encoding must reuse the
+same scientific registry and checks. Existing single-file saves still
+require complete, validated temporary writes before atomic replacement.
+Readers may reject legacy formats.
+
+1. **Freeze.** At a completed MD step, MC sweep or optimizer iteration,
+   wait for required commits, controls, output confirmations and deferred
+   checks. Freeze only on request. Saving must not evaluate a live model,
+   consume randomness, change scientific state or replay events. Preserve
+   cumulative MC energy if the next decision can read it. Budget the
+   snapshot before export (S11). Pause advancement through publication.
+2. **Write and verify.** Write immutable typed blocks and a manifest for a
+   new generation. Read back the candidate using the reader's checks,
+   independent of the writer's live registry. Verify versions, required
+   fields, layouts, clocks, finite core arrays and declared invariants.
+   Check sizes and digests on publication and read. The manifest covers
+   the exact block bytes and the publication record covers the manifest.
+3. **Publish once.** Under exclusive publication authority, check the
+   expected current generation, persist the files and directories under
+   verified storage semantics, then atomically switch the record that
+   names the current and previous trusted manifests. A failed save keeps
+   the last trusted generation. If confirmation is lost, lock and check
+   the authoritative record before choosing a restart. Reject unresolved
+   results. Never infer success from the largest step or silently roll back.
+4. **Retain the correct output.** Each required writer confirms its phase,
+   complete range and digest at the event. The generation references a
+   confirmed output prefix. Start new segments on resume and retain
+   the original files. Seal trailing output on normal completion,
+   even without a new checkpoint. For example, a run ending at 980 after
+   saving at 900 can show all four later records at interval 20. Resuming
+   from 900 uses the old prefix through 900 and a new segment from 920.
+5. **Protect prior work.** An explicit rollback from B to A uses A as the
+   scientific parent and source of output, but checks B as the expected
+   current generation before replacing it. Report displaced ranges. Use a
+   separate branch for independent work. Document reference lifetimes and
+   pinning. Retain snapshots in use and all referenced output segments
+   and indexes, even when older physical snapshots expire. Reject expired
+   references explicitly. Account for the candidate alongside retained
+   generations. Cleanup failure cannot undo publication.
 
 ## S09. Distributed execution target
 
@@ -718,7 +833,12 @@ one GPU. A local hit must still account for the remote change.
    pressure control and cell updates consistent. No rank may independently
    skip a required collective, including during graph replay.
 5. Publish progress only after agreement. A fatal communication failure
-   stops the group. Publish one manifest only after all shards validate.
+   stops the group. Ranks may write in parallel. A single publisher
+   releases the manifest only after all shards validate. Include empty
+   partitions in agreement on clocks, generation, partition version and
+   replicated fields. Check complete, unique global ID coverage and
+   ordered alignment on every atom axis. Validate the storage semantics
+   of the actual deployment separately from the local directory.
    M07 requires same-layout restart on the original backend. Each rank
    reads its assigned shards directly using the published manifest.
    Validate the generation across ranks before applying saved state.
@@ -793,8 +913,9 @@ measurements and [task checks](../TESTING.md#checks-by-task) for coverage.
   qualification.
 - **Stateless control.** Scale momenta every 100 steps and save at 80.
   Check step 81, the control at 100 and the next force. Allow a different
-  read-only log. Reject a missing control, cadence 200 or a change to the
-  order of dependent controls before loading state.
+  read-only log. Resume without reattaching the control. Reject a missing
+  implementation or an explicit `expect` that omits the control, changes
+  its cadence to 200 or reorders dependent controls before applying state.
 - **Commit.** Schedule deposition, observation and saving together. Check
   one deposit and the observed clock. Separately fail the commit and the
   output and verify the different completed counts under S03 and recovery
@@ -811,31 +932,33 @@ measurements and [task checks](../TESTING.md#checks-by-task) for coverage.
   Schedule a save on that event and verify continuation and output cadence.
 - **Control.** At a completed-step boundary, read a weighted energy, let
   the controller change one weight from 0.2 to 0.6, read again and save.
-  Verify each reading against its own weights. Restart in a fresh process
-  with the original 0.2 configuration. Verify the first resumed step uses
+  Verify each reading against its own weights. Resume in a fresh process
+  with `expect` specifying the original 0.2. Verify the first resumed step uses
   0.6 and the next control event matches continuous execution. A changed
   fixed weight or control rule must fail before mutation.
 - **Publication.** After a successful save, exercise three failures
-  separately on the next save. Cover invalid candidate data, a write
-  failure and a failed atomic replacement after the temporary file is
-  complete. For sharded saves, cover one failed shard and a manifest
-  publication failure after all shards succeed. In each case verify that
-  the trajectory locks, the failed generation stays unpublished and the
-  previous checkpoint resumes in a fresh process.
+  separately on the next save. Cover candidate validation, writing and
+  atomic replacement of the file or publication record. For sharded saves
+  also fail one shard and publication after all shards succeed. Confirm
+  locking, no failed generation published and fresh-process recovery of
+  the previous generation. Test lost confirmation separately. Verify
+  normal output closure, a stale writer and two successive rollbacks.
 - **Randomness.** Verify distinct streams, intended sharing, distribution
   and correlations. For each qualified layout-independent route, compare
   the next draws by physical ID across migration and fresh-process restart.
   Check trajectories separately at the agreed numerical tolerances.
 - **Pressure.** For deformed nonhydrostatic `MTTKNPT` with `couple="none"`,
   change only the constant x target with `sim.context.update_target_stress`
-  between steps. Save immediately with the old load and reference still
-  bound and the new target pending, or call `sim.prepare()` to bind the new
-  load to the current cell without advancing and then save. Compare each
-  fresh-process restart with its own continuous control. Check the condition
-  clock, unchanged y target, pending and bound loads, reference cell, external
-  work gradient, next piston half-step and subsequent cell. Bind the changed
-  load exactly once. An equivalent change from 0.3 GPa to 3000 bar preserves
-  the original reference in both cases. See the [pressure test](../TESTING.md#nonhydrostatic-npt-restart).
+  between steps. In R05 check the boundary immediately, after preparation
+  alone and after explicit binding. Only the last case binds the new
+  load at that boundary. In R06c save in all three cases, resume in fresh
+  processes and compare to matching continuous controls. Retain or
+  withdraw the request before propagation. Verify clocks, unchanged
+  axes, pending and applied targets, reference cell, external work
+  gradient, first piston half-step, subsequent cell and exactly one
+  binding per effective change.
+  An equivalent change from 0.3 GPa to 3000 bar preserves the reference.
+  See the [pressure test](../TESTING.md#nonhydrostatic-npt-restart).
 
 ### Evidence for release
 
@@ -938,6 +1061,14 @@ and retain a validated plan with separate storage as a fallback.
 | A result must survive its borrow or become independent history | Copy before expiry. Preserve required aliases within the snapshot. Keep borrowed physical and bias forces intact. Accumulate in a separate owned total. |
 | An old value in a compatible private slot is no longer needed | Reuse the slot after all prior accesses. In-place updates also require explicit operator permission and safe ordering of overlapping reads and writes within the operation. |
 | An opaque call may retain a view or its effects are unknown | Exclude exposed storage from reuse until release is established. Use the checked path with independent storage where safe, or reject before mutation. |
+
+**Checkpoint buffers.** Before materializing a payload, obtain its shape,
+size, scratch requirements and chunking capabilities from each owner.
+Freeze dynamic history size and version at the same boundary. Plan bounded
+transfers, encoding and readback before export. Count any unavoidable
+full copies. Stream into private final buffers on recovery where possible.
+Measure per-GPU, host and pinned memory, disk peak, publication stalls
+and cold recovery through recapture and the first continued step.
 
 ### R07c. Completion and release
 
