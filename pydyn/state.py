@@ -843,6 +843,7 @@ class MTTKBarostatExtension(Extension):
         reference_deviatoric_sigma: Optional[cp.ndarray] = None,
         couple: Optional[str] = None,
         ring_inertia: Optional[tuple[int, int, float]] = None,
+        chain_reference_temp: Optional[float] = None,
     ) -> None:
         """Initialize MTTK barostat extension.
         初始化 MTTK 恒压器扩展。
@@ -865,6 +866,10 @@ class MTTKBarostatExtension(Extension):
         self.couple = couple
         # (beads, atoms, reference kelvin) for a ring-polymer piston.
         self.ring_inertia = ring_inertia
+        # The original piston bath sets R and the classical W. A ring
+        # piston can have a separate mass temperature in ring_inertia.
+        self.chain_reference_temp = (None if chain_reference_temp is None
+                                     else float(chain_reference_temp))
         self.reference_box = reference_box
         self.reference_volume = reference_volume
         self.reference_target_stress = reference_target_stress
@@ -886,7 +891,8 @@ class MTTKBarostatExtension(Extension):
             # Previous classical checkpoint writers had only the classical mass law.
             payload = dict(payload, ring_inertia=None)
         _load_extension_state(
-            self, payload, ('components', 'component_taus', 'pressure_dof', 'couple', 'ring_inertia')
+            self, payload, ('components', 'component_taus', 'pressure_dof', 'couple',
+                            'ring_inertia', 'chain_reference_temp')
         )
         if legacy:
             self.couple = None
@@ -909,6 +915,7 @@ class MTTKBarostatExtension(Extension):
             pressure_dof=self.pressure_dof,
             couple=self.couple,
             ring_inertia=self.ring_inertia,
+            chain_reference_temp=self.chain_reference_temp,
             reference_box=(
                 self.reference_box.copy()
                 if self.reference_box is not None
@@ -974,6 +981,7 @@ class MTTKBarostatExtension(Extension):
             and self.pressure_dof == other.pressure_dof
             and self.couple == other.couple
             and self.ring_inertia == other.ring_inertia
+            and self.chain_reference_temp == other.chain_reference_temp
             and self._optional_allclose(self.reference_box, other.reference_box)
             and self._optional_allclose(
                 self.reference_volume,

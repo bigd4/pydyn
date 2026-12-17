@@ -82,3 +82,42 @@ def test_npt_restore_preserves_thermostat_aliases_across_registration_order(tmp_
         missing.restore_checkpoint(path)
     assert missing.step_count == 0 and not missing.state.has_extension("mttk_barostat")
     np.testing.assert_array_equal(missing.state.r.get(), before)
+
+
+def test_piston_inertia_survives_bath_changes_and_republication(tmp_path):
+    """Cooling, reheating and pre-filled ring jobs can restart twice without new masses."""
+    root = Path(__file__).resolve().parents[1]
+    for leg in ("continuous", "save", "resume", "again"):
+        result = subprocess.run(
+            [sys.executable, "-m", "tests.checkpoint_workers.piston", leg, str(tmp_path)],
+            cwd=root, capture_output=True, text=True, timeout=180,
+        )
+        assert result.returncode == 0, f"{leg}\n{result.stdout}{result.stderr}"
+
+
+def test_resume_rejects_incompatible_bound_piston_before_writes(tmp_path):
+    """A separately initialized piston may have the wrong applied pressure."""
+    from pydyn.dynamics import Simulation
+    from tests.checkpoint_workers.dynamics import make
+
+    original = make("nph")
+    original.run(1)
+    original.context.target_temp = 0.0
+    original.run(1)
+    path = original.save_checkpoint(tmp_path / "hold.npz")
+    original.finalize()
+
+    warm = make("nph")
+    warm.context.update_target_stress({"x": 0.5}, unit="GPa")
+    warm.initialize()
+    state = warm.state.copy()
+    warm.finalize()
+    config = make("nph")
+    config.context.target_temp = 0.0
+    driver = Simulation(state, config.context, config.dt, [], config.ensemble)
+    before = state.r.get()
+    piston = state.mttk_barostat
+    with pytest.raises(ValueError, match="pressure differs"):
+        driver.restore_checkpoint(path)
+    assert driver.step_count == 0 and state.mttk_barostat is piston
+    np.testing.assert_array_equal(before, state.r.get())

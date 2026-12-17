@@ -83,13 +83,19 @@ class MTTKNPTBarostatOp(Operator):
             validate_pressure_binding(barostat, context, self.config.components)
             return
 
-        self.config.validate(state, context)
         reference_temp = getattr(context, "reference_target_temp", None)
         if reference_temp is None:
             reference_temp = context.target_temp
-        kT = Constants.kB * reference_temp
+        state.register_extension(self._piston_template(
+            state, context, mass_temp=reference_temp, chain_temp=reference_temp,
+        ))
+
+    def _piston_template(self, state, context, *, mass_temp, chain_temp):
+        """Allocate a configured piston using explicit mass references."""
+        self.config.validate(state, context)
+        kT = Constants.kB * chain_temp
         component_taus = cp.asarray(self.config.component_taus, dtype=float)
-        W, ring_inertia = self._piston_mass(state, reference_temp, component_taus)
+        W, ring_inertia = self._piston_mass(state, mass_temp, component_taus)
         box_p = cp.zeros(len(self.config.components))
         R = cp.zeros(self.pchain + 1)  # barostat chain masses
         chain_tau = float(cp.min(component_taus))
@@ -116,9 +122,10 @@ class MTTKNPTBarostatOp(Operator):
             pressure_dof=self.pressure_dof,
             couple=self.config.couple,
             ring_inertia=ring_inertia,
+            chain_reference_temp=chain_temp,
         )
         barostat.bind_static_external_work(work)
-        state.register_extension(barostat)
+        return barostat
 
     def _piston_mass(self, state, reference_temp, component_taus):
         """Return the classical piston masses and their (non-ring) binding."""

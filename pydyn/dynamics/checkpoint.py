@@ -210,8 +210,39 @@ def _align_md_components(saved, records, builtin_extensions):
     return {**saved, "layout": layout, "payloads": [payload for _, payload in aligned]}
 
 
+def _stage_piston(op, state, conditions, payload):
+    """Check the original inertia binding independently of the current bath."""
+    import cupy as cp
+    from .._validation import _validate_positive_real
+
+    if not isinstance(payload, dict) or payload.get("chain_reference_temp") is None:
+        raise ValueError("Checkpoint lacks the piston chain reference temperature")
+    chain_temp = _validate_positive_real(
+        payload["chain_reference_temp"], "piston chain reference temperature"
+    )
+    mass_temp = chain_temp
+    if op.ring_piston:
+        binding = payload.get("ring_inertia")
+        if not isinstance(binding, tuple) or len(binding) != 3:
+            raise ValueError("Missing PIMD piston inertia binding")
+        mass_temp = _validate_positive_real(binding[2], "PIMD piston reference temperature")
+
+    # The operator supplies layout, coupling, damping and mass convention.
+    # It checks P and N against the staged ring/core, and an explicit ring
+    # temperature takes precedence over the saved fallback when matching.
+    template = op._piston_template(state, conditions, mass_temp=mass_temp, chain_temp=chain_temp)
+    require_match(payload.get("ring_inertia"), template.ring_inertia, "piston.ring_inertia")
+    for name in ("W", "R"):
+        expected = cp.asnumpy(getattr(template, name))
+        require_match(payload.get(name), expected, f"piston.{name}")
+        if not (expected > 0).all():
+            raise ValueError(f"Nonpositive piston inertia {name}")
+    if not state.has_extension(template.descriptor):
+        state.register_extension(template)
+
+
 def _stage_layout(sim, core, saved, conditions):
-    """Create built-in initialization templates without touching the live State."""
+    """Create private reader templates without touching the live State."""
     from ..state import (
         CanonicalSpinExtension, MTTKBarostatExtension, NHThermostatExtension,
         RingPolymerExtension, SpinExtension, TSPINNHThermostatExtension,
@@ -255,7 +286,7 @@ def _stage_layout(sim, core, saved, conditions):
         NoseHooverChainThermostatOp: NHThermostatExtension,
         TSPINNoseHooverChainThermostatOp: TSPINNHThermostatExtension,
     }
-    creators = [op for op, _ in sim.ensemble.op_list if type(op) in extension_ops]
+    creators = {id(op): op for op, _ in sim.ensemble.op_list if type(op) in extension_ops}.values()
     if sim._initialized:
         # Publication checks run on the writer. Exercise fresh-reader setup
         # on its private copy, retaining caller-supplied slots and aliases.
@@ -264,6 +295,13 @@ def _stage_layout(sim, core, saved, conditions):
             if type(ext) in generated and desc["slots"] == [["extension", ext.descriptor]]:
                 stage.state.remove_extension(ext.descriptor)
     for op in creators:
+        if extension_ops[type(op)] is MTTKBarostatExtension:
+            name = MTTKBarostatExtension.descriptor
+            existing = stage.state.get_extension(name)
+            if existing is None or type(existing) is MTTKBarostatExtension:
+                _stage_piston(op, stage.state, conditions, extensions.get(name))
+        # A bound piston must follow the adoption checks, including at zero
+        # live temperature. The aligned payload below restores its history.
         op.extend_state(stage.state, conditions)
 
     records = _components(stage)
