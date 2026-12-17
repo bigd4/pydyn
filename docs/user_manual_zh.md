@@ -524,6 +524,10 @@ force_evaluator = ForceEvaluator.from_model(EMTForceModel())
 例如由机器学习势提供原子力，由磁性模型提供自旋力矩。规范属性名称位于
 [`pydyn/forces/properties.py`](../pydyn/forces/properties.py)。
 
+按名称请求属性时，显式注册的模型优先于默认模型。若希望一次计算多个属性，
+请为这些属性注册同一个实例。两个实例即使比较相等，也会分别接收计算请求和
+缓存失效通知。若在准备执行后更改了注册关系，请重新调用 `sim.prepare()`。
+
 HotPP 模型文件必须来自可信来源：优化加载器通过
 `torch.load(weights_only=False)` 反序列化 Python 对象。校验和只能确认文件身份，
 不能使不可信模型变得安全。

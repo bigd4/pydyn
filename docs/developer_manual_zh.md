@@ -355,6 +355,11 @@ force_evaluator = ForceEvaluator.from_model(HarmonicForce(k=1.0))
 ```
 
 对于混合提供器，请使用 `ForceRegistry.register(properties, model)`。
+`group_by_model(properties)` 按首次使用顺序返回只读映射。
+可迭代 `.items()` 或直接用注册的实例查找。转换为 `dict` 可能合并比较相等的实例，
+遇到不可哈希的提供器还会报错。普通请求和 fresh 请求均按实例身份分组。
+MC 能量缓存失效时，每个选中的实例只接收一次通知。只有全部请求项都属于
+同一实例时，才能使用提供器的局部能量差。
 
 力提供器能力声明依次查找实例属性与完整 Python MRO。
 `ForceModel.implemented_properties = []` 是兼容占位符，不代表空能力集合；
@@ -395,8 +400,10 @@ DPA4C 开启时立即验证输出，不将尚未完成有限值检查的 batch �
 
 具体 op 类显式声明 `planning_mode = "read_then_write"` 才参与规划，保证
 `required_properties` 的所有读取先于 `modifies` 的所有写入，且只访问当前结构。
-规划器按 evaluator/provider 逆向扫描，在输入不变区间合并请求；实际计算仍在
-原 op 的读取处发生，顺序和时间系数不变。路由或声明变化会重新规划。
+规划器按 evaluator 和 provider 的实例组合逆向扫描，在输入不变区间合并请求。
+实际计算仍在原 op 的读取处发生，顺序和时间系数不变。普通执行遇到路由或声明
+变化会重新规划。准备执行后，即使将提供器替换为比较相等的实例，也需重新
+调用 `prepare()`。
 未知子类、实例覆盖 apply 和内部访问预测结构的 `SIBSpinOp` 保持不透明，
 后者仍对当前态和预测态各求一次力。首版不跨 step、constraints 或任意 observer 前瞻。
 

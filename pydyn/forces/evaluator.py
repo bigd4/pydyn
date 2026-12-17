@@ -2,14 +2,25 @@
 力属性路由和评估辅助工具。
 """
 
-from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..protocols import ForceProviderLike
+from ._identity import IdentityMap
 from ._validation import validate_provider_neighbors
 from .base import ForceModel
 from .cache import fields_intersect, normalize_fields
+
+
+def _group_routes(registry, properties):
+    """Group direct selections in first-use order for dispatch and preflight."""
+    routes = {}
+    for prop in properties:
+        model = registry.model_for(prop)
+        _, requested = routes.setdefault(id(model), (model, []))
+        requested.append(prop)
+    return routes.values()
 
 
 class ForceRegistry:
@@ -99,13 +110,11 @@ class ForceRegistry:
 
     def group_by_model(
         self, properties: Iterable[str]
-    ) -> "OrderedDict[ForceProviderLike, List[str]]":
-        """Group requested properties by provider while preserving order."""
-        grouped: "OrderedDict[ForceProviderLike, List[str]]" = OrderedDict()
-        for prop in properties:
-            model = self.model_for(prop)
-            grouped.setdefault(model, []).append(prop)
-        return grouped
+    ) -> Mapping[ForceProviderLike, List[str]]:
+        """Group by provider identity, preserving first-use and property order.
+        按提供器实例分组，保留首次使用顺序和各组内的属性顺序。
+        """
+        return IdentityMap(_group_routes(self, properties))
 
 
 class ForceEvaluator:
@@ -131,12 +140,7 @@ class ForceEvaluator:
         """Check just the providers selected by ordinary property routing."""
         # Preflight spans multiple operators. Equal providers may have different
         # neighbor bindings even when the operators make separate requests.
-        routes = {}
-        for prop in properties:
-            provider = self.registry.model_for(prop)
-            _, requested = routes.setdefault(id(provider), (provider, []))
-            requested.append(prop)
-        for provider, requested in routes.values():
+        for provider, requested in _group_routes(self.registry, properties):
             validate_provider_neighbors(provider, requested, state=state)
 
     def compute(
@@ -195,6 +199,8 @@ class ForceEvaluator:
     @contextmanager
     def planned_requests(self, state, requests_by_provider):
         """Expand reads only within one declared op and for this exact State."""
+        if not isinstance(requests_by_provider, IdentityMap):
+            requests_by_provider = IdentityMap(requests_by_provider.items())
         previous = self._request_scope
         self._request_scope = (state, requests_by_provider)
         try:

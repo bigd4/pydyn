@@ -421,6 +421,12 @@ force_evaluator = ForceEvaluator.from_model(HarmonicForce(k=1.0))
 ```
 
 For mixed providers, use `ForceRegistry.register(properties, model)`.
+`group_by_model(properties)` returns a read-only mapping in first-use order.
+Iterate over `.items()` or look up the registered instance directly. Converting
+the mapping to `dict` can merge equal instances or fail on unhashable providers.
+Both ordinary and fresh requests group by identity. MC energy invalidation
+visits each selected instance once. A provider-local energy difference requires
+one instance to own every requested term.
 
 Provider capability declarations follow instance attributes, then Python's
 full MRO. `ForceModel.implemented_properties = []` is a compatibility placeholder
@@ -470,11 +476,13 @@ retains the original fast path and its `begin_batch()`/`end_batch()` checks.
 A concrete op class must explicitly set `planning_mode = "read_then_write"`
 to opt in: all reads in `required_properties` must precede all writes in
 `modifies`, and reads must concern only the current configuration. Backward
-scanning unions requests per evaluator/provider until an input changes.
-Evaluation still occurs at the original read, with unchanged op order and time
-coefficients. Routing or declaration edits rebuild the plan. Unknown subclasses,
+scanning combines requests for each evaluator and provider instance pair
+until an input changes. Evaluation still occurs at the original read, with
+unchanged op order and time coefficients. Ordinary execution replans on
+route or declaration changes. After preparation, even replacing a provider
+with an equal instance requires a new `prepare()`. Unknown subclasses,
 instance-level apply overrides, and the predictor-based `SIBSpinOp` remain
-opaque; SIB still evaluates current and predicted configurations separately.
+opaque. SIB evaluates current and predicted configurations separately.
 This version does not look ahead across steps, constraints, or arbitrary observers.
 
 Updater `update()` returns changed fields: empty means no persistent change;

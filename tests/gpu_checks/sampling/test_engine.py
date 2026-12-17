@@ -115,18 +115,30 @@ def test_failed_step_keeps_previous_checkpoint(artifact, tmp_path):
     bundle, config = artifact
     sim, bias, _ = make_sim(bundle.manifest, config)
     sim.run(2)
-    path = save_checkpoint(sim, bias, tmp_path / "pair.json", physical_id=PHYSICAL_ID)
+    path = sim.save_checkpoint(tmp_path / "checkpoint.npz")
     original = path.read_bytes()
-    sim.state.box *= 0.1
-    with pytest.raises(ValueError):
+    # An undersized cell is an entry error. No propagation or commit occurs.
+    cell = sim.state.box.copy()
+    sim.state.box = cp.eye(3) * (1.9 * config.neighbor_rc)
+    with pytest.raises(ValueError, match="periodic cell height"):
         sim.step()
-    with pytest.raises(RuntimeError, match="complete MD step"):
-        save_checkpoint(sim, bias, path, physical_id=PHYSICAL_ID)
+    assert sim.step_count == bias.runtime.last_step == 2
+    assert path.read_bytes() == original
+    sim.state.box = cell
+
+    # After correcting the input, a due log fails after the next commit.
+    sim.attach(lambda current: (tmp_path / "missing" / "log").write_text(str(current.time)),
+               interval=3)
+    with pytest.raises(FileNotFoundError):
+        sim.step()
+    assert sim.step_count == bias.runtime.last_step == 3
+    with pytest.raises(RuntimeError, match="complete driver boundary"):
+        sim.save_checkpoint(path)
     assert path.read_bytes() == original
     resumed, other, _ = make_sim(bundle.manifest, config)
-    load_checkpoint(resumed, other, path, physical_id=PHYSICAL_ID)
+    resumed.restore_checkpoint(path)
     resumed.step()
-    assert resumed.step_count == 3
+    assert resumed.step_count == other.runtime.last_step == 3
 
 
 @pytest.mark.parametrize('ensemble', ('nve', 'nvt'))
