@@ -147,6 +147,93 @@ Separate startup, profiling, kernel timings and independent-system
 throughput. Small cells and empirical potentials remain useful for fast
 correctness checks.
 
+### P05. Single-system NVE calibration
+
+Use the corrected `c81e082` physics from P01–P04. This protocol calibrates
+two independent routes for [S10](docs/architecture.md#s10-evidence-and-release-decisions).
+Keep the model, library, device, software flags and full initial state
+fingerprints with each result. Recalibrate on a different route, precision
+or workload. In particular, a result for HotPP TorchScript does not qualify
+other HotPP backends.
+
+Generate the fully periodic diamond cells with ASE. The extxyz round trip
+is part of the input definition. The example draws momenta once in ASE
+units at 300 K, removes their mean and leaves the sampled temperature
+unscaled. Use ASE 3.25.0 and NumPy 2.2.6 to reproduce the original inputs.
+
+```python
+from pathlib import Path
+
+import numpy as np
+from ase.build import bulk
+from ase.io import write
+from ase.units import kB
+
+root = Path("benchmarks/p05")
+root.mkdir(parents=True, exist_ok=True)
+for symbol, lattice, repeat in [("Si", 5.43, 8), ("C", 3.567, 6)]:
+    atoms = bulk(symbol, "diamond", a=lattice, cubic=True) * ((repeat,) * 3)
+    rng = np.random.default_rng(20261217)
+    p = rng.normal(size=(len(atoms), 3)) * np.sqrt(kB * 300 * atoms.get_masses()[:, None])
+    atoms.set_momenta(p - p.mean(axis=0))
+    write(root / f"{symbol}-{len(atoms)}.xyz", atoms, format="extxyz")
+```
+
+From the checkout, use the GPUMD `Si_2022_NEP3_3body.txt` potential via
+`SI_NEP`, the matching PyDyn native library via `PYDYN_NEP_LIBRARY` and
+the bundled carbon TorchScript model. The independent checks also require
+PyNEP for Si and a CPU capable of evaluating HotPP in FP64 for carbon.
+Use fresh output directories. Run the two models separately on the same
+reserved GPU. Add `--nsys` to the timing command for a separate CUDA trace.
+
+```bash
+root=benchmarks/p05
+run_p05_case() {
+    local label=$1
+    shift
+    python -m tools.validate_large_cell "$@" --dt 0.0005 --skin 0.3 \
+        --limits "tools/nve_limits/$label.json" --output "$root/$label-check" || return 1
+    python -m tools.benchmark_nve "$@" --dt 0.0005 --skin 0.3 \
+        --warmup 20 --steps 200 --repeats 5 --observe-every 10 --save-every 100 \
+        --output "$root/$label-time"
+}
+run_p05_case nep-si --potential nep --model "$SI_NEP" --structure "$root/Si-4096.xyz"
+run_p05_case hotpp-carbon --potential torchscript --model examples/assets/hotpp-carbon/model.pt \
+    --structure "$root/C-1728.xyz"
+```
+
+- **Numerics.** Repeat the unmodified route first. Require the same clocks,
+  operations, image multiplicities at matched geometries and observation
+  cadence. Compare the file boundary at 8, resumed step 9, observation 10
+  and endpoint 20 to continuous execution, with independent CPU kick and
+  drift checks at startup and on resumption. The [Si](tools/nve_limits/nep-si.json)
+  and [carbon](tools/nve_limits/hotpp-carbon.json) profiles use the
+  [NEP](tools/validate_nep_backend.py) and [HotPP](tests/gpu_checks/hotpp_consistency.py)
+  energy, force and full virial ceilings in eV/atom, eV/Å and eV/atom.
+  The independent half-kick momentum bound is the component force limit
+  times half the step in ps divided by `1.0364269e-4` in PyDyn units.
+  Use twice that for the full kick. Compare positions in Å and same-route
+  velocities in Å/ps. Require an unchanged cell.
+- **NVE stability.** Fit energy per atom over 0.5 ps at 0.5 and 0.25 fs,
+  sampled every 5 fs. Flag absolute slopes above 0.001 eV/atom/ps or
+  departures above 0.001 eV/atom. At 10 fs use the RMS differences for
+  those two steps and a further halving to 0.125 fs to check second-order
+  convergence of positions and momenta. Flag missing orders or values
+  outside [1.5, 2.5]. Resolve roundoff or physical discrepancies before
+  relying on a failed comparison. These short windows do not qualify
+  long production trajectories.
+- **Cost.** Interleave five measurements per route and cadence. Count all
+  timed steps from 21 through 220, including output and NPZ publications
+  at 100 and 200 in both logging modes. Compare with an output-free
+  control. Exclude diagnostic and tracing passes from wall time. For a
+  future candidate on the reference 12 GiB GPU, the provisional limits per
+  workload are a 5% increase in median full-step time, 10% increase in
+  peak device footprint and 10 GiB absolute device use. Use a two-sided
+  95% interval on the median paired candidate/reference ratio. Require
+  its upper endpoint within budget. Missing peak coverage, intrusive
+  co-tenants or insufficient pairs leave that decision open. Collect
+  more pairs for a decision. Review changes to these limits separately.
+
 ### P02. Driver NPZ checkpoints
 
 Use the [driver NPZ](docs/architecture.md#p02-driver-npz-checkpoints)

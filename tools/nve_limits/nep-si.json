@@ -1,0 +1,28 @@
+{
+  "same_route": {
+    "energy": 2e-05,
+    "forces": 0.0003,
+    "virial": 3e-05,
+    "r": 1e-05,
+    "box": 0.0,
+    "p_velocity": 0.005,
+    "half_velocity": 0.005
+  },
+  "oracle": {
+    "energy": 2e-05,
+    "forces": 0.0003,
+    "virial": 3e-05,
+    "r": 1e-05,
+    "box": 0.0,
+    "p": 0.0014472800734909523,
+    "half": 0.0007236400367454761
+  },
+  "drift": {
+    "slope_eV_atom_ps": 0.001,
+    "max_deviation_eV_atom": 0.001
+  },
+  "order": [
+    1.5,
+    2.5
+  ]
+}
