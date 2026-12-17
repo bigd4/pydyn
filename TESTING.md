@@ -188,19 +188,29 @@ reserved GPU. Add `--nsys` to the timing command for a separate CUDA trace.
 
 ```bash
 root=benchmarks/p05
+run_p05_timing() {
+    local label=$1
+    shift
+    python -m tools.benchmark_nve "$@" --dt 0.0005 --skin 0.3 \
+        --warmup 20 --steps 200 --repeats 5 --observe-every 10 --save-every 100 \
+        --output "$root/$label-time"
+}
 run_p05_case() {
     local label=$1
     shift
     python -m tools.validate_large_cell "$@" --dt 0.0005 --skin 0.3 \
         --limits "tools/nve_limits/$label.json" --output "$root/$label-check" || return 1
-    python -m tools.benchmark_nve "$@" --dt 0.0005 --skin 0.3 \
-        --warmup 20 --steps 200 --repeats 5 --observe-every 10 --save-every 100 \
-        --output "$root/$label-time"
+    run_p05_timing "$label" "$@"
 }
 run_p05_case nep-si --potential nep --model "$SI_NEP" --structure "$root/Si-4096.xyz"
 run_p05_case hotpp-carbon --potential torchscript --model examples/assets/hotpp-carbon/model.pt \
     --structure "$root/C-1728.xyz"
 ```
+
+A failed numerical check stops that case before timing. Keep the report
+and investigate the failed observable. To collect diagnostic costs for a
+failed case, invoke `run_p05_timing` separately with the same arguments.
+Exclude those timings from speedup, regression and release decisions.
 
 For HotPP artifacts exposing one scalar `site_energy_p` per atom, inspect
 the CPU FP32 and FP64 total energies and the reduction of each set of
