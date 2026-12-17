@@ -1177,6 +1177,10 @@ restart on the original backend with its own continuous control. Verify
 bound and pending loads, reference cell, external work gradient, first
 piston half-step and subsequent cell. An equivalent change from 0.3 GPa
 to 3000 bar must preserve the reference.
+The [P06 calibration](../TESTING.md#p06-pressure-calibration) reconstructs
+the first half-step from the cell stretch and checks it with a host
+reference. Its separate resident Si NEP run estimates autocorrelation and
+uncertainty for pressure, temperature and volume.
 
 ### Regression coverage
 

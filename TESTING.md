@@ -598,6 +598,59 @@ Slab pressure is still a three-dimensional stress normalized by the full cell
 volume, including its fixed vacuum layer. Convert a physical two-dimensional
 surface stress using the chosen fixed vacuum thickness.
 
+### P06 pressure calibration
+
+Run the [nonhydrostatic restart](#nonhydrostatic-npt-restart) controls with
+`python -m pytest tests/test_directional_restart.py -q`. The Cu EMT setup
+uses 300 K, a 0.5 fs step and damping times of 50 fs (temperature) and
+100 fs (pressure). Save at step 6, rebuild the requested load in the new
+driver and compare through step 10. P02 still requires the caller to
+recreate this request. The fifth control couples x and y while evolving z
+independently. Both layouts have two piston thermostat degrees of freedom.
+
+For each diagonal cell the first piston momentum after its half kick is
+`W_i log(L_i(7) / L_i(6)) / dt`. The drift holds it constant. Compare
+this observable to a separate NumPy calculation with ASE EMT forces and
+stress, both chains, active-axis MTK terms and reference-cell work. Check
+clock and binding events exactly. Allow two FP64 intervals for pressure
+unit conversions, `atol=rtol=2e-12` for the numerical reference and
+`atol=1e-10, rtol=0` for same-route short trajectories. Before a candidate
+comparison repeat the continuous leg in two empty directories and record
+the variation for each case.
+
+```bash
+python -m tests.checkpoint_workers.pressure "$first_dir" continuous
+python -m tests.checkpoint_workers.pressure "$second_dir" continuous
+```
+
+The longer reference needs an external Si NEP model and resident device
+support. Use a new output directory outside the checkout. Retain the model
+and library fingerprints together with the raw series and `statistics.json`.
+
+```bash
+python -m tools.npt_statistics --model "$SI_NEP" --library "$PYDYN_NEP_LIBRARY" --output "$output"
+```
+
+Use 216 Si atoms at 300 K, a 1 fs step and static x=y=1 and z=−0.5 GPa
+with xy coupling. Set the CuPy seed before classical Maxwell initialization.
+Repeat the first 100 steps for seed 157. For seeds 157 and 283, discard
+20 ps and analyze the next 80 ps at 10-step cadence.
+Report temperature, volume, diagonal pressures and their trace divided by
+three, positive in compression. Interpret pressure using the reference-cell
+work as the cell deforms.
+
+Each series includes quantiles, lag-one autocorrelation, integrated
+autocorrelation time in MD steps (half the statistical inefficiency times
+the stride) and mean standard error. Use the larger error from the initial
+positive monotone sequence of autocorrelation pairs and 20 batch means,
+with effective sample size capped at the observation count. Require finite
+data, a maximum repeat difference of `1e-10`, at least 50 effective samples
+per observable per seed, and agreement of production-window halves and
+seeds within five combined standard errors. Treat a failed sampling check
+as reason to investigate or extend sampling. Passing this screen supports
+the chosen analysis window only. Production timing, memory and larger
+systems need separate measurements.
+
 ## Test Coverage
 
 Key areas covered:
