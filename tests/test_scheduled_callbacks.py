@@ -9,8 +9,8 @@ def test_attach_order_and_global_intervals_across_runs(prepared):
     events = []
 
     class Hook:
-        def after_step(self, sim):
-            events.append(('commit', sim.step_count))
+        def after_step(self, sim, candidate):
+            events.append(('commit', candidate.step))
 
     sim = make(hooks=[Hook()])
     sim.attach(lambda s: events.append(('two', s.step_count)), interval=2)

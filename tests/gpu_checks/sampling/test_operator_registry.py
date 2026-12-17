@@ -83,7 +83,7 @@ def test_opaque_failure_does_not_resume(factory):
     with pytest.raises(RuntimeError):sim.run(1)
     cp.testing.assert_array_equal(snapshot,sim.state.p)
     assert sim.step_count==0
-    sim.prepare(False)
+    with pytest.raises(RuntimeError):sim.prepare(False)
     with pytest.raises(RuntimeError):sim.run(1)
 
 

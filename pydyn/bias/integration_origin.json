@@ -12,10 +12,6 @@
     {
       "source": "base/integrations/pydyn.py",
       "sha256": "fd7cb5f9a1069da311daec683fd1e6ea61ae60f3b3b81ae44eba0a22437b836f"
-    },
-    {
-      "source": "base/integrations/pydyn_checkpoint.py",
-      "sha256": "e8d6158547525c5d1b039ec55c08b58cae3acb1249ab1d8c8b0320428ae88fd1"
     }
   ]
 }

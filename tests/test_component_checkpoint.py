@@ -27,14 +27,15 @@ class Counter:
 
 
 def driver():
-    sim = SimpleNamespace(
+    from pydyn._driver_checkpoint import CheckpointDriver
+    sim = CheckpointDriver()
+    vars(sim).update(
         _initialized=True, _failed=False, _execution_plan=None,
         step_count=4, time=0.0004, dt=0.0001, conditions=object(), hooks=[], updaters=[],
         state=State(r=cp.asarray([[1., 0., 0.]]), p=cp.zeros((1, 3)), m=cp.ones(1),
                     box=cp.eye(3) * 8., atomic_number=cp.asarray([1]), pbc=cp.asarray([True]*3)),
         ensemble=SimpleNamespace(op_list=[]))
     sim.invalidate_caches = lambda: None
-    sim._hook_error = lambda error: None
     return sim
 
 
@@ -157,3 +158,20 @@ def test_invalid_chain_mass_is_rejected_without_replacing_any_variables():
     with pytest.raises(ValueError, match='Invalid extension checkpoint values'):
         extension.load_state_dict(saved, None, None)
     cp.testing.assert_array_equal(extension.Q, cp.ones(3))
+
+
+def test_companion_waits_for_later_required_output(tmp_path):
+    """A writer placed before an output callback must preserve the last good pair."""
+    from tests.checkpoint_workers.stage1 import make_driver
+
+    sim = make_driver("nve", [])
+    frame = tmp_path / "latest.xyz"
+    sim.observers.append(CheckpointWriter(frame, interval=1, components=True))
+    sim.attach(lambda current: (tmp_path / "missing" / "log").write_text(str(current.time)),
+               interval=2)
+    with pytest.raises(FileNotFoundError):
+        sim.run(3)
+    assert sim.step_count == 2
+    assert read_component_checkpoint(tmp_path / "latest.xyz.components.json")["clock"]["step"] == 1
+    with pytest.raises(RuntimeError):
+        sim.step()

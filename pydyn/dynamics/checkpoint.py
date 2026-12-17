@@ -10,6 +10,7 @@ from ..forces.ownership import component_evaluators
 
 
 def component_config(component):
+    from .compiler.operators import PointwiseOp
     from .ensembles import (
         BerendsenTemperatureOp, MomentumOp, MTTKNPH, MTTKNPT, NVTBerendsen,
         NVTNoseHoover, OptimizedVelocityVerlet, PositionOp, SpinLLG, SpinMTTKNPT,
@@ -32,6 +33,18 @@ def component_config(component):
     from .pimd.piston import PIMDMTKBarostatOp
 
     cls = type(component)
+    if cls is PointwiseOp:
+        # Compare the ordered mathematical operations, independent of the
+        # device, generated code and transient compiled kernels.
+        def describe(expr):
+            if expr.kind == "constant":
+                return expr.kind, float(expr.args[0]).hex()
+            if expr.kind in ("field", "parameter"):
+                return expr.kind, expr.args[0]
+            return expr.kind, tuple(describe(child) for child in expr.args)
+
+        return {"statements": [(store.target, describe(store.value))
+                               for store in component.program.statements]}
     if cls in (MomentumOp, PositionOp, VelocityVerlet, OptimizedVelocityVerlet,
                NVTBerendsen, NVTNoseHoover, MTTKNPH, MTTKNPT, SpinLLG,
                SpinMTTKNPT, SpinNVTNoseHoover, TSPINDriftOp, TSPINKickOp,
@@ -164,12 +177,80 @@ def collect(sim):
         evaluator_payloads.append(payload)
     return {"time": sim.time, "conditions_clock": sim._conditions_clock,
             "resolved_targets": _resolved_targets(sim.conditions, sim.context),
-            "components": components, "evaluators": evaluator_payloads,
-            "trajectory_noise_pending": sim._trajectory_noise_pending}
+            "components": components, "trajectory_noise_pending": sim._trajectory_noise_pending,
+            "evaluators": evaluator_payloads}
+
+
+def _align_md_components(saved, records, builtin_extensions):
+    """Match built-in extension owners by all their slots, never by insertion order."""
+    layout = [desc for desc, _ in records]
+
+    # An owner with a hook/operator role is still ordered. Only the local
+    # configured type can opt a pure extension into name-based matching.
+    def slots(desc):
+        return tuple(sorted(name for kind, name in desc["slots"] if kind == "extension"))
+
+    named = {slots(desc): desc for desc, owner in records
+             if type(owner) in builtin_extensions
+             and all(kind == "extension" for kind, _ in desc["slots"])}
+    matched = {}
+    ordered = []
+    for desc, payload in zip(saved["layout"], saved["payloads"]):
+        key = slots(desc)
+        if key not in named:
+            ordered.append((desc, payload))
+            continue
+        if key in matched:
+            raise ValueError("Duplicate MD checkpoint extension owner")
+        expected = named[key]
+        # Alias order is incidental, but the full set of roles, type and
+        # state contract must agree before associating a payload with a slot.
+        require_match({**desc, "slots": sorted(desc["slots"])},
+                      {**expected, "slots": sorted(expected["slots"])}, "component layout")
+        matched[key] = payload
+    if matched.keys() != named.keys() or len(ordered) + len(matched) != len(layout):
+        raise ValueError("Checkpoint mismatch at component layout or extension aliases")
+
+    remaining = iter(ordered)
+    aligned = [(desc, matched[slots(desc)]) if slots(desc) in matched else next(remaining)
+               for desc in layout]
+    require_match([desc for desc, _ in aligned], layout, "component layout")
+    return {**saved, "layout": layout, "payloads": [payload for _, payload in aligned]}
+
+
+def _stage_piston(op, state, conditions, payload):
+    """Check the original inertia binding independently of the current bath."""
+    import cupy as cp
+    from .._validation import _validate_positive_real
+
+    if not isinstance(payload, dict) or payload.get("chain_reference_temp") is None:
+        raise ValueError("Checkpoint lacks the piston chain reference temperature")
+    chain_temp = _validate_positive_real(
+        payload["chain_reference_temp"], "piston chain reference temperature"
+    )
+    mass_temp = chain_temp
+    if op.ring_piston:
+        binding = payload.get("ring_inertia")
+        if not isinstance(binding, tuple) or len(binding) != 3:
+            raise ValueError("Missing PIMD piston inertia binding")
+        mass_temp = _validate_positive_real(binding[2], "PIMD piston reference temperature")
+
+    # The operator supplies layout, coupling, damping and mass convention.
+    # It checks P and N against the staged ring/core, and an explicit ring
+    # temperature takes precedence over the saved fallback when matching.
+    template = op._piston_template(state, conditions, mass_temp=mass_temp, chain_temp=chain_temp)
+    require_match(payload.get("ring_inertia"), template.ring_inertia, "piston.ring_inertia")
+    for name in ("W", "R"):
+        expected = cp.asnumpy(getattr(template, name))
+        require_match(payload.get(name), expected, f"piston.{name}")
+        if not (expected > 0).all():
+            raise ValueError(f"Nonpositive piston inertia {name}")
+    if not state.has_extension(template.descriptor):
+        state.register_extension(template)
 
 
 def _stage_layout(sim, core, saved, conditions):
-    """Create built-in initialization templates without touching the live State."""
+    """Create private reader templates without touching the live State."""
     from ..state import (
         CanonicalSpinExtension, MTTKBarostatExtension, NHThermostatExtension,
         RingPolymerExtension, SpinExtension, TSPINNHThermostatExtension,
@@ -197,25 +278,44 @@ def _stage_layout(sim, core, saved, conditions):
     ring = stage.state.get_extension("ring_polymer")
     if type(ring) is RingPolymerExtension and "ring_polymer" in extensions:
         template = copy(ring)
-        # The bath may have changed since initialization. A placeholder
-        # ring takes its original sampling temperature from the checkpoint.
-        for initializer in sim.initializer:
-            if type(initializer) is RingPolymerInitializer:
-                template.T_ref = (ring.T_ref if initializer.target_temp is None
-                                  else float(initializer.target_temp))
+        # Restore skips sampling. Validate the caller's ring first, so an
+        # initializer cannot override its explicit reference on the staged copy.
         template.load_state_dict(extensions["ring_polymer"], stage.state, conditions)
+        for initializer in sim.initializer:
+            if type(initializer) is RingPolymerInitializer and initializer.target_temp is not None:
+                require_match(template.T_ref, float(initializer.target_temp),
+                              "ring_polymer.T_ref (initializer)")
         install_template(ring, template)
 
-    extension_ops = (MTTKNPTBarostatOp, _NPHBarostatOp, PIMDMTKBarostatOp,
-                     NoseHooverChainThermostatOp, TSPINNoseHooverChainThermostatOp)
-    for op, _ in sim.ensemble.op_list:
-        if type(op) in extension_ops:
-            op.extend_state(stage.state, conditions)
+    extension_ops = {
+        MTTKNPTBarostatOp: MTTKBarostatExtension,
+        _NPHBarostatOp: MTTKBarostatExtension,
+        PIMDMTKBarostatOp: MTTKBarostatExtension,
+        NoseHooverChainThermostatOp: NHThermostatExtension,
+        TSPINNoseHooverChainThermostatOp: TSPINNHThermostatExtension,
+    }
+    creators = {id(op): op for op, _ in sim.ensemble.op_list if type(op) in extension_ops}.values()
+    if sim._initialized:
+        # Publication checks run on the writer. Exercise fresh-reader setup
+        # on its private copy, retaining caller-supplied slots and aliases.
+        generated = {extension_ops[type(op)] for op in creators}
+        for desc, ext in _components(stage):
+            if type(ext) in generated and desc["slots"] == [["extension", ext.descriptor]]:
+                stage.state.remove_extension(ext.descriptor)
+    for op in creators:
+        if extension_ops[type(op)] is MTTKBarostatExtension:
+            name = MTTKBarostatExtension.descriptor
+            existing = stage.state.get_extension(name)
+            if existing is None or type(existing) is MTTKBarostatExtension:
+                _stage_piston(op, stage.state, conditions, extensions.get(name))
+        # A bound piston must follow the adoption checks, including at zero
+        # live temperature. The aligned payload below restores its history.
+        op.extend_state(stage.state, conditions)
 
     records = _components(stage)
-    require_match(saved["layout"], [descriptor for descriptor, _ in records], "component layout")
     staged_extensions = (CanonicalSpinExtension, SpinExtension, MTTKBarostatExtension,
                          NHThermostatExtension, TSPINNHThermostatExtension)
+    saved = _align_md_components(saved, records, (*staged_extensions, RingPolymerExtension))
     for (descriptor, ext), payload in zip(records, saved["payloads"]):
         if descriptor["slots"][0][0] == "extension" and type(ext) in staged_extensions:
             template = copy(ext)
@@ -226,11 +326,13 @@ def _stage_layout(sim, core, saved, conditions):
     check_entry = getattr(stage.ensemble, "check_step_entry", None)
     if check_entry is not None:
         check_entry(stage.state, conditions)
-    return {name: ext for name, ext in stage.state.iter_extensions()
-            if not sim.state.has_extension(name)}
+    new_extensions = {name: ext for name, ext in stage.state.iter_extensions()
+                      if not sim.state.has_extension(name)}
+    return new_extensions, saved
 
 
-def restore(sim, step, core, progress, model_states=()):
+def validate_progress(sim, step, core, progress):
+    """Validate the saved piston against the applied load, without rebinding it."""
     time = progress["time"]
     if type(time) not in (float, int) or not math.isfinite(time) or time < 0:
         raise ValueError("Invalid MD checkpoint time")
@@ -261,7 +363,8 @@ def restore(sim, step, core, progress, model_states=()):
     validate = getattr(sim.ensemble, "validate_resolved_targets", None)
     if validate is not None:
         validate(conditions)
-    new_extensions = _stage_layout(sim, core, saved, conditions)
+    new_extensions, aligned = _stage_layout(sim, core, saved, conditions)
+
     evaluator_payloads = progress["evaluators"]
     evaluators = _routes(sim)[1]
     if not isinstance(evaluator_payloads, list) or len(evaluator_payloads) != len(evaluators):
@@ -271,14 +374,21 @@ def restore(sim, step, core, progress, model_states=()):
         if (load is None and payload is not None) or (load is not None and not isinstance(payload, dict)):
             raise ValueError("Invalid MD evaluator checkpoint payload")
 
+    return conditions, new_extensions, aligned, list(zip(loads, evaluator_payloads))
+
+
+def restore(sim, step, core, progress, model_states=()):
+    """Restore a validated boundary without replaying startup or changing load."""
+    conditions, new_extensions, saved, evaluators = validate_progress(sim, step, core, progress)
+    sim._check_commit_callbacks()
     try:
         vars(sim.state).update(core)
         for name, ext in new_extensions.items():
             sim.state.register_extension(ext, name=name)
-        sim.step_count, sim.time = step, time
+        sim.step_count, sim.time = step, progress["time"]
         sim._trajectory_noise_pending = progress["trajectory_noise_pending"]
         sim.conditions = conditions
-        sim._conditions_clock = clock
+        sim._conditions_clock = progress["conditions_clock"]
         sim._call_hooks("validate", sim)
         restore_component_state(sim, saved, model_states=model_states)
         sim.ensemble.validate_state(sim.state)
@@ -286,12 +396,11 @@ def restore(sim, step, core, progress, model_states=()):
         check_entry = getattr(sim.ensemble, "check_step_entry", None)
         if check_entry is not None:
             check_entry(sim.state, sim.conditions)
-        for load, payload in zip(loads, evaluator_payloads):
+        for load, payload in evaluators:
             if load is not None:
                 load(payload, sim.state, sim.conditions)
         sim._call_hooks("on_initialize", sim)
         sim._initialized = True
     except BaseException as error:
-        sim._hook_error(error)
-        sim._failed = True
+        sim._mark_failed(error)
         raise

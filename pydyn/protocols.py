@@ -8,7 +8,10 @@ contexts, force routing, and minimization without changing runtime behavior.
 上下文、力场路由和最小化模块使用的小型接口，而不改变运行时行为。
 """
 
-from typing import Any, Dict, Iterable, List, Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Protocol, Sequence
+
+if TYPE_CHECKING:
+    from .dynamics.hooks import StepCandidate
 
 
 class StateLike(Protocol):
@@ -140,13 +143,13 @@ class EnsembleLike(Protocol):
 
 
 class UpdaterLike(Protocol):
-    """State updater executed at completed Simulation step boundaries."""
+    """State updater executed before committing each propagated MD step."""
 
     def initialize(self, state: Any, context: Any) -> None:
         """Validate and initialize the updater against resolved conditions."""
         ...
 
-    def update(self, state: Any, context: Any, completed_step: int) -> Optional[Iterable[str]]:
+    def update(self, state: Any, candidate: "StepCandidate") -> Optional[Iterable[str]]:
         """Return changed fields, empty for no change, or None for unknown changes."""
         ...
 

@@ -1,8 +1,11 @@
 """Monte Carlo updates embedded at Simulation step boundaries."""
 
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from ..dynamics.hooks import StepCandidate
 
 
 def _positive_integer(value: Any, name: str) -> int:
@@ -17,7 +20,7 @@ def _positive_integer(value: Any, name: str) -> int:
 
 
 class MonteCarloUpdater:
-    """Run sampler attempts after every ``interval`` completed MD steps."""
+    """Run sampler attempts before committing each due MD step."""
 
     _STATE_VERSION = 1
 
@@ -50,11 +53,10 @@ class MonteCarloUpdater:
         self._state = state
         self._initialized = True
 
-    def update(
-        self, state: Any, conditions: Any, completed_step: int
-    ):
-        """Synchronize and sample when the completed-step cadence is due."""
-        step = _positive_integer(completed_step, "completed_step")
+    def update(self, state: Any, candidate: "StepCandidate"):
+        """Sample on the proposed cadence with the propagation conditions."""
+        step = _positive_integer(candidate.step, "candidate.step")
+        conditions = candidate.conditions
         if not self._initialized:
             raise RuntimeError("MonteCarloUpdater must be initialized before update")
         if state is not self._state:
@@ -67,6 +69,14 @@ class MonteCarloUpdater:
 
     def finalize(self) -> None:
         """Finalize the updater lifecycle; the sampler owns no resources."""
+
+    def checkpoint_owners(self):
+        """Declare nested identities whose histories a restore would overwrite."""
+        owners = {"sampler": self.sampler}
+        stream = getattr(self.sampler, "random_stream", None)
+        if stream is not None:
+            owners["random_stream"] = stream
+        return owners
 
     def checkpoint_config(self):
         """Describe restart settings, including route-independent sampler controls."""

@@ -27,10 +27,13 @@ def test_resumed_outputs_preserve_original_files(tmp_path, kind, registration):
     assert segments == ["atoms.part001.xyz", "md.part001.tsv"]
 
 
-def test_earlier_checkpoint_survives_interrupted_write_and_resumes_in_new_segment(tmp_path):
+@pytest.mark.parametrize("failure", ["validation", "write", "replace"])
+@pytest.mark.parametrize("logger", [False, True])
+def test_earlier_checkpoint_survives_failed_save_and_resumes_in_new_segment(tmp_path, failure, logger):
     root = Path(__file__).resolve().parents[1]
     for leg in ("first", "restart"):
-        subprocess.run([sys.executable, "-m", "tests.checkpoint_workers.boundaries", str(tmp_path), leg],
+        subprocess.run([sys.executable, "-m", "tests.checkpoint_workers.boundaries",
+                        str(tmp_path), leg, failure, *(["--logger"] if logger else [])],
                        check=True, cwd=root, timeout=180)
 
 
@@ -127,3 +130,54 @@ def test_fire_restores_observer_before_step_and_run(tmp_path):
     assert len(history.samples) == 4
     assert history.samples[:3] == reference.samples
     assert (tmp_path / "fire.part001.tsv").read_text().splitlines() == ["Step", "3", "4"]
+
+
+@pytest.mark.parametrize("kind", ["fire", "mc"])
+def test_other_drivers_stop_on_failed_output(tmp_path, kind):
+    """A failed log after a completed sweep or FIRE update blocks a periodic save."""
+    from tests.checkpoint_workers.sampling import make_mc
+    from tests.checkpoint_workers.stage1 import make_driver
+
+    driver = make_mc("mc", [], [])[0] if kind == "mc" else make_driver("fire", [])
+    target = tmp_path / "last.npz"
+    driver.checkpoint_every(1, target)
+    driver.step()
+    original = target.read_bytes()
+    failure = OSError("no space for log")
+
+    def write_log(current):
+        raise failure
+
+    driver.observers.append(write_log)
+    with pytest.raises(OSError) as caught:
+        driver.step()
+    assert caught.value is failure and driver.step_count == 2
+    for action in (driver.step, lambda: driver.run(1), lambda: driver.save_checkpoint(target)):
+        with pytest.raises(RuntimeError):
+            action()
+    assert target.read_bytes() == original
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("interval", [2, 3])
+def test_enable_periodic_save_after_warmup(tmp_path, prepared, interval):
+    """A callback can enable saving for this boundary or the next multiple."""
+    from pydyn.checkpoint import read_checkpoint_frame
+    from tests.checkpoint_workers.stage1 import make_driver
+
+    sim = make_driver("nve", [])
+    target = tmp_path / "after-warmup.npz"
+    seen = []
+
+    def monitor(current):
+        if current.step_count == 2:
+            current.checkpoint_every(interval, target)
+        seen.append(read_checkpoint_frame(target).step if target.exists() else None)
+
+    sim.attach(monitor)
+    if prepared:
+        sim.prepare()
+    sim.run(7)
+    assert seen == ([None, None, 2, 2, 4, 4, 6] if interval == 2
+                    else [None, None, None, 3, 3, 3, 6])
+    assert read_checkpoint_frame(target).step == 6

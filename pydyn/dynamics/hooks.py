@@ -1,11 +1,28 @@
 """Optional MD lifecycle hooks with stateless defaults and explicit ownership."""
 
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class StepCandidate:
+    """Proposed end clock and the conditions used to propagate this step.
+
+    Times are in ps. conditions_clock is the (step, time) at which the driver
+    resolved conditions. Neither public counter has advanced yet.
+    """
+
+    step: int
+    time: float
+    conditions: Any
+    conditions_clock: tuple[int, float]
+
 
 class SimulationHook:
-    """Inherit only the callbacks a component needs; legacy duck hooks also work.
+    """Implement only the callbacks a component needs.
 
-    Force queries may be speculative. after_step runs at the completed MD
-    boundary, before observers, and is the place to commit a component's history.
+    Force queries may be speculative. Commit history in after_step.
+    Write output in on_output once all histories have committed.
     """
     def force_evaluators(self):
         return ()
@@ -22,7 +39,10 @@ class SimulationHook:
     def geometry_changed(self, state, context, fields):
         pass
 
-    def after_step(self, sim):
+    def after_step(self, sim, candidate: StepCandidate):
+        pass
+
+    def on_output(self, sim):
         pass
 
     def on_error(self, sim, error):

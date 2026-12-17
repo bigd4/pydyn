@@ -1,6 +1,6 @@
 """Reproducible local GPU acceptance run; artifacts stay in a managed workspace.
 
-Usage: python -m sampling_validation.run_cuda workspace/TASK [--dual]
+Usage: python -m tests.gpu_checks.sampling.run_cuda workspace/TASK [--dual]
 No material defaults: this runner only exercises the documented two-carbon fixture.
 """
 import argparse
@@ -15,9 +15,8 @@ import traceback
 import cupy as cp
 import torch
 
-from pydyn.bias.integrations.pydyn_checkpoint import save_checkpoint, load_checkpoint
 from pydyn.bias.base.artifact import ArtifactBundle
-from .engine import make_sim, PHYSICAL_ID, ENSEMBLES
+from .engine import make_sim, ENSEMBLES
 from .models import MODES, make_bundle, fixture_config
 
 
@@ -56,10 +55,10 @@ def run_case(root, artifact, alternate, config, ensemble):
     root.mkdir(parents=True)
     sim, bias, _ = make_sim(artifact, config, ensemble, root / "full")
     sim.run(8)
-    checkpoint = save_checkpoint(sim, bias, root / "checkpoint.json", physical_id=PHYSICAL_ID)
+    checkpoint = sim.save_checkpoint(root / "checkpoint.npz")
     sim.run(12)
     resumed, resumed_bias, _ = make_sim(artifact, config, ensemble, root / "resumed")
-    load_checkpoint(resumed, resumed_bias, checkpoint, physical_id=PHYSICAL_ID)
+    resumed.restore_checkpoint(checkpoint)
     resumed.run(12)
     errors = compare((sim, bias), (resumed, resumed_bias), exact=True)
     assert bias.runtime.model_calls == 21 and resumed_bias.runtime.model_calls == 12
@@ -68,7 +67,7 @@ def run_case(root, artifact, alternate, config, ensemble):
               "model_calls": bias.runtime.model_calls, "resume_model_calls": resumed_bias.runtime.model_calls}
     if alternate is not None:
         switched, switched_bias, _ = make_sim(alternate, config, ensemble, root / "cross_backend")
-        load_checkpoint(switched, switched_bias, checkpoint, physical_id=PHYSICAL_ID)
+        switched.restore_checkpoint(checkpoint)
         switched.run(12)
         errors = compare((sim, bias), (switched, switched_bias), exact=False)
         result["cross_backend_max_abs"] = max(errors.values())

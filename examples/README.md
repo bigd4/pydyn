@@ -4,7 +4,9 @@ For Python assembly and periodic callbacks, open the [MD frontend notebook](note
 
 For native NEP + a Python-defined CV umbrella, use
 [`nep_sampling.py`](nep_sampling.py). All scientific settings are explicit;
-the script runs biased NVE and saves a paired MD/sampling checkpoint. See the
+the script runs biased NVE and writes `checkpoint.npz` in the output directory.
+Add `--restart previous-run/checkpoint.npz` with the same model, CV and
+settings to run `--steps` additional steps. See the
 [sampling user manual](../docs/user_manual.md#native-pygas-sampling).
 
 `dynamics/operator-compiler/run.py` demonstrates supported immutable pointwise CUDA programs and compares generated regions with independent kernels. It uses no private model. Run on a GPU with `python examples/dynamics/operator-compiler/run.py --steps 10`; the damping expression is a composition example, not an equilibrium thermostat.

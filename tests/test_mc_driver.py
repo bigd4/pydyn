@@ -11,6 +11,7 @@ from pydyn.mc.energy import ForceEvaluatorEnergy
 from pydyn.mc.moves import CartesianSpinMove
 from pydyn.mc.sampler import MetropolisSampler
 from pydyn.mc.targets import CanonicalTarget
+from pydyn.observers import TableLogger
 from pydyn.state import CanonicalSpinExtension, State
 
 
@@ -100,6 +101,57 @@ def test_monte_carlo_initialize_is_idempotent():
 
     assert sampler.initialize_calls == 1
     assert observer.initialize_calls == 1
+
+
+@pytest.mark.parametrize("entry", ["initialize", "step", "run"])
+def test_monte_carlo_missing_temperature_can_be_corrected_before_sampling(entry):
+    from tests.checkpoint_workers.sampling import make_mc
+
+    proposals, reference = [], []
+    mc, sampler = make_mc("mc", proposals, [])
+    control, _ = make_mc("mc", reference, [])
+    mc.context = SimulationContext()
+    mc.run(0)
+    assert sampler.current_energy is None
+    start = {"initialize": mc.initialize, "step": mc.step, "run": lambda: mc.run(1)}[entry]
+    with pytest.raises(TypeError, match="target_temp"):
+        start()
+    assert mc.step_count == mc.attempt_count == 0
+    assert sampler.current_energy is None and not proposals
+    cp.testing.assert_array_equal(mc.state.spin.spins, control.state.spin.spins)
+
+    mc.context.target_temp = 300.
+    if entry == "initialize":
+        mc.initialize()
+    for sweep in (1, 2):
+        if entry == "step":
+            mc.step()
+        else:
+            mc.run(1)
+        control.run(1)
+        assert mc.step_count == control.step_count == sweep
+        assert mc.attempt_count == control.attempt_count == 2 * sweep
+        assert sampler.state_dict() == control.sampler.state_dict()
+        cp.testing.assert_array_equal(mc.state.spin.spins, control.state.spin.spins)
+        cp.testing.assert_array_equal(mc.state.spin.momenta, control.state.spin.momenta)
+    assert len(proposals) == len(reference) == 4
+    for actual, expected in zip(proposals, reference, strict=True):
+        assert actual.status == expected.status in ("committed", "reverted")
+        assert actual.patches[0].index == expected.patches[0].index
+        cp.testing.assert_array_equal(actual.patches[0].new_value, expected.patches[0].new_value)
+
+
+def test_monte_carlo_log_open_failure_after_sampler_initialization_locks_driver(tmp_path):
+    from tests.checkpoint_workers.sampling import make_mc
+
+    mc, sampler = make_mc("mc", [], [])
+    mc.observers.append(TableLogger(tmp_path, {}))  # A directory was given as the log filename.
+    with pytest.raises(OSError, match="Failed to open log file"):
+        mc.run(1)
+    assert sampler.current_energy is not None
+    assert mc.step_count == mc.attempt_count == 0
+    with pytest.raises(RuntimeError, match="fresh checkpoint"):
+        mc.step()
 
 
 def test_monte_carlo_run_and_finalize_observer_lifecycle():

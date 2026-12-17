@@ -125,6 +125,9 @@ class Minimization(CheckpointDriver):
         self._checkpoint_busy = True
         try:
             self._step(forces)
+        except BaseException as error:
+            self._mark_failed(error)
+            raise
         finally:
             self._checkpoint_busy = False
         self._checkpoint_ready = True
@@ -139,8 +142,8 @@ class Minimization(CheckpointDriver):
         x_next = self.optimizer.update(x, forces)
         self.adapter.set_x(x_next)
 
-        self.step_count += 1
         self.current_forces = self.evaluator.evaluate()
+        self.step_count += 1
 
         notify_observers(self.observers, self)
 
@@ -171,6 +174,13 @@ class Minimization(CheckpointDriver):
         if getattr(self, "_failed", False):
             raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
         self._checkpoint_started = True
+        try:
+            return self._run(max_steps, fmax)
+        except BaseException as error:
+            self._mark_failed(error)
+            raise
+
+    def _run(self, max_steps, fmax):
         resumed = {id(obs) for obs in getattr(self, "_resumed_observers", ())}
         initialize_observers((obs for obs in self.observers if id(obs) not in resumed),
                              self._output_segments)
@@ -190,9 +200,16 @@ class Minimization(CheckpointDriver):
                 self._checkpoint_after_step()
                 if self.converged:
                     break
+        except BaseException as error:
+            self._mark_failed(error)
+            raise
         finally:
             self._inside_run = False
-            finalize_observers(self.observers, self._output_segments)
+            try:
+                finalize_observers(self.observers, self._output_segments)
+            except BaseException:
+                if not self._failed:
+                    raise  # Cleanup must not mask an earlier failure.
         return self.step_count
 
     def _forces_converged(self, fmax: float) -> bool:

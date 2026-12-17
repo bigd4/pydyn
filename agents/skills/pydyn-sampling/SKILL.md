@@ -1,6 +1,6 @@
 ---
 name: pydyn-sampling
-description: Design Python CVs and run native PyDyn biased MD with the bundled pyGAS main implementation, or deploy existing .pt/.pt2 models. Use for NEP plus CV-only, static, MetaD, WTMetaD or OPES simulations and paired restarts.
+description: Design Python CVs and run native PyDyn biased MD with the bundled pyGAS main implementation, or deploy existing .pt/.pt2 models. Use for NEP plus CV-only, static, MetaD, WTMetaD or OPES simulations and driver NPZ restarts.
 ---
 
 # Native PyDyn sampling
@@ -48,10 +48,13 @@ deposition pace, ensemble and timestep. Do not infer production parameters from
    fully periodic and right-handed, with cell heights strictly above twice the
    bias cutoff. The optimized Verlet, spin, embedded MC and arbitrary geometry
    constraints are not supported by this bridge.
-5. Use `save_checkpoint`/`load_checkpoint` with the actual potential identity.
-   Restart into fresh objects with `initializer=[]`; use a fresh log directory.
-   Hills or MD-only checkpoints are not complete restarts. Check uninterrupted
-   versus split runs, including sampling tensors and thermostat/barostat state.
+5. For a complete restart use `sim.save_checkpoint(path)` at a completed
+   boundary or `sim.checkpoint_every(interval, path)` for periodic saves.
+   In a new process configure the same physical providers, biases, hooks,
+   controllers and force backend. Restore the NPZ with
+   `sim.restore_checkpoint(path)` before initialization or preparation.
+   Check the next force packet, update, deposition and output segment
+   against an uninterrupted run. Keep the original input artifacts.
 
 Keep calculations under ignored `workspace/<task>/`. `GASCVsteps.txt` maps log
 rows to full MD steps; convert to time with explicit `dt` in ps. Reuse the

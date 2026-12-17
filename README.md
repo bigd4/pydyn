@@ -14,7 +14,7 @@ The architecture specification defines the contracts shared across modules
 ## Prerequisites
 
 PyDyn bundles a pinned pyGAS snapshot for native Python CV/bias definitions,
-NEP biased MD, paired restart, and `.pt`/`.pt2` deployment. Install
+NEP biased MD, driver NPZ restart, and `.pt`/`.pt2` deployment. Install
 `pip install -e ".[sampling,cuda12]"` in a matching Python 3.10+ CUDA environment.
 Start with [the native sampling example](examples/nep_sampling.py),
 [the user manual](docs/user_manual.md#native-pygas-sampling), or

@@ -66,7 +66,7 @@ def collect(driver):
     }
 
 
-def restore(driver, step, core, progress, model_states=()):
+def validate_progress(driver, step, core, progress):
     attempts = _sweep_size(driver)
     extensions = extension_slots(driver.state)
     saved_extensions = progress["extensions"]
@@ -77,6 +77,12 @@ def restore(driver, step, core, progress, model_states=()):
         not isinstance(changed_fields, list) or any(type(name) is not str for name in changed_fields)
     ):
         raise ValueError("Invalid checkpoint MC changed fields")
+    driver.sampler._validate_history(progress["sampler"])
+    return attempts, extensions, saved_extensions, changed_fields
+
+
+def restore(driver, step, core, progress, model_states=()):
+    attempts, extensions, saved_extensions, changed_fields = validate_progress(driver, step, core, progress)
     # Standalone sweeps resolve the context at their pre-sweep index and time zero.
     conditions = driver.context.resolve(step=max(step - 1, 0), time=0.0)
     try:
@@ -86,8 +92,8 @@ def restore(driver, step, core, progress, model_states=()):
         for model, payload in model_states:
             model.load_state_dict(payload, driver.state, conditions)
         driver.sampler.load_state_dict(progress["sampler"], driver.state, conditions)
-    except BaseException:
-        driver._failed = True
+    except BaseException as error:
+        driver._mark_failed(error)
         raise
     driver.sampler.last_changed_fields = None if changed_fields is None else frozenset(changed_fields)
     driver.step_count, driver.attempts_per_sweep = step, attempts

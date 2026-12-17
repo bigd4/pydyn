@@ -356,21 +356,50 @@ so this cross-subsystem type dependency remains explicit.
 `Simulation.initialize()` follows this order:
 
 1. Validate ensemble context if the ensemble provides `validate_context`.
-2. Resolve schedules into a `ResolvedSimulationContext`.
+2. Resolve schedules into a `ResolvedSimulationContext` and validate hooks and commit signatures.
 3. Run initializers.
 4. Let each operator extend the state.
 5. Validate required state extensions.
 6. Validate required force properties.
 7. Apply constraints.
 8. Initialize optional updaters.
-9. Initialize observers.
+9. Invoke `on_initialize(sim)` and initialize observers.
 
-`Simulation.step()` resolves the context again for the current clock, calls
-`ensemble.step(state, conditions, dt)`, advances time and step count, runs
-optional updaters, then notifies observers.
+At step `k`, `Simulation.step()` resolves the propagation conditions at `(k, t)`.
+After `before_step` and propagation, a frozen `pydyn.dynamics.StepCandidate`
+holds `step=k+1`, `time=t+dt` in ps, `conditions` and `conditions_clock=(k, t)`.
+Pass it to each `update(state, candidate)`, invalidating affected force results
+after each update. Then call `after_step(sim, candidate)` once per history hook.
+Public progress stays at `(k, t)` through all of these calls.
 
-This means scheduled target stress is evaluated at each step, while state
-extensions are initialized once per `Simulation` instance.
+Publish both counters once after every commit succeeds. Invoke `on_output(sim)`
+and the due observers in registration order. A pending observer checkpoint
+ends the batch so that all callbacks and deferred force checks finish before
+publication. A change of save interval also ends the batch. Check the current
+step against the new interval before choosing the next batch length.
+Prepared and hybrid execution use these same boundaries. The
+resident loop validates each commit on device and reports the completed prefix.
+Custom updaters and hooks retain Python dispatch.
+
+If a resident chunk fails after some device commits, report the completed
+count and time without publishing the in-flight buffers. Static bias results
+and their Python clock stay together at the last successful publication.
+Advancing that clock alone would label an older force packet as current.
+
+A failure during initialization writes, propagation, update, commit, output or
+deferred validation calls `_mark_failed(error)` even with no hooks. Lock before
+notifying each `on_error(sim, error)` once. Preserve the original exception
+through cleanup. Never restart a partial step. A failed commit suppresses
+observation and saving. Output failure preserves completed progress and
+discards pending saves.
+
+Allow correction on the same instance only for driver preflight failures
+known to precede state changes and random draws. Check for missing PIMD MTK
+bead initialization before wrapping the initializer list for `trajectory_seed`,
+and check standalone MC temperature before calling the sampler. In MD, set
+`writes_started` before invoking an initializer or `extend_state`. A missing
+temperature reported inside `MaxwellBoltzmannDistribution()` therefore locks
+the simulation even when the initializer has drawn no momenta.
 
 ## Force Property Protocol
 
@@ -767,10 +796,10 @@ GCMC with the fixed-row patch class.
 `MonteCarlo` resolves static canonical conditions and owns sweep counting and
 observer calls, but has no `time` field. `MonteCarloUpdater` reuses the same
 sampler in `Simulation`. Simulation initializes updaters after ensemble state
-extensions, validation, force-property checks, and constraints. Each updater
-runs after time and step counters advance for a complete MD step and before
-observers. Adding no updater leaves the original conditions-resolution and
-trajectory path unchanged.
+extensions, validation, force-property checks, and constraints. The updater
+checks `candidate.step` for its cadence and passes `candidate.conditions` to
+the sampler. A rejected trial consumes its attempt and random draws. The
+history hooks see the restored state after that trial.
 
 The first implementation provides only canonical Cartesian spin displacement
 and fixed-length rotation moves. Total-energy recomputation remains the
@@ -1206,12 +1235,15 @@ identity. BiasRuntime owns histories and OPES state; evaluate creates an owned,
 revision-tagged candidate and commit advances exactly one step. Initialization
 creates step-0 E/F/virial without MetaD deposition. Geometry notifications follow
 operators in their existing order, combining position and box changes until the
-next force request. Commit occurs after completed integration and before observers.
-Failure freezes hooked trajectories. The core driver imports no sampling algorithms.
+next force request. The bridge checks the pending evaluation against
+`candidate.step` and commits with `write_logs=False`. Once all histories commit,
+`on_output` writes the committed packet before observers. Standalone runtime
+commits and the separate initialization event still write their own logs.
+The core driver imports no sampling algorithms.
 
 The additive evaluator preserves physical array ownership and uses provider
-invalidation APIs. Full-step checkpoints save both MD and sampling generations
-with a final SHA256 manifest, including the old-history force packet. Repeated
+invalidation APIs. The driver NPZ captures MD state and each bias's
+committed history and pre-deposition force packet together. Repeated
 queries and restarts must not deposit again. Unknown extensions, unsupported
 integrators, embedded updaters and geometry-changing constraints are rejected.
 Native NEP uses the default CUDA stream; the sampling bridge does not relax this.
@@ -1340,7 +1372,7 @@ All 14 concrete built-in/explicit operators have native numerical nodes. A numer
 | `TSPINNoseHooverChainThermostatOp` | TSPINNVT (hybrid) | active-domain/chain validation |
 | `SIBSpinOp` | SpinLLG/SpinNVT/SpinNPT (hybrid) | one RNG draw, two magnetic requests, independent predictor |
 
-`_hybrid_execution` binds numerical graphs in the actual `op_list` order, then the same instruction cursor used by the continuous executor submits successive nodes until a Python boundary. Boundary records identify the original operator index, properties and real/predictor state. Python calls the original checked provider interface under the property-planning scope, imports allowed replacements, validates the frozen structure and acknowledges the boundary. Failure locks the cursor and trajectory; no reference replay is attempted. Time/step updates, updater calls, sampling commits and observers occur only after the complete step, in the driver’s original order. Unknown operators, overrides and custom ensemble steps retain their original implementation.
+`_hybrid_execution` binds numerical graphs in the actual `op_list` order, then the same instruction cursor used by the continuous executor submits successive nodes until a Python boundary. Boundary records identify the original operator index, properties and real/predictor state. Python calls the original checked provider interface under the property-planning scope, imports allowed replacements, validates the frozen structure and acknowledges the boundary. Failure locks the cursor and trajectory; no reference replay is attempted. After propagation the driver runs updaters, commits histories, publishes progress and notifies observers in that order. Unknown operators, overrides and custom ensemble steps retain their original implementation.
 
 Canonical spin masks and active DOF are frozen; changing them requires preparation again. Spins, momenta and checked positive finite inertias remain runtime inputs. Active rows retain their original ascending order, inactive rows remain unchanged, and every thermostat substep recomputes the original kinetic reduction. SIB retains the existing component formula, one `cupy.random.randn(N, 3)` call and the same noise for both field evaluations. Its predictor uses an independent `State.copy()`; no normalization formula is substituted. Captured prefactors, noise and predictor buffers remain owned throughout graph replay. A saved raw resident array is a live view; copy it to retain history.
 
@@ -1475,7 +1507,7 @@ flowchart LR
     D --> F
 ```
 
-Mid-step boundaries do not advance time, commit history or call whole-step observers. Partial failures remain locked after clearing the plan. Resident arrays are live views; retain history with `.copy()` or `State.copy()`. No concurrent external writes are permitted. Graphs, pointers and cursor positions are not checkpoint payloads.
+Mid-step boundaries do not advance time, commit history or call whole-step observers. A partial failure prevents preparing or clearing the plan. Resident arrays are live views; retain history with `.copy()` or `State.copy()`. No concurrent external writes are permitted. Graphs, pointers and cursor positions are not checkpoint payloads.
 
 Whole-step overrides, rejected sampling configurations, lists without native nodes and unsupported layouts still retain their original path. Hybrid boundaries cost time; coverage does not guarantee speedup on small systems.
 
@@ -1592,9 +1624,8 @@ layout and clock are checked before dispatching any loader; partial failure
 requires fresh restoration. No process IDs, CUDA pointers or execution plans
 enter payloads. CheckpointWriter's opt-in companion publishes immutable files
 before an atomic manifest, uses `allow_pickle=False`, and verifies both frame
-and state hashes. Its companion supplements an atomic frame. The established
-biased-MD pair loader continues to support its own format and validates all
-components and composition routing/weights.
+and state hashes. Its companion supplements an atomic frame.
+Only the driver NPZ restores a complete biased trajectory.
 
 The legacy registry adapter refreshes current property capabilities and input dependencies before each ordinary/fresh request. Route changes and newly declared dependencies must invalidate the composed packet through its exact key/field comparison; prepared routes remain frozen.
 
@@ -1626,6 +1657,60 @@ driver-specific progress. Deserialize with `allow_pickle=False`. Paths to model
 weights and executable classes are resolved only by the caller's configured
 objects. Output configuration and requested run length are independent of the
 scientific signature.
+
+At a save boundary, close the temporary NPZ after flushing and syncing it.
+Read it through the restore decoder and validate the configuration, finite core
+arrays, callback layout and driver progress before atomic replacement. Check
+MD clocks and extension templates, MC attempt statistics and stream metadata,
+or FIRE vectors and optimizer history. Keep live owners untouched during this
+check. Custom owners remain responsible for their payload semantics. These
+checks add work at saves only.
+
+During MD observation, component writers queue requests. Finish all
+required output and deferred force checks before draining them. Publish each
+manifest last. The immutable generation named by a component manifest is the
+recovery source even if a newer convenience frame exists. Distinct destinations
+are independent. On failure, discard queued requests, lock the driver before
+notifying handlers and propagate the first exception.
+
+For biased MD, register each bias as a hook and use the normal driver
+checkpoint protocol. Check hook identities in order, physical model
+contents, composition routes and weights before applying the saved state.
+Capture hooks, physical history and controller state through their declared
+owners. A hook's bias history is saved once, even when reached by a force
+route. Stage the requested context, resolved conditions, clocks and applied
+load with the piston before publication and restore. Only the next pressure
+entry may bind a pending target.
+
+Validate explicit ring `T_ref` and explicit initializer temperatures separately
+against the saved reference on a private copy. Restore skips startup sampling.
+Match built-in `PointwiseOp` by ordered stores, expressions and exact FP64
+constants. Labels, compiled kernels and device bindings do not define the
+physical program.
+
+An updater can expose a pure `checkpoint_owners()` mapping of stable names
+to its live nested objects. Compare first-use ordinals in the component
+layout before writes. Embedded MC declares both its sampler and its attempt
+stream. Its existing updater payloads still carry their own snapshots.
+
+For NPZ, match exact built-in extensions by their full
+set of named slots, type and state contract. Align each payload with its
+owner for both staging and in-place restore. Keep operators, hooks, updaters
+and unknown owners in order. At publication, rebuild unaliased built-in
+chains and pistons on a private copy. Preserve caller-supplied extensions
+and shared slots. Check the actual MTK `W` and `R` against the operator layout
+and original `chain_reference_temp`. Convert a scalar reference to Python
+`float` before the first mass calculation so NumPy input precision cannot
+round intermediate products differently on restart.
+PIMD uses `ring_inertia` for `W` and the
+chain reference for `R`. Keep an unspecified ring temperature unset. A later
+bath target cannot supply missing mass references. Check the applied load
+and chain dummy independently.
+
+Check the original PIMD initializer list before wrapping it for seeded
+execution. Check standalone MC's initial temperature before entering the
+sweep failure handler. Once initialization may have written state or
+consumed a draw, keep the failure lock even at zero progress.
 
 Compare scalar temperatures and real-valued FIRE controls by exact numerical
 value across Python and NumPy scalar representations. Arrays retain their dtype

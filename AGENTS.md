@@ -25,9 +25,13 @@
   dirty worktree as the upstream source. Review local adapter changes separately.
 - Keep generic upstream `base`, `tools` and `entrypoints` out of the global
   import namespace. `import pydyn.bias` remains lightweight.
-- Dynamics hooks expose lifecycle/geometry events only; pyGAS owns histories.
-  Evaluate candidates without committing, commit once after a completed step,
-  before observers, and stop a failed hooked trajectory until fresh restoration.
+- Dynamics hooks expose lifecycle and geometry events. pyGAS owns histories.
+  Keep initialization separate. Pass one frozen `StepCandidate` with end step,
+  end time, propagation conditions and their start clock to `update(state, candidate)`
+  and `after_step(sim, candidate)`. Invalidate after each update and commit every
+  history once before publishing either counter. Defer pyGAS logs to `on_output`
+  before observers. Lock even hook-free trajectories on partial or output failure.
+  Notify each error handler once and preserve the first exception.
 - Bias force addition must not mutate borrowed physical force arrays. Use the
   provider invalidation API, including metadata bindings, and retain independent
   neighbor safety contracts, directly or through matching built-in checked views.
@@ -104,6 +108,37 @@
   settings and versioned rule. Check the candidate against reader requirements
   before replacing a file or publishing a shard manifest. On failure stop the
   trajectory and preserve the last trusted generation.
+- Read back the completed temporary NPZ and stage its configuration, core and
+  driver progress before replacement. Never run live owner load methods to
+  validate a save. Defer observer-requested component manifests
+  until required output and deferred force checks succeed. A failed save
+  disables stepping, preparation and further saves. Notify each registered
+  error handler once, retaining the first exception across cleanup.
+- Use the driver NPZ for complete biased MD restarts. Preserve the committed
+  history and pre-deposition packet for each bias, declared physical model
+  history and controller progress. Check bias identities in hook order before
+  writing live state. Keep sampling output in new segments.
+- Stage MD condition clocks, applied targets and piston state before publication
+  and restore. Keep a requested pressure change pending until its normal binding
+  boundary. Check explicit ring and initializer references independently
+  against the saved `T_ref` before applying any state.
+- For NPZ, match exact built-in extension owners by all
+  named slots, aliases, type and state contract. Keep descriptor and payload
+  aligned through staging and restore. Preserve operator, hook, updater and
+  unknown-owner order. Stage unaliased generated chains and pistons on a
+  private State as a fresh reader would.
+- Check built-in MTK masses against the saved chain reference temperature
+  and, for bead pistons, the independent ring inertia binding. Never infer
+  either from a later bath. Keep new-piston temperature guards.
+- Match embedded MC sampler and attempt-stream sharing before loading history.
+- Match built-in pointwise programs by ordered stores, operations and exact
+  constants. Keep compiled kernels and device resources out of checkpoints.
+- Preserve the first exception in frontend examples. Clear the execution
+  plan only on success. Cleanup errors still propagate after successful work.
+- Check PIMD initializer presence before seeded wrapping and standalone MC
+  temperature before the first sweep. Diagnose missing bead initialization
+  with `RingPolymerInitializer()`. Allow correction only at safe preflights.
+  Keep the failure lock after possible writes or draws even at zero.
 - Keep atomic frame extraction independent of the driver, ensemble, force model
   and GPU runtime. Read only the shared core arrays and step. Preserve physical
   units and missing momenta or masses when exposing velocities or converting to ASE.
@@ -113,6 +148,8 @@
   and resolved conditions with their own clock. Advance public progress once
   after all required commits succeed, before observation. Lock on partial
   failure and preserve that completed count and the last trusted generation.
+  End the current batch when an observer changes the checkpoint interval.
+  Apply the new cadence at this boundary before planning another native chunk.
   Replace the destination atomically. Restored built-in output uses new segments
   and the original global sampling cadence. Reserve one segment per writer,
   including outputs registered after restore, before opening or writing it.

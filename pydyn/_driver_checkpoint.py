@@ -95,18 +95,16 @@ def core_payload(state):
     return fields
 
 
-def stage_core(state, saved):
+def validate_core(state, saved):
     """Check species, mass, boundary conditions, shapes and dtype before writes."""
     import cupy as cp
 
     if set(saved) != set(_CORE_FIELDS):
         raise ValueError("Checkpoint core State fields differ")
-    result = {}
     for name in _CORE_FIELDS:
         expected = getattr(state, name)
         data = saved[name]
         if expected is None and data is None:
-            result[name] = None
             continue
         # Initializers may populate atomic momenta on first startup.
         if name == "p" and expected is None and data is not None:
@@ -120,15 +118,24 @@ def stage_core(state, saved):
             require_match(data, copy_payload(expected), f"State.{name}")
         if not np.isfinite(data).all():
             raise ValueError(f"Nonfinite checkpoint State.{name}")
-        if isinstance(expected, cp.ndarray):
+
+
+def stage_core(state, saved):
+    import cupy as cp
+
+    validate_core(state, saved)
+    result = dict(saved)
+    for name, data in saved.items():
+        expected = getattr(state, name)
+        if name == "p" and expected is None:
+            expected = state.r
+        if data is not None and isinstance(expected, cp.ndarray):
             with expected.device:
                 result[name] = cp.asarray(data)
-        else:
-            result[name] = data
     return result
 
 
-def _write(path, payload):
+def _write(path, payload, validate):
     target = Path(path)
     arrays = {}
     schema = _MODEL_STATE_SCHEMA if "force_models" in payload else _DRIVER_SCHEMA
@@ -145,10 +152,17 @@ def _write(path, payload):
             np.savez_compressed(handle, **arrays)
             handle.flush()
             os.fsync(handle.fileno())
+        # Read the complete candidate, including array members, through the
+        # same schema and layout checks as restore. Never load live owners.
+        validate(temporary)
         os.replace(temporary, target)
-    finally:
+    except BaseException:
         if temporary is not None:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass  # Keep the original write, validation or publication error.
+        raise
     return target
 
 
@@ -159,17 +173,66 @@ class CheckpointDriver:
     _checkpoint_busy = False
     _checkpoint_ready = False
 
+    _failed = False
+    _pending_checkpoints = None
     _checkpoint_interval = None
     _output_segments = None
 
+    def _mark_failed(self, error):
+        """Lock first, then give each registered hook one error notification."""
+        if self._failed:
+            return
+        self._failed = True
+        self._checkpoint_ready = False
+        self._pending_checkpoints = None
+        notified = set()
+        for hook in tuple(getattr(self, "hooks", ())):
+            if id(hook) in notified:
+                continue
+            notified.add(id(hook))
+            try:
+                callback = getattr(hook, "on_error", None)
+                if callback is not None:
+                    callback(self, error)
+            except BaseException:
+                pass  # An error handler must never hide the original failure.
+
+    def _require_active(self):
+        if self._failed:
+            raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
+
     def checkpoint_every(self, interval, path):
         """Replace path after every interval completed global steps or sweeps."""
+        self._require_active()
         if isinstance(interval, bool) or not isinstance(interval, Integral) or interval <= 0:
             raise ValueError("Checkpoint interval must be a positive integer")
         self._checkpoint_interval = int(interval)
         self._checkpoint_path = Path(path)
 
+    def _save_or_defer(self, save, *args, **kwargs):
+        """Observer-based restart writers publish only after required output."""
+        self._require_active()
+        if self._checkpoint_busy:
+            if not getattr(self, "_observing", False):
+                raise RuntimeError("Checkpoint requires a successful complete driver boundary")
+            if self._pending_checkpoints is None:
+                self._pending_checkpoints = []
+            self._pending_checkpoints.append((save, args, kwargs))
+            return
+        try:
+            return save(*args, **kwargs)
+        except BaseException as error:
+            self._mark_failed(error)
+            raise
+
+    def _flush_pending_checkpoints(self):
+        pending, self._pending_checkpoints = self._pending_checkpoints, None
+        if pending:
+            for save, args, kwargs in pending:
+                self._save_or_defer(save, *args, **kwargs)
+
     def _checkpoint_after_step(self):
+        self._flush_pending_checkpoints()
         if self._checkpoint_interval and self.step_count % self._checkpoint_interval == 0:
             self.save_checkpoint(self._checkpoint_path)
 
@@ -188,6 +251,16 @@ class CheckpointDriver:
         """Atomically save this completed trajectory boundary to one NPZ."""
         if self._checkpoint_busy or not self._checkpoint_ready or getattr(self, "_failed", False):
             raise RuntimeError("Checkpoint requires a successful complete driver boundary")
+        self._checkpoint_busy = True
+        try:
+            return self._save_checkpoint(path)
+        except BaseException as error:
+            self._mark_failed(error)
+            raise
+        finally:
+            self._checkpoint_busy = False
+
+    def _save_checkpoint(self, path):
         from ._checkpoint_callbacks import callbacks
         adapter = self._checkpoint_adapter()
         layout, components = callbacks(self)
@@ -207,17 +280,21 @@ class CheckpointDriver:
         )
         if model_records:
             payload["force_models"] = model_records
-        return _write(path, payload)
+        return _write(path, payload, self._validate_candidate)
+
+    def _validate_candidate(self, path):
+        step, core, progress, _, _, _ = self._stage_checkpoint(path)
+        if step != self.step_count:
+            raise ValueError("Checkpoint progress differs from the current boundary")
+        self._checkpoint_adapter().validate_progress(self, step, core, progress)
 
     def _other_model_owners(self, callbacks):
         # Registered hooks, updaters, callbacks and extensions already export their state.
         return (*callbacks, *getattr(self, "hooks", ()), *getattr(self, "updaters", ()),
                 *(ext for _, ext in self.state.iter_extensions()))
 
-    def restore_checkpoint(self, path):
-        """Continue a matching, freshly constructed driver from a disk checkpoint."""
-        if self._checkpoint_started or getattr(self, "_initialized", False) or getattr(self, "_failed", False):
-            raise RuntimeError("Restore must precede initialize, prepare, step and run")
+    def _stage_checkpoint(self, path):
+        """Check reader requirements without applying data to the trajectory."""
         with np.load(path, allow_pickle=False) as arrays:
             meta = _read_driver_metadata(arrays)
             require_match(meta["driver"], typename(self), "driver")
@@ -240,14 +317,21 @@ class CheckpointDriver:
         model_states = stage_model_state(
             models, self._other_model_owners(components), payload.get("force_models", []),
         )
-        adapter.restore(self, step, core, payload["progress"], model_states)
+        return step, core, payload["progress"], model_states, components, states
+
+    def restore_checkpoint(self, path):
+        """Continue a matching, freshly constructed driver from a disk checkpoint."""
+        if self._checkpoint_started or getattr(self, "_initialized", False) or self._failed:
+            raise RuntimeError("Restore must precede initialize, prepare, step and run")
+        step, core, progress, model_states, components, states = self._stage_checkpoint(path)
+        self._checkpoint_adapter().restore(self, step, core, progress, model_states)
         try:
             self._resume_output()
             conditions = getattr(self, "conditions", self.context)
             for obj, saved in zip(components, states):
                 obj.load_state_dict(saved, self.state, conditions)
-        except BaseException:
-            self._failed = True
+        except BaseException as error:
+            self._mark_failed(error)
             raise
         self._checkpoint_started = self._checkpoint_ready = True
         return self

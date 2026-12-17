@@ -17,7 +17,7 @@ from ..ensembles.base import Operator
 from ..ensembles.npt import _MTTKPressureEnsemble
 from .ensembles import PIMDBase, _free_ring_steps
 from .estimators import _stress_numerator, _stress_virials
-from .operators import PILELangevinOp, _extension
+from .operators import PILELangevinOp, _extension, _extension_geometry
 from .piston import PIMDMTKBarostatOp
 from .ringpolymer import _array_module
 
@@ -236,6 +236,17 @@ class _PIMDMTKPressureEnsemble(PIMDBase, _MTTKPressureEnsemble):
         self.config.validate_coupled_targets(context.target_stress)
         self.config.validate(state, context)
         self.barostat_op.check_mass_binding(state, context)
+
+    def check_initializers(self, state, initializers):
+        """An empty initializer list requires beads before any piston setup."""
+        if not initializers:
+            ring = _extension_geometry(state)
+            if ring.bead_r is None or ring.bead_p is None:
+                raise ValueError(
+                    "PIMD-MTK bead arrays are not populated. Append RingPolymerInitializer() "
+                    "to sim.initializer or supply both bead_r and bead_p."
+                )
+            ring._check_state_layout(state)
 
     def check_initial_entry(self, state, context):
         """Validate ring and pressure bindings before initializers can write momenta."""

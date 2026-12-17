@@ -394,10 +394,11 @@ class HybridExecution:
                             segment.stress[:] = cp.asarray([context.target_stress.get(k,0.)
                                 for k in ('x','y','z','xy','xz','yz')])
                 self.program.acknowledge()
-        except BaseException as error:
-            self.program.fail()
-            self.sim._hook_error(error)
-            self.sim._failed = True
+        except BaseException:
+            try:
+                self.program.fail()
+            except BaseException:
+                pass  # The driver reports the original failure and locks the trajectory.
             raise
 
 

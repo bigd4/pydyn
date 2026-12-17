@@ -46,7 +46,7 @@ def ownership_key(obj):
 def callback_key(obj):
     import inspect
     return (id(obj), tuple((name, id(inspect.getattr_static(obj, name, None))) for name in
-            ('apply', 'update', '__call__', 'before_step', 'after_step', 'geometry_changed')),
+            ('apply', 'update', '__call__', 'before_step', 'after_step', 'on_output', 'on_error', 'geometry_changed')),
             ownership_key(obj))
 
 
@@ -206,7 +206,7 @@ class ExecutionPlan:
         self.hook_calls = {
             name: tuple((getattr(h, name), not trusted_hook(h)) for h in sim.hooks
                         if callable(getattr(h, name, None)))
-            for name in ('before_step', 'after_step')
+            for name in ('before_step', 'after_step', 'on_output')
         }
         self.optimized = []
         self.fallbacks = []

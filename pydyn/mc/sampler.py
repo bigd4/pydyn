@@ -348,10 +348,8 @@ class MetropolisSampler:
         ):
             raise ValueError(mismatch)
 
-    def load_state_dict(
-        self, saved: Mapping[str, Any], state: Any, conditions: Any
-    ) -> None:
-        """Restore counters, RNG, and energy after validating configuration."""
+    def _validate_history(self, saved):
+        """Validate the saved attempt history without evaluating or drawing."""
         if not isinstance(saved, Mapping):
             raise TypeError("sampler state must be a mapping")
         expected_keys = {
@@ -368,6 +366,8 @@ class MetropolisSampler:
             raise ValueError("sampler state has unsupported version")
         if saved["schedule"] != self.schedule.state_dict():
             raise ValueError("sampler state schedule does not match configuration")
+        if type(self.random_stream) is AttemptRandomStream:
+            AttemptRandomStream(0).load_state_dict(saved["random_stream"])
 
         attempt_count = self._nonnegative_integer(
             saved["attempt_count"], "attempt_count"
@@ -405,6 +405,13 @@ class MetropolisSampler:
         )
         if not math.isfinite(saved_energy):
             raise ValueError("current_energy must be finite")
+        return attempt_count, statistics, saved_energy
+
+    def load_state_dict(
+        self, saved: Mapping[str, Any], state: Any, conditions: Any
+    ) -> None:
+        """Restore counters, RNG, and energy after validating configuration."""
+        attempt_count, statistics, saved_energy = self._validate_history(saved)
         for move in self.schedule.moves:
             move.validate(state, conditions)
         self.energy.validate(state, conditions)

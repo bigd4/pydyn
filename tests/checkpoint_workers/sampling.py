@@ -21,7 +21,7 @@ from pydyn.mc import (
 from pydyn.state import CanonicalSpinExtension, State
 
 
-def make_mc(kind, proposals, history, *, attempts=None, changed=False):
+def spin_system():
     atoms = Atoms("Fe3", positions=[[0, 0, 0], [5, 0, 0], [10, 0, 0]], cell=[20] * 3)
     state = State().from_atoms(atoms)
     state.register_extension(
@@ -33,8 +33,11 @@ def make_mc(kind, proposals, history, *, attempts=None, changed=False):
         )
     )
     model = LandauHeisenbergForceModel(a=0.3, b=0.2, J=0.0)
-    evaluator = ForceEvaluator.from_model(model)
-    move = CartesianSpinMove(0.20 if changed and kind == "mc" else 0.25)
+    return state, ForceEvaluator.from_model(model)
+
+
+def recorded_move(proposals, width=0.25):
+    move = CartesianSpinMove(width)
     propose = move.propose
 
     def observe_proposal(state, conditions, rng):
@@ -43,6 +46,12 @@ def make_mc(kind, proposals, history, *, attempts=None, changed=False):
         return proposal
 
     move.propose = observe_proposal
+    return move
+
+
+def make_mc(kind, proposals, history, *, attempts=None, changed=False):
+    state, evaluator = spin_system()
+    move = recorded_move(proposals, 0.20 if changed and kind == "mc" else 0.25)
     sampler = MetropolisSampler(
         [move], ForceEvaluatorEnergy(evaluator, [MAGNETIC_ENERGY]), CanonicalTarget(), seed=23
     )
@@ -93,15 +102,75 @@ def run_mc(kind, leg, directory):
     driver.run(steps)
     if leg == "prefix":
         driver.save_checkpoint(checkpoint)
+    data = {key: np.stack([frame[key] for frame in history]) for key in history[0]}
+    np.savez(directory / f"{leg}.npz", **data, **proposal_trace(proposals))
+
+
+def proposal_trace(proposals):
     for proposal in proposals:
         assert proposal.status in ("committed", "reverted")
-    data = {key: np.stack([frame[key] for frame in history]) for key in history[0]}
-    data.update({
+    return {
         "proposal_site": np.asarray([proposal.patches[0].index for proposal in proposals]),
         "proposal_spin": np.stack([cp.asnumpy(proposal.patches[0].new_value) for proposal in proposals]),
         "decision": np.asarray([proposal.status == "committed" for proposal in proposals]),
-    })
-    np.savez(directory / f"{leg}.npz", **data)
+    }
+
+
+def make_two_updaters(sharing, proposals):
+    state, evaluator = spin_system()
+
+    def sampler(seed, stream=None):
+        return MetropolisSampler(
+            [recorded_move(proposals)], ForceEvaluatorEnergy(evaluator, [MAGNETIC_ENERGY]),
+            CanonicalTarget(), seed=seed, random_stream=stream,
+        )
+
+    first = sampler(23)
+    second = first if sharing == "sampler" else sampler(
+        55, first.random_stream if sharing == "stream" else None,
+    )
+    driver = Simulation(
+        state, SimulationContext(target_temp=300.0), 0.0005, [], TSPINNVT(0.08, evaluator),
+        updaters=[MonteCarloUpdater(first, 1, 1), MonteCarloUpdater(second, 2, 1)],
+    )
+    return driver, (first, second)
+
+
+def run_mc_owners(leg, directory):
+    """Two cadences can share a sampler, just a stream, or neither."""
+    layouts = ("independent", "sampler", "stream")
+    traces = {}
+    for sharing in layouts:
+        checkpoint = directory / f"{sharing}.npz"
+        proposals = []
+        driver, samplers = make_two_updaters(sharing, proposals)
+        if leg == "resume":
+            for other in layouts:
+                if other == sharing:
+                    continue
+                wrong, owners = make_two_updaters(other, [])
+                spins = wrong.state.spin.spins.copy()
+                seeds = [s.random_stream.seed for s in owners]
+                assert_rejected(wrong, checkpoint, ".owners.")
+                cp.testing.assert_array_equal(wrong.state.spin.spins, spins)
+                assert [s.random_stream.seed for s in owners] == seeds
+                assert all(s.attempt_count == 0 for s in owners)
+            driver.restore_checkpoint(checkpoint)
+            assert driver.step_count == 2 and not proposals
+        spins, attempts = [], []
+        for _ in range({"continuous": 6, "prefix": 2, "resume": 4}[leg]):
+            driver.step()
+            spins.append(cp.asnumpy(driver.state.spin.spins))
+            attempts.append([s.attempt_count for s in samplers])
+        if leg == "prefix":
+            driver.save_checkpoint(checkpoint)
+        assert len(proposals) == {"continuous": 9, "prefix": 3, "resume": 6}[leg]
+        for name, values in proposal_trace(proposals).items():
+            traces[f"{sharing}_{name}"] = values
+        traces[f"{sharing}_spins"] = np.stack(spins)
+        traces[f"{sharing}_attempts"] = np.asarray(attempts)
+        driver.finalize()
+    np.savez(directory / f"{leg}.npz", **traces)
 
 
 def hydrogen_state():
@@ -111,7 +180,7 @@ def hydrogen_state():
 
 
 def make_metad(directory, leg, history, *, changed=False, legacy=False,
-               changed_route=False, changed_weight=False):
+               changed_route=False, changed_weight=False, restrained=False):
     import torch
 
     from pydyn.bias import BiasedForceEvaluator, PyGASForceModel, SamplingConfig
@@ -139,7 +208,12 @@ def make_metad(directory, leg, history, *, changed=False, legacy=False,
         if changed_weight:
             evaluator.registry.default_model.set_weights({"physical": 1.0, "bias": 0.5})
     else:
-        profile = LinearCombinationForceModel({"physical": physical, "bias": bias})
+        components = {"physical": physical}
+        if restrained:
+            from .physical_state import InitialFrameRestraint
+            state.p = cp.asarray([[0.3, 0.2, 0.1], [-0.3, -0.2, -0.1]])
+            components["restraint"] = InitialFrameRestraint()
+        profile = LinearCombinationForceModel({**components, "bias": bias})
         evaluator = ForceEvaluator.from_model(profile)
     driver = Simulation(
         state, SimulationContext(), 0.0001, [], VelocityVerlet(evaluator), hooks=[bias],
@@ -215,30 +289,31 @@ def run_bias(kind, leg, directory):
     history = []
     makers = {
         "metad": make_metad, "metad_legacy": partial(make_metad, legacy=True),
+        "metad_restraint": partial(make_metad, restrained=True),
         "umbrella": make_umbrella,
     }
     make_driver = makers[kind]
     metad = kind.startswith("metad")
     driver, bias = make_driver(directory, leg, history)
     checkpoint = directory / "checkpoint.npz"
-    dedicated = leg == "dedicated"
-    if kind == "metad":
-        from pydyn.bias import load_checkpoint, save_checkpoint
-
-    if leg in ("resume", "dedicated"):
-        if dedicated:
-            load_checkpoint(driver, bias, directory / "pair.json", physical_id="ASE-EMT")
-        else:
-            driver.restore_checkpoint(checkpoint)
-            rejected, _ = make_driver(directory, leg, [], changed=True)
-            assert_rejected(
-                rejected, checkpoint, ".deposit_interval:" if metad else ".target:",
-            )
-            if kind == "metad_legacy":
-                rejected, _ = make_driver(directory, leg, [], changed_route=True)
-                assert_rejected(rejected, checkpoint, ".physical_evaluator.routes:")
-                rejected, _ = make_driver(directory, leg, [], changed_weight=True)
-                assert_rejected(rejected, checkpoint, ".components[1][1]:")
+    if kind == "metad_restraint":
+        restraint = driver.ensemble.force_evaluator.registry.default_model.components["restraint"]
+        origin = driver.state.r.copy()
+    if leg == "resume":
+        driver.restore_checkpoint(checkpoint)
+        if kind == "metad_restraint":
+            assert restraint.imports == 1
+            cp.testing.assert_array_equal(restraint.reference, origin)
+            assert not cp.array_equal(driver.state.r, origin)
+        rejected, _ = make_driver(directory, leg, [], changed=True)
+        assert_rejected(
+            rejected, checkpoint, ".deposit_interval:" if metad else ".target:",
+        )
+        if kind == "metad_legacy":
+            rejected, _ = make_driver(directory, leg, [], changed_route=True)
+            assert_rejected(rejected, checkpoint, ".physical_evaluator.routes:")
+            rejected, _ = make_driver(directory, leg, [], changed_weight=True)
+            assert_rejected(rejected, checkpoint, ".components[1][1]:")
         assert driver.step_count == 4
         assert history == []
         if metad:
@@ -249,26 +324,28 @@ def run_bias(kind, leg, directory):
             with np.load(directory / "prefix.npz", allow_pickle=False) as prefix:
                 for key, value in bias.last_evaluation(driver.state).items():
                     assert value == prefix[key][-1], key
-    steps = {"continuous": 8, "prefix": 4, "resume": 4, "dedicated": 4}[leg]
+    steps = {"continuous": 8, "prefix": 4, "resume": 4}[leg]
     driver.run(steps)
     if metad:
         assert bias.runtime.model_calls == steps + int(leg in ("continuous", "prefix"))
     if leg == "prefix":
         driver.save_checkpoint(checkpoint)
-        if kind == "metad":
-            save_checkpoint(driver, bias, directory / "pair.json", physical_id="ASE-EMT")
+        if kind == "metad_restraint":
+            assert restraint.exports == 1
     data = {key: np.stack([frame[key] for frame in history]) for key in history[0]}
     np.savez(directory / f"{leg}.npz", **data)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("mc", "embedded", "metad", "metad_legacy", "umbrella"))
-    parser.add_argument("leg", choices=("continuous", "prefix", "resume", "dedicated"))
+    parser.add_argument("kind", choices=(
+        "mc", "embedded", "mc_owners", "metad", "metad_legacy", "metad_restraint", "umbrella",
+    ))
+    parser.add_argument("leg", choices=("continuous", "prefix", "resume"))
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
-    if args.leg == "dedicated" and args.kind != "metad":
-        parser.error("the dedicated test leg requires metad")
+    if args.kind == "mc_owners":
+        return run_mc_owners(args.leg, args.directory)
     runner = run_mc if args.kind in ("mc", "embedded") else run_bias
     runner(args.kind, args.leg, args.directory)
 

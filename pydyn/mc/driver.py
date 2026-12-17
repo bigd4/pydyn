@@ -61,8 +61,7 @@ class MonteCarlo(CheckpointDriver):
         return checkpoint
 
     def _check_entry(self):
-        if getattr(self, "_failed", False):
-            raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
+        self._require_active()
         self._checkpoint_started = True
 
     @property
@@ -91,6 +90,13 @@ class MonteCarlo(CheckpointDriver):
             return
         conditions = self._resolve_conditions()
         _validate_positive_real(conditions.target_temp, "target_temp")
+        try:
+            self._initialize(conditions)
+        except BaseException as error:
+            self._mark_failed(error)
+            raise
+
+    def _initialize(self, conditions):
         self.sampler.initialize(self.state, conditions)
         if self.attempts_per_sweep is None:
             self.attempts_per_sweep = _positive_integer(
@@ -103,11 +109,13 @@ class MonteCarlo(CheckpointDriver):
     def step(self) -> None:
         """Run one sweep, increment the sweep counter, and notify observers."""
         self._check_entry()
+        if not self._initialized:
+            self.initialize()
         self._checkpoint_busy = True
         try:
             self._sweep()
-        except BaseException:
-            self._checkpoint_ready = False
+        except BaseException as error:
+            self._mark_failed(error)
             raise
         finally:
             self._checkpoint_busy = False
@@ -115,8 +123,6 @@ class MonteCarlo(CheckpointDriver):
         self._checkpoint_after_step()
 
     def _sweep(self):
-        if not self._initialized:
-            self.initialize()
         conditions = self._resolve_conditions()
         assert self.attempts_per_sweep is not None
         self.sampler.run_attempts(
@@ -134,4 +140,8 @@ class MonteCarlo(CheckpointDriver):
 
     def finalize(self) -> None:
         """Finalize observer resources."""
-        finalize_observers(self.observers, self._output_segments)
+        try:
+            finalize_observers(self.observers, self._output_segments)
+        except BaseException as error:
+            self._mark_failed(error)
+            raise

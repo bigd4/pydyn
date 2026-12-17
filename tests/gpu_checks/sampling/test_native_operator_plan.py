@@ -2,7 +2,6 @@
 import cupy as cp
 import pytest
 from .test_resident_execution import factory, compare
-from pydyn.bias import save_checkpoint, load_checkpoint
 
 
 def edit(sim, variant):
@@ -59,9 +58,9 @@ def test_native_program_checkpoint_and_layout_boundary(factory,tmp_path):
     for current in (reference,compiled): edit(current[0],'split_position')
     compiled[0].prepare(backend='device')
     reference[0].run(3);compiled[0].run(3)
-    path=save_checkpoint(compiled[0],compiled[1],tmp_path/'plan.json',physical_id='native-plan-fixture')
+    path = compiled[0].save_checkpoint(tmp_path / "plan.npz")
     restored=factory(ramp=True);edit(restored[0],'split_position')
-    load_checkpoint(restored[0],restored[1],path,physical_id='native-plan-fixture')
+    restored[0].restore_checkpoint(path)
     assert restored[0]._execution_plan is None
     restored[0].prepare(backend='device')
     # Same-layout replacement at a public boundary is imported, never frozen.

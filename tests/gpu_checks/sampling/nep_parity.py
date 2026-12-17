@@ -25,7 +25,7 @@ from pydyn.dynamics import Simulation, VelocityVerlet
 from pydyn.forces.nep_force import NEPForceModel
 from pydyn.forces import ForceEvaluator, LinearCombinationForceModel
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
-from pydyn.bias import SamplingConfig, PyGASForceModel, save_checkpoint, load_checkpoint
+from pydyn.bias import SamplingConfig, PyGASForceModel
 from pydyn.bias.base.artifact import export_model_bundle, representative_inputs_from_atoms
 
 
@@ -54,7 +54,6 @@ def main():
         scientific_metadata={"atomic_numbers": list(map(int, atoms.numbers)), "sampling_mode": "static",
                              "cv": "mean_directed_MIC_distance_A", "center_A": 2.0,
                              "stiffness_eV_A2": 0.2, "engineering_fixture": True})
-    physical_id = "NEP:" + hashlib.sha256(args.model.read_bytes()).hexdigest()
 
     def make(artifact, geometry=atoms):
         state = State().from_atoms(geometry)
@@ -119,10 +118,12 @@ def main():
         errors = np.max(packet_errors, axis=0)
         assert max(positions) < 1e-4, positions
         assert errors[0] / len(atoms) < 2e-5 and errors[1] < 3e-4 and errors[2] / len(atoms) < 3e-5, errors
-        checkpoint = save_checkpoint(sim, bias, run / "checkpoint.json", physical_id=physical_id)
+        checkpoint = sim.save_checkpoint(run / "checkpoint.npz")
         sim.run(4)
         resumed, restored_bias = make(artifact)
-        load_checkpoint(resumed, restored_bias, checkpoint, physical_id=physical_id)
+        resumed.restore_checkpoint(checkpoint)
+        assert restored_bias.runtime.last_step == resumed.step_count == 8
+        assert restored_bias.runtime.model_calls == 0
         resumed.run(4)
         cp.testing.assert_array_equal(sim.state.r, resumed.state.r)
         cp.testing.assert_array_equal(sim.state.p, resumed.state.p)

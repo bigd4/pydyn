@@ -8,8 +8,10 @@ with configurable ensembles, initializers, and observers.
 from typing import List, Optional, Any
 import inspect
 from numbers import Integral
+from operator import index
 import time
 
+from .hooks import StepCandidate
 from .._driver_checkpoint import CheckpointDriver
 from ..forces._validation import validate_provider_neighbors
 from ..forces.cache import normalize_fields
@@ -80,9 +82,8 @@ class Simulation(CheckpointDriver):
                 / 用于传播动力学的系综对象。
             observers: Optional list of observer objects to track trajectory.
                 / 用于跟踪轨迹的观察者对象的可选列表。
-            updaters: Optional state updaters run after each completed MD step
-                and before observers. / 在完成的 MD 步后、observer 前运行的
-                可选状态 updater 列表。
+            updaters: Optional state updates after propagation, before history
+                commit. / 在传播之后、历史提交之前运行的可选状态更新器。
             hooks: Optional lifecycle/geometry hooks. Commit callbacks run
                 after integration and before observers.
             trajectory_seed: Nonnegative integer for independent PIMD startup and
@@ -112,6 +113,7 @@ class Simulation(CheckpointDriver):
         if len({id(hook) for hook in self.hooks}) != len(self.hooks):
             raise ValueError("The same simulation hook cannot be registered twice")
         self._failed = False
+        self._observing = False
 
         self._initialized: bool = False
         self._execution_plan = None
@@ -134,9 +136,14 @@ class Simulation(CheckpointDriver):
         Returns the CallbackObserver registration, which can be removed from
         ``sim.observers`` before preparing again.
         """
+        self._require_active()
         observer = CallbackObserver(callback, interval=interval)
         if self._initialized:
-            initialize_observers((observer,), self._output_segments)
+            try:
+                initialize_observers((observer,), self._output_segments)
+            except BaseException as error:
+                self._mark_failed(error)
+                raise
         self.observers.append(observer)
         return observer
 
@@ -158,16 +165,25 @@ class Simulation(CheckpointDriver):
                     if not trusted_hook(hook):
                         self._execution_plan.validate()
 
-    def _hook_error(self, error):
-        if self.hooks and not self._failed:
-            self._failed = True
-            for hook in self.hooks:
-                callback = getattr(hook, "on_error", None)
-                if callback is not None:
-                    try:
-                        callback(self, error)
-                    except Exception:
-                        pass  # Keep the original integration/commit error.
+    def _check_commit_callbacks(self):
+        """Reject obsolete callback signatures before startup or restoration writes."""
+        for owners, name, arg in ((self.updaters, "update", "state"),
+                                  (self.hooks, "after_step", "sim")):
+            for owner in owners:
+                callback = getattr(owner, name, None)
+                if callback is None and name == "after_step":
+                    continue
+                expected = f"{type(owner).__name__}.{name}({arg}, candidate)"
+                if not callable(callback):
+                    raise TypeError(f"Expected {expected}")
+                try:
+                    signature = inspect.signature(callback)
+                except (ValueError, TypeError):
+                    continue  # A compiled callable may not expose a signature.
+                try:
+                    signature.bind(None, None)
+                except TypeError as error:
+                    raise TypeError(f"Use {expected} with StepCandidate") from error
 
     def _resolve_conditions(self, check_entry=None):
         """Resolve and check this clock's conditions before publishing them."""
@@ -253,24 +269,7 @@ class Simulation(CheckpointDriver):
     def initialize(self) -> None:
         """Initialize state, extensions, hooks and observers once."""
         self._checkpoint_started = True
-        if self._failed:
-            raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
-        try:
-            self._initialize()
-        except BaseException as error:
-            self._hook_error(error)
-            raise
-
-    def _initialize(self) -> None:
-        """Initialize the simulation.
-        初始化模拟。
-
-        Runs all initializers, extends state with ensemble-specific variables,
-        applies constraints, and initializes observers. Can be called multiple
-        times safely (subsequent calls are no-ops).
-        / 运行所有初始化程序，用系综特定变量扩展状态，应用约束并初始化观察者。
-        可以安全地多次调用（后续调用为无操作）。
-        """
+        self._require_active()
         if self._initialized:
             return
 
@@ -290,25 +289,44 @@ class Simulation(CheckpointDriver):
             check_entry = getattr(self.ensemble, "check_step_entry", None)
         conditions = self._resolve_conditions(check_entry)
         self._call_hooks("validate", self)
+        self._check_commit_callbacks()
 
         initializers = self.initializer
+        # Check the original sequence before seeding wraps it in a generator.
+        check_initializers = getattr(self.ensemble, "check_initializers", None)
+        if check_initializers is not None:
+            check_initializers(self.state, initializers)
         if self._trajectory_seed is not None:
             seeded_initializers = getattr(self.ensemble, "_trajectory_initializers", None)
             if seeded_initializers is not None:
                 initializers = seeded_initializers(initializers, self._trajectory_seed)
-        for init in initializers:
-            init.initialize(self.state, conditions)
+        # Without initializers or extension setup, validation still precedes
+        # any writes. A missing extension or force route can then be corrected.
+        writes_started = False
+        try:
+            for init in initializers:
+                writes_started = True
+                init.initialize(self.state, conditions)
 
-        for op, _ in self.ensemble.op_list:
-            if hasattr(op, "extend_state"):
-                op.extend_state(self.state, conditions)
+            for op, _ in self.ensemble.op_list:
+                if hasattr(op, "extend_state"):
+                    writes_started = True
+                    op.extend_state(self.state, conditions)
 
-        if hasattr(self.ensemble, "validate_state"):
-            self.ensemble.validate_state(self.state)
+            if hasattr(self.ensemble, "validate_state"):
+                self.ensemble.validate_state(self.state)
 
-        for evaluator, properties in self._force_requests():
-            evaluator.validate_properties(properties)
+            for evaluator, properties in self._force_requests():
+                evaluator.validate_properties(properties)
 
+            writes_started = True
+            self._initialize_components(conditions)
+        except BaseException as error:
+            if writes_started:
+                self._mark_failed(error)
+            raise
+
+    def _initialize_components(self, conditions):
         for constraint in conditions.constraints:
             constraint.apply(self.state, conditions)
         if conditions.constraints:
@@ -323,7 +341,7 @@ class Simulation(CheckpointDriver):
             except BaseException:
                 try:
                     self.invalidate_caches()
-                except Exception:
+                except BaseException:
                     pass
                 raise
             self.invalidate_caches()
@@ -348,9 +366,13 @@ class Simulation(CheckpointDriver):
                     try:
                         native.publish_boundary()
                     except BaseException as error:
-                        self._hook_error(error)
+                        self._mark_failed(error)
                         raise
-            previous.resident_state.close()
+            try:
+                previous.resident_state.close()
+            except BaseException as error:
+                self._mark_failed(error)
+                raise
         self._execution_plan = None
 
     def prepare(self, optimize=True, *, backend="auto"):
@@ -361,6 +383,9 @@ class Simulation(CheckpointDriver):
         ``optimize=False`` clears the plan while retaining the current state.
         Structural edits require another prepare(); numerical arrays stay live.
         """
+        self._require_active()
+        if self._checkpoint_busy:
+            raise RuntimeError("Cannot prepare during an active MD step")
         self._checkpoint_started = True
         if backend not in ("auto", "device"):
             raise ValueError("backend must be auto or device")
@@ -431,29 +456,42 @@ class Simulation(CheckpointDriver):
             "prepare_seconds": time.perf_counter() - start,
         }
 
+    def _resident_executor(self):
+        native = getattr(self._execution_plan, "resident_execution", None)
+        if native is not None and native.pressure_changed:
+            # The captured drive binds the previous pressure specification.
+            # Return to ordinary step preflight before any propagation writes.
+            self._clear_execution_plan()
+            return None
+        return native
+
     def step(self) -> None:
         """Advance one full timestep, then commit hooks before observation."""
         self._checkpoint_started = True
         # Only the run loop's own call shares its entry check.
         from_run = self._step_from_run
         self._step_from_run = False
-        if self._failed:
-            raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
-        if self._initialized and not from_run:
+        self._require_active()
+        if self._checkpoint_busy:
+            raise RuntimeError("Cannot start a step during an active MD step")
+        if not self._initialized:
+            self.initialize()
+        elif not from_run:
             self._validate_neighbor_bindings()
             self._validate_mtk_entry()
         if self._execution_plan is not None and not self._prepared_run_depth:
             self._execution_plan.validate()
+        native = self._resident_executor()
+        if native is None:
+            conditions = self._resolve_conditions(self._check_step_entry)
         self._checkpoint_busy = True
         try:
-            native = getattr(self._execution_plan, "resident_execution", None)
             if native is not None:
                 native.run(1)
             else:
-                self._step()
+                self._step(conditions)
         except BaseException as error:
-            self._checkpoint_ready = False
-            self._hook_error(error)
+            self._mark_failed(error)
             raise
         finally:
             self._checkpoint_busy = False
@@ -461,55 +499,65 @@ class Simulation(CheckpointDriver):
         if not from_run:
             self._checkpoint_after_step()
 
-    def _step(self) -> None:
-        """Advance the simulation by one timestep.
-        将模拟向前推进一个时间步。
-
-        Calls ensemble.step() to propagate dynamics, updates internal time
-        and step counter, and notifies all observers.
-        / 调用 ensemble.step() 传播动力学，更新内部时间和步数计数器，
-        并通知所有观察者。
-        """
-        if not self._initialized:
-            self.initialize()
-
-        conditions = self._resolve_conditions(self._check_step_entry)
+    def _step(self, conditions) -> None:
+        """Propagate, commit, publish the clock once, then observe."""
         self._call_hooks("before_step", self)
         if self._trajectory_noise_pending:
             bind_noise = getattr(self.ensemble, "_bind_trajectory_noise", None)
             if bind_noise is not None:
                 bind_noise(self._trajectory_seed)
             self._trajectory_noise_pending = False
+        dt = self.dt
         if self._execution_plan is not None:
-            self._execution_plan.execute(self.state, conditions, self.dt)
+            self._execution_plan.execute(self.state, conditions, dt)
         elif self.hooks:
-            self.ensemble.step(self.state, conditions, self.dt, hooks=self.hooks)
+            self.ensemble.step(self.state, conditions, dt, hooks=self.hooks)
         else:
-            self.ensemble.step(self.state, conditions, self.dt)
+            self.ensemble.step(self.state, conditions, dt)
 
-        self.time += self.dt
-        self.step_count += 1
+        step, end_time = self.step_count + 1, self.time + dt
+        if self.updaters or self.hooks:
+            candidate = StepCandidate(step, end_time, conditions, self._conditions_clock)
+            self._commit(candidate)
+        self.step_count, self.time = step, end_time
+        self._observe()
 
+    def _commit(self, candidate):
         for updater in self.updaters:
             try:
-                changed = updater.update(self.state, conditions, self.step_count)
+                changed = updater.update(self.state, candidate)
             except BaseException:
                 try:
                     self.invalidate_caches()
-                except Exception:
+                except BaseException:
                     pass  # Preserve the original updater error.
                 raise
             self.invalidate_caches(changed)
             if self._execution_plan is not None:
                 self._execution_plan.validate()
+        self._call_hooks("after_step", self, candidate)
 
-        self._call_hooks("after_step", self)
-        for observer in due_observers(self.observers, self.step_count):
-            notify_observer(observer, self)
-            if self._execution_plan is not None:
-                self._execution_plan.validate()
-            # A callback can replace a view before the next step of this run.
-            self._validate_neighbor_bindings()
+    def _observe(self, native=None):
+        """Finish output and boundary checks before any requested publication."""
+        self._observing = True
+        try:
+            if native is None:
+                if self.hooks:
+                    self._call_hooks("on_output", self)
+            else:
+                interval = native.binding.log_interval
+                if interval is not None and self.step_count % interval == 0:
+                    native.binding.write_logs()
+            for observer in due_observers(self.observers, self.step_count):
+                notify_observer(observer, self)
+                if self._execution_plan is not None:
+                    self._execution_plan.validate()
+                # A callback can replace a view before the next step of this run.
+                self._validate_neighbor_bindings()
+                if native is not None:
+                    native.publish_boundary()
+        finally:
+            self._observing = False
 
     def force_evaluators(self):
         """All declared force routes owned by this simulation's components."""
@@ -538,22 +586,28 @@ class Simulation(CheckpointDriver):
         Args:
             nsteps: Number of timesteps to simulate. / 要模拟的时间步数。
         """
-        if self._failed:
-            raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
+        self._require_active()
+        if self._checkpoint_busy:
+            raise RuntimeError("Cannot start a run during an active MD step")
         self._checkpoint_started = True
-        if self._checkpoint_interval is None or nsteps <= 0:
+        nsteps = index(nsteps)
+        if nsteps <= 0:
             self._run(nsteps)
             return
-        # Flush provider batch checks at each publication boundary, including
-        # when a resident plan executes several steps per native submission.
-        remaining = nsteps
-        while remaining:
-            count = min(remaining, self._checkpoint_interval - self.step_count % self._checkpoint_interval)
+        # An observer can request an earlier publication. End the current
+        # batch first, then resume only after the requested files are complete.
+        stop = self.step_count + nsteps
+        while self.step_count < stop:
+            count = stop - self.step_count
+            if self._checkpoint_interval is not None:
+                count = min(count, self._checkpoint_interval - self.step_count % self._checkpoint_interval)
             self._run(count)
             self._checkpoint_after_step()
-            remaining -= count
 
     def _run(self, nsteps):
+        # The batch end was chosen with this cadence. A callback can change
+        # it, including making the current boundary due for a save.
+        save_interval = self._checkpoint_interval
         # A fresh positive-length run checks once, at initialization.
         if self._initialized and nsteps > 0:
             self._validate_neighbor_bindings()
@@ -564,42 +618,47 @@ class Simulation(CheckpointDriver):
         begin_run = getattr(self.ensemble, "begin_run", None)
         end_run = getattr(self.ensemble, "end_run", None)
         if begin_run is not None:
-            begin_run()
-            if self._execution_plan is not None:
-                self._execution_plan.validate()
+            try:
+                begin_run()
+                if self._execution_plan is not None:
+                    self._execution_plan.validate()
+            except BaseException as error:
+                self._mark_failed(error)
+                raise
         self._prepared_run_depth += 1
         try:
-            try:
-                native = getattr(self._execution_plan, "resident_execution", None)
-                if native is not None:
-                    try:
-                        self._checkpoint_busy = True
-                        native.run(nsteps)
-                        if nsteps > 0:
-                            self._checkpoint_ready = True
-                    except BaseException as error:
-                        self._checkpoint_ready = False
-                        self._hook_error(error)
-                        raise
-                    finally:
-                        self._checkpoint_busy = False
-                else:
-                    for _ in range(nsteps):
-                        self._step_from_run = True
-                        self.step()
-            except BaseException:
-                if end_run is not None:
-                    try:
-                        end_run()
-                    except Exception:
-                        pass  # Preserve the integration error after flushing checks.
-                raise
+            native = self._resident_executor() if nsteps > 0 else None
+            if native is not None:
+                self._checkpoint_busy = True
+                try:
+                    native.run(nsteps)
+                    if nsteps > 0:
+                        self._checkpoint_ready = True
+                except BaseException as error:
+                    self._mark_failed(error)
+                    raise
+                finally:
+                    self._checkpoint_busy = False
             else:
-                if end_run is not None:
+                for _ in range(nsteps):
+                    self._step_from_run = True
+                    self.step()
+                    if self._pending_checkpoints or self._checkpoint_interval != save_interval:
+                        break
+        except BaseException as error:
+            if end_run is not None:
+                try:
                     end_run()
-        except BaseException:
-            self._checkpoint_ready = False
+                except BaseException:
+                    self._mark_failed(error)
             raise
+        else:
+            if end_run is not None:
+                try:
+                    end_run()
+                except BaseException as error:
+                    self._mark_failed(error)
+                    raise
         finally:
             self._step_from_run = False
             self._prepared_run_depth -= 1
@@ -617,5 +676,15 @@ class Simulation(CheckpointDriver):
                 if finalize is not None:
                     finalize()
             finalize_observers(self.observers, self._output_segments)
-        finally:
+        except BaseException as error:
+            self._mark_failed(error)
+            try:
+                self._call_hooks("on_finalize", self)
+            except BaseException:
+                pass  # Keep the first output failure.
+            raise
+        try:
             self._call_hooks("on_finalize", self)
+        except BaseException as error:
+            self._mark_failed(error)
+            raise

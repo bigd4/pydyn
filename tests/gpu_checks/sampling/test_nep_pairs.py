@@ -18,7 +18,7 @@ from pydyn.dynamics.ensembles.barostat import BarostatConfig
 from pydyn.forces import ForceEvaluator, NEPForceModel
 from pydyn.neighbors import SharedNeighborList
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
-from pydyn.bias import SamplingConfig, PyGASForceModel, BiasedForceEvaluator, save_checkpoint, load_checkpoint
+from pydyn.bias import SamplingConfig, PyGASForceModel, BiasedForceEvaluator
 from tools._sampling_pairs_reference import pair_path
 from tools._neighbor_sort_reference import candidate_sort_path
 from tools._sampling_outputs_reference import output_path
@@ -203,13 +203,16 @@ def test_user_nep_pairs_trajectory_and_deposited_restart(inputs, ensemble, tmp_p
     compare(fast, serial_outputs)
     assert fast[2].evaluation_count == 5
     assert fast[1].runtime.state['saved_cv_nums'].item() == 2
-    path = save_checkpoint(fast[0], fast[1], tmp_path / 'pairs.json', physical_id='user-nep-pairs-regression')
+    path = fast[0].save_checkpoint(tmp_path / "pairs.npz")
     fast[0].run(2)
     resumed = make()
-    load_checkpoint(resumed[0], resumed[1], path, physical_id='user-nep-pairs-regression')
+    resumed[0].restore_checkpoint(path)
+    assert resumed[1].runtime.model_calls == 0
+    assert resumed[1].runtime.state["saved_cv_nums"].item() == 2
     with geometry_path('separate'):
         resumed[0].run(2)
     compare(fast, resumed)
+    assert resumed[1].runtime.state["saved_cv_nums"].item() == 3
     if ensemble == 'npt':
         with drive_path('components'):
             components[0].run(2)
@@ -219,7 +222,7 @@ def test_user_nep_pairs_trajectory_and_deposited_restart(inputs, ensemble, tmp_p
             work_reference[0].run(2)
         compare(fast, work_reference)
         work_resumed = make()
-        load_checkpoint(work_resumed[0], work_resumed[1], path, physical_id='user-nep-pairs-regression')
+        work_resumed[0].restore_checkpoint(path)
         with gradient_path('separate'):
             work_resumed[0].run(2)
         compare(fast, work_resumed)
@@ -234,18 +237,17 @@ def test_user_nep_pairs_trajectory_and_deposited_restart(inputs, ensemble, tmp_p
     planned[0].run(2)
     compare(fast, prepared); compare(fast, planned)
     prepared_resumed = make()
-    load_checkpoint(prepared_resumed[0], prepared_resumed[1], path, physical_id='user-nep-pairs-regression')
+    prepared_resumed[0].restore_checkpoint(path)
     assert prepared_resumed[0]._execution_plan is None
     prepared_resumed[0].prepare(backend=backend); prepared_resumed[0].run(2)
     compare(fast, prepared_resumed)
-    prepared_path = tmp_path / 'prepared-checkpoint'
-    save_checkpoint(prepared[0], prepared[1], prepared_path, physical_id='user-nep-pairs-regression')
+    prepared_path = prepared[0].save_checkpoint(tmp_path / "prepared-checkpoint.npz")
     generic_resumed = make()
-    load_checkpoint(generic_resumed[0], generic_resumed[1], prepared_path, physical_id='user-nep-pairs-regression')
+    generic_resumed[0].restore_checkpoint(prepared_path)
     generic_resumed[0].run(1); prepared[0].run(1)
     compare(prepared, generic_resumed)
     pairs_resumed = make()
-    load_checkpoint(pairs_resumed[0], pairs_resumed[1], path, physical_id='user-nep-pairs-regression')
+    pairs_resumed[0].restore_checkpoint(path)
     with compaction_path('mask'):
         pairs_resumed[0].run(2)
     compare(fast, pairs_resumed)
@@ -253,7 +255,7 @@ def test_user_nep_pairs_trajectory_and_deposited_restart(inputs, ensemble, tmp_p
         global_bins[0].run(2)
     compare(fast, global_bins)
     bin_resumed = make()
-    load_checkpoint(bin_resumed[0], bin_resumed[1], path, physical_id='user-nep-pairs-regression')
+    bin_resumed[0].restore_checkpoint(path)
     with bin_order_path('global'):
         bin_resumed[0].run(2)
     compare(fast, bin_resumed)

@@ -1,14 +1,11 @@
 """Must run in a separate process from PyDyn's Torch-mocking unit suite."""
-import json
-
 import cupy as cp
 import pytest
 import torch
 
 from pydyn.bias.integrations.pydyn import PyGASForceModel
-from pydyn.bias.integrations.pydyn_checkpoint import save_checkpoint, load_checkpoint
 from pydyn.forces.properties import FORCES, VIRIAL, POTENTIAL_ENERGY
-from .engine import make_sim, PHYSICAL_ID, ENSEMBLES
+from .engine import make_sim, ENSEMBLES
 from .models import MODES, make_bundle
 
 
@@ -32,11 +29,11 @@ def test_md_queries_and_exact_restart(artifact, ensemble, tmp_path):
         assert bias.runtime.model_calls == calls
     sim.observers.append(query_observer)
     sim.run(5)
-    checkpoint = save_checkpoint(sim, bias, tmp_path / "checkpoint.json", physical_id=PHYSICAL_ID)
+    checkpoint = sim.save_checkpoint(tmp_path / "checkpoint.npz")
     sim.run(5)
     assert bias.runtime.model_calls == 11
     resumed, next_bias, _ = make_sim(bundle.manifest, config, ensemble, tmp_path / "resumed")
-    load_checkpoint(resumed, next_bias, checkpoint, physical_id=PHYSICAL_ID)
+    resumed.restore_checkpoint(checkpoint)
     resumed.run(5)
     assert next_bias.runtime.model_calls == 5  # Restore uses saved old-state force packet.
     assert resumed.step_count == next_bias.runtime.last_step == 10
@@ -78,15 +75,12 @@ def test_bad_checkpoint_and_plugin_registration(artifact, tmp_path, monkeypatch)
     bundle, config = artifact
     sim, bias, _ = make_sim(bundle.manifest, config)
     sim.run(2)
-    path = save_checkpoint(sim, bias, tmp_path / "pair.json", physical_id=PHYSICAL_ID)
-    fresh, new_bias, _ = make_sim(bundle.manifest, config)
-    with pytest.raises(ValueError, match="mismatch"):
-        load_checkpoint(fresh, new_bias, path, physical_id="wrong")
-    manifest = json.loads(path.read_text())
-    manifest["step"] += 1
-    path.write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match="steps differ"):
-        load_checkpoint(fresh, new_bias, path, physical_id=PHYSICAL_ID)
+    path = sim.save_checkpoint(tmp_path / "checkpoint.npz")
+    # A different equilibrium distance changes the physical potential.
+    fresh, new_bias, _ = make_sim(bundle.manifest, config, r0=1.2)
+    with pytest.raises(ValueError, match=r"mismatch.*\.r0:"):
+        fresh.restore_checkpoint(path)
+    assert fresh.step_count == 0 and new_bias.runtime.last_step == -1
     monkeypatch.setitem(plugins._PLUGIN_REGISTRIES, "force", {})
     register_plugin(PyGASForceModel)
     model = create_force_model("pygas", artifact=bundle.manifest, config=config,
@@ -157,9 +151,9 @@ def test_pointwise_compiler_sampling_and_cross_mode_restart(artifact, ensemble, 
     report = compiled.prepare()
     assert any(r['kind'] == 'fused_kernel' for r in report['operator_compilation'])
     reference.run(4); compiled.run(4)
-    path = save_checkpoint(compiled, compiled_bias, tmp_path / 'compiled.json', physical_id=PHYSICAL_ID)
+    path = compiled.save_checkpoint(tmp_path / 'compiled.npz')
     resumed, resumed_bias = assemble()
-    load_checkpoint(resumed, resumed_bias, path, physical_id=PHYSICAL_ID)
+    resumed.restore_checkpoint(path)
     assert resumed._execution_plan is None
     reference.run(2); compiled.run(2); resumed.run(2)
     for other, bias in ((compiled, compiled_bias), (resumed, resumed_bias)):

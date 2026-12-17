@@ -15,7 +15,6 @@ _MONITOR_TYPES = (
 )
 _OPTIONAL_MONITORS = {
     "pydyn.bias.colvar_log": "ColvarLogger",
-    "pydyn.bias.integrations.pydyn_checkpoint": "PairedCheckpointWriter",
 }
 
 

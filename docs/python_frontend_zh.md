@@ -74,7 +74,7 @@ registration = sim.attach(record, interval=100)
 
 - 首次调用发生在第 `interval` 个完成步，不自动观察第 0 步。需要初态记录时，先 `sim.initialize()`，再显式调用 `record(sim)`。
 - 多次 `run()` 共享总步数。例如 `interval=3` 时，`run(2); run(5)` 在总步数 3、6 调用。
-- 到期回调按注册顺序执行。每一步的顺序是积分与约束、更新时间和步数、updater、采样提交、observer。
+- 每步先完成积分与约束，再运行 updater 并提交采样历史。全部提交成功后才更新步数和时间，然后执行输出钩子，最后按注册顺序调用到期的 observer 和回调。
 - `attach()` 返回一个 `CallbackObserver` 注册对象。可通过 `sim.observers.remove(registration)` 移除；准备后的模拟需要重新 `prepare()`。
 - 回调函数持有的文件等资源由调用者管理；`attach()` 不代理被包装对象自己的 `initialize()`／`finalize()`。带生命周期的 observer 继续放在 `observers=[...]` 中。
 
@@ -114,20 +114,26 @@ observer 是完成步边界，不是任意半步插入点。改变积分算法�
 | `sim.prepare()` | `backend="auto"`，准备可用分派与局部优化 |
 | `sim.prepare(backend="device")` | 请求可用的常驻设备／原生路径，以报告为准 |
 | `sim.step()` | 完成一步及其 updater、提交和 observer |
-| `sim.prepare(optimize=False)` | 清除计划并保留当前轨迹状态 |
+| `sim.prepare(optimize=False)` | 在未锁定的模拟上清除计划，保留当前轨迹状态 |
 | `sim.finalize()` | 关闭 observer 和生命周期资源 |
 
 ```python
+from contextlib import suppress
+
 try:
     report = sim.prepare(backend="device")
     print(report["execution_type"], report["fallbacks"])
     sim.run(1000)
-finally:
-    try:
-        sim.prepare(optimize=False)
-    finally:
+    sim.prepare(optimize=False)
+except BaseException:
+    with suppress(BaseException):
         sim.finalize()
+    raise
+else:
+    sim.finalize()
 ```
+
+只在运行成功后清除计划。模拟锁定后，`prepare(optimize=False)` 也会报错。上例在出错时仍尝试关闭资源，并保留首个异常。若此前没有错误，`finalize()` 的异常会正常抛出。
 
 未初始化的模拟在准备时执行正常初始化，其余编译和预热使用独立数据，不推进轨迹。报告保留字典形式，包含实际 `backend`、`execution_type`、优化与回退片段、Python 边界、内存范围及准备时间。`resident` 表示原生计算循环可以分段运行，不代表没有 observer、回读或 CPU 参与。
 
@@ -149,23 +155,22 @@ finally:
 
 ## 保存与续算
 
-`TrajectoryWriter`、普通 `CheckpointWriter` 和 `state.to_atoms()` 输出原子结构，不包含完整 NPT 链或采样历史。采样任务使用配对 checkpoint：
+`TrajectoryWriter`、普通 `CheckpointWriter` 和 `state.to_atoms()` 输出原子结构，不包含完整 NPT 链或采样历史。采样和普通 MD 都由驱动器保存完整 NPZ。
+可在运行前用 `sim.checkpoint_every(100, OUTPUT / "checkpoint.npz")` 设置定期保存，也可在完整步结束后手动保存。
 
 ```python
-import hashlib
-from pydyn.bias import save_checkpoint, load_checkpoint
-
-physical_id = "NEP:" + hashlib.sha256(NEP_MODEL.read_bytes()).hexdigest()
-save_checkpoint(sim, bias, OUTPUT / "checkpoint.json", physical_id=physical_id)
+sim.save_checkpoint(OUTPUT / "checkpoint.npz")
 ```
 
-恢复时，重新创建相同配置的 State、力模型、bias、系综和 Simulation，使用 `initializer=[]`，不要先调用 `initialize()` 或 `prepare()`。随后执行：
+在新进程按相同科学配置创建 State、力模型、偏置、系综和 Simulation。按原顺序登记偏置钩子和控制器。
+保留初始化器即可，恢复会跳过它们。在 `initialize()`、`prepare()` 或运行之前加载。
 
 ```python
-load_checkpoint(fresh_sim, fresh_bias, OUTPUT / "checkpoint.json", physical_id=physical_id)
+fresh_sim.restore_checkpoint(OUTPUT / "checkpoint.npz")
 fresh_sim.attach(record, interval=100)
 fresh_sim.prepare(backend="device")
 fresh_sim.run(100)
 ```
 
-模型产物身份、物理势、时间步及系综配置仍需匹配；不要仅复制 `final.xyz` 后重新采样动量，并称之为精确续算。图、指针、工作区及回调注册不写入 checkpoint；恢复后重新注册回调、准备后端，并按前述方式清理资源。采样轨迹运行中失败后停止续跑，应使用新的模拟对象从成功的 checkpoint 恢复。
+使用原求力后端及相同的模型内容、时间步和系综配置。驱动器恢复已登记的历史和偏置力包，重新分段输出。
+执行图、指针和工作区不写入存档。按前述方式清理资源；运行失败后用新模拟对象恢复最近可信的完整存档。

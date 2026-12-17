@@ -58,7 +58,7 @@ def test_hook_and_observer_order():
     class Hook:
         def before_step(self,sim):events.append('before')
         def geometry_changed(self,state,ctx,fields):events.append(tuple(sorted(fields)))
-        def after_step(self,sim):events.append('commit')
+        def after_step(self,sim,candidate):events.append('commit')
     sim=make(hooks=[Hook()],observers=[lambda sim:events.append('observe')]);sim.prepare();sim.run(1)
     assert events==['before',('r',),'commit','observe']
 
