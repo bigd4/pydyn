@@ -62,17 +62,18 @@
   Compare force routes, model contents, scientific configuration and shared slots
   before applying the saved state. Use the existing paired component methods.
   Save stateful physical providers once across all their routes and reject
-  checkpoints missing their history. Under S03 and S08 compare all operations
+  checkpoints missing their history. FIRE initializes observers before
+  restoring their history. Preserve State identity within one driver,
+  stop on partial load and skip startup initializers on restore.
+  The file must never choose executable code.
+- For R05 and R06 under S03 and S08 compare all operations
   affecting future evolution, including stateless callbacks, by stable identity,
   versioned rule, parameters, phase, order, cadence and sharing. Exclude
   declared read-only output from that comparison. Save private history once
   per owner. Opaque callbacks may run with checks, but unknown effects or
   missing scientific identity preclude a complete checkpoint. Reject the
   request before writing and mismatches before applying saved state.
-  FIRE initializes observers before restoring their history. Match fixed
-  real-valued controls and controller initial settings by exact value.
-  Preserve State identity within one driver, stop on partial load and skip
-  startup initializers on restore. The file must never choose executable code.
+  Match fixed real-valued controls and controller initial settings by exact value.
 - Under S08, keep the original force backend and scientific settings on
   restart. Allow only qualified changes of execution mode, fusion or memory
   planning. Verify actual source and target routes, versioned storage plan
@@ -354,8 +355,10 @@
   zero-momentum dummy. Preserve compatible chain history during ensemble switches.
   Use only schedules on the piston's active stress components when binding
   reference-cell work, selecting the pressure drive and reporting static energy.
-  In the same driver a changed static target starts a new stage at the next
-  step's initial cell. Rebuild its reference work once, preserving particle
+  P02 and P06 record the current implicit static load binding on preparation.
+  Under R05, bind a changed static target at the next propagation entry
+  or explicitly at a completed boundary. Preparation must leave it pending.
+  Rebuild its reference work once at binding, preserving particle
   state, piston inertia and momentum, and thermostat chains. A scheduled active
   target uses the current step's stress. A new driver adopting a copied piston must validate the saved
   static binding against the requested active targets before initialization writes.

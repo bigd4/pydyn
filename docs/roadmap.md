@@ -235,16 +235,15 @@ new change. Rebind dependent plans safely. Require repeated preparation,
 clearing and recapture on started or resumed trajectories to leave
 controls and scientific history unchanged.
 
-For R05 and R06c, allow opaque Python callbacks in checked runs. A
-complete restart requires declared effects and stable identities for all
-trajectory-changing operations, even stateless ones. Record rule, version,
-parameters, phase, relative order, sharing and cadence. Save private
-history once per owner where needed. Reject unsupported complete saves
-before writing a candidate.
+R05 allows opaque Python callbacks in checked runs. For restartable
+scientific operations declare effects, stable identity, rule, version,
+parameters, phase, relative order, sharing and cadence, even for stateless
+controls. Use `sim.attach` to rescale momentum every 100 steps. Check
+steps 81 and 100 and the following force evaluation.
 
-Use `sim.attach` to rescale momentum every 100 steps and save at step 80.
-Compare steps 81 and 100 and the following force evaluation. Resume without
-manual reattachment. Reject missing implementations and an explicit
+R06c adds a save at 80 and repeats those checks after automatic resume.
+Save private history once per owner. Reject unsupported complete saves
+before writing a candidate. Reject missing implementations and an explicit
 expected program with an omitted control, interval 200 or reversed
 dependent operations before applying state. Permit changed read-only logging.
 

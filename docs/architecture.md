@@ -911,9 +911,10 @@ measurements and [task checks](../TESTING.md#checks-by-task) for coverage.
   boundary if the second model needs a new integration loop or breaks the
   specialized NEP path. This early check precedes full R06c and backend
   qualification.
-- **Stateless control.** Scale momenta every 100 steps and save at 80.
-  Check step 81, the control at 100 and the next force. Allow a different
-  read-only log. Resume without reattaching the control. Reject a missing
+- **Stateless control.** In R05 scale momenta every 100 steps. Check step
+  81, the control at 100 and the next force. Allow a different read-only
+  log. In R06c save at 80 and repeat these checks in a fresh process
+  without reattaching the control. Reject a missing
   implementation or an explicit `expect` that omits the control, changes
   its cadence to 200 or reorders dependent controls before applying state.
 - **Commit.** Schedule deposition, observation and saving together. Check
@@ -930,9 +931,10 @@ measurements and [task checks](../TESTING.md#checks-by-task) for coverage.
   the kinetic tensor from the final momenta. Repeat with an earlier callback
   that changes coordinates. Refresh the affected results before observation.
   Schedule a save on that event and verify continuation and output cadence.
-- **Control.** At a completed-step boundary, read a weighted energy, let
-  the controller change one weight from 0.2 to 0.6, read again and save.
-  Verify each reading against its own weights. Resume in a fresh process
+- **Control.** In R05 at a completed-step boundary, read a weighted energy,
+  let the controller change one weight from 0.2 to 0.6 and read again.
+  Verify each reading against its own weights. In R06c save after the
+  second read and resume in a fresh process
   with `expect` specifying the original 0.2. Verify the first resumed step uses
   0.6 and the next control event matches continuous execution. A changed
   fixed weight or control rule must fail before mutation.
