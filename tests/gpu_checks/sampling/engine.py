@@ -20,8 +20,15 @@ from .models import STRUCTURE
 
 
 class HarmonicPair(ForceModel):
-    """U = k/2 * (MIC distance - r0)^2, k=1 eV/A^2, r0=1.1 A."""
+    """U = k/2 * (MIC distance - r0)^2, k=1 eV/A^2, r0 defaults to 1.1 A."""
     implemented_properties = [POTENTIAL_ENERGY, FORCES, VIRIAL]
+
+    def __init__(self, r0=1.1):
+        super().__init__()
+        self.r0 = r0
+
+    def checkpoint_identity(self):
+        return {"k": 1.0, "r0": self.r0, "image": "MIC"}
 
     def compute(self, state, context, properties=None):
         properties, needed = self.begin_compute(state, context, properties)
@@ -31,8 +38,8 @@ class HarmonicPair(ForceModel):
         frac = delta @ cp.linalg.inv(state.box)
         delta = (frac - cp.rint(frac)) @ state.box
         distance = cp.linalg.norm(delta)
-        gradient = (distance - 1.1) * delta / distance
-        self.results = {POTENTIAL_ENERGY: 0.5 * (distance - 1.1)**2,
+        gradient = (distance - self.r0) * delta / distance
+        self.results = {POTENTIAL_ENERGY: 0.5 * (distance - self.r0)**2,
                         FORCES: cp.stack((gradient, -gradient)),
                         VIRIAL: -cp.outer(delta, gradient)}
 
