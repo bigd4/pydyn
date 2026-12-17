@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 
-@pytest.mark.parametrize("kind", ["mc", "embedded", "metad", "metad_legacy", "umbrella"])
+@pytest.mark.parametrize("kind", ["mc", "embedded", "mc_owners", "metad", "metad_legacy", "umbrella"])
 def test_sampling_checkpoint_continues_in_fresh_process(tmp_path, kind):
     root = Path(__file__).resolve().parents[1]
     legs = ["continuous", "prefix", "resume"]
@@ -36,6 +36,14 @@ def test_sampling_checkpoint_continues_in_fresh_process(tmp_path, kind):
         if kind in ("mc", "embedded"):
             assert 0 < control["decision"].sum() < len(control["decision"])
             assert resume["attempted"][-1] == len(control["decision"])
+        if kind == "mc_owners":
+            steps = np.arange(1, 7)
+            for name in ("independent", "stream"):
+                np.testing.assert_array_equal(control[f"{name}_attempts"],
+                                              np.column_stack((steps, steps // 2)))
+            totals = steps + steps // 2
+            np.testing.assert_array_equal(control["sampler_attempts"],
+                                          np.column_stack((totals, totals)))
         if kind.startswith("metad"):
             assert resume["step"][0] == 5
             np.testing.assert_array_equal(resume["deposits"], [2, 3, 3, 4])

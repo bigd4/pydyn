@@ -70,6 +70,14 @@ class MonteCarloUpdater:
     def finalize(self) -> None:
         """Finalize the updater lifecycle; the sampler owns no resources."""
 
+    def checkpoint_owners(self):
+        """Declare nested identities whose histories a restore would overwrite."""
+        owners = {"sampler": self.sampler}
+        stream = getattr(self.sampler, "random_stream", None)
+        if stream is not None:
+            owners["random_stream"] = stream
+        return owners
+
     def checkpoint_config(self):
         """Describe restart settings, including route-independent sampler controls."""
         from .checkpoint import sampler_configuration

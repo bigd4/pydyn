@@ -21,7 +21,7 @@ from pydyn.mc import (
 from pydyn.state import CanonicalSpinExtension, State
 
 
-def make_mc(kind, proposals, history, *, attempts=None, changed=False):
+def spin_system():
     atoms = Atoms("Fe3", positions=[[0, 0, 0], [5, 0, 0], [10, 0, 0]], cell=[20] * 3)
     state = State().from_atoms(atoms)
     state.register_extension(
@@ -33,7 +33,11 @@ def make_mc(kind, proposals, history, *, attempts=None, changed=False):
         )
     )
     model = LandauHeisenbergForceModel(a=0.3, b=0.2, J=0.0)
-    evaluator = ForceEvaluator.from_model(model)
+    return state, ForceEvaluator.from_model(model)
+
+
+def make_mc(kind, proposals, history, *, attempts=None, changed=False):
+    state, evaluator = spin_system()
     move = CartesianSpinMove(0.20 if changed and kind == "mc" else 0.25)
     propose = move.propose
 
@@ -102,6 +106,59 @@ def run_mc(kind, leg, directory):
         "decision": np.asarray([proposal.status == "committed" for proposal in proposals]),
     })
     np.savez(directory / f"{leg}.npz", **data)
+
+
+def make_two_updaters(sharing):
+    state, evaluator = spin_system()
+
+    def sampler(seed, stream=None):
+        return MetropolisSampler(
+            [CartesianSpinMove(0.25)], ForceEvaluatorEnergy(evaluator, [MAGNETIC_ENERGY]),
+            CanonicalTarget(), seed=seed, random_stream=stream,
+        )
+
+    first = sampler(23)
+    second = first if sharing == "sampler" else sampler(
+        55, first.random_stream if sharing == "stream" else None,
+    )
+    driver = Simulation(
+        state, SimulationContext(target_temp=300.0), 0.0005, [], TSPINNVT(0.08, evaluator),
+        updaters=[MonteCarloUpdater(first, 1, 1), MonteCarloUpdater(second, 2, 1)],
+    )
+    return driver, (first, second)
+
+
+def run_mc_owners(leg, directory):
+    """Two cadences can share a sampler, just a stream, or neither."""
+    layouts = ("independent", "sampler", "stream")
+    traces = {}
+    for sharing in layouts:
+        checkpoint = directory / f"{sharing}.npz"
+        driver, samplers = make_two_updaters(sharing)
+        if leg == "resume":
+            for other in layouts:
+                if other == sharing:
+                    continue
+                wrong, owners = make_two_updaters(other)
+                spins = wrong.state.spin.spins.copy()
+                seeds = [s.random_stream.seed for s in owners]
+                assert_rejected(wrong, checkpoint, ".owners.")
+                cp.testing.assert_array_equal(wrong.state.spin.spins, spins)
+                assert [s.random_stream.seed for s in owners] == seeds
+                assert all(s.attempt_count == 0 for s in owners)
+            driver.restore_checkpoint(checkpoint)
+            assert driver.step_count == 2
+        spins, attempts = [], []
+        for _ in range({"continuous": 6, "prefix": 2, "resume": 4}[leg]):
+            driver.step()
+            spins.append(cp.asnumpy(driver.state.spin.spins))
+            attempts.append([s.attempt_count for s in samplers])
+        if leg == "prefix":
+            driver.save_checkpoint(checkpoint)
+        traces[f"{sharing}_spins"] = np.stack(spins)
+        traces[f"{sharing}_attempts"] = np.asarray(attempts)
+        driver.finalize()
+    np.savez(directory / f"{leg}.npz", **traces)
 
 
 def hydrogen_state():
@@ -263,12 +320,14 @@ def run_bias(kind, leg, directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("mc", "embedded", "metad", "metad_legacy", "umbrella"))
+    parser.add_argument("kind", choices=("mc", "embedded", "mc_owners", "metad", "metad_legacy", "umbrella"))
     parser.add_argument("leg", choices=("continuous", "prefix", "resume", "dedicated"))
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     if args.leg == "dedicated" and args.kind != "metad":
         parser.error("the dedicated test leg requires metad")
+    if args.kind == "mc_owners":
+        return run_mc_owners(args.leg, args.directory)
     runner = run_mc if args.kind in ("mc", "embedded") else run_bias
     runner(args.kind, args.leg, args.directory)
 

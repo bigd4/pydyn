@@ -126,7 +126,7 @@ def _components(sim):
     for kind, items in (('hook', getattr(sim, 'hooks', ())),
                         ('updater', getattr(sim, 'updaters', ()))):
         candidates += [(kind, str(index), item) for index, item in enumerate(items)]
-    records, indices = [], {}
+    records, indices, nested_owners = [], {}, {}
     for kind, slot, component in candidates:
         if id(component) in indices:
             records[indices[id(component)]][0]['slots'].append([kind, slot])
@@ -139,6 +139,14 @@ def _components(sim):
         descriptor = {'slots': [[kind, slot]],
                       'type': type(component).__module__ + '.' + type(component).__qualname__,
                       'stateful': save is not None}
+        # Two different updaters can share only part of their mutable state.
+        # Persist first-use ordinals, never process-local addresses or values.
+        owners = getattr(component, 'checkpoint_owners', None)
+        if owners is not None:
+            descriptor['owners'] = {
+                name: nested_owners.setdefault(id(owner), len(nested_owners))
+                for name, owner in sorted(owners().items())
+            }
         indices[id(component)] = len(records)
         records.append((descriptor, component))
     return records
