@@ -32,6 +32,9 @@ def configured(case, leg):
         return sim
 
     sim = make("nph")
+    if case == "numpy":
+        sim.context.target_temp = np.float32(300)
+        return sim
     if leg in ("continuous", "save"):
         sim.context.target_temp = LinearRamp(300.0, 0.0, 0.0, 2 * DT)
         sim.run(3)
@@ -66,8 +69,10 @@ def snapshot(sim, case):
             values["ring_polymer.T_ref"] = np.asarray("unset")
     else:
         assert piston.ring_inertia is None
-        assert sim.conditions.reference_target_temp == 0.0
-        if case == "reheat":
+        if case == "numpy":
+            assert sim.conditions.target_temp == 300.0
+        elif case == "reheat":
+            assert sim.conditions.reference_target_temp == 0.0
             assert sim.conditions.target_temp > 0.0
         else:
             assert sim.conditions.target_temp == 0.0 and np.isfinite(values["run_energy"])
@@ -107,6 +112,6 @@ def run(case, leg, directory):
 
 
 if __name__ == "__main__":
-    for name in ("hold", "reheat", "copied", "pimd_npt-implicit", "pimd_nph-implicit",
+    for name in ("hold", "reheat", "copied", "numpy", "pimd_npt-implicit", "pimd_nph-implicit",
                  "pimd_npt-explicit", "pimd_nph-explicit"):
         run(name, sys.argv[1], Path(sys.argv[2]))

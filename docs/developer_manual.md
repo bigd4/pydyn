@@ -1678,7 +1678,10 @@ owner for both staging and in-place restore. Keep operators, hooks, updaters
 and unknown owners in order. At publication, rebuild unaliased built-in
 chains and pistons on a private copy. Preserve caller-supplied extensions
 and shared slots. Check the actual MTK `W` and `R` against the operator layout
-and original `chain_reference_temp`. PIMD uses `ring_inertia` for `W` and the
+and original `chain_reference_temp`. Convert a scalar reference to Python
+`float` before the first mass calculation so NumPy input precision cannot
+round intermediate products differently on restart.
+PIMD uses `ring_inertia` for `W` and the
 chain reference for `R`. Keep an unspecified ring temperature unset. A later
 bath target cannot supply missing mass references. Check the applied load
 and chain dummy independently.

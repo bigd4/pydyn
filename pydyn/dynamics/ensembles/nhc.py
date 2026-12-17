@@ -86,6 +86,9 @@ class MTTKNPTBarostatOp(Operator):
         reference_temp = getattr(context, "reference_target_temp", None)
         if reference_temp is None:
             reference_temp = context.target_temp
+        # Match the portable scalar used to verify W and R on restart. A
+        # NumPy float32 would otherwise round kT before the FP64 array math.
+        reference_temp = float(reference_temp)
         state.register_extension(self._piston_template(
             state, context, mass_temp=reference_temp, chain_temp=reference_temp,
         ))
