@@ -17,6 +17,7 @@ import numpy as np
 import torch
 
 from pydyn.state import State, NHThermostatExtension, MTTKBarostatExtension
+from pydyn._checkpoint_callbacks import callbacks
 from pydyn._driver_checkpoint import stage_core
 from pydyn.checkpoint import restore_component_state
 from pydyn.dynamics.checkpoint import collect_md_state, restore_md_state, stage_md_state
@@ -133,7 +134,20 @@ def _stage_pair(sim, bias, md, sampling):
     return core, progress, staged
 
 
+def _check_paired_callbacks(sim):
+    """Neither paired MD version records observer-owned callback history."""
+    layout, _ = callbacks(sim)
+    if layout:
+        first = layout[0]
+        raise ValueError(
+            "Paired checkpoints cannot save or restore stateful callback "
+            f"{first['type']} at observer slot {first['slots'][0][0]}. "
+            "Use a complete NPZ from sim.save_checkpoint() and sim.restore_checkpoint()."
+        )
+
+
 def _save_pair(sim, bias, target, physical_id):
+    _check_paired_callbacks(sim)
     if sim.step_count != bias.runtime.last_step:
         raise ValueError("Cannot checkpoint mismatched MD/sampling clocks")
     bias._assert_geometry(sim.state)
@@ -176,6 +190,7 @@ def load_checkpoint(sim, bias, path, *, physical_id):
     """Restore into a fresh configured Simulation with initializer=[]; no force update."""
     if sim._checkpoint_started or sim._initialized or sim._failed or sim.initializer or bias.runtime.last_step != -1:
         raise ValueError("Restore requires a fresh simulation/runtime and initializer=[]")
+    _check_paired_callbacks(sim)
     sim._check_commit_callbacks()
     bias.validate(sim)
     target = Path(path).resolve()
