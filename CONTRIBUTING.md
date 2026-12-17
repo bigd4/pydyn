@@ -87,7 +87,36 @@ tasks and close or split those whose assumptions have changed.
   incomplete run remains open. See [TESTING.md](TESTING.md) for test setup.
 - The reviewer independently checks the diff against the issue and reproduces
   the critical behavior on the named revision. Verify affected workflows even
-  with a new option disabled. Recheck the actual revision after changes.
+  with a new option disabled.
+
+## Review scope and stopping rule
+
+For each PR, identify the base and head commits, the user workflows, the
+acceptance criteria due now and any agreed changes to existing guarantees.
+Use the issue, manuals and applicable [roadmap checks](TESTING.md#roadmap-acceptance).
+Follow the impact into shared callers. Give delegated reviewers the same
+scope and any previous findings. A broader audit is a separate assignment.
+
+| Disposition | When to use it |
+| --- | --- |
+| Block merge | A current requirement fails or the change regresses a supported workflow. This includes wrong scientific results, silent history loss and failures in affected callers. An existing defect also blocks if it defeats the task's acceptance criteria. |
+| Verification pending | Required evidence is missing or inconclusive. Name the check and what would resolve it. Keep the decision open even if no defect was found. |
+| Document a limitation | The current contract permits the restriction and the unsupported case is rejected clearly and safely. A new rejection of a promised workflow needs an agreed change of scope. |
+| Follow up separately | Link later capabilities to their roadmap task. Record unrelated existing defects separately. A hypothetical failure without a reachable workflow or an explicit guarantee does not block this PR. |
+
+For each blocker, cite the requirement, user action or configuration,
+observed failure or decisive code path, and consequence. Mark inferred
+effects explicitly. For example, P02 must restore a registered pressure
+controller's progress from the driver NPZ on a fresh, matching configuration.
+Automatic reconstruction of the controller is due in R06.
+
+After fixes, check the new head against the reviewed revision, recheck
+the original findings and cover affected callers. Reuse valid evidence.
+Expand only when a relevant change, new evidence or an explicit request
+warrants it. Explain what changed. Complete the feasible checks in scope
+and report blockers and pending checks together. If all required checks are
+satisfied and no blocker remains, say so, hand off to the owner and stop.
+A review can finish with zero findings. Follow-ups alone do not reopen it.
 
 ## Schedule GPU validation
 

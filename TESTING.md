@@ -55,6 +55,12 @@ aggregate PR. After fixes, rerun affected checks and repeat the full suite
 only for broader regression risk. Cite the tested commit when reusing evidence.
 Documentation and GitHub template changes alone need content and diff checks.
 
+Use the [review scope and stopping rule](CONTRIBUTING.md#review-scope-and-stopping-rule)
+before adding review tests. Tie each check to a current acceptance criterion,
+an affected workflow or concrete evidence of a regression. Report any missing
+required check separately from tests scheduled for later roadmap tasks.
+After a fix, extend coverage only where the change or new evidence warrants it.
+
 For other PRs, use the [developer testing matrix](docs/developer_manual.md#testing-matrix) to
 select merge tests. Small changes need a public entry-point check and the closest
 existing regression. For changes confined to one subsystem, exercise its affected
@@ -141,28 +147,257 @@ Separate startup, profiling, kernel timings and independent-system
 throughput. Small cells and empirical potentials remain useful for fast
 correctness checks.
 
+### P02. Driver NPZ checkpoints
+
+Use the [driver NPZ](docs/architecture.md#p02-driver-npz-checkpoints)
+for enhanced sampling. Test manual `sim.save_checkpoint(path)` and
+periodic `sim.checkpoint_every(interval, path)`. After process exit,
+rebuild the matching driver and call `sim.restore_checkpoint(path)`
+before initialization. Compare to uninterrupted execution on the same
+force backend. Check the saved history and the pre-deposition force packet
+needed at the next kick. Loading consumes no model evaluation or deposition.
+Migrate the supported sampling workflows to NPZ. The retired paired
+format requires no compatibility checks. Keep tests for atomic frames
+and component companions.
+
+**Pressure control and output.** Schedule an NPZ save at step 4 with
+MetaD deposition and a stateful pressure update. Publish after all required
+output and deferred checks. Start at 1.0 GPa and increase by 0.5 GPa every
+two steps. Recreate the controller and configure the requested target.
+At step 4 verify controller index 2, applied 1.5 GPa and requested 2.0 GPa.
+Verify application of 2.0 at step 5, a request for 2.5 and a third hill at
+step 6, then application of 2.5 at step 7. Separately save after the current
+`sim.prepare()` binds 2.0 GPa at step 4. Compare the conditions clock and
+reference cell to each case's own control. Register built-in table logs
+before and after restore. Read the new segments and verify one row per
+due global step with the previous segment unchanged.
+
+**Physical history and bias identity.** Combine a first-frame restraint
+with a physical potential and MetaD in NVE. Compare the restored reference
+coordinates, next momenta and next deposited CV against the control. Saving
+and loading must retain the declared physical history. With MetaD and
+WTMetaD, restore both histories in the original hook order. Swap only the
+hooks, keeping force routes and weights fixed. Require rejection before
+changing progress, arrays, extensions or bias histories.
+
+**Thermostat and piston.** Run the following classical `MTTKNPT` cases
+with MetaD. Save the production run at step 4 with deposition every two
+steps. Start each run in one of three ways.
+
+- Start NPT directly as a control.
+- Run Nosé–Hoover NVT and pass `state.copy()` to NPT with a compatible
+  thermostat.
+- Copy a populated NPT state and call
+  `state_copy.remove_extension("mttk_barostat")`
+  before starting NPT with a fresh piston.
+
+Exit and restore each in a fresh process using an NPT driver built from
+the same atoms without preinstalled extensions. Also restore the direct
+NPT file on a fresh driver with a compatible thermostat copied from a
+separate NVT run. Match temperature, degrees of freedom and chain settings.
+Compare the saved state and step 5 against each workflow's continuous
+control. Verify exactly one new deposition at step 6.
+When one built-in thermostat is registered under two names, register those
+names in reverse order on restore. Verify that both refer to the same
+object. Omitting one name must fail before applying saved state.
+
+**PIMD identity.** Save four beads with ring reference `T_ref` of 375 K.
+Rebuild with an explicit 300 K ring and a 375 K initializer. Reject the
+conflict before changing coordinates, bead state, clocks or extensions.
+Check matching and unspecified ring references against the saved run.
+Skip initialization and preserve the saved reference even if the current
+bath has changed.
+
 ### Nonhydrostatic NPT restart
 
-P06 establishes the reference for R05 and R06c. Follow the
+**P06 pressure reference.** Follow the
 [directional NPT workflow](docs/user_manual.md#directional-npt) with
 independent constant x and y targets (`couple="none"`). After the cell
 has deformed, at a completed step change only x, for example with
 `sim.context.update_target_stress({"x": 5.0}, unit="GPa")` from 1 GPa.
-Keep y at −0.5 GPa. Start both variants from the same boundary.
+Keep y at −0.5 GPa. Record the two current reference states on disk.
+Saving immediately leaves the new target pending. In the existing API
+`sim.prepare()` can bind the new load to the current cell before saving.
+For each, exit and restore in a fresh process against its own continuous
+control. Check the clocks, unchanged y target, load, reference cell,
+external-work gradient, first piston half-step, subsequent cell and
+one binding per effective change. An equivalent change from 0.3 GPa to
+3000 bar preserves the reference. Keep both controls when replacing the
+implicit binding.
 
-| Before saving | Expected pressure state at the save boundary |
+**R05 and R06c target.** Use the same deformed boundary. In R05 check
+the following live states. In R06c save each to disk and resume in a new
+process without requiring the caller to recreate the request.
+
+| Action after requesting the change | Expected result |
 | --- | --- |
-| Save immediately | The previous piston load and reference remain bound. The new target is pending for the next step. |
-| Call `sim.prepare()` and then save | Bind the new load to the current cell without advancing the clock. |
+| Save immediately | The previous load and reference remain bound. Apply the pending target at next propagation. |
+| Prepare, clear or recapture before saving | Same state, clocks and pending request as immediate save. Repeating preparation changes no scientific value. |
+| Explicitly apply the pending load before saving | Bind once against the current cell. Repeating application without another request has no effect. Leave trajectory progress unchanged. |
 
-For **each variant**, use a real file and a fresh process. Compare with
-its own uninterrupted control performing the same target change and
-preparation choice. The two files can represent different binding phases.
-Check the conditions clock, bound and pending targets, unchanged axes,
-reference cell, external work gradient, first piston half-step and
-subsequent cell. Verify exactly one binding of the changed load. Repeat with
-only an equivalent unit change from 0.3 GPa to 3000 bar. The original
-reference cell must survive both paths.
+In R06c save a second time at the same step in a new process and resume
+again. For every case keep the request in one run, then in another run
+change back to the old pressure before propagation.
+Withdrawal before binding retains the original reference. Reversal after
+binding starts another load stage. Check boundary revisions, conditions
+and binding clocks, untouched axes, applied and requested targets,
+reference cell, actual external-work gradient against an independent
+calculation, first piston half-step and subsequent cell. Count one binding
+per effective change. Check that no old graph applies a stale load.
+Compare each case with a continuous control performing the same scientific
+actions. An equivalent edit from 0.3 GPa to 3000 bar preserves the
+original reference throughout.
+
+**P02 and R06c established masses.** In classical NPH, create the piston
+at 300 K, cool the piston bath to zero, then hold at zero or reheat.
+Exercise a periodic save and a copied-state production start. For PIMD
+NPT and NPH, start with four populated beads, no initializer and no
+explicit ring reference. Change the bath from 300 to 600 K. Include
+constant-temperature and explicit-reference controls. Save, exit,
+resume, advance and save again. Verify the original `W` and `R`, chains,
+reference data and first updates against continuous controls. Require a
+positive reference for new masses. In R06c verify the binding inputs for
+each mass separately, including an absent ring reference.
+
+### R04a. Fresh trajectory startup
+
+Exercise [S08](docs/architecture.md#r04a-fresh-trajectory-startup) through
+public calls. For each correctable rejection, check unchanged state, clocks,
+random streams, attempts and history. Correct the input on the same
+driver and compare with a correctly configured first run from the same
+inputs and seeds.
+
+| Workflow | Required evidence |
+| --- | --- |
+| P02, PIMD MTK NPT and NPH | Call `initialize()` with `RingPolymerExtension(P=4)` and an empty initializer list, with and without `trajectory_seed`. Require a diagnostic naming the missing initializer. Append `RingPolymerInitializer()` and compare first-step bead positions, momenta and the next noise draw where applicable. Also start from populated beads without resampling. |
+| P02, standalone MC | Omit the temperature separately at `initialize()`, first `step()` and first `run(1)`. Set `target_temp` to 300 K and compare the first sweep, attempts, acceptance decisions, spins and next draw. Verify that `run(0)` neither starts sampling nor advances progress. |
+| R04a, NVE with Maxwell initialization | Call `initialize()` with `MaxwellBoltzmannDistribution()` and no context temperature. Reject during preflight before drawing velocities. Set `sim.context.target_temp` to 300 K, retry and compare momenta and the first step. |
+| Resource staging | Exercise an allocation failure before scientific initialization. Check that temporary resources can be released safely and the retry matches the control. Uncertain cleanup requires a lock. |
+| Partial startup or first attempt | Check a failure to open a `TableLogger` file after velocity initialization and a model error during the first MC trial. Even at zero completed steps or sweeps, preserve the first error and reject reinitialization, preparation, continuation and saving where exposed. Check the same lock for a failing custom initializer with unknown effects. |
+| Minimization | Compare a first FIRE iteration via `step()` and `run(1)` from a nonconverged structure. For an initially converged structure verify that `run(1)` reports zero iterations. |
+| Recovery | Keep initializers configured where supported. Save to disk, exit and resume in a fresh process. Compare the first resumed update and next random or deposition event with a continuous run. Check for zero startup draws and no repeated step-zero history on resume. |
+
+Use P07c to check scope before startup and restore writes. Separate the
+initialization triggered by transitional first entry from resource work.
+Verify `start` initializes once. In P08 compare explicit `sim.prepare()`
+and implicit planning, clearing, warmup and recapture. On initialized and
+resumed drivers verify that resource work preserves scientific fields,
+clocks, draws, attempts and history. Include pending targets and pressure
+bindings on pressure paths once the corresponding R05 work is in place.
+Repeat applicable checks for R06b streams and R06c recovery. In R07b
+reject a known infeasible budget before scientific writes or draws.
+
+In M03 exercise two separate failures on two GPUs. First reject one rank
+at preflight. Then let all ranks pass preflight but fail an allocation on
+one rank during staging while its peer is ready. In both cases verify zero
+draws, trajectory writes and step-zero commits on every rank. Check that
+all ranks discard staged resources and agree before retry. Compare a safe
+retry with a clean start. Lock the trajectory across ranks if cleanup or
+the absence of scientific effects is uncertain.
+
+### R06. Self-describing checkpoints
+
+Use [S08](docs/architecture.md#r06-self-describing-checkpoints) for the
+target interface. Check deterministic NVE first after R06a and R04.
+Compare four paths on real storage with the same inputs and subsequent
+external commands. Run continuously, save and continue in process, save
+and exit then `resume` in a new process, and repeat the save and restart.
+For example, compare 8 + 12 steps with 20 continuous steps, then cut the
+last 12 steps again. Verify that saving changes no scientific state or
+event and does not evaluate a live model. Preserve MD step, MC sweep and
+attempt, and optimizer iteration semantics independently.
+
+#### Reconstruction and evidence
+
+1. Inspect dependencies, budgets and frame data without model or GPU
+   imports. Supply only verified bindings and execution settings to
+   `resume`. Require a new private driver. Repeat with matching `expect`,
+   trajectory ID and generation. Confirm both reconstruct the archived
+   program. Repeat the [three NPT production starts](#p02-driver-npz-checkpoints)
+   with R06 checkpoints and resume without replaying equilibration.
+   Use `fork` to test explicit transfers
+   of compatible piston, chain and reference state versus a new piston.
+   Check the new trajectory ID, parent and unchanged original.
+2. Verify schema and producer versions, units, physical cell, periodicity,
+   ordered atom IDs per axis, named slots, aliases and independent storage.
+   Compare each required field and operation to an independent list,
+   physical formula, event table or continuous reference. Exercise delayed
+   reads beyond the first step. Demonstrate equivalent reconstruction or
+   complete overwrite before any read for omitted persistent values.
+3. Compare the saved boundary, first resumed update, next scheduled event
+   and short-window endpoint. Check driver and conditions clocks, counters,
+   controls, next draws, histories and first consumption of retained force
+   packets. Distinguish loading, preparation, first kick and first commit
+   in the model call counts. No startup draws, repeated updates, deposits
+   or reevaluation of retained packets. Apply [scientific acceptance](#scientific-acceptance)
+   to energy, force, virial and ensemble observables.
+4. Try a missing model, changed weights at the same path, a different force
+   backend, incompatible chain length, changed fixed weight, missing
+   callback implementation or binding, and a wrong replica or generation
+   of the same program. Reject mismatches before applying state. Name the
+   offending field or operation. Accept identical model content at a new
+   path. Reject an attempt to reuse a live mutable plugin. After failed
+   reconstruction, verify the caller's objects, streams and outputs remain
+   untouched. Qualify execution changes separately from S09 redistribution.
+
+#### Scientific controls and stopping
+
+- Repeat the [stateful pressure updates](#p02-driver-npz-checkpoints) with
+  R06 checkpoints. Apply the R05 binding rules, the
+  [directional pressure cases](#nonhydrostatic-npt-restart) and the S10
+  weight example. Read at 0.2, change to 0.6 and read again before saving.
+  With `expect` specifying initial 0.2, resume at 0.6 and check the next
+  control. Verify a pending external command and a previously consumed
+  command at the same step. Check waiting for missing input and consumption
+  exactly once, including after a second restart.
+- For P02 and R06c use two embedded MC updaters with different cadences.
+  Compare separate samplers and streams, a shared sampler, and only a
+  shared attempt stream. Check draws, attempts and acceptance decisions
+  against each matching control. Reject accidental sharing or splitting
+  before applying state. R06c reconstructs these relationships and saves
+  each history once. Check that stored cumulative energy is available
+  before the next decision when required.
+- For FIRE, save a nonconverged run at iteration 8 with `fmax=0.01`.
+  Resume without specifying the threshold again. Match the uninterrupted
+  stopping iteration, generalized force, active degrees of freedom, scale,
+  units, comparison, optimizer state and stop reason. Use a separate 0.05
+  control where that criterion stops earlier. Adding budget after
+  convergence must produce zero new iterations. Tighten the criterion
+  through an explicit new stage. Also save after a direct `step()` without
+  a criterion and require a choice before convergence testing.
+
+#### Publication, output and storage
+
+- On normal files independently recompute byte lengths and digests for
+  both metadata and payloads from the specified byte ranges. Compare
+  block bytes to manifest entries and manifest bytes to the publication
+  record. Observe that candidate validation and reading each perform
+  both comparisons. An incomplete transfer must be rejected, but a parse
+  error alone cannot establish integrity checking.
+- Run [S10 publication failures](docs/architecture.md#s10-evidence-and-release-decisions)
+  at validation, writing and final switch. Check locking and recovery of
+  the last trusted generation in a fresh process. Separately lose the
+  confirmation of a completed switch. Resolve from the authoritative
+  record or reject if unverifiable. Test a second queued job with a stale
+  generation. No implicit overwrite or rollback.
+- With output every 20 steps, save at 900 and finish normally at 980.
+  Require four later records while the recovery point stays at 900.
+  Separately fail required output at 1000. Resume from 900 with a new
+  segment starting at 920. Verify the old files remain intact. Repeat
+  explicit rollback twice with distinct published generations. Verify
+  the chosen scientific parent, expected current generation, intact
+  selected prefix and no missing or duplicate records. During cleanup
+  check active readers, pinned and expired references, retained output
+  indexes and disk peak with a candidate present.
+- Check export declarations before allocating payloads. Measure actual
+  staging for static fields and growing histories. Check bounded transfer,
+  validation and restore buffers, host and pinned peaks and save stalls under
+  the S11 budget. In M07 verify direct assigned reads and a single
+  publication after parallel shards. Check generation, clocks, replicated
+  fields and partition agreement including empty partitions, exact ID
+  coverage and field alignment after migration. A failed shard or final
+  publication stops the group. Verify fresh-process recovery on the
+  original layout and backend before qualifying layout changes.
 
 ### Checks by task
 
@@ -171,15 +406,16 @@ operation is exercised, its expected outcome, observations and limitations.
 
 | Tasks | Workflow and required checks |
 | --- | --- |
-| R05, R06c | Attach a stateless momentum control every 100 steps. Save at 80 and compare step 81, step 100 and the following force. Verify stable identity, rule version, parameters, phase, relative order and cadence independently of private history. Check repeated registrations of a shared owner and one history save and restore per owner. Missing registration, interval 200 or reordered dependent operations must fail before restore writes. Allow a changed read-only log. Allow ordinary runs with opaque callbacks. If their effects or required identities are unknown, reject full checkpointing before writing a candidate. |
+| R05 | Attach a stateless momentum control every 100 steps. Check step 81, step 100 and the following force. Verify stable identity, rule version, parameters, phase, relative order and cadence independently of private history. Check repeated registrations of a shared owner, a changed read-only log and checked execution with opaque callbacks. |
+| R06c with R05 | Save at 80 and repeat the R05 checks after automatic resume without reattaching. Verify one history save and restore per owner. Reject a missing implementation or explicit `expect` with an omitted control, interval 200 or reordered dependent operations before applying state. Allow a changed read-only log. If effects or required identities are unknown, reject full checkpointing before writing a candidate. |
 | P02, R02, R04, P15 | Co-schedule deposition, observation and save. Give updaters and history hooks the candidate step `k + 1`, time `t + dt` and resolved conditions with their own clock. Public progress stays at `k`, `t` until all commits succeed. Verify a single deposition before observation and a single publication after required output. Commit failure suppresses observation and save. Output failure preserves completed progress. Both lock the trajectory and require fresh recovery from the last trusted file. Cover bundled sampling through cutover. Extra NVT logging or a rejected MC trial must leave committed model history unchanged. The rejected attempt still consumes its draws and attempt number. |
 | R02, R03, R05, M03, M04, M06 | Verify `sim.get_forces()` returns an independent weighted total on the sole or declared default route. Check explicit `route`, unscaled named `component`, ambiguity rejection and valid pre-deposition packet reuse without reevaluation or deposition. At startup match model identity, numerical settings, timestep and event order across ranks. All ranks join reads that may trigger evaluation in the same order. Move one boundary atom between runs without rebuilding. First use a validated communication reference, then repeat with each real model. Compare owned forces by global ID and global pressure with one GPU for NEP and HotPP separately. A single writer consumes delivered snapshots only. |
 | P07a1–P07a5, R06a | Check `state.local.n_owned` for atom storage, `state.n_global` for global normalization and distinct model input counts. Use the core field description for ownership, axes, aliases and cache dependencies. Check one backing store during migration, independent copies with shared slots preserved, binding, invalidation and same-layout restart. Verify the aggregate without forwarding aliases or communication setup. |
 | P05, R01, R02, R03 | Run the same single-GPU large-cell NVE Verlet sequence with real NEP and a real HotPP backend. Compare each to its own corrected baseline and independent numerical reference. Include normal output, a save and fresh-process restart on the verified route, model calls, copies, waits and complete steps. Freeze the shared boundary only after both pass without rewriting the integrator. This early check leaves formal model qualification to P10 and P12–P14. Check `2n` force uses and `n + 1` evaluations only under the [S10 cold-start assumptions](docs/architecture.md#s10-evidence-and-release-decisions). |
-| P07a, P08, M01, M02 | Retain the State handle and reacquire arrays and slices at callback entry, after direct steps, first and segmented runs, prepare, clearing, restoration and rebinding. Compare automatic and explicit preparation, supported public edits and independent snapshots. Check unequal owned counts and relocate atoms by ID after equal-size migration. |
+| P07a, P08, M01, M02 | Retain the State handle within each driver. Reacquire arrays and slices at callback entry, after direct steps, first and segmented runs, prepare, clearing, restoration and rebinding. Compare automatic and explicit preparation, supported public edits and independent snapshots. Check unequal owned counts and relocate atoms by ID after equal-size migration. |
 | R07b–R07e | For `auto`, `performance` and `memory`, screen known infeasibility before initialization draws, step-zero history or restore writes. Confirm at binding. Under the same per-GPU budget, track cold start, warmup, capture, ordinary steps, rebuild, save, fresh same-backend and same-layout restart through the first resumed step, clearing, replanning and exit. Count simultaneous allocations per phase, including old and new buffers. Report costs outside the estimate. Verify actual transitions separately from execution policy. Lock after partial failures. Record a safe stop separately from a successful fallback. |
 | P18 | Record a decision for each affected combination of model, force backend, precision, ensemble, hardware, topology, execution path, storage plan and enabled optimizations. Verify the actual selected path and each supported restart transition. Preserve the validated reference when a dependent path fails. Follow the [five-stage workflow](CONTRIBUTING.md#coordinate-across-sessions). |
-| P05, P06, R05, R06c, P18 | Apply all relevant levels of [scientific acceptance](#scientific-acceptance). Include [both pressure binding phases](#nonhydrostatic-npt-restart) for affected NPT paths. |
+| P05, P06, R05, R06c, P18 | Apply all relevant levels of [scientific acceptance](#scientific-acceptance). Use the [P02 pressure controls](#p02-driver-npz-checkpoints) and [nonhydrostatic pressure cases](#nonhydrostatic-npt-restart) for the relevant stage on affected NPT paths. |
 
 ## Test Modules
 

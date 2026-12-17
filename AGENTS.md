@@ -1,5 +1,20 @@
 # Repository Instructions
 
+## Independent PR review
+
+- Follow the [review scope and stopping rule](CONTRIBUTING.md#review-scope-and-stopping-rule).
+  Check the actual base and head, the task's acceptance criteria, current
+  guarantees and affected callers. Apply future requirements at their assigned
+  stage. Pass the same scope and stopping rule to delegated reviewers.
+- Block on an unmet current requirement or a regression. Include existing
+  defects that defeat the task. Identify the supported trigger, evidence and
+  impact. Report missing required evidence separately. Record permitted safe
+  limits, unrelated defects and later work separately from blockers.
+- After fixes, recheck the findings, the changes since review and affected
+  workflows. Once required checks are satisfied and no blocker remains,
+  report that conclusion and stop. Zero findings is a valid outcome.
+  Expand only for relevant changes, new evidence or an explicit wider review.
+
 ## Sampling branch and portable skills
 
 - Native sampling lives in `pydyn.bias`; use `agents/skills/pydyn-sampling`
@@ -52,21 +67,33 @@
 
 ## Complete driver checkpoints
 
-- Use a versioned NPZ with typed arrays and JSON for single-file checkpoints.
+- P02 uses [one driver NPZ](docs/architecture.md#p02-driver-npz-checkpoints)
+  for complete restart, including enhanced sampling. Remove the separate
+  paired MD and sampling reader and writer. Keep pyGAS history and its
+  force packet with declared physical model and controller state. Check
+  bias hook order and explicit ring `T_ref` before changing live state.
+  Retain current pressure binding behavior until the R05 change.
+- Under R04a and R05, preparation and recapture preserve all scientific
+  state, including pending loads. In R06, `resume` reconstructs the saved
+  program in a new private driver. Optional expectations only check intent.
+  Use the owners' live fields, one history per owner and the S08 protocol
+  for immutable blocks, publication and output retention.
+- For current single-file checkpoints use versioned NPZ, typed arrays and JSON.
   Compare force routes, model contents, scientific configuration and shared slots
   before applying the saved state. Use the existing paired component methods.
   Save stateful physical providers once across all their routes and reject
-  checkpoints missing their history. Under S03 and S08 compare all operations
+  checkpoints missing their history. FIRE initializes observers before
+  restoring their history. Preserve State identity within one driver,
+  stop on partial load and skip startup initializers on restore.
+  The file must never choose executable code.
+- For R05 and R06 under S03 and S08 compare all operations
   affecting future evolution, including stateless callbacks, by stable identity,
   versioned rule, parameters, phase, order, cadence and sharing. Exclude
   declared read-only output from that comparison. Save private history once
   per owner. Opaque callbacks may run with checks, but unknown effects or
   missing scientific identity preclude a complete checkpoint. Reject the
   request before writing and mismatches before applying saved state.
-  FIRE initializes observers before restoring their history. Match fixed
-  real-valued controls and controller initial settings by exact value.
-  Preserve State identity, fail closed after a partial component load, and skip
-  startup initializers on restore. The file must never choose executable code.
+  Match fixed real-valued controls and controller initial settings by exact value.
 - Under S08, keep the original force backend and scientific settings on
   restart. Allow only qualified changes of execution mode, fusion or memory
   planning. Verify actual source and target routes, versioned storage plan
@@ -89,7 +116,8 @@
   Replace the destination atomically. Restored built-in output uses new segments
   and the original global sampling cadence. Reserve one segment per writer,
   including outputs registered after restore, before opening or writing it.
-  Reopen the same segment across FIRE runs. Preserve specialized restart APIs.
+  Reopen the same segment across FIRE runs. Keep specialized exports
+  distinct from a complete R06 restart.
 - Verify continuation using a real file and a fresh interpreter against a
   continuous trajectory. Check the first continued step, the predefined
   short-window endpoint and the next control, random or deposition event
@@ -347,8 +375,10 @@
   zero-momentum dummy. Preserve compatible chain history during ensemble switches.
   Use only schedules on the piston's active stress components when binding
   reference-cell work, selecting the pressure drive and reporting static energy.
-  In the same driver a changed static target starts a new stage at the next
-  step's initial cell. Rebuild its reference work once, preserving particle
+  P02 and P06 record the current implicit static load binding on preparation.
+  Under R05, bind a changed static target at the next propagation entry
+  or explicitly at a completed boundary. Preparation must leave it pending.
+  Rebuild its reference work once at binding, preserving particle
   state, piston inertia and momentum, and thermostat chains. A scheduled active
   target uses the current step's stress. A new driver adopting a copied piston must validate the saved
   static binding against the requested active targets before initialization writes.
