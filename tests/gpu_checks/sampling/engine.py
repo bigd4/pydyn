@@ -20,8 +20,15 @@ from .models import STRUCTURE
 
 
 class HarmonicPair(ForceModel):
-    """U = k/2 * (MIC distance - r0)^2, k=1 eV/A^2, r0=1.1 A."""
+    """U = k/2 * (MIC distance - r0)^2, k=1 eV/A^2, r0 defaults to 1.1 A."""
     implemented_properties = [POTENTIAL_ENERGY, FORCES, VIRIAL]
+
+    def __init__(self, r0=1.1):
+        super().__init__()
+        self.r0 = r0
+
+    def checkpoint_identity(self):
+        return {"k": 1.0, "r0": self.r0, "image": "MIC"}
 
     def compute(self, state, context, properties=None):
         properties, needed = self.begin_compute(state, context, properties)
@@ -31,22 +38,21 @@ class HarmonicPair(ForceModel):
         frac = delta @ cp.linalg.inv(state.box)
         delta = (frac - cp.rint(frac)) @ state.box
         distance = cp.linalg.norm(delta)
-        gradient = (distance - 1.1) * delta / distance
-        self.results = {POTENTIAL_ENERGY: 0.5 * (distance - 1.1)**2,
+        gradient = (distance - self.r0) * delta / distance
+        self.results = {POTENTIAL_ENERGY: 0.5 * (distance - self.r0)**2,
                         FORCES: cp.stack((gradient, -gradient)),
                         VIRIAL: -cp.outer(delta, gradient)}
 
 
-PHYSICAL_ID = "engineering-harmonic-pair:k=1eV/A2:r0=1.1A:MIC:v1"
 ENSEMBLES = ("nve", "nvt", "berendsen", "npt")
 
 
-def make_sim(artifact, config, ensemble="nve", log_dir=None, observers=None):
+def make_sim(artifact, config, ensemble="nve", log_dir=None, observers=None, *, r0=1.1):
     state = State()
     state.from_atoms(read(STRUCTURE))
     # Direct PyDyn momentum units, not ASE's implicit time units.
     state.p = cp.asarray([[0.3, 0.2, 0.1], [-0.3, -0.2, -0.1]], dtype=cp.float64)
-    physical = HarmonicPair()
+    physical = HarmonicPair(r0)
     bias = PyGASForceModel(artifact, config, CudaNeighborList(2, 8, 3.0), log_dir=log_dir)
     evaluator = BiasedForceEvaluator(ForceEvaluator.from_model(physical), bias)
     if ensemble == "nve":

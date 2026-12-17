@@ -66,8 +66,16 @@ def test_frontend_notebook_run_all(profile, tmp_path):
         from ase.build import bulk
         from ase.io import write
         from examples.nep_sampling import MeanDistanceUmbrella
-        structure = tmp_path / 'gan.xyz'
-        write(structure, bulk('GaN', 'wurtzite', a=3.19, c=5.19) * (5, 5, 3))
+        from pydyn.forces import NEPForceModel
+        symbols = NEPForceModel(model, library=library).symbols
+        if symbols == ['Si']:
+            atoms = bulk('Si', 'diamond', a=5.43, cubic=True) * (4, 4, 4)
+        elif {'Ga', 'N'}.issubset(symbols):
+            atoms = bulk('GaN', 'wurtzite', a=3.19, c=5.19) * (5, 5, 3)
+        else:
+            pytest.skip('The notebook fixture requires Si or Ga/N NEP weights')
+        structure = tmp_path / 'structure.xyz'
+        write(structure, atoms)
         artifact = tmp_path / 'original.pt'
         torch.jit.save(torch.jit.script(MeanDistanceUmbrella(2., .2)), str(artifact))
         config = tmp_path / 'sampling.json'
@@ -102,9 +110,10 @@ assert (OUTPUT / "thermo.csv").is_file()
 assert (OUTPUT / "final.xyz").is_file()
 assert (OUTPUT / "thermodynamics.png").is_file()
 assert sim._execution_plan is None
+from pydyn.checkpoint import read_checkpoint_frame
+assert read_checkpoint_frame(OUTPUT / "checkpoint.npz").step == STEPS
 if PROFILE == "nep_sampling":
     assert report["execution_type"] == "resident", report
-    assert (OUTPUT / "checkpoint.json").is_file()
     assert bias.runtime.last_step == STEPS
 '''))
     client = NotebookClient(notebook, km=manager, timeout=300,

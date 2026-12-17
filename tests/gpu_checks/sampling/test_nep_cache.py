@@ -13,8 +13,7 @@ from pydyn.dynamics.ensembles.barostat import BarostatConfig
 from pydyn.forces import ForceEvaluator, NEPForceModel
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
 from pydyn.neighbors import SharedNeighborList
-from pydyn.bias import (SamplingConfig, PyGASForceModel, BiasedForceEvaluator,
-                            save_checkpoint, load_checkpoint)
+from pydyn.bias import SamplingConfig, PyGASForceModel, BiasedForceEvaluator
 from .models import PairMetaD
 
 
@@ -79,10 +78,10 @@ def test_nep_metad_npt_cache_and_restart(tmp_path, repeat):
         cp.testing.assert_array_equal(packet[prop], physical.results[prop] + bias.results[prop])
     assert physical.evaluation_count == calls
     cp.testing.assert_array_equal(physical.results["forces"], owned_force)
-    path = save_checkpoint(sim, bias, tmp_path / "nep.json", physical_id="GaN-cache-test")
+    path = sim.save_checkpoint(tmp_path / "nep.npz")
     sim.run(2)
     resumed, next_bias, _ = make()
-    load_checkpoint(resumed, next_bias, path, physical_id="GaN-cache-test")
+    resumed.restore_checkpoint(path)
     resumed.run(2)
     for field in ("r", "p", "box"):
         cp.testing.assert_allclose(getattr(sim.state, field), getattr(resumed.state, field),

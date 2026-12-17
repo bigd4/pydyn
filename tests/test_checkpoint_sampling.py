@@ -8,13 +8,12 @@ import numpy as np
 import pytest
 
 
-@pytest.mark.parametrize("kind", ["mc", "embedded", "mc_owners", "metad", "metad_legacy", "umbrella"])
+@pytest.mark.parametrize("kind", [
+    "mc", "embedded", "mc_owners", "metad", "metad_legacy", "metad_restraint", "umbrella",
+])
 def test_sampling_checkpoint_continues_in_fresh_process(tmp_path, kind):
     root = Path(__file__).resolve().parents[1]
-    legs = ["continuous", "prefix", "resume"]
-    if kind == "metad":
-        legs.append("dedicated")
-    for leg in legs:
+    for leg in ("continuous", "prefix", "resume"):
         result = subprocess.run(
             [
                 sys.executable, "-m", "tests.checkpoint_workers.sampling",
@@ -47,10 +46,6 @@ def test_sampling_checkpoint_continues_in_fresh_process(tmp_path, kind):
         if kind.startswith("metad"):
             assert resume["step"][0] == 5
             np.testing.assert_array_equal(resume["deposits"], [2, 3, 3, 4])
-        if kind == "metad":
-            with np.load(tmp_path / "dedicated.npz", allow_pickle=False) as dedicated:
-                for key in resume.files:
-                    np.testing.assert_array_equal(dedicated[key], resume[key], err_msg=key)
 
     if kind.startswith("metad"):
         for name in ("GASCVsteps.txt", "GASCVlog.txt", "GASGaussian.txt"):

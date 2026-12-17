@@ -3,22 +3,21 @@ import cupy as cp
 import pytest
 from .test_resident_execution import factory, compare
 from pydyn.dynamics.compiler import PointwiseOp, PointwiseProgram, Store, field, timestep, exp
-from pydyn.bias import save_checkpoint, load_checkpoint
 
 
-def operator(kind='momentum'):
+def operator(kind='momentum', *, damping=.1):
     if kind == 'position':
         stores = (Store('r', field('r') + .02*timestep()*field('p')/field('m')),)
     elif kind == 'ordered':
-        stores = (Store('p', field('p')*exp(-.1*timestep())),
+        stores = (Store('p', field('p')*exp(-damping*timestep())),
                   Store('r', field('r') + .02*timestep()*field('p')/field('m')))
     else:
-        stores = (Store('p', field('p')*exp(-.1*timestep())),)
+        stores = (Store('p', field('p')*exp(-damping*timestep())),)
     return PointwiseOp(PointwiseProgram(stores), label=kind)
 
 
-def insert(sim, kind='momentum', scales=(.3,)):
-    sim.ensemble.op_list[4:4] = [(operator(kind), scale) for scale in scales]
+def insert(sim, kind='momentum', scales=(.3,), *, damping=.1):
+    sim.ensemble.op_list[4:4] = [(operator(kind, damping=damping), scale) for scale in scales]
 
 
 @pytest.mark.parametrize('kind,scales', [('momentum',(.3,)), ('position',(.7,)),
@@ -48,9 +47,17 @@ def test_pointwise_restart_rebind_and_nondefault_stream(factory,tmp_path):
     a,b=factory(ramp=True),factory(ramp=True)
     for sim,_,_ in (a,b):insert(sim,'ordered')
     b[0].prepare(backend='device');a[0].run(2);b[0].run(2)
-    path=save_checkpoint(b[0],b[1],tmp_path/'pointwise.json',physical_id='pointwise')
+    path = b[0].save_checkpoint(tmp_path / "pointwise.npz")
+    # A resumed input script can change the damping while keeping the label and order.
+    wrong, bias, _ = factory(ramp=True)
+    insert(wrong, 'ordered', damping=.2)
+    initial = wrong.state.r.copy()
+    with pytest.raises(ValueError, match=r"parameters\.statements"):
+        wrong.restore_checkpoint(path)
+    assert wrong.step_count == 0 and bias.runtime.model_calls == 0
+    cp.testing.assert_array_equal(wrong.state.r, initial)
     c=factory(ramp=True);insert(c[0],'ordered')
-    load_checkpoint(c[0],c[1],path,physical_id='pointwise')
+    c[0].restore_checkpoint(path)
     assert c[0]._execution_plan is None
     c[0].prepare(backend='device')
     ready=cp.cuda.get_current_stream().record()

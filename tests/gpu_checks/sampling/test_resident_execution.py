@@ -1,5 +1,4 @@
 """True Torch/CuPy/native checks; private NEP artifacts are supplied externally."""
-import json
 import os
 import gc
 import cupy as cp
@@ -8,12 +7,13 @@ import pytest
 import torch
 from ase.build import bulk
 from pydyn import State, SimulationContext, TargetStress
+from pydyn.checkpoint import read_checkpoint_frame
 from pydyn.dynamics import Simulation, MTTKNPT
 from pydyn.dynamics.ensembles.barostat import BarostatConfig
 from pydyn.forces import ForceEvaluator, NEPForceModel
 from pydyn.neighbors import SharedNeighborList
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
-from pydyn.bias import SamplingConfig, PyGASForceModel, BiasedForceEvaluator, save_checkpoint, load_checkpoint
+from pydyn.bias import SamplingConfig, PyGASForceModel, BiasedForceEvaluator
 from examples.nep_sampling import MeanDistanceUmbrella
 
 
@@ -81,10 +81,9 @@ def test_native_step_checkpoint_and_state_boundary(factory,tmp_path,ramp):
     a[0].initialize();b[0].prepare(backend='device')
     assert b[0]._execution_plan.execution_type=='resident'
     a[0].run(2);b[0].step();b[0].step();compare(a,b)
-    path=tmp_path/'checkpoint.json'
-    save_checkpoint(b[0],b[1],path,physical_id='fixture')
+    path = b[0].save_checkpoint(tmp_path / "checkpoint.npz")
     c=factory(ramp=ramp)
-    load_checkpoint(c[0],c[1],path,physical_id='fixture')
+    c[0].restore_checkpoint(path)
     assert c[0]._execution_plan is None
     a[0].run(2);b[0].run(2);c[0].run(2)
     compare(a,b);compare(b,c)
@@ -142,15 +141,17 @@ def test_native_geometry_edits_publish_before_observers_and_clear(factory,tmp_pa
     calls=[]
     def move(s):s.state.r[0,0]+=.002
     def read(s):
-        # Reading forces/checkpoint after the preceding mutation is a supported
-        # boundary, not an unnotified in-step geometry modification.
+        # The next observer and the scheduled checkpoint see the published edit.
         s.ensemble.force_evaluator.compute(s.state,s.conditions,properties=['forces'])
-        save_checkpoint(s,bias,tmp_path/'callback.json',physical_id='fixture')
         calls.append(s.step_count)
     sim.observers=[move,read]
+    path = tmp_path / "callback.npz"
+    sim.checkpoint_every(1, path)
     sim.prepare(backend='device');sim.run(2)
     assert calls==[1,2] and bias.runtime.revision==3
-    assert json.loads((tmp_path/'callback.json').read_text())['step'] == 2
+    frame = read_checkpoint_frame(path)
+    assert frame.step == 2
+    np.testing.assert_array_equal(frame.positions, cp.asnumpy(sim.state.r))
     sim.state.r[0,0]+=.003
     sim.prepare(False)
     sim.observers=[]

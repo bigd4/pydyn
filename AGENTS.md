@@ -83,14 +83,19 @@
   trajectory and preserve the last trusted generation.
 - Read back the completed temporary NPZ and stage its configuration, core and
   driver progress before replacement. Never run live owner load methods to
-  validate a save. Defer observer-requested component and paired manifests
+  validate a save. Defer observer-requested component manifests
   until required output and deferred force checks succeed. A failed save
   disables stepping, preparation and further saves. Notify each registered
   error handler once, retaining the first exception across cleanup.
-- Share MD condition clocks, applied targets and piston validation between
-  driver and paired saves. Stage before publication and restore. Keep a
-  requested pressure change pending until its normal binding boundary.
-- For NPZ and paired MD v2, match exact built-in extension owners by all
+- Use the driver NPZ for complete biased MD restarts. Preserve the committed
+  history and pre-deposition packet for each bias, declared physical model
+  history and controller progress. Check bias identities in hook order before
+  writing live state. Keep sampling output in new segments.
+- Stage MD condition clocks, applied targets and piston state before publication
+  and restore. Keep a requested pressure change pending until its normal binding
+  boundary. Check explicit ring and initializer references independently
+  against the saved `T_ref` before applying any state.
+- For NPZ, match exact built-in extension owners by all
   named slots, aliases, type and state contract. Keep descriptor and payload
   aligned through staging and restore. Preserve operator, hook, updater and
   unknown-owner order. Stage unaliased generated chains and pistons on a
@@ -98,9 +103,9 @@
 - Check built-in MTK masses against the saved chain reference temperature
   and, for bead pistons, the independent ring inertia binding. Never infer
   either from a later bath. Keep new-piston temperature guards.
-- Paired MD cannot carry observer callback history. Reject such registrations
-  before writing any pair candidate or applying a pair. Use driver NPZ instead.
-  Match embedded MC sampler and attempt-stream sharing before loading history.
+- Match embedded MC sampler and attempt-stream sharing before loading history.
+- Match built-in pointwise programs by ordered stores, operations and exact
+  constants. Keep compiled kernels and device resources out of checkpoints.
 - Preserve the first exception in frontend examples. Clear the execution
   plan only on success. Cleanup errors still propagate after successful work.
 - Check PIMD initializer presence before seeded wrapping and standalone MC
@@ -121,7 +126,8 @@
   Replace the destination atomically. Restored built-in output uses new segments
   and the original global sampling cadence. Reserve one segment per writer,
   including outputs registered after restore, before opening or writing it.
-  Reopen the same segment across FIRE runs. Preserve specialized restart APIs.
+  Reopen the same segment across FIRE runs. Keep specialized exports
+  distinct from a complete R06 restart.
 - Verify continuation using a real file and a fresh interpreter against a
   continuous trajectory. Check the first continued step, the predefined
   short-window endpoint and the next control, random or deposition event

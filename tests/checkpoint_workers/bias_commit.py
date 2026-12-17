@@ -1,7 +1,6 @@
-"""Exercise an interrupted paired pyGAS save and fresh-process continuation."""
+"""Exercise an interrupted pyGAS run and fresh-process continuation."""
 
 import argparse
-import json
 import os
 from pathlib import Path
 from unittest.mock import patch
@@ -9,8 +8,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from pydyn.bias import load_checkpoint
-from pydyn.bias.integrations.pydyn_checkpoint import PairedCheckpointWriter
+from pydyn.checkpoint import read_checkpoint_frame
 from .sampling import make_metad
 
 
@@ -21,6 +19,10 @@ class History:
         self.capacity = capacity
         self.times = []
         self.errors = []
+
+    def checkpoint_config(self):
+        # The next job can supply a larger buffer for the same history.
+        return {}
 
     def after_step(self, sim, candidate):
         assert candidate.conditions is sim.conditions
@@ -42,7 +44,7 @@ class History:
 
 
 def main(root, failure, resume):
-    checkpoint = root / "pair.json"
+    checkpoint = root / "latest.npz"
     frames = []
     if not resume:
         # The uninterrupted trajectory also creates the frozen TorchScript file.
@@ -57,8 +59,7 @@ def main(root, failure, resume):
     sim, bias = make_metad(root, segment, frames)
     history = History(3 if failure == "commit" and not resume else 4)
     sim.hooks.append(history)
-    sim.observers.insert(0, PairedCheckpointWriter(
-        bias, checkpoint, physical_id="ASE-EMT", interval=2))
+    sim.checkpoint_every(2, checkpoint)
     events = []
 
     def output(driver):
@@ -69,7 +70,7 @@ def main(root, failure, resume):
         if step == 2:
             assert not checkpoint.exists()
         else:
-            assert json.loads(checkpoint.read_text())["step"] == 2
+            assert read_checkpoint_frame(checkpoint).step == 2
         events.append(("observe", step))
         if failure == "observer" and not resume and step == 4:
             (root / "unavailable" / "data").write_text(str(step))
@@ -84,7 +85,7 @@ def main(root, failure, resume):
         return result
 
     if resume:
-        load_checkpoint(sim, bias, checkpoint, physical_id="ASE-EMT")
+        sim.restore_checkpoint(checkpoint)
         assert sim.step_count == bias.runtime.last_step == len(history.times) == 2
         assert bias.runtime.model_calls == 0
         sim.prepare()
@@ -92,7 +93,7 @@ def main(root, failure, resume):
             sim.run(2)
         assert events == [("observe", 4), ("publish", 4)]
         assert bias.runtime.model_calls == 2 and not history.errors
-        assert json.loads(checkpoint.read_text())["step"] == 4
+        assert read_checkpoint_frame(checkpoint).step == 4
         assert [frame["step"] for frame in frames] == [3, 4]
         with np.load(root / "control.npz", allow_pickle=False) as control:
             for key in control.files:
@@ -103,9 +104,7 @@ def main(root, failure, resume):
     with patch("os.replace", publish):
         sim.run(2)
         assert events == [("observe", 2), ("publish", 2)]
-        files = json.loads(checkpoint.read_text())["files"]
-        saved = {path: path.read_bytes() for path in
-                 [checkpoint, *(root / item["path"] for item in files.values())]}
+        saved = checkpoint.read_bytes()
         error = OverflowError if failure == "commit" else FileNotFoundError
         with pytest.raises(error) as raised:
             sim.run(3)
@@ -121,7 +120,7 @@ def main(root, failure, resume):
         with pytest.raises(RuntimeError):
             operation()
     assert history.errors == [(raised.value, completed)]
-    assert all(path.read_bytes() == content for path, content in saved.items())
+    assert checkpoint.read_bytes() == saved
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ from pydyn.forces import ForceEvaluator, LinearCombinationForceModel
 from pydyn.forces.properties import POTENTIAL_ENERGY, FORCES, VIRIAL
 from pydyn.bias import PyGASForceModel, SamplingConfig
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
-from .engine import make_sim, HarmonicPair, ENSEMBLES, PHYSICAL_ID
+from .engine import make_sim, HarmonicPair, ENSEMBLES
 from .models import PairCV, PairUmbrella, PairMetaD, PairOPES, fixture_config, MODES
 
 
@@ -27,7 +27,6 @@ def replace_evaluator(sim, evaluator):
 @pytest.mark.parametrize('mode', MODES)
 @pytest.mark.parametrize('ensemble', ENSEMBLES)
 def test_canonical_composition_matches_legacy_and_exact_restart(mode, ensemble, tmp_path):
-    from pydyn.bias import save_checkpoint, load_checkpoint
     model, config = model_for(mode), fixture_config(mode)
     reference, _, _ = make_sim(model, config, ensemble)
     sim, bias, physical = make_sim(model, config, ensemble)
@@ -35,14 +34,14 @@ def test_canonical_composition_matches_legacy_and_exact_restart(mode, ensemble, 
         {'physical': physical, 'bias': bias})))
     reference.run(6)
     sim.run(3)
-    path = save_checkpoint(sim, bias, tmp_path / 'pair.json', physical_id=PHYSICAL_ID)
+    path = sim.save_checkpoint(tmp_path / 'restart.npz')
     sim.run(3)
     for name in ('r', 'p', 'box'):
         cp.testing.assert_array_equal(getattr(sim.state, name), getattr(reference.state, name))
     resumed, next_bias, next_physical = make_sim(model, config, ensemble)
     replace_evaluator(resumed, ForceEvaluator.from_model(LinearCombinationForceModel(
         {'physical': next_physical, 'bias': next_bias})))
-    load_checkpoint(resumed, next_bias, path, physical_id=PHYSICAL_ID)
+    resumed.restore_checkpoint(path)
     resumed.run(3)
     for name in ('r', 'p', 'box'):
         cp.testing.assert_array_equal(getattr(resumed.state, name), getattr(sim.state, name))
@@ -140,22 +139,23 @@ def test_legacy_force_only_physical_registry_still_runs_nve():
         evaluator.validate_properties([POTENTIAL_ENERGY])
 
 
-def test_multiple_bias_histories_survive_common_component_checkpoint(tmp_path):
-    from pydyn.bias import save_checkpoint, load_checkpoint
-    def make():
+def test_multiple_bias_histories_survive_driver_checkpoint(tmp_path):
+    def make(*, reverse_hooks=False):
         sim, first, physical = make_sim(PairMetaD(), fixture_config('metad'), 'npt')
         second = PyGASForceModel(PairMetaD(True), fixture_config('wtmetad'), CudaNeighborList(2, 8, 3.0))
         sim.hooks.append(second)
+        if reverse_hooks:
+            sim.hooks.reverse()
         replace_evaluator(sim, ForceEvaluator.from_model(LinearCombinationForceModel(
             {'physical': physical, 'metad': first, 'wtmetad': second},
             {'physical': 1., 'metad': 0.5, 'wtmetad': -0.2})))
         return sim, first, second
     sim, first, second = make()
     sim.run(3)
-    path = save_checkpoint(sim, first, tmp_path / 'pair.json', physical_id=PHYSICAL_ID)
+    path = sim.save_checkpoint(tmp_path / 'restart.npz')
     sim.run(4)
     resumed, next_first, next_second = make()
-    load_checkpoint(resumed, next_first, path, physical_id=PHYSICAL_ID)
+    resumed.restore_checkpoint(path)
     resumed.run(4)
     for name in ('r', 'p', 'box'):
         cp.testing.assert_array_equal(getattr(sim.state, name), getattr(resumed.state, name))
@@ -166,9 +166,19 @@ def test_multiple_bias_histories_survive_common_component_checkpoint(tmp_path):
     different, other, _ = make()
     different.ensemble.force_evaluator.registry.default_model.set_weights(
         {'physical': 1., 'metad': 0.6, 'wtmetad': -0.2})
-    with pytest.raises(ValueError, match='potential.*mismatch'):
-        load_checkpoint(different, other, path, physical_id=PHYSICAL_ID)
+    with pytest.raises(ValueError, match=r'mismatch.*components\[1\]\[1\]'):
+        different.restore_checkpoint(path)
     assert other.runtime.last_step == -1
+
+    # A rebuilt script may reverse hook registration while retaining force order.
+    wrong, a, b = make(reverse_hooks=True)
+    initial = wrong.state.r.copy()
+    with pytest.raises(ValueError, match=r'mismatch.*sampling\.mode'):
+        wrong.restore_checkpoint(path)
+    assert wrong.step_count == 0 and not wrong.state.has_extension('mttk_barostat')
+    cp.testing.assert_array_equal(wrong.state.r, initial)
+    assert a.runtime.last_step == b.runtime.last_step == -1
+    assert a.runtime.model_calls == b.runtime.model_calls == 0
 
 
 def test_old_sampling_import_preserves_real_torch_module_and_class_identity():
@@ -178,38 +188,6 @@ def test_old_sampling_import_preserves_real_torch_module_and_class_identity():
     assert old is current and old.PyGASForceModel is PyGASForceModel
     assert current.__spec__.name == 'pydyn.bias.integrations.pydyn'
     assert importlib.import_module('pydyn.sampling.base') is importlib.import_module('pydyn.bias.base')
-
-
-def test_original_single_bias_checkpoint_format_remains_readable(tmp_path):
-    import hashlib
-    import json
-    from pydyn.bias import save_checkpoint, load_checkpoint
-    sim, bias, _ = make_sim(PairMetaD(), fixture_config('metad'), 'npt')
-    sim.run(3)
-    path = save_checkpoint(sim, bias, tmp_path / 'pair.json', physical_id=PHYSICAL_ID)
-    manifest = json.loads(path.read_text())
-    md_path = path.parent / manifest['files']['md']['path']
-    md = torch.load(md_path, map_location='cpu', weights_only=True)
-    # Recreate the historical raw-extension payload (before component export).
-    from pydyn.bias.integrations.pydyn_checkpoint import _cpu
-    md['schema'] = 'pydyn-pygas-md-v1'
-    md['time'] = md.pop('progress')['time']
-    md['extensions'] = {name: _cpu(vars(ext)) for name, ext in sim.state.iter_extensions()}
-    del md['signature']['force_routes']
-    torch.save(md, md_path)
-    manifest['files']['md']['sha256'] = hashlib.sha256(md_path.read_bytes()).hexdigest()
-    path.write_text(json.dumps(manifest))
-    sim.run(3)
-    resumed, other, _ = make_sim(PairMetaD(), fixture_config('metad'), 'npt')
-    load_checkpoint(resumed, other, path, physical_id=PHYSICAL_ID)
-    resumed.run(3)
-    for name in ('r', 'p', 'box'):
-        cp.testing.assert_array_equal(getattr(sim.state, name), getattr(resumed.state, name))
-    assert other.runtime.model_calls == 3
-    wrong, wrong_bias, _ = make_sim(PairMetaD(), fixture_config('metad'), 'npt')
-    wrong.ensemble.force_evaluator.registry.default_model.set_weights({'physical': 1., 'bias': 2.})
-    with pytest.raises(ValueError, match='unit composition weights'):
-        load_checkpoint(wrong, wrong_bias, path, physical_id=PHYSICAL_ID)
 
 
 def test_canonical_error_callback_override_is_checked_and_frozen(factory):

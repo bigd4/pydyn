@@ -3,9 +3,8 @@ import cupy as cp
 import pytest
 import torch
 
-from pydyn.bias import BiasRuntime, save_checkpoint, load_checkpoint
 from .models import PairCV, PairUmbrella, PairMetaD, PairOPES, fixture_config, MODES
-from .engine import make_sim, PHYSICAL_ID
+from .engine import make_sim
 
 
 def model_for(mode):
@@ -20,10 +19,10 @@ def test_native_model_is_private_and_restartable(mode, tmp_path):
     before = {name: value.clone() for name, value in model.state_dict().items()}
     sim, bias, _ = make_sim(model, config)
     sim.run(3)
-    path = save_checkpoint(sim, bias, tmp_path / "checkpoint.json", physical_id=PHYSICAL_ID)
+    path = sim.save_checkpoint(tmp_path / "checkpoint.npz")
     sim.run(4)
     resumed, second_bias, _ = make_sim(model_for(mode), config)
-    load_checkpoint(resumed, second_bias, path, physical_id=PHYSICAL_ID)
+    resumed.restore_checkpoint(path)
     resumed.run(4)
     assert cp.array_equal(sim.state.r, resumed.state.r)
     assert cp.array_equal(sim.state.p, resumed.state.p)

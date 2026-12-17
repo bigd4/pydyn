@@ -4,7 +4,6 @@ The CV is the mean length of all directed MIC edges inside the supplied cutoff.
 It is discontinuous at neighbor entry/exit: choose a suitable CV for production.
 """
 import argparse
-import hashlib
 from pathlib import Path
 
 import cupy as cp
@@ -18,7 +17,7 @@ from pydyn.forces.nep_force import NEPForceModel
 from pydyn.forces import ForceEvaluator, LinearCombinationForceModel
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
 from pydyn.neighbors import SharedNeighborList
-from pydyn.bias import SamplingConfig, PyGASForceModel, save_checkpoint
+from pydyn.bias import SamplingConfig, PyGASForceModel
 from pydyn.bias.base.combine import MetaDProcedure
 from pydyn.bias.base.neighbor import PCVectorLB
 
@@ -47,6 +46,7 @@ def main():
     p.add_argument("--max-neighbors", type=int, required=True)
     p.add_argument("--steps", type=int, required=True)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--restart", type=Path, help="Continue a driver NPZ for --steps additional steps")
     p.add_argument("--neighbor-mode", choices=("shared", "pydyn", "gpumd"), default="shared")
     args = p.parse_args()
     if args.stiffness < 0 or args.steps <= 0:
@@ -68,9 +68,10 @@ def main():
             {"physical": physical, "bias": bias}))
     sim = Simulation(state, SimulationContext(target_temp=args.temperature), args.dt,
                      [MaxwellBoltzmannDistribution()], VelocityVerlet(evaluator), hooks=[bias])
+    if args.restart is not None:
+        sim.restore_checkpoint(args.restart)
     sim.run(args.steps)
-    physical_id = "NEP:" + hashlib.sha256(args.model.read_bytes()).hexdigest()
-    save_checkpoint(sim, bias, args.output / "checkpoint.json", physical_id=physical_id)
+    sim.save_checkpoint(args.output / "checkpoint.npz")
     sim.finalize()
     print(f"Completed {sim.step_count} steps; CV={bias.runtime.current['cv_now'].tolist()}")
     if neighbors is not None:

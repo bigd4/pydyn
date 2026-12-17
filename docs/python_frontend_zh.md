@@ -155,23 +155,22 @@ else:
 
 ## 保存与续算
 
-`TrajectoryWriter`、普通 `CheckpointWriter` 和 `state.to_atoms()` 输出原子结构，不包含完整 NPT 链或采样历史。采样任务使用配对 checkpoint：
+`TrajectoryWriter`、普通 `CheckpointWriter` 和 `state.to_atoms()` 输出原子结构，不包含完整 NPT 链或采样历史。采样和普通 MD 都由驱动器保存完整 NPZ。
+可在运行前用 `sim.checkpoint_every(100, OUTPUT / "checkpoint.npz")` 设置定期保存，也可在完整步结束后手动保存。
 
 ```python
-import hashlib
-from pydyn.bias import save_checkpoint, load_checkpoint
-
-physical_id = "NEP:" + hashlib.sha256(NEP_MODEL.read_bytes()).hexdigest()
-save_checkpoint(sim, bias, OUTPUT / "checkpoint.json", physical_id=physical_id)
+sim.save_checkpoint(OUTPUT / "checkpoint.npz")
 ```
 
-恢复时，重新创建相同配置的 State、力模型、bias、系综和 Simulation，使用 `initializer=[]`，不要先调用 `initialize()` 或 `prepare()`。随后执行：
+在新进程按相同科学配置创建 State、力模型、偏置、系综和 Simulation。按原顺序登记偏置钩子和控制器。
+保留初始化器即可，恢复会跳过它们。在 `initialize()`、`prepare()` 或运行之前加载。
 
 ```python
-load_checkpoint(fresh_sim, fresh_bias, OUTPUT / "checkpoint.json", physical_id=physical_id)
+fresh_sim.restore_checkpoint(OUTPUT / "checkpoint.npz")
 fresh_sim.attach(record, interval=100)
 fresh_sim.prepare(backend="device")
 fresh_sim.run(100)
 ```
 
-模型产物身份、物理势、时间步及系综配置仍需匹配；不要仅复制 `final.xyz` 后重新采样动量，并称之为精确续算。图、指针、工作区及回调注册不写入 checkpoint；恢复后重新注册回调、准备后端，并按前述方式清理资源。采样轨迹运行中失败后停止续跑，应使用新的模拟对象从成功的 checkpoint 恢复。
+使用原求力后端及相同的模型内容、时间步和系综配置。驱动器恢复已登记的历史和偏置力包，重新分段输出。
+执行图、指针和工作区不写入存档。按前述方式清理资源；运行失败后用新模拟对象恢复最近可信的完整存档。

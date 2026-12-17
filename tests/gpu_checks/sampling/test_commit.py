@@ -8,9 +8,8 @@ import cupy as cp
 import pytest
 import torch
 
-from pydyn.bias import PairedCheckpointWriter, load_checkpoint, save_checkpoint
 from pydyn.observers import HistoryRecorder
-from .engine import PHYSICAL_ID, make_sim
+from .engine import make_sim
 from .models import PairMetaD, fixture_config
 
 
@@ -72,71 +71,16 @@ def _run_checkpoint_worker(module, tmp_path, *args):
 
 
 @pytest.mark.parametrize("failure", ["commit", "observer"])
-def test_deposition_and_paired_writer_recovery(tmp_path, failure):
-    """A writer registered before another observer still publishes last."""
+def test_deposition_and_periodic_checkpoint_recovery(tmp_path, failure):
+    """A due checkpoint publishes only after all required outputs succeed."""
     _run_checkpoint_worker("bias_commit", tmp_path, failure)
 
 
-def test_paired_restart_at_metad_pressure_change(tmp_path):
-    """Cover both callback orders and a manual save after pressure binding."""
+def test_restart_at_metad_pressure_change(tmp_path):
+    """Restart a scheduled pressure change before or after binding the new load."""
     _run_checkpoint_worker("bias_pressure", tmp_path)
 
 
-class PressureStages:
-    """Advance a loading schedule using the callback's saved stage index."""
-
-    def __init__(self):
-        self.index = 0
-
-    def __call__(self, sim):
-        self.index += 1
-        sim.context.update_target_stress(dict.fromkeys("xyz", self.index * 0.5), unit="GPa")
-
-    def state_dict(self, state, conditions):
-        return {"index": self.index}
-
-    def load_state_dict(self, payload, state, conditions):
-        self.index = payload["index"]
-
-
-@pytest.mark.parametrize("periodic", [False, True])
-def test_paired_save_rejects_missing_pressure_history_before_writing(tmp_path, periodic):
-    sim, bias, _ = make_sim(PairMetaD(), fixture_config("metad"), "npt")
-    path = tmp_path / "restart" / "pair.json"
-    if periodic:
-        sim.observers.append(PairedCheckpointWriter(bias, path, physical_id=PHYSICAL_ID, interval=4))
-    control = PressureStages()
-    sim.attach(control, interval=2)
-    with pytest.raises(ValueError, match="stateful callback .*PressureStages.*NPZ"):
-        sim.run(4)
-        if not periodic:
-            save_checkpoint(sim, bias, path, physical_id=PHYSICAL_ID)
-    assert control.index == 2 and sim.step_count == bias.runtime.last_step == 4
-    assert not path.parent.exists()
-    with pytest.raises(RuntimeError, match="fresh checkpoint"):
-        sim.step()
-
-
-def test_paired_load_rejects_stateful_callback_before_applying_state(tmp_path):
-    sim, bias, _ = make_sim(PairMetaD(), fixture_config("metad"), "npt")
-    sim.run(4)
-    path = save_checkpoint(sim, bias, tmp_path / "pair.json", physical_id=PHYSICAL_ID)
-
-    fresh, other, _ = make_sim(PairMetaD(), fixture_config("metad"), "npt")
-    initial = fresh.state.r.copy()
-    registration = fresh.attach(PressureStages(), interval=2)
-    with pytest.raises(ValueError, match="stateful callback .*PressureStages.*NPZ"):
-        load_checkpoint(fresh, other, path, physical_id=PHYSICAL_ID)
-    assert (fresh.step_count, fresh.time, fresh.conditions) == (0, 0.0, None)
-    assert other.runtime.last_step == -1 and other.runtime.model_calls == 0
-    cp.testing.assert_array_equal(fresh.state.r, initial)
-
-    # This file came from a run without the controller. Correct the new script.
-    fresh.observers.remove(registration)
-    load_checkpoint(fresh, other, path, physical_id=PHYSICAL_ID)
-    assert fresh.step_count == other.runtime.last_step == 4
-
-
-def test_metad_paired_and_unified_restart_with_fresh_piston(tmp_path):
+def test_metad_restart_with_fresh_piston(tmp_path):
     """Direct NPT, copied NVT and copied NPT with a replacement piston."""
     _run_checkpoint_worker("bias_piston", tmp_path)

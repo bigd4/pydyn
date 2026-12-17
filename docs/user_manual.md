@@ -1312,14 +1312,11 @@ Optimized Verlet, spin, embedded MC, stochastic restart, multiple walkers and
 native FFS/path stopping are not part of this adapter; monitor construction/export
 and GPUMD FFS/path workflows remain available in the bundled upstream tools.
 
-For new runs, use the [complete checkpoint](#save-and-resume-a-complete-run). The
-paired format uses `save_checkpoint(sim, bias, path, physical_id=...)` and
-`load_checkpoint` from `pydyn.bias`. Identify the actual physical potential/parameters, preferably by
-SHA256. Restore fresh objects with `initializer=[]` and the same settings. Checkpoints
-pair MD state, thermostat/barostat state, committed history and current force packet.
-Use a fresh log directory per restart. `PairedCheckpointWriter` requests a save
-during observation. The manifest is published after all callbacks and deferred
-checks for the step succeed, even if the writer was registered first.
+Use the [driver NPZ](#save-and-resume-a-complete-run) for biased MD.
+Schedule `sim.checkpoint_every(100, "latest.npz")` before running or call
+`sim.save_checkpoint("latest.npz")` between completed steps. The driver
+publishes periodic saves after required output and deferred checks. It
+saves the committed bias history and the force packet for the next update.
 `GASCVlog.txt` keeps bias/CV/mean-force columns;
 `GASCVsteps.txt` supplies their step numbers. Hills alone are not a complete restart.
 
@@ -1560,24 +1557,27 @@ matching core state and clock have been restored. It checks component classes,
 slot aliases and clock before any load; a partial component-load failure locks
 the trajectory. No classes or prepared plans are created from a checkpoint.
 
-The specialized paired biased-MD format uses `pydyn.bias.save_checkpoint` and
-`load_checkpoint` with fresh configured objects, `initializer=[]`, and the
-physical-potential identity. A pair includes common component state, force
-routing and weights, and independent bias histories.
+### Migrating biased MD to NPZ
 
-If an attached callback keeps history, such as the index of a pressure
-schedule, choose `sim.save_checkpoint(path)` or `sim.checkpoint_every(n, path)`
-with a driver NPZ from the outset. Restore with `sim.restore_checkpoint(path)`.
-Paired saving and loading reject registered stateful callbacks. A failed
-save locks the trajectory. An older pair cannot tell you that such a
-callback was omitted. Removing the callback cannot recover its history.
+Replace the former `pydyn.bias` save and load functions and paired writer
+with the driver methods below. The old JSON manifest and its MD/sampling
+files cannot be read by the new driver. Keep the matching release for
+existing runs or start a new trajectory from trusted inputs. Renaming
+the manifest cannot recover missing history.
 
-For a new paired NPT save, rebuild with the pressure requested at the end
-of the saved step. If a callback changed the target from 0 to 1 GPa, use
-1 GPa even when the piston still holds the 0 GPa reference. The next step
-binds the new load. If `sim.prepare()` already bound it before saving,
-continuation retains that reference. Loading does not evaluate the bias
-or repeat a deposition. Older paired files lack this binding history.
+Recreate the same physical model, biases, hook order, weights, force
+backend and scientific callbacks on a fresh driver. Call
+`sim.restore_checkpoint(path)` before startup. The driver checks model
+identities directly. Custom physical providers declare `checkpoint_identity()`
+and export any evolving state. A pressure controller with a private stage
+index must export and restore it. Loading restores the bias packet without
+another model evaluation or deposition. Logs continue in new segments.
+
+For NPT, configure the pressure requested at the end of the saved step.
+If a callback changed the target from 0 to 1 GPa, use 1 GPa even when the
+piston still holds the 0 GPa reference. The next step binds the new load.
+If `sim.prepare()` already bound it before saving, continuation retains
+that reference.
 
 ## Save and resume a complete run
 
@@ -1598,8 +1598,8 @@ driver.save_checkpoint("outputs/latest.npz")
 
 If you started an NPT segment with a thermostat copied from NVT or
 replaced the piston on a copy of an NPT state, you can restore that segment
-directly into a fresh matching NPT simulation. Both the driver NPZ and
-paired MD v2 formats recover the saved thermostat and piston. You can omit
+directly into a fresh matching NPT simulation. The driver NPZ
+recovers the saved thermostat and piston. You can omit
 the earlier equilibration run. Preserve any additional extension names and
 sharing relationships you configured.
 
@@ -1630,7 +1630,9 @@ attempt.
 For PIMD continued after a bath temperature change, configure the current bath
 on the fresh driver. The default ring initializer keeps the original sampling
 temperature stored in the checkpoint. An explicitly configured ring reference
-temperature must match the saved value.
+temperature must match the saved value. The driver checks both the ring's
+`T_ref` and any explicit initializer temperature before changing live state.
+Leave the ring reference unspecified to adopt the saved value.
 
 Restored built-in text and trajectory outputs begin a new segment. For example,
 `thermo.tsv` and `trajectory.xyz` continue in `thermo.part001.tsv` and
@@ -1753,8 +1755,7 @@ must live in the driver or a checkpointed component. Output-only histories
 may start again in the new segment.
 
 An atomic trajectory frame and its optional component companion use their
-existing APIs. The older paired pyGAS checkpoint also remains available for
-existing runs using that format.
+existing APIs. Use the complete NPZ to resume the trajectory.
 
 ## Absolute free energy by thermodynamic integration
 

@@ -121,3 +121,46 @@ def test_resume_rejects_incompatible_bound_piston_before_writes(tmp_path):
         driver.restore_checkpoint(path)
     assert driver.step_count == 0 and state.mttk_barostat is piston
     np.testing.assert_array_equal(before, state.r.get())
+
+
+def test_pimd_ring_and_initializer_identity_checked_before_restore(tmp_path):
+    """The startup sampler cannot mask a conflicting ring on the fresh driver."""
+    from pydyn.dynamics import RingPolymerInitializer, Simulation
+    from pydyn.state import RingPolymerExtension
+    from tests.checkpoint_workers.dynamics import make
+
+    def configured(reference, sampling):
+        sim = make("pimd_npt")
+        sim.context.target_temp = 375.0
+        sim.state.register_extension(RingPolymerExtension(P=4, T_ref=reference))
+        return Simulation(sim.state, sim.context, sim.dt,
+                          [RingPolymerInitializer(target_temp=sampling)], sim.ensemble,
+                          trajectory_seed=246)
+
+    source = configured(300., 375.)
+    source.run(2)
+    path = source.save_checkpoint(tmp_path / "ring.npz")
+    assert source.state.ring_polymer.T_ref == 375.
+    for reference, sampling in ((300., 375.), (375., 300.)):
+        fresh = configured(reference, sampling)
+        before = fresh.state.r.get()
+        ring = fresh.state.ring_polymer
+        with pytest.raises(ValueError, match="T_ref"):
+            fresh.restore_checkpoint(path)
+        assert fresh.step_count == 0 and fresh.time == 0
+        np.testing.assert_array_equal(fresh.state.r.get(), before)
+        assert fresh.state.ring_polymer is ring and ring.T_ref == reference
+        assert ring.bead_r is None and ring.bead_p is None
+        assert not fresh.state.has_extension("mttk_barostat")
+
+    source.step()
+    for reference in (None, 375.):
+        fresh = configured(reference, 375.)
+        fresh.restore_checkpoint(path)
+        assert fresh.state.ring_polymer.T_ref == 375.
+        fresh.step()
+        np.testing.assert_array_equal(fresh.state.ring_polymer.bead_r.get(),
+                                      source.state.ring_polymer.bead_r.get())
+        np.testing.assert_array_equal(fresh.state.p.get(), source.state.p.get())
+        fresh.finalize()
+    source.finalize()

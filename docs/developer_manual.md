@@ -1224,8 +1224,8 @@ commits and the separate initialization event still write their own logs.
 The core driver imports no sampling algorithms.
 
 The additive evaluator preserves physical array ownership and uses provider
-invalidation APIs. Full-step checkpoints save both MD and sampling generations
-with a final SHA256 manifest, including the old-history force packet. Repeated
+invalidation APIs. The driver NPZ captures MD state and each bias's
+committed history and pre-deposition force packet together. Repeated
 queries and restarts must not deposit again. Unknown extensions, unsupported
 integrators, embedded updaters and geometry-changing constraints are rejected.
 Native NEP uses the default CUDA stream; the sampling bridge does not relax this.
@@ -1606,9 +1606,8 @@ layout and clock are checked before dispatching any loader; partial failure
 requires fresh restoration. No process IDs, CUDA pointers or execution plans
 enter payloads. CheckpointWriter's opt-in companion publishes immutable files
 before an atomic manifest, uses `allow_pickle=False`, and verifies both frame
-and state hashes. Its companion supplements an atomic frame. The established
-biased-MD pair loader continues to support its own format and validates all
-components and composition routing/weights.
+and state hashes. Its companion supplements an atomic frame.
+Only the driver NPZ restores a complete biased trajectory.
 
 The legacy registry adapter refreshes current property capabilities and input dependencies before each ordinary/fresh request. Route changes and newly declared dependencies must invalidate the composed packet through its exact key/field comparison; prepared routes remain frozen.
 
@@ -1649,30 +1648,34 @@ or FIRE vectors and optimizer history. Keep live owners untouched during this
 check. Custom owners remain responsible for their payload semantics. These
 checks add work at saves only.
 
-During MD observation, component and paired writers queue requests. Finish all
+During MD observation, component writers queue requests. Finish all
 required output and deferred force checks before draining them. Publish each
 manifest last. The immutable generation named by a component manifest is the
 recovery source even if a newer convenience frame exists. Distinct destinations
 are independent. On failure, discard queued requests, lock the driver before
 notifying handlers and propagate the first exception.
 
-The paired MD payload `pydyn-pygas-md-v2` shares the driver's MD state
-collection, staging and restore code. Keep the requested context in the
-signature. Stage the component clock, resolved targets and their clock
-with the saved piston before manifest publication and again before restore.
-Validate the applied load without rebinding. Only the next pressure entry
-may bind a pending target. The paired adapter still owns the sampling file,
-physical identity, routing checks and output directories.
-Both paired readers and the writer check the driver's observer declarations
-before applying state or creating files. They reject private callback history
-because neither paired payload records it. Driver NPZ collects that history.
+For biased MD, register each bias as a hook and use the normal driver
+checkpoint protocol. Check hook identities in order, physical model
+contents, composition routes and weights before applying the saved state.
+Capture hooks, physical history and controller state through their declared
+owners. A hook's bias history is saved once, even when reached by a force
+route. Stage the requested context, resolved conditions, clocks and applied
+load with the piston before publication and restore. Only the next pressure
+entry may bind a pending target.
+
+Validate explicit ring `T_ref` and explicit initializer temperatures separately
+against the saved reference on a private copy. Restore skips startup sampling.
+Match built-in `PointwiseOp` by ordered stores, expressions and exact FP64
+constants. Labels, compiled kernels and device bindings do not define the
+physical program.
 
 An updater can expose a pure `checkpoint_owners()` mapping of stable names
 to its live nested objects. Compare first-use ordinals in the component
 layout before writes. Embedded MC declares both its sampler and its attempt
 stream. Its existing updater payloads still carry their own snapshots.
 
-For NPZ and paired MD v2, match exact built-in extensions by their full
+For NPZ, match exact built-in extensions by their full
 set of named slots, type and state contract. Align each payload with its
 owner for both staging and in-place restore. Keep operators, hooks, updaters
 and unknown owners in order. At publication, rebuild unaliased built-in

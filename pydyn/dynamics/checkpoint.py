@@ -10,6 +10,7 @@ from ..forces.ownership import component_evaluators
 
 
 def component_config(component):
+    from .compiler.operators import PointwiseOp
     from .ensembles import (
         BerendsenTemperatureOp, MomentumOp, MTTKNPH, MTTKNPT, NVTBerendsen,
         NVTNoseHoover, OptimizedVelocityVerlet, PositionOp, SpinLLG, SpinMTTKNPT,
@@ -32,6 +33,18 @@ def component_config(component):
     from .pimd.piston import PIMDMTKBarostatOp
 
     cls = type(component)
+    if cls is PointwiseOp:
+        # Compare the ordered mathematical operations, independent of the
+        # device, generated code and transient compiled kernels.
+        def describe(expr):
+            if expr.kind == "constant":
+                return expr.kind, float(expr.args[0]).hex()
+            if expr.kind in ("field", "parameter"):
+                return expr.kind, expr.args[0]
+            return expr.kind, tuple(describe(child) for child in expr.args)
+
+        return {"statements": [(store.target, describe(store.value))
+                               for store in component.program.statements]}
     if cls in (MomentumOp, PositionOp, VelocityVerlet, OptimizedVelocityVerlet,
                NVTBerendsen, NVTNoseHoover, MTTKNPH, MTTKNPT, SpinLLG,
                SpinMTTKNPT, SpinNVTNoseHoover, TSPINDriftOp, TSPINKickOp,
@@ -150,19 +163,11 @@ def _restore_conditions(sim, clock, targets):
     )
 
 
-def collect_md_state(sim):
-    """State common to the driver and paired MD/sampling formats."""
+def collect(sim):
     components = collect_component_state(sim)
     for descriptor in components["layout"]:
         if descriptor["slots"][0][0] == "extension" and not descriptor["stateful"]:
             raise TypeError(f"Missing checkpoint state export for {descriptor['type']}")
-    return {"time": sim.time, "conditions_clock": sim._conditions_clock,
-            "resolved_targets": _resolved_targets(sim.conditions, sim.context),
-            "components": components, "trajectory_noise_pending": sim._trajectory_noise_pending}
-
-
-def collect(sim):
-    progress = collect_md_state(sim)
     evaluator_payloads = []
     for evaluator in _routes(sim)[1]:
         save, _ = _evaluator_state_methods(evaluator)
@@ -170,7 +175,10 @@ def collect(sim):
         if save is not None and not isinstance(payload, dict):
             raise TypeError("Evaluator state_dict must return a dictionary")
         evaluator_payloads.append(payload)
-    return {**progress, "evaluators": evaluator_payloads}
+    return {"time": sim.time, "conditions_clock": sim._conditions_clock,
+            "resolved_targets": _resolved_targets(sim.conditions, sim.context),
+            "components": components, "trajectory_noise_pending": sim._trajectory_noise_pending,
+            "evaluators": evaluator_payloads}
 
 
 def _align_md_components(saved, records, builtin_extensions):
@@ -270,13 +278,13 @@ def _stage_layout(sim, core, saved, conditions):
     ring = stage.state.get_extension("ring_polymer")
     if type(ring) is RingPolymerExtension and "ring_polymer" in extensions:
         template = copy(ring)
-        # The bath may have changed since initialization. A placeholder
-        # ring takes its original sampling temperature from the checkpoint.
-        for initializer in sim.initializer:
-            if type(initializer) is RingPolymerInitializer:
-                template.T_ref = (ring.T_ref if initializer.target_temp is None
-                                  else float(initializer.target_temp))
+        # Restore skips sampling. Validate the caller's ring first, so an
+        # initializer cannot override its explicit reference on the staged copy.
         template.load_state_dict(extensions["ring_polymer"], stage.state, conditions)
+        for initializer in sim.initializer:
+            if type(initializer) is RingPolymerInitializer and initializer.target_temp is not None:
+                require_match(template.T_ref, float(initializer.target_temp),
+                              "ring_polymer.T_ref (initializer)")
         install_template(ring, template)
 
     extension_ops = {
@@ -323,7 +331,7 @@ def _stage_layout(sim, core, saved, conditions):
     return new_extensions, saved
 
 
-def stage_md_state(sim, step, core, progress):
+def validate_progress(sim, step, core, progress):
     """Validate the saved piston against the applied load, without rebinding it."""
     time = progress["time"]
     if type(time) not in (float, int) or not math.isfinite(time) or time < 0:
@@ -356,12 +364,7 @@ def stage_md_state(sim, step, core, progress):
     if validate is not None:
         validate(conditions)
     new_extensions, aligned = _stage_layout(sim, core, saved, conditions)
-    return conditions, new_extensions, aligned
 
-
-def validate_progress(sim, step, core, progress):
-    """The driver format also carries per-evaluator state."""
-    staged = stage_md_state(sim, step, core, progress)
     evaluator_payloads = progress["evaluators"]
     evaluators = _routes(sim)[1]
     if not isinstance(evaluator_payloads, list) or len(evaluator_payloads) != len(evaluators):
@@ -371,18 +374,12 @@ def validate_progress(sim, step, core, progress):
         if (load is None and payload is not None) or (load is not None and not isinstance(payload, dict)):
             raise ValueError("Invalid MD evaluator checkpoint payload")
 
-    return staged, list(zip(loads, evaluator_payloads))
+    return conditions, new_extensions, aligned, list(zip(loads, evaluator_payloads))
 
 
 def restore(sim, step, core, progress, model_states=()):
-    staged, evaluators = validate_progress(sim, step, core, progress)
-    restore_md_state(sim, step, core, progress, staged,
-                     model_states=model_states, evaluators=evaluators)
-
-
-def restore_md_state(sim, step, core, progress, staged, *, model_states=(), evaluators=()):
     """Restore a validated boundary without replaying startup or changing load."""
-    conditions, new_extensions, saved = staged
+    conditions, new_extensions, saved, evaluators = validate_progress(sim, step, core, progress)
     sim._check_commit_callbacks()
     try:
         vars(sim.state).update(core)

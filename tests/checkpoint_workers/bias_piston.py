@@ -1,15 +1,14 @@
 """Restart MetaD after keeping the particle thermostat and starting a new piston."""
 
 import argparse
-import json
 from pathlib import Path
 
 import cupy as cp
 import numpy as np
-import torch
+import pytest
 from ase.io import read
 
-from pydyn.bias import PyGASForceModel, load_checkpoint, save_checkpoint
+from pydyn.bias import PyGASForceModel
 from pydyn.bias.base.artifact import manifest_path_for
 from pydyn.constraints import RemoveCOMMomentum
 from pydyn.context import SimulationContext, TargetStress
@@ -18,32 +17,34 @@ from pydyn.forces import ForceEvaluator, LinearCombinationForceModel
 from pydyn.forces.properties import FORCES
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
 from pydyn.state import State
-from tests.gpu_checks.sampling.engine import PHYSICAL_ID, HarmonicPair, make_sim
+from tests.gpu_checks.sampling.engine import HarmonicPair, make_sim
 from tests.gpu_checks.sampling.models import STRUCTURE, fixture_config, make_bundle
 from .bias_pressure import check_boundary, snapshot
 
 
-class CheckpointPair(HarmonicPair):
-    def checkpoint_identity(self):
-        return {"potential": PHYSICAL_ID}
-
-
-def production(artifact, source):
+def production(artifact, source, *, reverse_alias=False):
     if source == "direct":
         state = State().from_atoms(read(STRUCTURE))
         state.p = cp.asarray([[0.3, 0.2, 0.1], [-0.3, -0.2, -0.1]], dtype=cp.float64)
     else:
-        warm, _, _ = make_sim(artifact, fixture_config("metad"), source)
+        warm, _, _ = make_sim(artifact, fixture_config("metad"), "nvt" if source == "alias" else source)
         warm.run(4)
         state = warm.state.copy()
         warm.finalize()
         if source == "npt":
             state.remove_extension("mttk_barostat")
+    if source == "alias":
+        thermostat = state.nh_thermostat
+        if reverse_alias:
+            state.remove_extension("nh_thermostat")
+        state.register_extension(thermostat, name="particle_bath")
+        if reverse_alias:
+            state.register_extension(thermostat, name="nh_thermostat")
     assert state.has_extension("nh_thermostat") == (source != "direct")
     assert not state.has_extension("mttk_barostat")
     bias = PyGASForceModel(artifact, fixture_config("metad"), CudaNeighborList(2, 8, 3.0))
     forces = ForceEvaluator.from_model(LinearCombinationForceModel(
-        {"physical": CheckpointPair(), "bias": bias}))
+        {"physical": HarmonicPair(), "bias": bias}))
     context = SimulationContext(
         target_temp=300.0, constraints=[RemoveCOMMomentum()],
         target_stress=TargetStress.constant(dict.fromkeys("xyz", 1.0), unit="GPa"))
@@ -57,47 +58,51 @@ def frames(sim, bias, *, resumed):
             sim.step()
         # A force query at deposition must reuse the committed pre-hill packet.
         bias.compute(sim.state, sim.conditions, [FORCES])
-        check_boundary(sim, bias, step, step - 4 if resumed else step + 1, pressure_step=0)
+        check_boundary(sim, bias, step, step - 4 if resumed else step + 1)
         yield step, dict(snapshot(sim, bias), bias_force=cp.asnumpy(bias.results[FORCES]))
 
 
 def save_and_continue(root, artifact, source):
     sim, bias = production(artifact, source)
     sim.run(4)
-    pair = save_checkpoint(sim, bias, root / f"{source}.json", physical_id=PHYSICAL_ID)
     sim.save_checkpoint(root / f"{source}.npz")
-    md = root / json.loads(pair.read_text())["files"]["md"]["path"]
-    payload = torch.load(md, map_location="cpu", weights_only=True)
-    assert (payload["schema"], payload["step"]) == ("pydyn-pygas-md-v2", 4)
     for step, frame in frames(sim, bias, resumed=False):
         np.savez(root / f"{source}-{step}.npz", **frame)
     sim.finalize()
 
 
 def resume(root, artifact, source, target):
-    for suffix in ("json", "npz"):
-        path = root / f"{source}.{suffix}"
-        sim, bias = production(artifact, target)
-        state = sim.state
-        if suffix == "json":
-            load_checkpoint(sim, bias, path, physical_id=PHYSICAL_ID)
-        else:
-            sim.restore_checkpoint(path)
-        assert sim.state is state
-        for step, frame in frames(sim, bias, resumed=True):
-            with np.load(root / f"{source}-{step}.npz", allow_pickle=False) as reference:
-                np.testing.assert_equal(frame, dict(reference),
-                                        err_msg=f"{path.name} -> {target} step {step}")
-        sim.finalize()
+    path = root / f"{source}.npz"
+    if source == "alias":
+        missing, unused = production(artifact, "nvt")
+        initial = missing.state.r.copy()
+        with pytest.raises(ValueError, match="component layout"):
+            missing.restore_checkpoint(path)
+        cp.testing.assert_array_equal(missing.state.r, initial)
+        assert missing.step_count == 0 and not missing.state.has_extension("mttk_barostat")
+        assert unused.runtime.last_step == -1
+        missing.finalize()
+
+    sim, bias = production(artifact, target, reverse_alias=target == "alias")
+    state = sim.state
+    sim.restore_checkpoint(path)
+    assert sim.state is state
+    if source == "alias":
+        assert state.particle_bath is state.nh_thermostat
+    for step, frame in frames(sim, bias, resumed=True):
+        with np.load(root / f"{source}-{step}.npz", allow_pickle=False) as reference:
+            np.testing.assert_equal(frame, dict(reference),
+                                    err_msg=f"{path.name} -> {target} step {step}")
+    sim.finalize()
 
 
 def main(root, restarting):
     if not restarting:
         make_bundle(root, "metad", device="cuda")
     artifact = manifest_path_for(root / "metad")
-    for source in ("direct", "nvt", "npt"):
+    for source in ("direct", "nvt", "npt", "alias"):
         if restarting:
-            resume(root, artifact, source, "direct")
+            resume(root, artifact, source, "alias" if source == "alias" else "direct")
         else:
             save_and_continue(root, artifact, source)
     if restarting:
