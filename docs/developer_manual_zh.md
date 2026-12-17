@@ -227,6 +227,40 @@ cutoff/skin、系综、步长和输出频率；记录预热与 GPU 后台负载�
 本手册介绍 PyDyn 的架构与扩展约定。
 适用于添加力模型、系综、状态扩展、最小化器、观察器或示例的贡献者。
 
+## 单体系 NVE 基线
+
+在 Git 检出目录按 [P05 复现实验](../TESTING.md#p05-single-system-nve-calibration)
+操作。为每次运行预留一张 GPU 和新的输出目录，保持软件环境不变。两个工具均使用
+`Simulation.run`、未经 `prepare` 的 `VelocityVerlet` 和共享全邻居表。可选
+PyDyn 搜索配原生 NEP（`--potential nep`，用 `--library` 或
+`PYDYN_NEP_LIBRARY` 指定库），或可信的 HotPP TorchScript
+（`--potential torchscript`）。ASE 读取的末帧必须全周期。精确重放时请提供动量。
+缺失动量时，工具根据 `--seed` 和以 K 为单位的 `--temperature` 采样高斯动量并
+去除质心动量。`--dt` 使用 ps，`--skin` 使用 Å。
+
+`python -m tools.benchmark_nve` 用新进程轮换三种负载。通过 `summary.json`
+核查路径、模型、库、初态和设备指纹，以及各次计时和离散程度。启动计时覆盖 GPU
+库导入至驱动初始化。预热在同一条轨迹上推进，包含首次模型求值，进入计时窗口后
+沿用全局步数。三种负载均在相同的保存边界切分运行。`quiet` 无输出。
+`production` 每 `--observe-every` 步写入总能量和温度，`frequent` 每步写入。
+后两者的 ms/步和模拟 ns/日均计入日志刷新与关闭、至少两个不同路径的周期 NPZ
+发布及最终设备同步。计时结束后再回读观测和存档步号。
+
+独立诊断进程逐步同步。`result.json` 记录邻居重建、观测与保存步号、步末同步
+耗时、力请求次数，以及推进和观测实际触发的模型调用次数。仅在符合
+[S10 前提](architecture_zh.md#s10-验证依据与发布决定) 时，用含预热的总步数
+核查冷启动 `2n`/`n + 1`。整卡占用和 CuPy 内存池保留量仅在预热后和步边界
+采样，可能漏掉瞬时峰值。Torch 分配器峰值覆盖该进程的生命周期。各项统计彼此
+重叠，不能相加。存档核心 GPU 数组字节数只表示逻辑载荷。在 PATH 上提供
+Nsight Systems 并追加 `--nsys`，可按方向统计 CUDA 复制活动及同步 API 的
+CPU 耗时。每条跟踪在独立进程中覆盖计时窗口。须检查分析器警告。缺测项为
+`null`，同步 API 耗时可能包含主机开销。
+
+用相同体系参数运行 `python -m tools.validate_large_cell`，在 `report.json`
+中核查独立数值参考和新进程续跑结果。省略 `--limits` 时仅记录校准数据。
+可先在 GPU 上用 `--collect-only` 采集，再以相同输出目录运行 `--analyze-only`
+在 CPU 上复核。所有生成文件均留在版本库之外。
+
 ## 设计原则
 
 ### 温压控链融合

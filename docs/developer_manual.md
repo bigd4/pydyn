@@ -289,6 +289,49 @@ eager input. NPT must actually change the cell. Compare every frame, not only th
 last frame; record input/source hashes and keep machine-specific reports untracked.
 Small interrupted validation runs are not throughput or statistical-ensemble tests.
 
+## Single-system NVE baselines
+
+Use the [P05 recipe](../TESTING.md#p05-single-system-nve-calibration) from
+a Git checkout. Reserve one GPU, a new directory per run and an unchanged
+software environment. Both tools use `Simulation.run`, ordinary unprepared
+`VelocityVerlet` and a shared full neighbor list. Choose either native NEP
+with PyDyn search (`--potential nep`, `--library` or `PYDYN_NEP_LIBRARY`)
+or trusted HotPP TorchScript (`--potential torchscript`). The input is
+the last fully periodic frame read by ASE. Supply momenta for exact replay.
+If absent, the tools draw centered Gaussian momenta using `--seed` and
+`--temperature` in K. Use ps for `--dt` and Å for `--skin`.
+
+`python -m tools.benchmark_nve` rotates three workloads across fresh
+processes. Check `summary.json` for route, model, library, initial state
+and device fingerprints, individual timings and dispersion. Startup spans
+GPU imports through driver initialization. Warmup advances the same trajectory
+through its first model evaluation. Global event clocks continue through
+the measured window. All three cases split runs at the same save boundaries.
+`quiet` has no output. `production` writes total energy and temperature
+every `--observe-every` steps. `frequent` writes them every step. Both
+include log flushing and closing, periodic NPZ publication to at least two
+distinct paths and final device synchronization in ms/step and simulated
+ns/day. The tool reads back observation and checkpoint steps after timing.
+
+Separate diagnostic workers synchronize each step. Their `result.json`
+records rebuilds, observation and save steps, final fence time, force uses
+and actual model calls for propagation and observation. Apply the cold
+`2n`/`n + 1` check only under the [S10 assumptions](architecture.md#s10-evidence-and-release-decisions)
+including warmup. Device-wide use and CuPy pool reservation are sampled
+after warmup and at step boundaries. Peaks can be missed. Torch allocator
+peaks cover that worker's lifetime. These overlapping measurements cannot
+be added. Checkpoint core GPU array bytes describe logical payload only.
+For CUDA copy activity by direction and CPU time in synchronization APIs,
+add `--nsys` with Nsight Systems on PATH. Each trace covers the measured
+window in its own process. Check profiler warnings. Missing data is
+`null`, and synchronization API durations can include host overhead.
+
+Run `python -m tools.validate_large_cell` with the same system arguments
+for independent numerical and fresh-process restart evidence. Inspect
+`report.json`. Without `--limits`, it records calibration only.
+Use `--collect-only` on the GPU then `--analyze-only` for CPU checks
+in the same output directory. Keep all generated files untracked.
+
 ## Design Principles
 
 - Runtime array data lives in CuPy. Convert to NumPy only at boundary APIs such
