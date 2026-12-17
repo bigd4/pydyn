@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from tools._large_cell_reference import image_digest, verlet
+from tools.diagnose_hotpp_reduction import _sums
 from tools.validate_large_cell import (
     _check_logs, _diff, _drift, _issues, _limits, _order, window,
 )
@@ -91,3 +92,20 @@ def test_incomplete_user_limits_rejected_before_collection(tmp_path):
     path.write_text(json.dumps({"same_route": {"energy": 1e-5}, "order": [1.5, 2.5]}))
     with pytest.raises(ValueError, match="same_route"):
         _limits(path)
+
+
+def test_reduction_diagnostic_separates_model_total_from_site_precision():
+    # Near-equivalent carbon sites have a large common energy offset.
+    site = np.full(1728, -158.27254, dtype=np.float32)
+    total = np.cumsum(site)[-1:]
+    result = _sums(total, site, len(site), np.float32)
+    assert result["total_eV"] == float(total[0])
+    assert result["sequential_sum_eV"] == result["total_eV"]
+    assert result["double_sum_eV"] == float(site[0]) * len(site)
+    assert result["reduction_eV_atom"] > 1e-3
+
+
+def test_reduction_diagnostic_requires_scalar_energy_per_site():
+    # A model exporting several energy channels needs explicit selection.
+    with pytest.raises(ValueError, match="one site energy per atom"):
+        _sums(np.array([-12.]), np.array([[-2., -4.], [-2., -4.]]), 2, np.float64)

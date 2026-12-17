@@ -202,6 +202,18 @@ run_p05_case hotpp-carbon --potential torchscript --model examples/assets/hotpp-
     --structure "$root/C-1728.xyz"
 ```
 
+For HotPP artifacts exposing one scalar `site_energy_p` per atom, inspect
+the CPU FP32 and FP64 total energies and the reduction of each set of
+site energies. This optional check writes `diagnostic-reduction-0.json`
+separately. Keep the measured GPU energy, limits and validation outcome
+unchanged. A CPU reduction match at one geometry does not establish
+the reduction order on the GPU at other geometries.
+
+```bash
+python -m tools.diagnose_hotpp_reduction --output "$root/hotpp-carbon-check" \
+    --model examples/assets/hotpp-carbon/model.pt --step 0
+```
+
 - **Numerics.** Repeat the unmodified route first. Require the same clocks,
   operations, image multiplicities at matched geometries and observation
   cadence. Compare the file boundary at 8, resumed step 9, observation 10
