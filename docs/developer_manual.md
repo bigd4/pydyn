@@ -676,6 +676,36 @@ right multiplication with `U⁻¹` from old to new and with `U` from new to old.
 Cartesian arrays retain their laboratory components and positions retain their
 input images.
 
+## Core State fields
+
+`pydyn._state_fields.CORE_FIELDS` describes live data without storing a second
+value. A field's stable ID and version identify its physical meaning. Its
+current `name` is also the cache dependency on `State`. The six persistent
+names are the driver NPZ keys. They have no forwarding aliases in this version.
+
+| Field ID (version 1) | Name | Axes in order | Unit |
+| --- | --- | --- | --- |
+| `atom.position` | `r` | atom, Cartesian | Å |
+| `atom.momentum` | `p` | atom, Cartesian | amu·Å/ps |
+| `atom.mass` | `m` | atom | amu |
+| `atom.atomic_number` | `atomic_number` | atom | 1 |
+| `system.cell` | `box` | cell vector, Cartesian | Å |
+| `system.periodicity` | `pbc` | cell vector | 1 |
+| `system.atom_count` | `N` | scalar | 1 |
+
+The count follows the single-GPU layout and has no separate NPZ entry.
+Momentum may be absent before initialization. Periodicity may be host
+metadata. The existing NPZ unit map omits dimensionless entries. Offline
+frame readers can import the descriptions without a GPU library.
+
+Use `field.read(state)` at the point of access. Read again after preparation,
+replacement, clearing or restore. For history, take an independent copy.
+Geometry dependencies are fixed at import from `r`, `box`, `atomic_number`
+and `pbc`. Ordinary force evaluations do not walk the table. At setup or
+checkpoint boundaries, `extension_owners(state)` groups the current slot
+names by object identity. Reacquire the groups after registration changes.
+Each extension still defines its own scientific fields and restart logic.
+
 ## State Extensions
 
 ### Fused thermostat chains

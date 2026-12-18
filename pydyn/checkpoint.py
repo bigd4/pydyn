@@ -18,15 +18,18 @@ import uuid
 
 import numpy as np
 
+from ._state_fields import PERSISTENT_FIELDS
+
 if TYPE_CHECKING:
     from ase import Atoms
 
 
 _DRIVER_SCHEMA = "pydyn-driver-checkpoint-v1"
 _MODEL_STATE_SCHEMA = "pydyn-driver-checkpoint-v2"
-_CORE_FIELDS = ("r", "p", "m", "atomic_number", "box", "pbc")
-_DRIVER_UNITS = {"r": "angstrom", "box": "angstrom", "p": "amu*angstrom/ps",
-                 "m": "amu", "time": "ps", "energy": "eV"}
+_CORE_FIELDS = tuple(field.name for field in PERSISTENT_FIELDS)
+# The existing NPZ unit map omits dimensionless fields.
+_DRIVER_UNITS = {field.name: field.unit for field in PERSISTENT_FIELDS if field.unit != "1"}
+_DRIVER_UNITS.update(time="ps", energy="eV")
 
 
 @dataclass(frozen=True, eq=False)

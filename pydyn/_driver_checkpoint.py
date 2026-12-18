@@ -10,6 +10,7 @@ import tempfile
 
 import numpy as np
 
+from ._state_fields import PERSISTENT_FIELDS, extension_owners
 from .checkpoint import (
     _CORE_FIELDS, _DRIVER_SCHEMA, _DRIVER_UNITS, _MODEL_STATE_SCHEMA,
     _decode, _encode, _read_driver_metadata, copy_payload,
@@ -79,17 +80,16 @@ def require_match(saved, live, field="configuration", *, real_fields=()):
 
 
 def extension_slots(state):
-    records = {}
-    for name, component in state.iter_extensions():
+    slots = extension_owners(state)
+    for component, names in slots:
         if not (callable(getattr(component, "state_dict", None))
                 and callable(getattr(component, "load_state_dict", None))):
-            raise TypeError(f"Missing checkpoint state export for extension {name} ({typename(component)})")
-        records.setdefault(id(component), (component, []))[1].append(name)
-    return list(records.values())
+            raise TypeError(f"Missing checkpoint state export for extension {names[0]} ({typename(component)})")
+    return slots
 
 
 def core_payload(state):
-    fields = {name: copy_payload(getattr(state, name)) for name in _CORE_FIELDS}
+    fields = {field.name: copy_payload(field.read(state)) for field in PERSISTENT_FIELDS}
     if fields["pbc"] is not None:
         fields["pbc"] = np.asarray(fields["pbc"])
     return fields

@@ -1,10 +1,10 @@
 """Exact, provider-local input snapshots and state modification domains."""
 from typing import FrozenSet, Optional
 
+from .._state_fields import CACHE_ROOTS, GEOMETRY_FIELDS
+
 ChangedFields = Optional[FrozenSet[str]]
-GEOMETRY_FIELDS = frozenset(('r', 'box', 'atomic_number', 'pbc'))
-_STATE_ROOTS = GEOMETRY_FIELDS | {'N', 'p', 'm', 'spin', 'mttk_barostat',
-                                 'nh_thermostat', 'tspin_nh_thermostat'}
+_STATE_ROOTS = CACHE_ROOTS | {'spin', 'mttk_barostat', 'nh_thermostat', 'tspin_nh_thermostat'}
 _SPIN_INPUTS = {'spin.vector', 'spin.spins', 'spin.magnitude', 'spin.inv_magnitude'}
 
 
