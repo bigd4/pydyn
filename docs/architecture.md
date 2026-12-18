@@ -402,10 +402,10 @@ physical inputs to another consumer.
 ### Dynamic edge capacity
 
 P09 reports exact candidate and physical edge counts, row maxima and
-required storage per consumer. Use a representative thermal structure,
-the population near the cutoff, candidate counts and comparable prior
-runs to estimate an initial reserve. Record the assumptions about density
-and temperature. An estimate never certifies coverage. A shared search
+required storage per consumer. Estimate an initial reserve from available
+inputs such as a representative thermal structure, the population near
+the cutoff, candidate counts and comparable prior runs. Record density
+and temperature assumptions. An estimate never certifies coverage. A shared search
 with a wider radius does not set the model's input size.
 
 P12 defines a versioned HotPP adapter contract. During preparation,

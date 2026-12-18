@@ -665,27 +665,28 @@ repeat runs. Test pressure changes for supported NPT routes. Verify
 cell-specific invalidation separately when applicable.
 
 **R07 · Reserve and lifetime.** Compare growth on demand with a reserve
-chosen before the run under the same per-GPU budget. A reserve fitted
-to the observed endpoint is a diagnostic control only. For R07b–R07e
-apply [the memory-mode checks](#checks-by-task), including ample and
-tight budgets, warmup and overlapping old and new allocations. Check
-actual peaks, padding cost, completed consumers and safe release. Require
-revalidation before use and rejection before mutation for known budget conflicts. If a runtime
-limit cannot be resolved, require a safe stop and report required and
-available space on the affected device. A partial step cannot be retried. For distributed qualification,
-exercise one rank outgrowing local or ghost storage, then equal-size
-migration. Verify collective agreement on growth or stop, owned IDs, communication order, refreshed
-bindings and no recapture on unaffected ranks. Account for any wider
-dependency. Keep single-GPU acceptance independent of these cases.
+chosen before the run under the same per-GPU budget. A reserve fitted to the
+observed endpoint is a diagnostic control only. For R07b–R07e apply [the
+memory-mode checks](#checks-by-task), including ample and tight budgets,
+warmup and overlapping old and new allocations. Check actual peaks, padding
+cost, completed consumers and safe release. Require revalidation before use
+and rejection before mutation for known budget conflicts. If a runtime limit
+cannot be resolved, require a safe stop and report required and available
+space on the affected device. A partial step cannot be retried. For
+distributed qualification, exercise one rank outgrowing local or ghost
+storage, then equal-size migration. Verify collective agreement on growth or
+stop, owned IDs, communication order, refreshed bindings and no recapture on
+unaffected ranks. Account for any wider dependency. Keep single-GPU
+acceptance independent of these cases.
 
 **P18 · Release decision.** Predefine a stable interval and an end-to-end
 window, the budget and tolerances per combination. Compare matched,
-interleaved single-system runs including the three output schedules
-above. Report steady steps, growth count and wall-time cost, total time
-to the same physical endpoint, dispersion and per-GPU peaks. Include
-initial preparation and all stalls in the total. Time fresh recovery
-through the first continued step separately. Require P14 for Flash and R07e for
-automatic memory planning. Verify long-run science, output completion, two successful
+interleaved single-system runs including the three output schedules above.
+Report steady steps, growth count and wall-time cost, total time to the same
+physical endpoint, dispersion and per-GPU peaks. Include initial preparation
+and all stalls in the total. Time fresh recovery through the first continued
+step separately. Require P14 for Flash and R07e for automatic memory
+planning. Verify long-run science, output completion, two successful
 checkpoint publications, restart and rollback before automatic selection.
 Keep the validated reference when evidence is missing.
 
@@ -701,8 +702,8 @@ and compilation-disabled controls separate from throughput runs.
 ### Checks by task
 
 Apply the [dynamic edge cases](#dynamic-edge-capacity) and the following
-cases when their contracts change. Record which public
-operation is exercised, its expected outcome, observations and limitations.
+cases when their contracts change. Record which public operation is
+exercised, its expected outcome, observations and limitations.
 
 | Tasks | Workflow and required checks |
 | --- | --- |
