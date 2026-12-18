@@ -11,12 +11,12 @@ import pytest
 from ase import Atoms
 from ase.calculators.emt import EMT
 
+from tests.checkpoint_workers.pressure_reference import KT, chain, work
 from tools.npt_statistics import BURN_STEPS, STRIDE, estimate, screen, summarize
 
 
 # The reference uses the documented PyDyn constants and a host-only, diagonal cell.
 CUT, END, DT = 6, 10, 0.0005
-KT = 8.617333262145e-5 * 300.
 MV2_TO_EV = 1.0364269e-4
 GPA_PER_EV_A3 = 160.21766208
 L0 = np.full(3, 3.70)
@@ -24,39 +24,6 @@ L0 = np.full(3, 3.70)
 
 def check(actual, expected):
     np.testing.assert_allclose(actual, expected, rtol=2e-12, atol=2e-12)
-
-
-def work(lengths, reference, target):
-    """Differentiate the external work in logarithmic stretches of the cell."""
-    mean = target.mean()
-    dev = np.zeros(3)
-    dev[:len(target)] = target - mean
-    v0 = reference.prod()
-    v = lengths.prod()
-    strain = (lengths / reference)**2
-    energy = mean * (v - v0) + v0 * dev @ (strain - 1) / 2
-    gradient = mean * v + v0 * dev * strain
-    return energy, np.diag(gradient)
-
-
-def chain(momentum, masses, dof, position, conjugate, inertia):
-    """Host Yoshida composition for one thermostat half, including all three links."""
-    w = 1 / (2 - np.cbrt(2))
-    for h in np.array([w, 1 - 2*w, w]) * DT / 2:
-        def kick(i):
-            if i:
-                force = conjugate[i-1]**2 / inertia[i-1] - KT
-            else:
-                force = np.sum(momentum**2 / masses) - dof * KT
-            factor = np.exp(-h * conjugate[i+1] / (4 * inertia[i+1]))
-            conjugate[i] = factor * (factor * conjugate[i] + h * force / 2)
-
-        for i in (2, 1, 0):
-            kick(i)
-        position += h * conjugate / inertia
-        momentum *= np.exp(-h * conjugate[0] / inertia[0])
-        for i in (0, 1, 2):
-            kick(i)
 
 
 def affine(x, rate, source, duration):
@@ -115,8 +82,8 @@ def check_first_step(data, reference, target):
             drive[:2] = drive[:2].mean()
         return drive
 
-    chain(box_p, W, 2, xi, p_xi, R)
-    chain(p, masses / MV2_TO_EV, 3*n, eta, p_eta, Q)
+    chain(box_p, W, 2, xi, p_xi, R, DT)
+    chain(p, masses / MV2_TO_EV, 3*n, eta, p_eta, Q, DT)
     atoms = copper(r, lengths)
     box_p += DT / 2 * piston_drive(atoms)
     # The piston is constant during box drift. Its first half-step is observable
@@ -133,8 +100,8 @@ def check_first_step(data, reference, target):
     atoms = copper(r, lengths)
     p = affine(p, friction, atoms.get_forces() / MV2_TO_EV, DT / 2)
     box_p += DT / 2 * piston_drive(atoms)
-    chain(p, masses / MV2_TO_EV, 3*n, eta, p_eta, Q)
-    chain(box_p, W, 2, xi, p_xi, R)
+    chain(p, masses / MV2_TO_EV, 3*n, eta, p_eta, Q, DT)
+    chain(box_p, W, 2, xi, p_xi, R, DT)
     for key, value in dict(box=np.diag(lengths), r=r, p=p, box_p=box_p, eta=eta,
                            p_eta=p_eta, xi=xi, p_xi=p_xi).items():
         check(data[key][1], value)

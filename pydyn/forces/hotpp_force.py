@@ -328,8 +328,6 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
                 runtime_properties = (POTENTIAL_ENERGY, *runtime_properties)
                 model_properties = ["energy", *model_properties]
 
-        from hotpp.inference import PreparedInference
-
         self.publish_fresh_cache = bool(publish_fresh_cache)
         self.runtime_properties = tuple(runtime_properties)
         self.implemented_properties = list(self.runtime_properties)
@@ -337,7 +335,7 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
         self.cutoff = float(model.cutoff)
         if neighbor_list is not None:
             self.validate_neighbor_binding()
-        self.runtime = PreparedInference(
+        self.runtime = self._prepare_inference(
             model,
             compile_model=compile_model,
             flatten=flatten,
@@ -364,6 +362,13 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
             f"compile={bool(compile_model)}:flatten={bool(flatten)}:"
             f"radial={bool(fuse_radial)}"
         )
+
+    @staticmethod
+    def _prepare_inference(model, **options):
+        """Keep the default HotPP path independent of validation-only backends."""
+        from hotpp.inference import PreparedInference
+
+        return PreparedInference(model, **options)
 
     def checkpoint_identity(self):
         weights = (eager_model_fingerprint(self.model) if self._checkpoint_model_sha256 is None
