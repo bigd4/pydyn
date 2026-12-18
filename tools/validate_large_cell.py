@@ -18,7 +18,7 @@ import sys
 import numpy as np
 
 from ._large_cell_reference import CPUReference, image_digest, verlet
-from .benchmark_nve import add_system_arguments, build_system, hash_state, sha256
+from .benchmark_nve import add_system_arguments, build_system, check_flash_arguments, hash_state, sha256
 
 
 SHORT = ("control", "repeat", "prefix", "resume")
@@ -128,10 +128,15 @@ def _short(args, sim, model):
     if sim.step_count != first or sim.time != _time(args.dt, first):
         raise RuntimeError("Wrong initial clock")
     sim.attach(record)
+    # Let Flash compile and capture this segment's first force outside the
+    # Python operator profiler. save_snapshot still counts this evaluation.
+    if args.potential == "flash":
+        save_snapshot(sim)
     previous = sys.getprofile()
     sys.setprofile(trace)
     try:
-        save_snapshot(sim)
+        if args.potential != "flash":
+            save_snapshot(sim)
         sim.run(last - first)
     finally:
         sys.setprofile(previous)
@@ -180,6 +185,9 @@ def _worker(args):
     state_id = hash_state(sim.state)
     result = _short(args, sim, model) if args.worker in SHORT else _refine(args, sim)
     result.update(state_sha256=state_id, provider=type(model).__name__)
+    if args.potential == "flash":
+        from ._hotpp_flash import flash_counters, flash_info
+        result.update(flash=flash_info(model), graph=flash_counters(model))
     _json(args.output / f"{args.worker}.json", result)
 
 
@@ -232,7 +240,10 @@ def _check_logs(out, args):
 def _compare(args):
     """Measure repeat and restart differences at matching physical steps."""
     out = args.output
-    oracle = CPUReference(args.potential, args.model)
+    if args.potential == "flash":
+        oracle = CPUReference("torchscript", args.reference_model)
+    else:
+        oracle = CPUReference(args.potential, args.model)
     results = {"repeat": {}, "restart": {}, "oracle": {}}
     samples = window(args)
     frames, split, static, resumed = {}, {}, {}, {}
@@ -290,7 +301,21 @@ def _order(coarse, fine, finest):
             "observed_order": math.log2(first / second) if first and second else None}
 
 
-def _analyze(args):
+def _flash_route(phases, plan):
+    """Check the actual compiled route used by all seven fresh processes."""
+    expected = {key: plan[key] for key in
+                ("model_sha256", "reference_sha256", "hotpp_revision", "radial_table")}
+    expected.update(backend="flash", compensated=False)
+    route = phases["control"]["flash"]
+    if not route["fused_layers"] or any(route[k] != v for k, v in expected.items()):
+        raise ValueError("Flash configuration or artifact differs from the collection plan")
+    for role, phase in phases.items():
+        if phase["flash"] != route or phase["graph"]["captures"] < 1:
+            raise ValueError(f"Unmatched Flash route or missing capture in {role}")
+    return {"flash": route, "graphs": {k: phase["graph"] for k, phase in phases.items()}}
+
+
+def _analyze(args, plan):
     out = args.output
     phases = {name: json.loads((out / f"{name}.json").read_text()) for name in (*SHORT, *REFINEMENT)}
     for key in ("state_sha256", "provider"):
@@ -309,6 +334,8 @@ def _analyze(args):
               "provider": phases["control"]["provider"],
               "short": {name: phases[name] for name in SHORT},
               "output_steps": _check_logs(out, args)}
+    if args.potential == "flash":
+        report.update(_flash_route(phases, plan))
     report.update(_compare(args))
     report["drift"] = {}
     for name in ("dt", "half"):
@@ -388,6 +415,7 @@ def main():
     modes.add_argument("--analyze-only", action="store_true")
     parser.add_argument("--worker", choices=(*SHORT, *REFINEMENT), help=argparse.SUPPRESS)
     args = parser.parse_args()
+    check_flash_arguments(parser, args)
     if args.observe_every <= 0 or args.drift_every <= 0 or args.drift_steps % args.drift_every:
         parser.error("Require positive intervals and drift-steps divisible by drift-every")
     if args.drift_steps < max(args.steps, 2 * args.drift_every):
@@ -401,6 +429,9 @@ def main():
     plan.update(model_sha256=sha256(args.model), structure_sha256=sha256(args.structure),
                 windows=window(args),
                 limits=_limits(args.limits) if args.limits else None)
+    if args.potential == "flash":
+        from ._hotpp_flash import FLASH_REVISION
+        plan.update(reference_sha256=sha256(args.reference_model), hotpp_revision=FLASH_REVISION)
     if not args.analyze_only:
         out.mkdir(parents=True)
         _json(out / "plan.json", plan)
@@ -411,7 +442,7 @@ def main():
     elif json.loads((out / "plan.json").read_text()) != plan:
         parser.error("Collection plan and analysis parameters or inputs differ")
     if not args.collect_only:
-        report = _analyze(args)
+        report = _analyze(args, plan)
         issues = _issues(report, plan["limits"]) if args.limits else None
         report["limit_violations"] = issues
         _json(out / "report.json", report)

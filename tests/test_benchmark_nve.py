@@ -13,6 +13,22 @@ def test_absolute_event_clock_after_warmup():
     assert schedule(args.warmup, args.steps, args.observe_every) == list(range(30, 221, 10))
     assert schedule(15, 5, 5) == [20]
     assert schedule(16, 5, 5) == [20]
+    # Archived NEP and TorchScript plans predate these opt-in parameters.
+    assert not {"reference_model", "radial_table"}.intersection(vars(args))
+
+
+def test_flash_requires_separate_reference_and_explicit_interpolation(capsys):
+    common = ["--model", "best.pt", "--structure", "He.xyz", "--output", "run"]
+    flash = [*common, "--potential", "flash"]
+    with pytest.raises(SystemExit):
+        parse_args(flash)
+    assert "--reference-model" in capsys.readouterr().err
+    pair = [*flash, "--reference-model", "ase-infer.pt"]
+    assert parse_args(pair).radial_table == "off"
+    assert parse_args([*pair, "--radial-table", "inline"]).radial_table == "inline"
+    with pytest.raises(SystemExit):
+        parse_args([*common, "--potential", "torchscript", "--radial-table", "inline"])
+    assert "--potential flash" in capsys.readouterr().err
 
 
 def test_shortened_window_still_requires_two_publications(capsys):

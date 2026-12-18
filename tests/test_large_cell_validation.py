@@ -8,8 +8,26 @@ import pytest
 from tools._large_cell_reference import image_digest, verlet
 from tools.diagnose_hotpp_reduction import _sums
 from tools.validate_large_cell import (
-    _check_logs, _diff, _drift, _issues, _limits, _order, window,
+    REFINEMENT, SHORT, _check_logs, _diff, _drift, _flash_route, _issues, _limits, _order, window,
 )
+
+
+def test_offline_flash_report_keeps_recaptures_and_separates_radial_modes():
+    # A restarted segment may need fewer captures than a continuous run.
+    # An inline run copied alongside the wrong control must not be pooled.
+    plan = dict(model_sha256="model", reference_sha256="ase",
+                hotpp_revision="flash-commit", radial_table="off")
+    route = dict(plan, backend="flash", compensated=False, fused_layers=[0, 1])
+    phases = {name: {"flash": route, "graph": {"captures": 1 if name == "prefix" else 2}}
+              for name in (*SHORT, *REFINEMENT)}
+    result = _flash_route(phases, plan)
+    assert result["graphs"]["prefix"]["captures"] == 1
+    assert result["graphs"]["control"]["captures"] == 2
+    with pytest.raises(ValueError, match="collection plan"):
+        _flash_route(phases, dict(plan, reference_sha256="another-export"))
+    inline = dict(flash=dict(route, radial_table="inline"), graph={"captures": 2})
+    with pytest.raises(ValueError, match="resume"):
+        _flash_route(dict(phases, resume=inline), plan)
 
 
 def test_crystal_edges_ignore_order_but_preserve_directed_images():

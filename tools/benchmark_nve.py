@@ -44,8 +44,13 @@ def hash_state(state):
 
 
 def add_system_arguments(parser):
-    parser.add_argument("--potential", choices=("nep", "torchscript"), required=True)
-    parser.add_argument("--model", type=Path, required=True, help="Trusted NEP file or HotPP TorchScript")
+    parser.add_argument("--potential", choices=("nep", "torchscript", "flash"), required=True)
+    parser.add_argument("--model", type=Path, required=True,
+                        help="NEP, HotPP TorchScript, or trusted eager HotPP model (Flash)")
+    parser.add_argument("--reference-model", type=Path, default=argparse.SUPPRESS,
+                        help="Flash only: matching ASE TorchScript export for the FP64 reference")
+    parser.add_argument("--radial-table", choices=("off", "inline"), default=argparse.SUPPRESS,
+                        help="Flash only: opt into radial interpolation (default: off)")
     parser.add_argument("--library", type=Path, default=os.getenv("PYDYN_NEP_LIBRARY"),
                         help="NEP shared library (or PYDYN_NEP_LIBRARY)")
     parser.add_argument("--structure", type=Path, required=True, help="Fully periodic ASE input, last frame")
@@ -53,6 +58,16 @@ def add_system_arguments(parser):
     parser.add_argument("--skin", type=float, default=0.3, help="Verlet skin in Angstrom")
     parser.add_argument("--seed", type=int, default=2026, help="Momentum seed if ASE input has no momenta")
     parser.add_argument("--temperature", type=float, default=300., help="Momentum sampling temperature in K")
+
+
+def check_flash_arguments(parser, args):
+    # Omit the new keys on existing routes so archived collection plans still match.
+    if args.potential == "flash":
+        if not hasattr(args, "reference_model"):
+            parser.error("Flash requires --reference-model with matching ASE TorchScript weights")
+        args.radial_table = getattr(args, "radial_table", "off")
+    elif hasattr(args, "reference_model") or hasattr(args, "radial_table"):
+        parser.error("--reference-model and --radial-table require --potential flash")
 
 
 def build_system(args):
@@ -80,6 +95,9 @@ def build_system(args):
         state.p = cp.asarray(p)
     if args.potential == "nep":
         model = NEPForceModel(args.model, library=args.library, neighbor_backend="pydyn")
+    elif args.potential == "flash":
+        from ._hotpp_flash import build_flash
+        model = build_flash(args.model, args.reference_model, args.radial_table)
     else:
         from pydyn.forces.hotpp_force import MiaoForceModel
         model = MiaoForceModel(None, model_file=args.model)
@@ -114,6 +132,7 @@ def parse_args(argv=None):
     parser.add_argument("--nsys", action="store_true", help="Also run a separate Nsight Systems CUDA trace per case")
     parser.add_argument("--worker", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    check_flash_arguments(parser, args)
     if min(args.steps, args.warmup, args.repeats, args.save_every) < 1 or args.observe_every < 2:
         parser.error("use positive lengths and a production observation interval of at least two")
     if len(schedule(args.warmup, args.steps, args.save_every)) < 2:
@@ -168,8 +187,13 @@ def provenance(args, sim, model):
                       libtorch_cuda_sha256=sha256(lib), precision=str(model.model_dtype),
                       tf32_matmul=torch.backends.cuda.matmul.allow_tf32,
                       tf32_cudnn=torch.backends.cudnn.allow_tf32,
-                      matmul_precision=torch.get_float32_matmul_precision(),
-                      jit_model=model.model.original_name)
+                      matmul_precision=torch.get_float32_matmul_precision())
+        if args.potential == "flash":
+            from ._hotpp_flash import flash_info
+            record["flash"] = flash_info(model)
+            record["adapter_sha256"] = sha256(Path(__file__).with_name("_hotpp_flash.py"))
+        else:
+            record["jit_model"] = model.model.original_name
     return record
 
 
@@ -226,6 +250,8 @@ class Diagnostics:
     def step(self, sim, neighbors):
         import cupy as cp
         builds = neighbors.rebuild_count
+        runtime = getattr(self.model, "runtime", None)
+        captures = runtime.captures if runtime is not None else 0
         start = perf_counter()
         sim.run(1)
         submitted = perf_counter()
@@ -233,6 +259,8 @@ class Diagnostics:
         end = perf_counter()
         self.rows.append({"step": sim.step_count, "seconds": end - start,
                           "end_fence_s": end - submitted, "rebuilds": neighbors.rebuild_count - builds})
+        if runtime is not None:
+            self.rows[-1].update(captures=runtime.captures - captures, capacity=runtime.capacity)
         self.sample_memory()
 
     def report(self, warmup_calls, warmup_requests, output):
@@ -369,12 +397,23 @@ def worker(args):
         sim.run(args.warmup)
         cp.cuda.runtime.deviceSynchronize()
         result["warmup_s"] = perf_counter() - before
+        if args.potential == "flash":
+            from ._hotpp_flash import flash_counters
+            result["flash_after_warmup"] = flash_counters(model)
         if diagnostics:
             warmup_calls, warmup_requests = diagnostics.calls, diagnostics.force_requests
             diagnostics.sample_memory()
         result.update(measure(args, sim, neighbors, case, diagnostics, mode == "trace"))
+        if args.potential == "flash":
+            result["flash_after_run"] = flash_counters(model)
         if diagnostics:
             result["diagnostic"] = diagnostics.report(warmup_calls, warmup_requests, result["output"])
+            if args.potential == "flash":
+                result["diagnostic"].update(
+                    flash_after_warmup=result["flash_after_warmup"],
+                    flash_after_run=result["flash_after_run"],
+                    recapture_s=describe([r["seconds"] for r in diagnostics.rows if r["captures"]]),
+                )
     (args.output / "result.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
 
 
