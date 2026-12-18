@@ -419,6 +419,12 @@ python examples/spin/llg-vse2/run.py 300 --steps 20
 `state.m`、`state.atomic_number` 和 `state.N` 只用于过渡，新代码请使用上述接口。
 构造器的关键字参数和 NPZ 中的字段名称保持不变。
 
+若将同一个自旋扩展同时注册为 `spin` 和 `moments`，执行
+`branch = state.copy()` 后，副本拥有独立的扩展。副本中接受的自旋更新
+同时反映在 `branch.spin` 和 `branch.moments` 上，原状态的自旋保持不变。
+数值相同的两个独立扩展在复制后仍相互独立。如需按原时钟和采样器历史
+续跑，请使用驱动器检查点。
+
 通常使用 ASE 构造模拟状态：
 
 ```python

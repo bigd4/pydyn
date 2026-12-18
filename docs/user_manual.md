@@ -427,6 +427,13 @@ The integration branch temporarily forwards `state.r`, `state.p`, `state.m`,
 `state.atomic_number` and `state.N`. Use the new paths in new code.
 Constructor keyword arguments and NPZ field names are unchanged.
 
+If you register one spin extension as both `spin` and `moments`, then
+`branch = state.copy()` gives the branch its own extension. Both
+`branch.spin` and `branch.moments` reflect accepted spin moves in the
+branch. The original spins stay unchanged. Two distinct extensions with
+identical values remain independent. Use a driver checkpoint to resume
+the trajectory with its clock and sampler history.
+
 Typical construction uses ASE:
 
 ```python

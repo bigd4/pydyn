@@ -8,6 +8,7 @@ from pydyn.checkpoint import read_checkpoint_frame
 from pydyn.state import RingPolymerExtension
 from tests.checkpoint_workers.dynamics import make
 from tests.checkpoint_workers.physical_state import create
+from tests.test_checkpoint_frame import make_emt_driver
 
 
 def _fields(state):
@@ -54,6 +55,33 @@ def test_restore_local_atoms_and_publish_next_frame(tmp_path, kind):
     if kind == "mc":
         cp.testing.assert_array_equal(state.spin.spins, control.state.spin.spins)
         assert resumed.attempt_count == control.attempt_count
+
+
+@pytest.mark.parametrize("field", ["m", "atomic_number", "pbc"])
+def test_incompatible_structure_rejected_before_publication(tmp_path, field):
+    """Catch a different isotope, species or periodicity before restoring any field.
+    续跑时若同位素、元素或周期条件不匹配，应在写入前拒绝恢复。
+    """
+    source = make_emt_driver("nve")
+    source.run(2)
+    path = source.save_checkpoint(tmp_path / "trajectory.npz")
+    fresh = make_emt_driver("nve")
+    state = fresh.state
+    if field == "m":
+        state.local.m[0] = 62.93
+    elif field == "atomic_number":
+        state.local.atomic_number[0] = 28
+    else:
+        state.pbc[2] = True
+    owner = state.local
+    original = _fields(state)
+    before = [value.copy() for value in original]
+    with pytest.raises(ValueError, match=rf"State\.{field}"):
+        fresh.restore_checkpoint(path)
+    assert fresh.step_count == 0 and state.local is owner
+    for actual, previous, expected in zip(_fields(state), original, before):
+        assert actual is previous
+        cp.testing.assert_array_equal(actual, expected)
 
 
 def test_rejected_ring_reference_leaves_local_owner_untouched(tmp_path):

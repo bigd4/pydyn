@@ -721,6 +721,21 @@ checkpoint boundaries, `extension_owners(state)` groups the current slot
 names by object identity. Reacquire the groups after registration changes.
 Each extension still defines its own scientific fields and restart logic.
 
+`State.copy()` copies the arrays in `PERSISTENT_FIELDS` and calls each
+distinct extension's `copy()` once by object identity. Register the copies
+in the original slot order, including interleaved aliases. On restore,
+`match_on_restore` requires identical masses, atomic numbers and periodic
+flags. When saved momenta are present but the fresh driver has none,
+`layout_if_absent` supplies the position layout for validation and device
+placement. No initializer runs during restore.
+
+`RESIDENT_FIELDS` excludes periodic flags, which may be host metadata.
+Bind each extension's arrays once and retain all slot identities. If a
+same-layout ASE import replaces `state.local`, resolve the current owner
+before importing arrays or detaching them when the plan is cleared.
+Force snapshots use `CACHE_FIELDS` to read the current value for either
+spelling. Flat model inputs such as bead views supply their own arrays.
+
 ## State Extensions
 
 ### Fused thermostat chains

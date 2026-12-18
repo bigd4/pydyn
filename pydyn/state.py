@@ -11,6 +11,7 @@ import math
 from typing import Optional, Dict, Any, Literal, Union, overload
 import cupy as cp
 import numpy as np
+from ._state_fields import PERSISTENT_FIELDS
 from .constants import Constants
 from ase import Atoms, units
 
@@ -397,25 +398,24 @@ class State:
         return bool(cp.array_equal(cp.asarray(left), cp.asarray(right)))
 
     def copy(self) -> "State":
-        """Create a deep copy of the state.
-        创建状态的深层副本。
+        """Copy the state, preserving shared extension slots within the copy.
+        深复制状态，并在副本内保留扩展注册名之间的共享关系。
 
         Returns:
             New State object with copied arrays. / 包含已复制数组的新 State 对象。
         """
-        atoms = self.local
-        new_state = self.__class__(
-            r=atoms.r.copy() if atoms.r is not None else None,
-            p=atoms.p.copy() if atoms.p is not None else None,
-            m=atoms.m.copy() if atoms.m is not None else None,
-            box=self.box.copy() if self.box is not None else None,
-            atomic_number=(
-                atoms.atomic_number.copy() if atoms.atomic_number is not None else None
-            ),
-            pbc=self.pbc.copy() if self.pbc is not None else None,
-        )
+        core = {}
+        for field in PERSISTENT_FIELDS:
+            value = field.read(self)
+            core[field.name] = None if value is None else value.copy()
+        new_state = self.__class__(**core)
+        # Register in slot order even when names for one owner are interleaved.
+        copies = {}
         for ext_name, ext in self.iter_extensions():
-            new_state.register_extension(ext.copy(), name=ext_name)
+            key = id(ext)
+            if key not in copies:
+                copies[key] = ext.copy()
+            new_state.register_extension(copies[key], name=ext_name)
         return new_state
 
 
