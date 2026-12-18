@@ -502,6 +502,11 @@ offset 是 FP64 CuPy 数组，满足
 - `required_extensions`：步进前所需的状态扩展。
 - `modifies`：算子修改的状态字段或扩展。
 
+在 State 迁移期间，只更新坐标的自定义算子通过 `state.local.r` 写入时，
+仍需声明 `modifies = ("r",)`。若声明为 `modifies = ("local.r",)`，
+钩子会漏收这次坐标更新的 `geometry_changed` 通知。若在两次运行之间从外部
+修改坐标，请在修改后调用 `sim.invalidate_caches({"local.r"})`。
+
 最小算子：
 
 ```python

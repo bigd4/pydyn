@@ -606,6 +606,12 @@ Operators declare metadata:
 - `required_extensions`: state extensions required before stepping.
 - `modifies`: state fields or extensions modified by the operator.
 
+During the State migration, a custom operator that updates only positions
+through `state.local.r` must still declare `modifies = ("r",)`. With
+`modifies = ("local.r",)`, hooks miss the `geometry_changed` notification
+for that update. If you edit positions between runs, call
+`sim.invalidate_caches({"local.r"})` after the edit.
+
 Minimal operator:
 
 ```python
