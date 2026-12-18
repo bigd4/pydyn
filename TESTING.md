@@ -23,6 +23,66 @@ exclusive job allocation so child processes can create CUDA contexts.
 Report missing devices, libraries, weights and incomplete runs explicitly.
 A skipped or blocked check provides no passing evidence.
 
+### Pinned HotPP Flash inputs
+
+Run these optional single-system checks from a Git checkout outside the
+mocked pytest process. Use a separate CUDA environment with compatible
+CuPy, PyTorch 2.11.0+cu128 and Triton 3.6.0. Follow the
+[upstream installation instructions](https://github.com/tensor4627/HotPP/blob/6533fdb20cc7699089812534ac921fc218e9d7f2/docs/FLASH_QUICKSTART_CN.md)
+for this exact revision. In an existing environment, set `HOTPP_SRC` to
+a new directory outside the checkout, then select the revision as follows.
+
+```bash
+git clone https://github.com/tensor4627/HotPP.git "$HOTPP_SRC"
+git -C "$HOTPP_SRC" checkout --detach 6533fdb20cc7699089812534ac921fc218e9d7f2
+export PYTHONPATH="$PWD:$HOTPP_SRC${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+Set `HOTPP_MODEL` to a **trusted** eager H–He model and `HOTPP_REFERENCE`
+to its matching ASE TorchScript export with absolute atomic numbers.
+The eager loader can execute Python code. Never use an untrusted file.
+Keep both files and all run artifacts outside version control. These are
+external inputs. A missing model leaves the corresponding check open.
+
+[The calibration adapter](tools/_hotpp_flash.py) checks a SHA-256 digest
+of the installed Python source tree against the pinned revision. It matches
+the weights, buffers, dtypes and cutoff before running. Require explicit
+`backend="flash"`, actual fused layers and a captured graph. A plain
+`PreparedInference` call defaults to fast. Keep FP32 matmul precision at
+`highest`, FP64 MD state and FP64 total energy accumulation. Compare
+`--radial-table off` (original radial network) and `inline` (interpolation)
+independently. Both disable compensated projections. An independent ASE
+periodic image list and [CPU FP64 derivatives](tools/_hotpp_reference.py)
+check energy, forces and the full virial at identical coordinates.
+The ceilings are 1e-4 eV/atom, 1e-3 eV/Å and 1e-3 eV/atom respectively.
+
+Generate the fixed-density He-864 fcc control with the original P05
+momentum draw. Preserve the extxyz round trip. Keep the other starting
+geometries as separate cases.
+
+```python
+from pathlib import Path
+import numpy as np
+from ase.build import bulk
+from ase.io import write
+from ase.units import kB
+
+root = Path("benchmarks/flash")
+root.mkdir(parents=True, exist_ok=True)
+a = (4 * 12.136443054798**3 / 476)**(1 / 3)
+atoms = bulk("He", "fcc", a=a, cubic=True) * (6, 6, 6)
+p = np.random.default_rng(20261217).normal(size=(len(atoms), 3))
+p *= np.sqrt(kB * 300 * atoms.get_masses()[:, None])
+atoms.set_momenta(p - p.mean(axis=0))
+write(root / "He-864.xyz", atoms, format="extxyz")
+```
+
+Name each result by the recorded model, reference, input hashes and
+radial mode. Save and restore in separate processes using the same
+route. Collecting graphs and comparing with the same weights does not
+establish the physical accuracy of the learned potential or qualify a
+production default. Keep other HotPP backends and Si results separate.
+
 ## Selected test modules
 
 This directory excerpt lists common entry points. Check the [test tree](tests/)
@@ -146,6 +206,154 @@ For multi-GPU timing use the slowest rank's synchronized elapsed time.
 Separate startup, profiling, kernel timings and independent-system
 throughput. Small cells and empirical potentials remain useful for fast
 correctness checks.
+
+### P05. Single-system NVE calibration
+
+Use the corrected `c81e082` physics from P01–P04. This protocol calibrates
+independent routes for [S10](docs/architecture.md#s10-evidence-and-release-decisions).
+Keep the model, library, device, software flags and full initial state
+fingerprints with each result. Recalibrate on a different route, precision
+or workload. In particular, a result for HotPP TorchScript does not qualify
+other HotPP backends.
+
+Generate the fully periodic diamond cells with ASE. The extxyz round trip
+is part of the input definition. The example draws momenta once in ASE
+units at 300 K, removes their mean and leaves the sampled temperature
+unscaled. Use ASE 3.25.0 and NumPy 2.2.6 to reproduce the original inputs.
+
+```python
+from pathlib import Path
+
+import numpy as np
+from ase.build import bulk
+from ase.io import write
+from ase.units import kB
+
+root = Path("benchmarks/p05")
+root.mkdir(parents=True, exist_ok=True)
+for symbol, lattice, repeat in [("Si", 5.43, 8), ("C", 3.567, 6)]:
+    atoms = bulk(symbol, "diamond", a=lattice, cubic=True) * ((repeat,) * 3)
+    rng = np.random.default_rng(20261217)
+    p = rng.normal(size=(len(atoms), 3)) * np.sqrt(kB * 300 * atoms.get_masses()[:, None])
+    atoms.set_momenta(p - p.mean(axis=0))
+    write(root / f"{symbol}-{len(atoms)}.xyz", atoms, format="extxyz")
+```
+
+From the checkout, use the GPUMD `Si_2022_NEP3_3body.txt` potential via
+`SI_NEP`, the matching PyDyn native library via `PYDYN_NEP_LIBRARY` and
+the bundled carbon TorchScript model. The independent checks also require
+PyNEP for Si and a CPU capable of evaluating HotPP in FP64 for carbon.
+Use fresh output directories. Run the two models separately on the same
+reserved GPU. Add `--nsys` to the timing command for a separate CUDA trace.
+
+```bash
+root=benchmarks/p05
+run_p05_timing() {
+    local label=$1
+    shift
+    python -m tools.benchmark_nve "$@" --dt 0.0005 --skin 0.3 \
+        --warmup 20 --steps 200 --repeats 5 --observe-every 10 --save-every 100 \
+        --output "$root/$label-time"
+}
+run_p05_case() {
+    local label=$1
+    shift
+    python -m tools.validate_large_cell "$@" --dt 0.0005 --skin 0.3 \
+        --limits "tools/nve_limits/$label.json" --output "$root/$label-check" || return 1
+    run_p05_timing "$label" "$@"
+}
+run_p05_case nep-si --potential nep --model "$SI_NEP" --structure "$root/Si-4096.xyz"
+run_p05_case hotpp-carbon --potential torchscript --model examples/assets/hotpp-carbon/model.pt \
+    --structure "$root/C-1728.xyz"
+```
+
+A failed numerical check stops that case before timing. Keep the report
+and investigate the failed observable. To collect diagnostic costs for a
+failed case, invoke `run_p05_timing` separately with the same arguments.
+Exclude those timings from speedup, regression and release decisions.
+
+For HotPP artifacts exposing one scalar `site_energy_p` per atom, inspect
+the CPU FP32 and FP64 total energies and the reduction of each set of
+site energies. This optional check writes `diagnostic-reduction-0.json`
+separately. Keep the measured GPU energy, limits and validation outcome
+unchanged. A CPU reduction match at one geometry does not establish
+the reduction order on the GPU at other geometries.
+
+```bash
+python -m tools.diagnose_hotpp_reduction --output "$root/hotpp-carbon-check" \
+    --model examples/assets/hotpp-carbon/model.pt --step 0
+```
+
+- **Numerics.** Repeat the unmodified route first. Require the same clocks,
+  operations, image multiplicities at matched geometries and observation
+  cadence. Compare the file boundary at 8, resumed step 9, observation 10
+  and endpoint 20 to continuous execution, with independent CPU kick and
+  drift checks at startup and on resumption. The [Si](tools/nve_limits/nep-si.json)
+  and [carbon](tools/nve_limits/hotpp-carbon.json) profiles use the
+  [NEP](tools/validate_nep_backend.py) and [HotPP](tests/gpu_checks/hotpp_consistency.py)
+  energy, force and full virial ceilings in eV/atom, eV/Å and eV/atom.
+  The independent half-kick momentum bound is the component force limit
+  times half the step in ps divided by `1.0364269e-4` in PyDyn units.
+  Use twice that for the full kick. Compare positions in Å and same-route
+  velocities in Å/ps. Require an unchanged cell.
+- **NVE stability.** Fit energy per atom over 0.5 ps at 0.5 and 0.25 fs,
+  sampled every 5 fs. Flag absolute slopes above 0.001 eV/atom/ps or
+  departures above 0.001 eV/atom. At 10 fs use the RMS differences for
+  those two steps and a further halving to 0.125 fs to check second-order
+  convergence of positions and momenta. Flag missing orders or values
+  outside [1.5, 2.5]. Resolve roundoff or physical discrepancies before
+  relying on a failed comparison. These short windows do not qualify
+  long production trajectories.
+- **Cost.** Interleave five measurements per route and cadence. Count all
+  timed steps from 21 through 220, including output and NPZ publications
+  at 100 and 200 in both logging modes. Compare with an output-free
+  control. Exclude diagnostic and tracing passes from wall time. For a
+  future candidate on the reference 12 GiB GPU, the provisional limits per
+  workload are a 5% increase in median full-step time, 10% increase in
+  peak device footprint and 10 GiB absolute device use. Use a two-sided
+  95% interval on the median paired candidate/reference ratio. Require
+  its upper endpoint within budget. Missing peak coverage, intrusive
+  co-tenants or insufficient pairs leave that decision open. Collect
+  more pairs for a decision. Review changes to these limits separately.
+
+#### Additional NVE runs with Flash
+
+Use the [pinned HotPP inputs](#pinned-hotpp-flash-inputs). Run in a fresh
+directory per mode. The two measurements use the same He-864 physical
+windows and [limits](tools/nve_limits/hotpp-he.json) as the frozen
+TorchScript control. To replay that control, use `--potential torchscript`
+and `--model "$HOTPP_REFERENCE"` without either Flash-specific option.
+Keep Si-4096 and all earlier TorchScript outcomes, including C-1728 and
+the rapidly relaxing He-952, in their original reports.
+
+```bash
+run_flash_nve() {
+    local table=$1 root=benchmarks/flash
+    local args=(--potential flash --model "$HOTPP_MODEL" --reference-model "$HOTPP_REFERENCE"
+                --structure "$root/He-864.xyz" --radial-table "$table" --dt 0.00005 --skin 0.3)
+    python -m tools.validate_large_cell "${args[@]}" --steps 100 --save-at 8 \
+        --observe-every 5 --drift-steps 1000 --drift-every 10 \
+        --limits tools/nve_limits/hotpp-he.json --output "$root/nve-$table" || return 1
+    python -m tools.benchmark_nve "${args[@]}" --warmup 20 --steps 200 --repeats 5 \
+        --observe-every 10 --save-every 100 --output "$root/time-$table" --nsys
+}
+run_flash_nve off
+run_flash_nve inline
+```
+
+Use Bash and Nsight Systems. Omit `--nsys` if unavailable and report
+missing transfer and wait evidence. Inspect each `report.json` before
+interpreting `summary.json`. Save after step 8, resume in a fresh process,
+check steps 9, 10 and 100. At 0.05 and 0.025 fs sample the same 50 fs every
+0.5 fs. Keep the slope and peak ceilings above. Include 0.0125 fs for the
+order estimate at 5 fs. Compare the repeat to its uninterrupted control.
+Check the control and resumed states against independent CPU derivatives.
+Apply the same event and cost rules as above. Report captures and capacity
+per leg. Exclude both recaptures and physical neighbor rebuilds from
+ordinary steps. Count coincident events in both diagnostic groups and
+their elapsed time only once in total cost. Keep cold compilation, motion
+during warmup and any preexisting compiler cache distinct from the
+measured step window.
 
 ### P02. Driver NPZ checkpoints
 
@@ -399,10 +607,103 @@ attempt, and optimizer iteration semantics independently.
   publication stops the group. Verify fresh-process recovery on the
   original layout and backend before qualifying layout changes.
 
+### Dynamic edge capacity
+
+Use [S05](docs/architecture.md#dynamic-edge-capacity), S06 and S08–S11.
+Apply the [task split](docs/roadmap.md#edge-capacity-across-phases) only
+to the affected routes. These checks supplement [scientific acceptance](#scientific-acceptance).
+Collect evidence at the stage responsible for the behavior. Reuse it
+until a relevant dependency or workload changes.
+
+**P05 reference.** Start with [the pinned Flash inputs](#pinned-hotpp-flash-inputs).
+Use He-864 for a short diagnostic. For a larger single system, change
+the cubic repeat to `(12, 12, 12)` before drawing momenta, save to
+`He-6912.xyz` and read it back. Run one 6,912-atom NVE trajectory at
+0.05 fs for 2,000 steps with inline interpolation. Use a fresh process
+and record the initial state, model, backend, compiler cache and precision.
+For diagnosis only, synchronize after each `sim.run(1)` without scheduled
+output. Report first capture, actual edge counts, capacities, candidate
+rebuilds, growth and the length of the final interval without recapture.
+Do not make observed step numbers or a retrospective reserve into pass
+criteria. This 100 fs window does not qualify long-run performance.
+
+**P09 · Demand and coverage.** Exercise cutoff crossings during thermal
+motion and a denser configuration through supported inputs. Include a
+candidate rebuild within model capacity and a model overflow while the
+candidate list remains valid. At matching geometry, compare every active
+`(i, j, image)` and per-row count to independent enumeration. Record
+candidate counts, physical counts, row maxima and total requirements.
+Cover a row limit independently of the total. Verify no lost or duplicate
+edge and no out-of-bounds write. Report exact required and available
+space on overflow. Freeze the estimate and its inputs before a distinct
+validation trajectory. Report maximum demand, underestimation, unused
+slots and growth count. Verify a low estimate never limits coverage.
+
+**P12 · Adapter contract.** Request forces and virial through the actual
+mapped model entry point. Verify the declared atom layout, capacity,
+workspace, input readiness and output lifetime. Change active lengths
+in both directions, including an equal-length change of edge identities.
+Check active entries, neutral padding and removal of stale tail data.
+Match energy, forces and full virial against independent derivatives.
+Verify a capacity miss is reported before an unsafe write or model call.
+Check supported rebinding or safe refusal. Verify same-backend disk
+restart and rejection of incompatible scientific settings. Reconstruct
+runtime bindings without depending on a saved graph or capacity counter.
+
+**P14 · Flash execution.** With real weights test each radial mode
+separately. Verify actual fused layers and replay. On a prepared graph
+with unchanged specialization and bindings, require **zero recompilations
+and zero recaptures caused by in-capacity edge changes or a candidate
+rebuild**. Show actual edge variation and a rebuild. Count first capture
+separately. Exercise a genuine overflow, confirm growth before the
+affected evaluation and subsequent reuse. Compare frames before, at and
+after growth to a sufficiently provisioned run and the independent FP64
+reference at identical geometry. Check derivatives, unchanged event
+order and no duplicate evaluation of acquired results. Save near
+growth and compare a fresh-process continuation with continuous and
+repeat runs. Test pressure changes for supported NPT routes. Verify
+cell-specific invalidation separately when applicable.
+
+**R07 · Reserve and lifetime.** Compare growth on demand with a reserve
+chosen before the run under the same per-GPU budget. A reserve fitted to the
+observed endpoint is a diagnostic control only. For R07b–R07e apply [the
+memory-mode checks](#checks-by-task), including ample and tight budgets,
+warmup and overlapping old and new allocations. Check actual peaks, padding
+cost, completed consumers and safe release. Require revalidation before use
+and rejection before mutation for known budget conflicts. If a runtime limit
+cannot be resolved, require a safe stop and report required and available
+space on the affected device. A partial step cannot be retried. For
+distributed qualification, exercise one rank outgrowing local or ghost
+storage, then equal-size migration. Verify collective agreement on growth or
+stop, owned IDs, communication order, refreshed bindings and no recapture on
+unaffected ranks. Account for any wider dependency. Keep single-GPU
+acceptance independent of these cases.
+
+**P18 · Release decision.** Predefine a stable interval and an end-to-end
+window, the budget and tolerances per combination. Compare matched,
+interleaved single-system runs including the three output schedules above.
+Report steady steps, growth count and wall-time cost, total time to the same
+physical endpoint, dispersion and per-GPU peaks. Include initial preparation
+and all stalls in the total. Time fresh recovery through the first continued
+step separately. Require P14 for Flash and R07e for automatic memory
+planning. Verify long-run science, output completion, two successful
+checkpoint publications, restart and rollback before automatic selection.
+Keep the validated reference when evidence is missing.
+
+For attribution, record graph invalidation reasons, old and new
+capacities, allocation, compilation, warmup, recording, instantiation,
+synchronization and replay separately where measurable. Compilation
+may occur inside warmup. Report overlapping intervals and profiler gaps.
+Never infer compiler time from a gap in CUDA activity. Exclude rebuilds
+and graph changes from ordinary-step statistics. Tag coincident events
+individually and count their elapsed time only once. Keep instrumented
+and compilation-disabled controls separate from throughput runs.
+
 ### Checks by task
 
-Apply the following cases when their contracts change. Record which public
-operation is exercised, its expected outcome, observations and limitations.
+Apply the [dynamic edge cases](#dynamic-edge-capacity) and the following
+cases when their contracts change. Record which public operation is
+exercised, its expected outcome, observations and limitations.
 
 | Tasks | Workflow and required checks |
 | --- | --- |

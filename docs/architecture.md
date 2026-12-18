@@ -1,6 +1,6 @@
 # PyDyn architecture specification
 
-English | [中文](architecture_zh.md) · **Version 1 · Final · 2026-12-17**
+English | [中文](architecture_zh.md) · **Version 1 · Final · 2026-12-18**
 
 **Scope.** This specification defines the contracts that refactoring changes
 must preserve or establish. The [roadmap](roadmap.md) orders the work.
@@ -33,7 +33,7 @@ the implementation or before it. Update both languages together.
 | Review question | Contracts | Related work |
 | --- | --- | --- |
 | Who owns each quantity and advances the clock? | [S01](#s01-responsibilities-and-dependencies), [S02](#s02-state-units-and-storage), [S03](#s03-one-md-step) | P02, P06, P07a, P07c, R04, R05, X01 |
-| Which results and edges can a model use? | [S04](#s04-force-requests-and-reuse), [S05](#s05-neighbors-and-model-inputs) | P01, P03, P07b, P09, P10, R02, R03, Y01, Y02, Y05 |
+| Which results and edges can a model use? | [S04](#s04-force-requests-and-reuse), [S05](#s05-neighbors-and-model-inputs) | P01, P03, P07b, P09, P10, P12, P14, R02, R03, Y01, Y02, Y05 |
 | Where can execution be optimized or extended? | [S06](#s06-preparation-and-gpu-execution), [S07](#s07-plugins-and-scientific-history) | P04, P08, P11–P17, R01, R06, Y03, Y04, Y06, X06 |
 | What survives failure or repartitioning? | [S08](#s08-failure-and-restart), [S09](#s09-distributed-execution-target) | P02, P06, P12, R04, R04a, R06, M01–M08 |
 | When can a path become the default? | [S10](#s10-evidence-and-release-decisions) | P05, P18, R01–R07, M08 |
@@ -399,6 +399,30 @@ physical inputs to another consumer.
    truncate. A capacity encoded in scientific identity cannot be changed as
    an allocation detail.
 
+### Dynamic edge capacity
+
+P09 reports exact candidate and physical edge counts, row maxima and
+required storage per consumer. Estimate an initial reserve from available
+inputs such as a representative thermal structure, the population near
+the cutoff, candidate counts and comparable prior runs. Record density
+and temperature assumptions. An estimate never certifies coverage. A shared search
+with a wider radius does not set the model's input size.
+
+P12 defines a versioned HotPP adapter contract. During preparation,
+negotiate the atom layout, properties, derivatives, edge capacity
+(`edge_capacity`), buffer ownership and workspace requirements. During
+evaluation, supply current geometry, image-resolved edges and their
+active length (`n_edges`). These names describe the contract. Each
+adapter maps them to its own interface. Expose actual capacity, binding
+changes, overflow requirements and reasons for graph invalidation.
+
+For a fixed-capacity route, keep captured shapes and addresses stable.
+Refresh all active entries and neutralize the unused tail, including
+after shrinkage. Padding must contribute nothing to energy, forces,
+virial or derivatives. If the exact demand exceeds any bound, negotiate
+growth under S11 before the affected write or evaluation, or stop under
+S08. The runtime must never submit a partial neighbor list.
+
 **Model boundary.** PyDyn supplies the requested geometry and schedules
 exchanges. The model declares the dependencies and derivative paths it
 needs. PyDyn and HotPP can evolve their interface together. Keep layout,
@@ -499,6 +523,16 @@ the adapter. An optional ensemble evaluator cannot replace the actual routes.
   packet has already been obtained, consume it once. Missing optional support
   can justify fallback. Report a broken installed binary or an unsatisfied
   explicit requirement. Never replay a partially written step.
+
+**Graph reuse.** After preparation, changes in active edges within all
+bounds, including a candidate rebuild, must cause zero recompilations and
+zero recaptures when all other binding and specialization conditions hold.
+P14 verifies this for Flash. Declare dependencies on layout, species,
+numerical settings, device and any cell-specific specialization. A cell
+update can change edge demand even when cell values are ordinary inputs.
+Qualify cell-specialized long-range routes separately. When a dependency
+changes, revalidate and rebuild only the affected regions. Record compiler
+work independently of graph recording and instantiation.
 
 ## S07. Plugins and scientific history
 
@@ -836,6 +870,10 @@ one GPU. A local hit must still account for the remote change.
    all atom fields by ID and preserve any irreplaceable next-step packets.
    Even an equal-size permutation changes the mapping. Invalidate affected
    views, forces, neighbors and graph bindings before reuse.
+   Size owned atoms, ghost slots and edge buffers per rank. A local resize
+   requires a coordinated decision. Retain unaffected graphs on other
+   ranks when their mappings, addresses and communication bindings remain
+   valid. Report any wider invalidation and its dependency.
 3. Count center energy and virial contributions once. Return forces on ghost
    atoms to their owners or prove equivalent recomputation without double
    counting. Check NEP descriptor coverage. For a multi-layer model, cover
@@ -991,6 +1029,7 @@ measurements and [task checks](../TESTING.md#checks-by-task) for coverage.
 | Safe recovery | Compare continuous execution with save, exit and fresh-process restore on the original force backend. Check the first resumed step, next control, random or deposition event, short-window endpoint and output segments. Cover force backend rejection and a failed output destination. |
 | Change of execution mode or optimization | Repeat the recovery comparison for each supported transition. Verify the actual routes. Scheduled event order and trajectory counters must match exactly. Compare physical results at predefined tolerances without requiring bitwise equality across routes. Reject unqualified transitions before advancement. |
 | Faster production | Interleave matched runs with identical model, precision, steps and outputs. Report variability, elapsed time per complete step, simulated time per day and peak device memory. Separate startup, profiling and component timings. |
+| Stable graph reuse and growth | P18 checks [capacity evidence](../TESTING.md#dynamic-edge-capacity) per route. Separate startup and recovery, stable steps, neighbor rebuilds and resize events. Include all stalls in time to reach the same physical endpoint. Report event causes and counts even when no speedup is claimed. |
 | Multi-GPU benefit | Use the slowest rank's synchronized elapsed time. Report fixed total size and fixed atoms per GPU separately. For systems exceeding single-GPU capacity, report capacity and absolute time without inventing a single-GPU baseline. |
 
 Keep small cells and empirical potentials for rapid checks. A production
@@ -1106,6 +1145,16 @@ before reading it, including host staging. On failure follow S08–S09.
 Isolate buffers with uncertain completion from further use.
 
 ### R07d. Capacity and rebinding
+
+R07 chooses among feasible reserves using the P09 demand estimates
+and each adapter's declared workspace and layout constraints. Compare
+the cost of extra padding and retained graph pools against the cost of
+growth. Prefer a small set of measured capacity levels when beneficial.
+Avoid shrinking on every drop in active length. Budget model-private
+allocations without taking ownership. Treat observed high-water marks
+as hints. Recompute the allocation on restore. Keep live capacities,
+addresses, graphs and counters out of scientific checkpoint identity
+while preserving required model settings and scientific limits.
 
 Check bindings at public entry and after opaque changes. Validate all
 replacements together and import their original values even if sources
