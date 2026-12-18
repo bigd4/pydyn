@@ -346,12 +346,14 @@ missing transfer and wait evidence. Inspect each `report.json` before
 interpreting `summary.json`. Save after step 8, resume in a fresh process,
 check steps 9, 10 and 100. At 0.05 and 0.025 fs sample the same 50 fs every
 0.5 fs. Keep the slope and peak ceilings above. Include 0.0125 fs for the
-order estimate at 5 fs. Repeated and resumed states have their own checks
-against independent CPU derivatives. Apply the same event and cost rules
-as above. Report captures and capacity per leg. Group recaptures separately
-from physical neighbor rebuilds, which can coincide. Retain them in total
-cost. Keep cold compilation, motion during warmup and any preexisting
-compiler cache distinct from the measured step window.
+order estimate at 5 fs. Compare the repeat to its uninterrupted control.
+Check the control and resumed states against independent CPU derivatives.
+Apply the same event and cost rules as above. Report captures and capacity
+per leg. Exclude both recaptures and physical neighbor rebuilds from
+ordinary steps. Count coincident events in both diagnostic groups and
+their elapsed time only once in total cost. Keep cold compilation, motion
+during warmup and any preexisting compiler cache distinct from the
+measured step window.
 
 ### P02. Driver NPZ checkpoints
 

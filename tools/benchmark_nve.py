@@ -280,9 +280,19 @@ class Diagnostics:
                 "propagation_calls": self.calls - warmup_calls - self.observer_evaluations,
                 "observer_calls": self.observer_evaluations, "warmup_calls": warmup_calls,
                 "warmup_force_requests": warmup_requests, "peak_bytes": self.memory,
-                "ordinary_s": describe([r["seconds"] for r in self.rows if not r["rebuilds"]]),
-                "rebuild_s": describe([r["seconds"] for r in self.rows if r["rebuilds"]]),
-                "end_fence_s": sum(r["end_fence_s"] for r in self.rows), "steps": self.rows}
+                "end_fence_s": sum(r["end_fence_s"] for r in self.rows), "steps": self.rows,
+                **step_costs(self.rows)}
+
+
+def step_costs(rows):
+    """A step with both events belongs to both diagnostic groups, never to ordinary steps."""
+    groups = {
+        "ordinary_s": describe([r["seconds"] for r in rows if not r["rebuilds"] and not r.get("captures")]),
+        "rebuild_s": describe([r["seconds"] for r in rows if r["rebuilds"]]),
+    }
+    if rows and "captures" in rows[0]:
+        groups["recapture_s"] = describe([r["seconds"] for r in rows if r["captures"]])
+    return groups
 
 
 def describe(values):
@@ -412,7 +422,6 @@ def worker(args):
                 result["diagnostic"].update(
                     flash_after_warmup=result["flash_after_warmup"],
                     flash_after_run=result["flash_after_run"],
-                    recapture_s=describe([r["seconds"] for r in diagnostics.rows if r["captures"]]),
                 )
     (args.output / "result.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
 

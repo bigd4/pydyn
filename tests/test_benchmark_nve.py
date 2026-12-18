@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from tools.benchmark_nve import cuda_trace, interleave, parse_args, schedule, timing_summary
+from tools.benchmark_nve import cuda_trace, interleave, parse_args, schedule, step_costs, timing_summary
 
 
 def test_absolute_event_clock_after_warmup():
@@ -50,6 +50,23 @@ def test_rotated_rounds_keep_each_workload_separate():
     assert summary["quiet"]["ms_per_step"]["median"] == 3
     assert summary["production"]["ms_per_step"]["population_sd"] == pytest.approx((2 / 3) ** 0.5)
     assert summary["frequent"]["ns_per_day"]["median"] == pytest.approx(43.2 / 5)
+
+
+def test_flash_recapture_can_precede_the_next_neighbor_rebuild():
+    # The number of active edges grows even when the candidate list is still valid.
+    rows = [
+        {"seconds": 0.008, "rebuilds": 0, "captures": 0},
+        {"seconds": 1.770, "rebuilds": 0, "captures": 1},
+        {"seconds": 0.009, "rebuilds": 1, "captures": 0},
+    ]
+    groups = step_costs(rows)
+    assert groups["ordinary_s"]["n"] == 1
+    assert groups["ordinary_s"]["median"] == 0.008
+    assert groups["recapture_s"]["median"] == 1.770
+    assert groups["rebuild_s"]["median"] == 0.009
+    legacy = step_costs([{"seconds": 0.01, "rebuilds": 0}])
+    assert legacy["ordinary_s"]["n"] == 1
+    assert "recapture_s" not in legacy
 
 
 def test_export_with_runtime_only_then_memcpy_activities(tmp_path):
