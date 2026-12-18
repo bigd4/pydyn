@@ -607,9 +607,101 @@ attempt, and optimizer iteration semantics independently.
   publication stops the group. Verify fresh-process recovery on the
   original layout and backend before qualifying layout changes.
 
+### Dynamic edge capacity
+
+Use [S05](docs/architecture.md#dynamic-edge-capacity), S06 and S08–S11.
+Apply the [task split](docs/roadmap.md#edge-capacity-across-phases) only
+to the affected routes. These checks supplement [scientific acceptance](#scientific-acceptance).
+Collect evidence at the stage responsible for the behavior. Reuse it
+until a relevant dependency or workload changes.
+
+**P05 reference.** Start with [the pinned Flash inputs](#pinned-hotpp-flash-inputs).
+Use He-864 for a short diagnostic. For a larger single system, change
+the cubic repeat to `(12, 12, 12)` before drawing momenta, save to
+`He-6912.xyz` and read it back. Run one 6,912-atom NVE trajectory at
+0.05 fs for 2,000 steps with inline interpolation. Use a fresh process
+and record the initial state, model, backend, compiler cache and precision.
+For diagnosis only, synchronize after each `sim.run(1)` without scheduled
+output. Report first capture, actual edge counts, capacities, candidate
+rebuilds, growth and the length of the final interval without recapture.
+Do not make observed step numbers or a retrospective reserve into pass
+criteria. This 100 fs window does not qualify long-run performance.
+
+**P09 · Demand and coverage.** Exercise cutoff crossings during thermal
+motion and a denser configuration through supported inputs. Include a
+candidate rebuild within model capacity and a model overflow while the
+candidate list remains valid. At matching geometry, compare every active
+`(i, j, image)` and per-row count to independent enumeration. Record
+candidate counts, physical counts, row maxima and total requirements.
+Cover a row limit independently of the total. Verify no lost or duplicate
+edge and no out-of-bounds write. Report exact required and available
+space on overflow. Freeze the estimate and its inputs before a distinct
+validation trajectory. Report maximum demand, underestimation, unused
+slots and growth count. Verify a low estimate never limits coverage.
+
+**P12 · Adapter contract.** Request forces and virial through the actual
+mapped model entry point. Verify the declared atom layout, capacity,
+workspace, input readiness and output lifetime. Change active lengths
+in both directions, including an equal-length change of edge identities.
+Check active entries, neutral padding and removal of stale tail data.
+Match energy, forces and full virial against independent derivatives.
+Verify a capacity miss is reported before an unsafe write or model call.
+Check supported rebinding or safe refusal. Verify same-backend disk
+restart and rejection of incompatible scientific settings. Reconstruct
+runtime bindings without depending on a saved graph or capacity counter.
+
+**P14 · Flash execution.** With real weights test each radial mode
+separately. Verify actual fused layers and replay. On a prepared graph
+with unchanged specialization and bindings, require **zero recompilations
+and zero recaptures caused by in-capacity edge changes or a candidate
+rebuild**. Show actual edge variation and a rebuild. Count first capture
+separately. Exercise a genuine overflow, confirm growth before the
+affected evaluation and subsequent reuse. Compare frames before, at and
+after growth to a sufficiently provisioned run and the independent FP64
+reference at identical geometry. Check derivatives, unchanged event
+order and no duplicate evaluation of acquired results. Save near
+growth and compare a fresh-process continuation with continuous and
+repeat runs. Test pressure changes for supported NPT routes. Verify
+cell-specific invalidation separately when applicable.
+
+**R07 · Reserve and lifetime.** Compare growth on demand with a reserve
+chosen before the run under the same per-GPU budget. A reserve fitted
+to the observed endpoint is a diagnostic control only. For R07b–R07e
+apply [the memory-mode checks](#checks-by-task), including ample and
+tight budgets, warmup and overlapping old and new allocations. Check
+actual peaks, padding cost, completed consumers and safe release. Require
+revalidation before use and rejection before mutation for known budget conflicts. If a runtime
+limit cannot be resolved, require a safe stop and report required and
+available space on the affected device. A partial step cannot be retried. For distributed qualification,
+exercise one rank outgrowing local or ghost storage, then equal-size
+migration. Verify collective agreement on growth or stop, owned IDs, communication order, refreshed
+bindings and no recapture on unaffected ranks. Account for any wider
+dependency. Keep single-GPU acceptance independent of these cases.
+
+**P18 · Release decision.** Predefine a stable interval and an end-to-end
+window, the budget and tolerances per combination. Compare matched,
+interleaved single-system runs including the three output schedules
+above. Report steady steps, growth count and wall-time cost, total time
+to the same physical endpoint, dispersion and per-GPU peaks. Include
+initial preparation and all stalls in the total. Time fresh recovery
+through the first continued step separately. Require P14 for Flash and R07e for
+automatic memory planning. Verify long-run science, output completion, two successful
+checkpoint publications, restart and rollback before automatic selection.
+Keep the validated reference when evidence is missing.
+
+For attribution, record graph invalidation reasons, old and new
+capacities, allocation, compilation, warmup, recording, instantiation,
+synchronization and replay separately where measurable. Compilation
+may occur inside warmup. Report overlapping intervals and profiler gaps.
+Never infer compiler time from a gap in CUDA activity. Exclude rebuilds
+and graph changes from ordinary-step statistics. Tag coincident events
+individually and count their elapsed time only once. Keep instrumented
+and compilation-disabled controls separate from throughput runs.
+
 ### Checks by task
 
-Apply the following cases when their contracts change. Record which public
+Apply the [dynamic edge cases](#dynamic-edge-capacity) and the following
+cases when their contracts change. Record which public
 operation is exercised, its expected outcome, observations and limitations.
 
 | Tasks | Workflow and required checks |
