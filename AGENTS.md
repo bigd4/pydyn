@@ -471,6 +471,9 @@
   unknown (`None`) declarations and explicit registry routing precedence.
 - Maxwell initialization rescales the full 3N momentum space before driver
   constraint projection; do not substitute reduced DOF before that projection.
+  For a reproducible classical Maxwell reference, seed CuPy on the current
+  device before initialization. `Simulation.trajectory_seed` controls PIMD
+  streams. Check startup hashes and repeated measurements before long runs.
 - `State.volume` is nonnegative and remains a device scalar for a populated box;
   backend handedness/geometry validation remains independent.
 - `transform_cell_basis` supplies one implementation of optional Niggli (3D)

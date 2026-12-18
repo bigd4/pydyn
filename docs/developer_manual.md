@@ -1226,6 +1226,15 @@ restart on the original backend with its own continuous control. Verify
 bound and pending loads, reference cell, external work gradient, first
 piston half-step and subsequent cell. An equivalent change from 0.3 GPa
 to 3000 bar must preserve the reference.
+The [P06 calibration](../TESTING.md#p06-pressure-calibration) reconstructs
+the first half-step from the cell stretch and checks it with a host
+reference. Its separate resident Si NEP run estimates autocorrelation and
+uncertainty for pressure, temperature and volume.
+The [Flash NPT check](../TESTING.md#additional-directional-npt-runs-with-flash)
+adds a short moving-cell test with a pending z load and an unchanged xy
+coupling. Check the actual backend and radial mode before restoring. Keep
+graph counters separate from scientific checkpoint identity. The 200-step
+trace does not qualify an equilibrium distribution.
 
 ### Regression coverage
 
