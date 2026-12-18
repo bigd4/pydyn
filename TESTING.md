@@ -23,6 +23,66 @@ exclusive job allocation so child processes can create CUDA contexts.
 Report missing devices, libraries, weights and incomplete runs explicitly.
 A skipped or blocked check provides no passing evidence.
 
+### Pinned HotPP Flash inputs
+
+Run these optional single-system checks from a Git checkout outside the
+mocked pytest process. Use a separate CUDA environment with compatible
+CuPy, PyTorch 2.11.0+cu128 and Triton 3.6.0. Follow the
+[upstream installation instructions](https://github.com/tensor4627/HotPP/blob/6533fdb20cc7699089812534ac921fc218e9d7f2/docs/FLASH_QUICKSTART_CN.md)
+for this exact revision. In an existing environment, set `HOTPP_SRC` to
+a new directory outside the checkout, then select the revision as follows.
+
+```bash
+git clone https://github.com/tensor4627/HotPP.git "$HOTPP_SRC"
+git -C "$HOTPP_SRC" checkout --detach 6533fdb20cc7699089812534ac921fc218e9d7f2
+export PYTHONPATH="$PWD:$HOTPP_SRC${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+Set `HOTPP_MODEL` to a **trusted** eager H–He model and `HOTPP_REFERENCE`
+to its matching ASE TorchScript export with absolute atomic numbers.
+The eager loader can execute Python code. Never use an untrusted file.
+Keep both files and all run artifacts outside version control. These are
+external inputs. A missing model leaves the corresponding check open.
+
+[The calibration adapter](tools/_hotpp_flash.py) checks a SHA-256 digest
+of the installed Python source tree against the pinned revision. It matches
+the weights, buffers, dtypes and cutoff before running. Require explicit
+`backend="flash"`, actual fused layers and a captured graph. A plain
+`PreparedInference` call defaults to fast. Keep FP32 matmul precision at
+`highest`, FP64 MD state and FP64 total energy accumulation. Compare
+`--radial-table off` (original radial network) and `inline` (interpolation)
+independently. Both disable compensated projections. An independent ASE
+periodic image list and [CPU FP64 derivatives](tools/_hotpp_reference.py)
+check energy, forces and the full virial at identical coordinates.
+The ceilings are 1e-4 eV/atom, 1e-3 eV/Å and 1e-3 eV/atom respectively.
+
+Generate the fixed-density He-864 fcc control with the original P05
+momentum draw. Preserve the extxyz round trip. Keep the other starting
+geometries as separate cases.
+
+```python
+from pathlib import Path
+import numpy as np
+from ase.build import bulk
+from ase.io import write
+from ase.units import kB
+
+root = Path("benchmarks/flash")
+root.mkdir(parents=True, exist_ok=True)
+a = (4 * 12.136443054798**3 / 476)**(1 / 3)
+atoms = bulk("He", "fcc", a=a, cubic=True) * (6, 6, 6)
+p = np.random.default_rng(20261217).normal(size=(len(atoms), 3))
+p *= np.sqrt(kB * 300 * atoms.get_masses()[:, None])
+atoms.set_momenta(p - p.mean(axis=0))
+write(root / "He-864.xyz", atoms, format="extxyz")
+```
+
+Name each result by the recorded model, reference, input hashes and
+radial mode. Save and restore in separate processes using the same
+route. Collecting graphs and comparing with the same weights does not
+establish the physical accuracy of the learned potential or qualify a
+production default. Keep other HotPP backends and Si results separate.
+
 ## Selected test modules
 
 This directory excerpt lists common entry points. Check the [test tree](tests/)
@@ -150,7 +210,7 @@ correctness checks.
 ### P05. Single-system NVE calibration
 
 Use the corrected `c81e082` physics from P01–P04. This protocol calibrates
-two independent routes for [S10](docs/architecture.md#s10-evidence-and-release-decisions).
+independent routes for [S10](docs/architecture.md#s10-evidence-and-release-decisions).
 Keep the model, library, device, software flags and full initial state
 fingerprints with each result. Recalibrate on a different route, precision
 or workload. In particular, a result for HotPP TorchScript does not qualify
@@ -255,6 +315,43 @@ python -m tools.diagnose_hotpp_reduction --output "$root/hotpp-carbon-check" \
   its upper endpoint within budget. Missing peak coverage, intrusive
   co-tenants or insufficient pairs leave that decision open. Collect
   more pairs for a decision. Review changes to these limits separately.
+
+#### Additional NVE runs with Flash
+
+Use the [pinned HotPP inputs](#pinned-hotpp-flash-inputs). Run in a fresh
+directory per mode. The two measurements use the same He-864 physical
+windows and [limits](tools/nve_limits/hotpp-he.json) as the frozen
+TorchScript control. To replay that control, use `--potential torchscript`
+and `--model "$HOTPP_REFERENCE"` without either Flash-specific option.
+Keep Si-4096 and all earlier TorchScript outcomes, including C-1728 and
+the rapidly relaxing He-952, in their original reports.
+
+```bash
+run_flash_nve() {
+    local table=$1 root=benchmarks/flash
+    local args=(--potential flash --model "$HOTPP_MODEL" --reference-model "$HOTPP_REFERENCE"
+                --structure "$root/He-864.xyz" --radial-table "$table" --dt 0.00005 --skin 0.3)
+    python -m tools.validate_large_cell "${args[@]}" --steps 100 --save-at 8 \
+        --observe-every 5 --drift-steps 1000 --drift-every 10 \
+        --limits tools/nve_limits/hotpp-he.json --output "$root/nve-$table" || return 1
+    python -m tools.benchmark_nve "${args[@]}" --warmup 20 --steps 200 --repeats 5 \
+        --observe-every 10 --save-every 100 --output "$root/time-$table" --nsys
+}
+run_flash_nve off
+run_flash_nve inline
+```
+
+Use Bash and Nsight Systems. Omit `--nsys` if unavailable and report
+missing transfer and wait evidence. Inspect each `report.json` before
+interpreting `summary.json`. Save after step 8, resume in a fresh process,
+check steps 9, 10 and 100. At 0.05 and 0.025 fs sample the same 50 fs every
+0.5 fs. Keep the slope and peak ceilings above. Include 0.0125 fs for the
+order estimate at 5 fs. Repeated and resumed states have their own checks
+against independent CPU derivatives. Apply the same event and cost rules
+as above. Report captures and capacity per leg. Group recaptures separately
+from physical neighbor rebuilds, which can coincide. Retain them in total
+cost. Keep cold compilation, motion during warmup and any preexisting
+compiler cache distinct from the measured step window.
 
 ### P02. Driver NPZ checkpoints
 

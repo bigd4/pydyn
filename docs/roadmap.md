@@ -1,6 +1,6 @@
 # PyDyn refactoring roadmap
 
-**Version 1 · Final · 2026-12-17**
+**Version 1 · Updated 2026-12-18**
 
 The production goal is to advance **one large molecular system** for a long
 physical time with NEP, HotPP or another machine-learned potential. Measure
@@ -98,6 +98,27 @@ initializer for PIMD MTK or a missing temperature for standalone MC and
 retry on the same driver. P02 permits retry only for preflight failures
 the driver can prove safe. R04a retains these [startup checks](../TESTING.md#r04a-fresh-trajectory-startup)
 and adds a missing temperature for Maxwell velocity initialization.
+
+**Pinned HotPP Flash calibration.** Preserve the original P05 NEP and
+TorchScript results, including diagnostic failures, and the P06 EMT and
+NEP controls. Add one real short-range model on one large periodic cell
+using [HotPP 6533fdb](https://github.com/tensor4627/HotPP/tree/6533fdb20cc7699089812534ac921fc218e9d7f2).
+Use the [same inputs and independent reference](../TESTING.md#pinned-hotpp-flash-inputs)
+for these additional checks.
+
+- P05 measures complete NVE steps, energy drift, integration order,
+  neighbor rebuilds, graph recaptures, output and disk restart. P06 checks
+  directional NPT, pressure and an update saved before binding. Compare
+  independent runs and fresh-process continuation on the original backend.
+- Keep the original radial network and inline interpolation separate.
+  Test compensated projections separately before considering them.
+  Track actual fused layers and model identity. A change of revision,
+  precision, model or backend requires new evidence for that combination.
+- Use these measurements to inform P09 edge capacity and R07 workspace
+  planning. Include simultaneous live allocations during graph replacement.
+  P12 still owns the versioned adapter. P13 (Native CUDA) and P14 (Flash)
+  qualify their own complete trajectories, independently. Retain fast as
+  a comparison route. Compare matched full MD runs before any P18 decision.
 
 **Acceptance across time scales.** Use P05 and, for pressure control, P06 to set the S10
 workload lengths, reference versions, tolerances and limits on performance

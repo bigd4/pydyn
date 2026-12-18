@@ -234,7 +234,11 @@ cutoff/skin、系综、步长和输出频率；记录预热与 GPU 后台负载�
 `Simulation.run`、未经 `prepare` 的 `VelocityVerlet` 和共享全邻居表。可选
 PyDyn 搜索配原生 NEP（`--potential nep`，用 `--library` 或
 `PYDYN_NEP_LIBRARY` 指定库），或可信的 HotPP TorchScript
-（`--potential torchscript`）。ASE 读取的末帧必须全周期。精确重放时请提供动量。
+（`--potential torchscript`）复现原对照。
+[Flash 验证](../TESTING.md#additional-nve-runs-with-flash)采用
+`--potential flash`，配合可信的 eager 模型和相同权重的 ASE 导出文件。
+验证工具在构造时选择固定版本的引擎，保留现有优化接口的默认行为。除计时外，
+还要核对实际融合层、径向模式、图捕获次数和容量。ASE 读取的末帧必须全周期。精确重放时请提供动量。
 缺失动量时，工具根据 `--seed` 和以 K 为单位的 `--temperature` 采样高斯动量并
 去除质心动量。`--dt` 使用 ps，`--skin` 使用 Å。
 

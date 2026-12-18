@@ -294,9 +294,15 @@ Small interrupted validation runs are not throughput or statistical-ensemble tes
 Use the [P05 recipe](../TESTING.md#p05-single-system-nve-calibration) from
 a Git checkout. Reserve one GPU, a new directory per run and an unchanged
 software environment. Both tools use `Simulation.run`, ordinary unprepared
-`VelocityVerlet` and a shared full neighbor list. Choose either native NEP
+`VelocityVerlet` and a shared full neighbor list. Choose native NEP
 with PyDyn search (`--potential nep`, `--library` or `PYDYN_NEP_LIBRARY`)
-or trusted HotPP TorchScript (`--potential torchscript`). The input is
+or trusted HotPP TorchScript (`--potential torchscript`) for the original controls.
+The [Flash check](../TESTING.md#additional-nve-runs-with-flash) uses
+`--potential flash` with a trusted eager model and a matching ASE export.
+Its validation provider selects the pinned engine at construction, leaving
+the normal optimized provider default unchanged. Check the actual fused
+layers, radial mode, graph captures and capacity in addition to the timings.
+The input is
 the last fully periodic frame read by ASE. Supply momenta for exact replay.
 If absent, the tools draw centered Gaussian momenta using `--seed` and
 `--temperature` in K. Use ps for `--dt` and Å for `--skin`.

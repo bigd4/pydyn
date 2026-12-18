@@ -198,6 +198,11 @@
   `tests/gpu_checks/`: the shared pytest fixtures mock Torch. Compare identical
   weights and retain an independent ASE-neighbor/FP64 reference for E/F/virial.
 
+- Keep the P05/P06 Flash checks opt-in, pinned and separate from fast
+  and TorchScript. Verify the actual fused route, reference weights and
+  radial mode on one structure. Include numerical options in disk restart
+  identity. Keep graph capture counts and current capacity out of it.
+
 - Keep reproducible tests under `tests/` for public behavior, scientific definitions, and meaningful regressions.
 - During development and PR review, batch related edits and run only the tests covering the affected behavior. Record the results in the PR and reuse passing results until relevant changes or new evidence warrant a rerun.
 - The isolated real-Torch sampling subprocess includes native spin checks; allow up to 3600 seconds for it to finish before treating a timeout as an infrastructure failure.
