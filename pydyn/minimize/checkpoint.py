@@ -66,7 +66,7 @@ def validate_progress(driver, step, core, progress):
 def restore(driver, step, core, progress, model_states=()):
     velocity, forces, dt, alpha, positive, extensions = validate_progress(driver, step, core, progress)
     try:
-        vars(driver.state).update(core)
+        driver.state._bind_core(**core)
         for (ext, _), data in zip(extensions, progress["extensions"]):
             ext.load_state_dict(data, driver.state, driver.context)
         for model, payload in model_states:

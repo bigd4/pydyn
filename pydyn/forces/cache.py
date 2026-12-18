@@ -1,7 +1,7 @@
 """Exact, provider-local input snapshots and state modification domains."""
 from typing import FrozenSet, Optional
 
-from .._state_fields import CACHE_ROOTS, GEOMETRY_FIELDS
+from .._state_fields import CACHE_ALIASES, CACHE_ROOTS, GEOMETRY_FIELDS
 
 ChangedFields = Optional[FrozenSet[str]]
 _STATE_ROOTS = CACHE_ROOTS | {'spin', 'mttk_barostat', 'nh_thermostat', 'tspin_nh_thermostat'}
@@ -16,9 +16,15 @@ def normalize_fields(fields):
         fields = frozenset(fields)
     except TypeError:
         return None
-    if any(not isinstance(f, str) or f.split('.')[0] not in _STATE_ROOTS for f in fields):
-        return None
-    return frozenset('spin.configuration' if f in _SPIN_INPUTS else f for f in fields)
+    normalized = set()
+    for path in fields:
+        if not isinstance(path, str):
+            return None
+        name = CACHE_ALIASES.get(path, path)
+        if name.split('.', 1)[0] not in _STATE_ROOTS:
+            return None
+        normalized.add('spin.configuration' if name in _SPIN_INPUTS else name)
+    return frozenset(normalized)
 
 
 def fields_intersect(changed, dependencies):

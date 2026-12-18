@@ -10,29 +10,40 @@ from pydyn.forces.cache import GEOMETRY_FIELDS, fields_intersect, normalize_fiel
 from pydyn.forces.properties import FORCES
 from pydyn.state import SpinExtension
 from tests.checkpoint_workers.dynamics import make
+from tests.test_checkpoint_frame import make_emt_driver
 from tests.test_force_cache import CountingForceModel
 from tests.test_native_chains import native, simulation
 
 
 def _live(state):
+    atoms = state.local
+    assert atoms.n_owned == state.n_global == state.N == len(atoms.r)
     values = {field.name: field.read(state) for field in CORE_FIELDS}
     for name, value in values.items():
-        assert value is getattr(state, name), name
+        if name == "n_global":
+            assert value == state.n_global
+        else:
+            assert value is getattr(state, name), name
+    for name in ("r", "p", "m", "atomic_number"):
+        assert values[name] is getattr(atoms, name), name
     return values
 
 
 def _compare(state, reference):
+    expected = _live(reference)
     for name, value in _live(state).items():
         np.testing.assert_array_equal(
-            cp.asnumpy(value), cp.asnumpy(getattr(reference, name)), err_msg=name
+            cp.asnumpy(value), cp.asnumpy(expected[name]), err_msg=name
         )
 
 
 def test_fields_follow_device_binding_replacement_and_clear(native):
     sim = simulation()
-    sim.initialize()
     state = sim.state
+    sim.initialize()
+    assert sim.state is state
     snapshot = state.copy()
+    assert snapshot.local is not state.local
     _compare(snapshot, state)
     for name, value in _live(snapshot).items():
         if isinstance(value, cp.ndarray):
@@ -42,10 +53,11 @@ def test_fields_follow_device_binding_replacement_and_clear(native):
 
     original = state.p
     assert sim.prepare(backend="device")["execution_type"] == "hybrid"
+    assert sim.state is state
     _compare(state, snapshot)
     resident = state.p
     assert resident is not original
-    state.p = 0.99 * state.p
+    state.local.p = 0.99 * state.local.p
     cp.testing.assert_array_equal(_live(state)["p"], 0.99 * snapshot.p)
     sim.run(1)
     assert sim.state is state
@@ -53,15 +65,49 @@ def test_fields_follow_device_binding_replacement_and_clear(native):
 
     sim.prepare(False)
     assert sim.state is state and state.p is not resident
+    assert _live(state)["p"] is state.local.p
 
     # The same seeded trajectory with an in-place edit must take the same step.
     control = simulation()
     control.prepare(backend="device")
     _compare(control.state, snapshot)
     control.state.p *= 0.99
+    cp.testing.assert_array_equal(_live(control.state)["p"], 0.99 * snapshot.p)
     control.run(1)
     _compare(state, control.state)
     control.prepare(False)
+
+
+def test_auto_callbacks_reacquire_local_fields_across_runs():
+    sim = make_emt_driver("nve")
+    state = sim.state
+    frames = []
+
+    def observe(driver):
+        assert driver.state is state
+        _live(driver.state)
+        atoms = driver.state.local
+        frames.append((driver.step_count, atoms.r[0].copy(), atoms.p[0].copy()))
+
+    sim.attach(observe)
+    sim.prepare(backend="auto")
+    sim.run(1)
+    state.p = 0.99 * state.p
+    assert _live(state)["p"] is state.local.p
+    sim.run(2)
+    assert sim.state is state
+
+    # Compare each historical slice with direct steps and an in-place edit.
+    control = make_emt_driver("nve")
+    control.prepare(backend="auto")
+    assert [step for step, _, _ in frames] == [1, 2, 3]
+    for step, position, momentum in frames:
+        if step == 2:
+            control.state.local.p *= 0.99
+        control.step()
+        cp.testing.assert_array_equal(position, control.state.r[0])
+        cp.testing.assert_array_equal(momentum, control.state.p[0])
+    _compare(state, control.state)
 
 
 def test_fields_follow_disk_restore_and_first_resumed_step(tmp_path):
@@ -99,16 +145,24 @@ def test_core_contract_matches_atomic_and_global_values(mock_state):
         "atomic_number": ("atom.atomic_number", "1", ("atom",)),
         "box": ("system.cell", "angstrom", ("cell_vector", "cartesian")),
         "pbc": ("system.periodicity", "1", ("cell_vector",)),
-        "N": ("system.atom_count", "1", ()),
+        "n_global": ("system.atom_count", "1", ()),
     }
     assert len(CORE_FIELDS) == len(expected)
     assert {f.name: (f.field_id, f.unit, f.axes) for f in CORE_FIELDS} == expected
     for field in CORE_FIELDS:
-        assert field.version == 1 and field.owner == "state"
-        assert field.aliases == () and field.persistent == (field.name != "N")
-        assert field.atom_axis == (0 if field.name in {"r", "p", "m", "atomic_number"} else None)
+        local = field.name in {"r", "p", "m", "atomic_number"}
+        assert field.version == 1 and field.persistent == (field.name != "n_global")
+        assert field.atom_axis == (0 if local else None)
+        assert field.owner == ("state.local" if local else "state")
+        assert field.path == ("local." + field.name if local else field.name)
+        dependency = "N" if field.name == "n_global" else field.name
+        assert field.aliases == ((dependency,) if local or dependency == "N" else ())
         assert field.read(mock_state) is getattr(mock_state, field.name)
-        assert normalize_fields({field.name}) == {field.name}
+        assert normalize_fields({field.path}) == {dependency}
+        assert fields_intersect({field.path}, {dependency})
+    assert normalize_fields({"local.unknown"}) is None
+    assert not fields_intersect({"local.p"}, GEOMETRY_FIELDS)
+    assert fields_intersect({"local.r"}, GEOMETRY_FIELDS)
 
 
 def test_geometry_dependencies_follow_coordinate_replacement(mock_state):

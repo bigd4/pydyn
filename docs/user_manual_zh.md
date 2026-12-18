@@ -406,15 +406,18 @@ python examples/spin/llg-vse2/run.py 300 --steps 20
 
 ### 状态
 
-`State` 在 GPU 上存储原子数据：
+`state.local` 提供当前 GPU 拥有的原子数据，包括位置 `r`（Å）、动量
+`p`（amu·Å/ps）、质量 `m`（amu）和原子序数 `atomic_number`。
+使用 `state.local.n_owned` 确定原子数组的行数，使用 `state.n_global`
+计算全体系归一化量。两个只读计数在单卡上相等。晶胞 `state.box`（Å）、
+周期标志 `state.pbc` 以及自旋和热浴等扩展仍属于 `State`。
 
-- `r`：以 Angstrom 为单位的位置
-- `p`：以 `amu * Angstrom / ps` 为单位的动量
-- `m`：以 `amu` 为单位的质量
-- `box`：以 Angstrom 为单位的晶胞矢量
-- `atomic_number`：元素序数
-- `pbc`：周期性边界条件标志
-- `spin`、`nh_thermostat` 和 `mttk_barostat` 等扩展
+每次进入回调或完成 `run()`、`step()`、准备、清除、替换数组或恢复存档后，
+请重新读取 `state.local` 及其数组。保存历史请使用 `state.local.r.copy()`
+或 `state.copy()`。在两次运行之间编辑坐标后，调用
+`sim.invalidate_caches({"local.r"})`。集成分支上的 `state.r`、`state.p`、
+`state.m`、`state.atomic_number` 和 `state.N` 只用于过渡，新代码请使用上述接口。
+构造器的关键字参数和 NPZ 中的字段名称保持不变。
 
 通常使用 ASE 构造模拟状态：
 

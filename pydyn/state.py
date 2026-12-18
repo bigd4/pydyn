@@ -15,29 +15,41 @@ from .constants import Constants
 from ase import Atoms, units
 
 
-class State:
-    """Complete simulation state for a molecular system.
-    分子系统的完整模拟状态。
+class LocalAtoms:
+    """Owned atom rows for one State layout, excluding model input buffers.
 
-    Stores atomic positions, momenta, masses, cell parameters, and
-    extensible components (spins, thermostat variables, barostat variables).
-    All array data is stored on GPU using CuPy.
+    Reacquire this view after driving, rebinding or restoring the State.
+    Replacing a field in the same layout does not resize the system.
+    """
+
+    __slots__ = ("r", "p", "m", "atomic_number", "_n_owned")
+
+    def __init__(self, *, r, p, m, atomic_number):
+        self._n_owned = len(r) if r is not None else 0
+        self.r: Optional[cp.ndarray] = r
+        self.p: Optional[cp.ndarray] = p
+        self.m: Optional[cp.ndarray] = m
+        self.atomic_number: Optional[cp.ndarray] = atomic_number
+
+    @property
+    def n_owned(self) -> int:
+        """Number of rows in this layout, fixed until the next binding."""
+        return self._n_owned
+
+
+class State:
+    """Physical state of one molecular system. / 单个体系的物理状态。
+
+    The handle owns a local atom view, the shared cell and periodicity,
+    and extensions such as spins and thermostat variables. Atom arrays
+    live on the GPU. Periodic flags may be host metadata.
+    通过 local 访问本地原子，晶胞、周期性和扩展保留在 State 上。
 
     Attributes:
-        N: Number of atoms. / 原子数。
-        r: Atomic positions in Angstroms, shape (N, 3).
-            / 原子位置（埃），形状 (N, 3)。
-        p: Atomic momenta in amu*Ang/ps, shape (N, 3).
-            / 原子动量（amu*Ang/ps），形状 (N, 3)。
-        m: Atomic masses in amu, shape (N,). / 原子质量（amu），形状 (N,)。
-        box: Simulation cell vectors in Angstroms, shape (3, 3).
-            / 模拟盒矢量（埃），形状 (3, 3)。
-        atomic_number: Atomic numbers for each atom, shape (N,).
-            / 每个原子的原子序数，形状 (N,)。
-        pbc: Periodic boundary conditions, shape (3,).
-            / 周期性边界条件，形状 (3,)。
-        _extensions: Internal registry for tracking registered extensions.
-            / 用于跟踪已注册扩展的内部注册表。
+        local: Owned positions, momenta, masses and atomic numbers.
+        n_global: Total number of atoms in the system.
+        box: Cell vectors in Angstroms, shape (3, 3).
+        pbc: Periodic flags, shape (3,).
     """
 
     def __init__(
@@ -63,17 +75,68 @@ class State:
             extensions: Optional list of Extension objects.
                 / 扩展对象的可选列表。
         """
-        self.N: int = len(r) if r is not None else 0
-        self.r: Optional[cp.ndarray] = r
-        self.p: Optional[cp.ndarray] = p
-        self.m: Optional[cp.ndarray] = m
-        self.box: Optional[cp.ndarray] = box
-        self.atomic_number: Optional[cp.ndarray] = atomic_number
-        self.pbc: Optional[cp.ndarray] = pbc
+        self._bind_core(r=r, p=p, m=m, atomic_number=atomic_number, box=box, pbc=pbc)
         self._extensions: Dict[str, Any] = {}
         if extensions is not None:
             for ext in extensions:
                 self.register_extension(ext)
+
+    def _bind_core(self, *, r, p, m, atomic_number, box, pbc) -> None:
+        """Install a complete layout without copying its arrays.
+
+        A checkpoint preflight may be working on a shallow State copy.
+        Never assign through its previous local owner.
+        """
+        self._local = LocalAtoms(r=r, p=p, m=m, atomic_number=atomic_number)
+        self.box = box
+        self.pbc = pbc
+
+    @property
+    def local(self) -> LocalAtoms:
+        """Borrow the atom fields for the current layout."""
+        return self._local
+
+    @property
+    def n_global(self) -> int:
+        """On one GPU all atoms belong to this layout."""
+        return self._local.n_owned
+
+    # Temporary forwarding for the State integration branch only (P07a5).
+    @property
+    def N(self) -> int:
+        return self.n_global
+
+    @property
+    def r(self):
+        return self._local.r
+
+    @r.setter
+    def r(self, value):
+        self._local.r = value
+
+    @property
+    def p(self):
+        return self._local.p
+
+    @p.setter
+    def p(self, value):
+        self._local.p = value
+
+    @property
+    def m(self):
+        return self._local.m
+
+    @m.setter
+    def m(self, value):
+        self._local.m = value
+
+    @property
+    def atomic_number(self):
+        return self._local.atomic_number
+
+    @atomic_number.setter
+    def atomic_number(self, value):
+        self._local.atomic_number = value
 
     def register_extension(self, extension: Any, name: Optional[str] = None) -> None:
         """Register an extension with validation.
@@ -179,9 +242,10 @@ class State:
             Kinetic energy: sum(0.5 * p_i^2 / m_i) in eV.
             / 动能：sum(0.5 * p_i^2 / m_i) 以 eV 为单位。
         """
-        if self.p is None or self.m is None:
+        atoms = self.local
+        if atoms.p is None or atoms.m is None:
             return 0.0
-        return 0.5 * cp.sum(self.p**2 / self.m[:, None]) * Constants.mv2_to_e
+        return 0.5 * cp.sum(atoms.p**2 / atoms.m[:, None]) * Constants.mv2_to_e
 
     @property
     def kinetic_virial(self) -> cp.ndarray:
@@ -191,9 +255,10 @@ class State:
         Returns:
             3x3 kinetic virial tensor. / 3x3 动能维里张量。
         """
-        if self.p is None or self.m is None:
+        atoms = self.local
+        if atoms.p is None or atoms.m is None:
             return cp.zeros((3, 3))
-        return self.p.T @ (self.p / self.m[:, None]) * Constants.mv2_to_e
+        return atoms.p.T @ (atoms.p / atoms.m[:, None]) * Constants.mv2_to_e
 
     @property
     def volume(self) -> Union[float, cp.ndarray]:
@@ -261,13 +326,11 @@ class State:
         momenta = atoms.get_momenta()
         if momentum_units == "ase":
             momenta = momenta * (1000.0 * units.fs)
-        self.N = len(atoms)
-        self.r = cp.array(atoms.get_positions())
-        self.p = cp.array(momenta)
-        self.m = cp.array(atoms.get_masses())
-        self.box = cp.array(cell)
-        self.atomic_number = cp.array(atoms.get_atomic_numbers())
-        self.pbc = pbc
+        self._bind_core(
+            r=cp.array(atoms.get_positions()), p=cp.array(momenta),
+            m=cp.array(atoms.get_masses()), atomic_number=cp.array(atoms.get_atomic_numbers()),
+            box=cp.array(cell), pbc=pbc,
+        )
         for _, ext in self.iter_extensions():
             ext.from_atoms(atoms)
         return (self, transform) if return_transform else self
@@ -280,9 +343,9 @@ class State:
             ASE Atoms object. / ASE Atoms 对象。
         """
         atoms = Atoms(
-            numbers=cp.asnumpy(self.atomic_number),
-            positions=cp.asnumpy(self.r),
-            masses=cp.asnumpy(self.m),
+            numbers=cp.asnumpy(self.local.atomic_number),
+            positions=cp.asnumpy(self.local.r),
+            masses=cp.asnumpy(self.local.m),
             cell=cp.asnumpy(self.box),
             pbc=cp.asnumpy(self.pbc) if self.pbc is not None else None,
         )
@@ -306,13 +369,13 @@ class State:
         """
         if state2 is None:
             return False
-        if self.N != state2.N:
+        if self.n_global != state2.n_global:
             return False
-        if not self._array_equal(self.atomic_number, state2.atomic_number):
+        if not self._array_equal(self.local.atomic_number, state2.local.atomic_number):
             return False
         if not self._array_equal(self.pbc, state2.pbc):
             return False
-        if not cp.allclose(self.r, state2.r, atol=1e-7):
+        if not cp.allclose(self.local.r, state2.local.r, atol=1e-7):
             return False
         if not cp.allclose(self.box, state2.box, atol=1e-7):
             return False
@@ -340,13 +403,14 @@ class State:
         Returns:
             New State object with copied arrays. / 包含已复制数组的新 State 对象。
         """
+        atoms = self.local
         new_state = self.__class__(
-            r=self.r.copy() if self.r is not None else None,
-            p=self.p.copy() if self.p is not None else None,
-            m=self.m.copy() if self.m is not None else None,
+            r=atoms.r.copy() if atoms.r is not None else None,
+            p=atoms.p.copy() if atoms.p is not None else None,
+            m=atoms.m.copy() if atoms.m is not None else None,
             box=self.box.copy() if self.box is not None else None,
             atomic_number=(
-                self.atomic_number.copy() if self.atomic_number is not None else None
+                atoms.atomic_number.copy() if atoms.atomic_number is not None else None
             ),
             pbc=self.pbc.copy() if self.pbc is not None else None,
         )
