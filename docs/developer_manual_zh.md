@@ -502,6 +502,11 @@ offset 是 FP64 CuPy 数组，满足
 - `required_extensions`：步进前所需的状态扩展。
 - `modifies`：算子修改的状态字段或扩展。
 
+在 State 迁移期间，只更新坐标的自定义算子通过 `state.local.r` 写入时，
+仍需声明 `modifies = ("r",)`。若声明为 `modifies = ("local.r",)`，
+钩子会漏收这次坐标更新的 `geometry_changed` 通知。若在两次运行之间从外部
+修改坐标，请在修改后调用 `sim.invalidate_caches({"local.r"})`。
+
 最小算子：
 
 ```python
@@ -555,20 +560,25 @@ amu·Å/ps。`CheckpointFrame.to_atoms()` 导出时除以同一因子。
 
 ## State 核心字段
 
-`pydyn._state_fields.CORE_FIELDS` 描述当前数据，不另存一份数值。
-字段的稳定标识和版本确定其物理含义。当前的 `name` 同时也是
-`State` 的缓存依赖名。六个持久化字段的名称对应驱动 NPZ 的键，
-本版没有为这些字段添加转发别名。
+`pydyn._state_fields.CORE_FIELDS` 只描述字段。稳定标识和版本定义物理含义。
+`path` 从当前 `State` 解析，六个持久化字段的 `name` 仍是原 NPZ 键。
+临时别名只在集成分支生效，与下表的路径共用同一存储。
 
-| 字段标识（版本 1） | 名称 | 轴顺序 | 单位 |
+| 字段标识（版本 1） | 访问路径 | 轴顺序 | 单位 |
 | --- | --- | --- | --- |
-| `atom.position` | `r` | 原子、笛卡尔分量 | Å |
-| `atom.momentum` | `p` | 原子、笛卡尔分量 | amu·Å/ps |
-| `atom.mass` | `m` | 原子 | amu |
-| `atom.atomic_number` | `atomic_number` | 原子 | 1 |
+| `atom.position` | `local.r` | 原子、笛卡尔分量 | Å |
+| `atom.momentum` | `local.p` | 原子、笛卡尔分量 | amu·Å/ps |
+| `atom.mass` | `local.m` | 原子 | amu |
+| `atom.atomic_number` | `local.atomic_number` | 原子 | 1 |
 | `system.cell` | `box` | 晶胞基矢、笛卡尔分量 | Å |
 | `system.periodicity` | `pbc` | 晶胞基矢 | 1 |
-| `system.atom_count` | `N` | 标量 | 1 |
+| `system.atom_count` | `n_global` | 标量 | 1 |
+
+`State._bind_core` 为构造、ASE 导入、MD 恢复预检和三个驱动的恢复发布建立
+新的 `LocalAtoms` 容器。预检暂存的浅副本不写入原容器。绑定时使用已有数组，
+不额外复制。同布局替换不改变 `state.local.n_owned`，单卡上的
+`state.n_global` 直接读取该计数。模型输入容量不参与计数。缓存通知在过渡期
+将 `local.r` 等路径映射到现有短名称，未知路径仍保守失效。
 
 原子总数由单卡布局确定，不单独写入 NPZ。初始化前动量可以为空，
 周期性标志可以是主机端元数据。现有 NPZ 单位表省略无量纲字段。

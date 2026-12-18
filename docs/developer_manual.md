@@ -606,6 +606,12 @@ Operators declare metadata:
 - `required_extensions`: state extensions required before stepping.
 - `modifies`: state fields or extensions modified by the operator.
 
+During the State migration, a custom operator that updates only positions
+through `state.local.r` must still declare `modifies = ("r",)`. With
+`modifies = ("local.r",)`, hooks miss the `geometry_changed` notification
+for that update. If you edit positions between runs, call
+`sim.invalidate_caches({"local.r"})` after the edit.
+
 Minimal operator:
 
 ```python
@@ -678,20 +684,29 @@ input images.
 
 ## Core State fields
 
-`pydyn._state_fields.CORE_FIELDS` describes live data without storing a second
-value. A field's stable ID and version identify its physical meaning. Its
-current `name` is also the cache dependency on `State`. The six persistent
-names are the driver NPZ keys. They have no forwarding aliases in this version.
+`pydyn._state_fields.CORE_FIELDS` holds descriptions only. Stable IDs and
+versions identify physical meaning. Resolve each `path` from the current
+`State`. The six persistent fields keep their original `name` as the NPZ
+key. Temporary aliases on the integration branch share the same storage.
 
-| Field ID (version 1) | Name | Axes in order | Unit |
+| Field ID (version 1) | Access path | Axes in order | Unit |
 | --- | --- | --- | --- |
-| `atom.position` | `r` | atom, Cartesian | Å |
-| `atom.momentum` | `p` | atom, Cartesian | amu·Å/ps |
-| `atom.mass` | `m` | atom | amu |
-| `atom.atomic_number` | `atomic_number` | atom | 1 |
+| `atom.position` | `local.r` | atom, Cartesian | Å |
+| `atom.momentum` | `local.p` | atom, Cartesian | amu·Å/ps |
+| `atom.mass` | `local.m` | atom | amu |
+| `atom.atomic_number` | `local.atomic_number` | atom | 1 |
 | `system.cell` | `box` | cell vector, Cartesian | Å |
 | `system.periodicity` | `pbc` | cell vector | 1 |
-| `system.atom_count` | `N` | scalar | 1 |
+| `system.atom_count` | `n_global` | scalar | 1 |
+
+`State._bind_core` installs a fresh `LocalAtoms` container at construction,
+ASE import, MD restore preflight and publication in all three drivers.
+The shallow staging copy never writes through the previous container.
+Binding uses the supplied arrays without another copy. Same-layout field
+replacement preserves `state.local.n_owned`. On one GPU, `state.n_global`
+reads that count directly. Model input capacity is independent. During
+migration, cache notifications map paths such as `local.r` to existing
+short names. Unknown paths retain conservative invalidation.
 
 The count follows the single-GPU layout and has no separate NPZ entry.
 Momentum may be absent before initialization. Periodicity may be host

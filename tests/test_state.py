@@ -408,8 +408,32 @@ class TestStateInitialization:
         测试可以创建没有原子的状态。
         """
         state = State()
-        assert state.N == 0
-        assert state.r is None
+        assert state.N == state.n_global == state.local.n_owned == 0
+        assert state.r is state.local.r is None
+
+    def test_local_fields_follow_import_and_same_layout_replacement(self):
+        atoms = Atoms("CuAg", positions=[[0, 0, 0], [2.5, 0, 0]],
+                      cell=[10, 10, 16], pbc=[True, True, False])
+        state = State()
+        assert state.from_atoms(atoms) is state
+        assert state.n_global == state.local.n_owned == 2
+        assert state.box.shape == (3, 3)
+        assert tuple(state.pbc) == (True, True, False)
+
+        for name in ("r", "p", "m", "atomic_number"):
+            original = getattr(state.local, name)
+            assert original is getattr(state, name)
+            replacement = original.copy()
+            setattr(state.local, name, replacement)
+            assert getattr(state, name) is replacement
+            setattr(state, name, original)
+            assert getattr(state.local, name) is original
+
+        # Reusing the handle for a different structure must refresh the layout.
+        state.from_atoms(atoms.repeat((2, 1, 1)))
+        assert state.n_global == state.local.n_owned == 4
+        assert state.local.r.shape == (4, 3)
+        assert state.to_atoms().get_chemical_symbols() == ["Cu", "Ag", "Cu", "Ag"]
 
 
 class TestKineticEnergy:

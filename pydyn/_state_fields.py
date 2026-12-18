@@ -10,8 +10,8 @@ from dataclasses import dataclass
 class StateField:
     """A stable physical identity and its current spelling on the owner.
 
-    The name is also the current cache dependency. Aliases denote additional
-    paths to the same field, not distinct fields that happen to share memory.
+    Persistent names are also NPZ keys. Paths and aliases are relative to
+    State. They can change without changing the field's physical identity.
     """
 
     field_id: str
@@ -28,25 +28,37 @@ class StateField:
     def atom_axis(self) -> int | None:
         return self.axes.index("atom") if "atom" in self.axes else None
 
+    @property
+    def path(self) -> str:
+        return f"local.{self.name}" if self.owner == "state.local" else self.name
+
     def read(self, state):
         """Borrow the current value, including None before initialization."""
-        return getattr(state, self.name)
+        owner = state.local if self.owner == "state.local" else state
+        return getattr(owner, self.name)
 
 
-# Keep the driver NPZ field order. State owns both atom rows and global
-# metadata today. Its single-GPU count is reconstructed from the layout.
+# Keep the driver NPZ field order. Only the integration branch retains
+# top-level aliases. The single-GPU count is reconstructed from the layout.
 CORE_FIELDS = (
-    StateField("atom.position", "r", "angstrom", ("atom", "cartesian"), geometry=True),
-    StateField("atom.momentum", "p", "amu*angstrom/ps", ("atom", "cartesian")),
-    StateField("atom.mass", "m", "amu", ("atom",)),
-    StateField("atom.atomic_number", "atomic_number", "1", ("atom",), geometry=True),
+    StateField("atom.position", "r", "angstrom", ("atom", "cartesian"), geometry=True,
+               owner="state.local", aliases=("r",)),
+    StateField("atom.momentum", "p", "amu*angstrom/ps", ("atom", "cartesian"),
+               owner="state.local", aliases=("p",)),
+    StateField("atom.mass", "m", "amu", ("atom",),
+               owner="state.local", aliases=("m",)),
+    StateField("atom.atomic_number", "atomic_number", "1", ("atom",), geometry=True,
+               owner="state.local", aliases=("atomic_number",)),
     StateField("system.cell", "box", "angstrom", ("cell_vector", "cartesian"), geometry=True),
     StateField("system.periodicity", "pbc", "1", ("cell_vector",), geometry=True),
-    StateField("system.atom_count", "N", "1", (), persistent=False),
+    StateField("system.atom_count", "n_global", "1", (), persistent=False, aliases=("N",)),
 )
 PERSISTENT_FIELDS = tuple(field for field in CORE_FIELDS if field.persistent)
 GEOMETRY_FIELDS = frozenset(field.name for field in CORE_FIELDS if field.geometry)
-CACHE_ROOTS = frozenset(field.name for field in CORE_FIELDS)
+# Existing operators and providers use short dependency names until P07a4.
+# Map only the declared spellings so that unknown paths stay conservative.
+CACHE_ALIASES = {field.path: field.aliases[0] for field in CORE_FIELDS if field.aliases}
+CACHE_ROOTS = frozenset(CACHE_ALIASES.get(field.path, field.name) for field in CORE_FIELDS)
 
 
 def extension_owners(state):

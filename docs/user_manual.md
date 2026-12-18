@@ -412,15 +412,20 @@ python examples/spin/llg-vse2/run.py 300 --steps 20
 
 ### State
 
-`State` stores atomic data on the GPU:
+Use `state.local` for the atom rows owned by this GPU. It holds positions
+`r` (Å), momenta `p` (amu·Å/ps), masses `m` (amu) and atomic numbers
+`atomic_number`. Use `state.local.n_owned` to size atom arrays and
+`state.n_global` for whole-system normalization. These read-only counts
+agree on one GPU. The cell `state.box` (Å), periodic flags `state.pbc`
+and extensions such as spins and thermostats remain on `State`.
 
-- `r`: positions in Angstrom
-- `p`: momenta in `amu * Angstrom / ps`
-- `m`: masses in `amu`
-- `box`: cell vectors in Angstrom
-- `atomic_number`: element numbers
-- `pbc`: periodic boundary flags
-- extensions such as `spin`, `nh_thermostat`, and `mttk_barostat`
+Reacquire `state.local` and its arrays on callback entry and after
+`run()`, `step()`, preparation, clearing, array replacement or restore.
+Keep history with `state.local.r.copy()` or `state.copy()`. After editing
+coordinates between runs, call `sim.invalidate_caches({"local.r"})`.
+The integration branch temporarily forwards `state.r`, `state.p`, `state.m`,
+`state.atomic_number` and `state.N`. Use the new paths in new code.
+Constructor keyword arguments and NPZ field names are unchanged.
 
 Typical construction uses ASE:
 
