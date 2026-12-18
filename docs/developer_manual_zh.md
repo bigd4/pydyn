@@ -927,6 +927,9 @@ S10 的[科学验收](../TESTING.md#scientific-acceptance)由 P05/P06 定标。�
 外功梯度、首个活塞半步及随后的晶胞。从 0.3 GPa 等值换算到 3000 bar 必须保留原参考。
 [P06 定标](../TESTING.md#p06-pressure-calibration)通过晶胞伸缩反推首个活塞半步，
 用独立的主机端计算核对。另用常驻设备的 Si NEP 轨迹估计压力、温度和体积的自相关与不确定度。
+[Flash NPT 验证](../TESTING.md#additional-directional-npt-runs-with-flash)
+增加短程变胞测试，在 xy 耦合不变时保存待生效的 z 载荷。续跑前核对实际后端和径向
+模式。图捕获计数不属于存档的科学身份。200 步的轨迹不能用于验收平衡分布。
 
 ### 回归测试范围
 

@@ -23,6 +23,66 @@ exclusive job allocation so child processes can create CUDA contexts.
 Report missing devices, libraries, weights and incomplete runs explicitly.
 A skipped or blocked check provides no passing evidence.
 
+### Pinned HotPP Flash inputs
+
+Run these optional single-system checks from a Git checkout outside the
+mocked pytest process. Use a separate CUDA environment with compatible
+CuPy, PyTorch 2.11.0+cu128 and Triton 3.6.0. Follow the
+[upstream installation instructions](https://github.com/tensor4627/HotPP/blob/6533fdb20cc7699089812534ac921fc218e9d7f2/docs/FLASH_QUICKSTART_CN.md)
+for this exact revision. In an existing environment, set `HOTPP_SRC` to
+a new directory outside the checkout, then select the revision as follows.
+
+```bash
+git clone https://github.com/tensor4627/HotPP.git "$HOTPP_SRC"
+git -C "$HOTPP_SRC" checkout --detach 6533fdb20cc7699089812534ac921fc218e9d7f2
+export PYTHONPATH="$PWD:$HOTPP_SRC${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+Set `HOTPP_MODEL` to a **trusted** eager H–He model and `HOTPP_REFERENCE`
+to its matching ASE TorchScript export with absolute atomic numbers.
+The eager loader can execute Python code. Never use an untrusted file.
+Keep both files and all run artifacts outside version control. These are
+external inputs. A missing model leaves the corresponding check open.
+
+[The calibration adapter](tools/_hotpp_flash.py) checks a SHA-256 digest
+of the installed Python source tree against the pinned revision. It matches
+the weights, buffers, dtypes and cutoff before running. Require explicit
+`backend="flash"`, actual fused layers and a captured graph. A plain
+`PreparedInference` call defaults to fast. Keep FP32 matmul precision at
+`highest`, FP64 MD state and FP64 total energy accumulation. Compare
+`--radial-table off` (original radial network) and `inline` (interpolation)
+independently. Both disable compensated projections. An independent ASE
+periodic image list and [CPU FP64 derivatives](tools/_hotpp_reference.py)
+check energy, forces and the full virial at identical coordinates.
+The ceilings are 1e-4 eV/atom, 1e-3 eV/Å and 1e-3 eV/atom respectively.
+
+Generate the fixed-density He-864 fcc control with the original P05
+momentum draw. Preserve the extxyz round trip. Keep the other starting
+geometries as separate cases.
+
+```python
+from pathlib import Path
+import numpy as np
+from ase.build import bulk
+from ase.io import write
+from ase.units import kB
+
+root = Path("benchmarks/flash")
+root.mkdir(parents=True, exist_ok=True)
+a = (4 * 12.136443054798**3 / 476)**(1 / 3)
+atoms = bulk("He", "fcc", a=a, cubic=True) * (6, 6, 6)
+p = np.random.default_rng(20261217).normal(size=(len(atoms), 3))
+p *= np.sqrt(kB * 300 * atoms.get_masses()[:, None])
+atoms.set_momenta(p - p.mean(axis=0))
+write(root / "He-864.xyz", atoms, format="extxyz")
+```
+
+Name each result by the recorded model, reference, input hashes and
+radial mode. Save and restore in separate processes using the same
+route. Collecting graphs and comparing with the same weights does not
+establish the physical accuracy of the learned potential or qualify a
+production default. Keep other HotPP backends and Si results separate.
+
 ## Selected test modules
 
 This directory excerpt lists common entry points. Check the [test tree](tests/)
@@ -665,6 +725,42 @@ screen fails, the tool saves the statistics and exits with nonzero status.
 Agreement of the means alone leaves the distribution check open. Investigate
 or extend sampling on failure. Production timing, memory and larger systems
 need separate measurements.
+
+#### Additional directional NPT runs with Flash
+
+Use the [pinned HotPP inputs](#pinned-hotpp-flash-inputs) outside pytest.
+Run both configurations in separate new directories. Keep the Cu EMT and
+Si NEP checks above, including both Si sampling windows.
+
+```bash
+for table in off inline; do
+    python -m tests.gpu_checks.flash_npt --model "$HOTPP_MODEL" \
+        --reference-model "$HOTPP_REFERENCE" --structure benchmarks/flash/He-864.xyz \
+        --radial-table "$table" --output "benchmarks/flash/npt-$table"
+done
+```
+
+The [Flash check](tests/gpu_checks/flash_npt.py) uses MTTK NPT at 300 K,
+a 0.05 fs step, 50 and 100 fs damping times, coupled x and y at 74 GPa
+and independent z at 72 GPa. Request 76 GPa on z at the deformed step 8
+and save immediately. Check the pending request, the previous applied
+stress and reference, then the new binding on step 9. Compare an independent
+repeat and a new reader against the continuous leg through steps 9, 10
+and 20. Changing the radial mode must fail before the reader advances or
+loads the state. Preserve the original post-change reference cell.
+
+Inspect the limits in `plan.json` and results in `report.json`. Require
+exact clocks and cadence, exact restored state at the file boundary,
+the common force and energy checks, pressure within 0.05 GPa and first
+piston half-kick error at most `0.5 * dt_ps * N * 0.001 + 1e-9` eV ps.
+Use a separate host calculation of work and gradient. Rebuild pressure
+from the momenta, volume and independent virial. Record temperature,
+pressure, volume and normal components every five steps through 200.
+This 10 fs trace only checks finite output and the dynamical response.
+Use the Si reference above for the existing long-window statistics.
+Keep Flash ensemble qualification open until a separate equilibrated
+study. For offline review use `--collect-only`, then `--analyze-only`
+with identical arguments and unchanged inputs.
 
 ## Test Coverage
 
