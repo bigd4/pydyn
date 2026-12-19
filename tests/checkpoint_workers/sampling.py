@@ -211,7 +211,7 @@ def make_metad(directory, leg, history, *, changed=False, legacy=False,
         components = {"physical": physical}
         if restrained:
             from .physical_state import InitialFrameRestraint
-            state.p = cp.asarray([[0.3, 0.2, 0.1], [-0.3, -0.2, -0.1]])
+            state.local.p = cp.asarray([[0.3, 0.2, 0.1], [-0.3, -0.2, -0.1]])
             components["restraint"] = InitialFrameRestraint()
         profile = LinearCombinationForceModel({**components, "bias": bias})
         evaluator = ForceEvaluator.from_model(profile)
@@ -222,8 +222,8 @@ def make_metad(directory, leg, history, *, changed=False, legacy=False,
     def observe(sim):
         history.append({
             "step": sim.step_count,
-            "r": cp.asnumpy(sim.state.r),
-            "p": cp.asnumpy(sim.state.p),
+            "r": cp.asnumpy(sim.state.local.r),
+            "p": cp.asnumpy(sim.state.local.p),
             "deposits": bias.runtime.state["saved_cv_nums"].item(),
             "stored_cv": bias.runtime.state["cv_traj"].cpu().numpy().copy(),
             "cv": bias.runtime.current["cv_now"].cpu().numpy().copy(),
@@ -248,7 +248,7 @@ def make_umbrella(directory, leg, history, *, changed=False):
     physical = BeadForceEvaluator(
         ForceEvaluator.from_model(EMTForceModel()), (FORCES, POTENTIAL_ENERGY, VIRIAL),
     )
-    cv = MolecularCount(state.N, LessThanCubic(0.8, 1.1))
+    cv = MolecularCount(state.local.r.shape[0], LessThanCubic(0.8, 1.1))
     forces = CentroidBiasBeadEvaluator(
         physical, CoordinationRestraint(cv, target=0.8 if changed else 1.0, kappa=0.02),
         pairs_provider=partial(centroid_pairs, cutoff=1.1),
@@ -273,7 +273,7 @@ def make_umbrella(directory, leg, history, *, changed=False):
 
 
 def assert_rejected(driver, checkpoint, field):
-    initial_r = driver.state.r.copy()
+    initial_r = driver.state.local.r.copy()
     try:
         driver.restore_checkpoint(checkpoint)
     except ValueError as exc:
@@ -282,7 +282,7 @@ def assert_rejected(driver, checkpoint, field):
         raise AssertionError("Restore accepted an incompatible configuration")
     assert driver.step_count == 0
     assert driver.conditions is None
-    cp.testing.assert_array_equal(driver.state.r, initial_r)
+    cp.testing.assert_array_equal(driver.state.local.r, initial_r)
 
 
 def run_bias(kind, leg, directory):
@@ -298,13 +298,13 @@ def run_bias(kind, leg, directory):
     checkpoint = directory / "checkpoint.npz"
     if kind == "metad_restraint":
         restraint = driver.ensemble.force_evaluator.registry.default_model.components["restraint"]
-        origin = driver.state.r.copy()
+        origin = driver.state.local.r.copy()
     if leg == "resume":
         driver.restore_checkpoint(checkpoint)
         if kind == "metad_restraint":
             assert restraint.imports == 1
             cp.testing.assert_array_equal(restraint.reference, origin)
-            assert not cp.array_equal(driver.state.r, origin)
+            assert not cp.array_equal(driver.state.local.r, origin)
         rejected, _ = make_driver(directory, leg, [], changed=True)
         assert_rejected(
             rejected, checkpoint, ".deposit_interval:" if metad else ".target:",
@@ -320,6 +320,10 @@ def run_bias(kind, leg, directory):
             assert bias.runtime.last_step == 4
             assert bias.runtime.state["saved_cv_nums"].item() == 2
             assert bias.runtime.model_calls == 0
+            with np.load(directory / "prefix.npz", allow_pickle=False) as prefix:
+                np.testing.assert_array_equal(
+                    bias.runtime.current["forces"].cpu().numpy(), prefix["bias_force"][-1],
+                )
         else:
             with np.load(directory / "prefix.npz", allow_pickle=False) as prefix:
                 for key, value in bias.last_evaluation(driver.state).items():

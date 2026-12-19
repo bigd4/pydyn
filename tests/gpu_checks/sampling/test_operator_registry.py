@@ -4,6 +4,7 @@ import pytest
 from pydyn.dynamics.ensembles.base import Operator
 from pydyn.dynamics.compiler import register_pointwise, PointwiseProgram, Store, field
 from pydyn.dynamics.compiler.planner import lower
+from ._frame import assert_frame_equal
 from .test_native_atomic_plan import ordinary
 from .test_resident_execution import factory
 
@@ -13,7 +14,7 @@ def registered():
         planning_mode = 'read_then_write'
         modifies = ('p',)
         def apply(self, state, context, dt):
-            state.p *= .99
+            state.local.p *= .99
     program = PointwiseProgram((Store('p',field('p')*.99),))
     register_pointwise(Scale,program)
     return Scale,program
@@ -39,7 +40,7 @@ def test_registered_resident_and_registration_invalidation(factory):
     report = sims[1].prepare(backend='device')
     assert report['execution_type']=='resident',report
     sims[0].run(3); sims[1].run(3)
-    cp.testing.assert_allclose(sims[0].state.p,sims[1].state.p,rtol=0,atol=1e-10)
+    cp.testing.assert_allclose(sims[0].state.local.p,sims[1].state.local.p,rtol=0,atol=1e-10)
     register_pointwise(cls,program)
     with pytest.raises(RuntimeError,match='prepare'):
         sims[1].run(1)
@@ -52,8 +53,8 @@ def test_local_opaque_between_native_nodes(factory,replace):
         modifies = None
         def apply(self,state,context,dt):
             events.append(dt)
-            if replace: state.p=state.p.copy()*.99
-            else: state.p *= .99
+            if replace: state.local.p=state.local.p.copy()*.99
+            else: state.local.p *= .99
     sims = [ordinary(factory(),'nve',False)[0] for _ in range(2)]
     for sim in sims: sim.ensemble.op_list.insert(1,(Custom(),.25))
     report=sims[1].prepare(backend='device')
@@ -64,8 +65,7 @@ def test_local_opaque_between_native_nodes(factory,replace):
     sims[0].run(3);sims[1].run(3)
     assert len(events)==6
     assert events==[sims[0].dt*.25]*6
-    for name in ('r','p','box'):
-        cp.testing.assert_allclose(getattr(sims[0].state,name),getattr(sims[1].state,name),rtol=0,atol=1e-10)
+    assert_frame_equal(sims[0].state, sims[1].state, atol=1e-10)
     assert sum(v for k,v in executor.counts.items() if k.startswith('opaque operator'))==3
 
 
@@ -73,15 +73,15 @@ def test_opaque_failure_does_not_resume(factory):
     class Broken(Operator):
         modifies=('p',)
         def apply(self,state,context,dt):
-            state.p *= .5
+            state.local.p *= .5
             raise ValueError('stop here')
     sim=ordinary(factory(),'nve',False)[0]
     sim.ensemble.op_list.insert(1,(Broken(),1.))
     sim.prepare(backend='device')
     with pytest.raises(ValueError,match='stop here'):sim.run(1)
-    snapshot=sim.state.p.copy()
+    snapshot=sim.state.local.p.copy()
     with pytest.raises(RuntimeError):sim.run(1)
-    cp.testing.assert_array_equal(snapshot,sim.state.p)
+    cp.testing.assert_array_equal(snapshot,sim.state.local.p)
     assert sim.step_count==0
     with pytest.raises(RuntimeError):sim.prepare(False)
     with pytest.raises(RuntimeError):sim.run(1)
@@ -93,7 +93,7 @@ def test_readable_report_and_geometry_boundary(factory):
     class Move(Operator):
         modifies=None
         def apply(self,state,context,dt):
-            state.r[0,0] += .001
+            state.local.r[0,0] += .001
     class Hook:
         def geometry_changed(self,state,context,changed):
             calls.append(changed)

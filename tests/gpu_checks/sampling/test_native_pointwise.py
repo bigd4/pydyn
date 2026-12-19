@@ -1,6 +1,7 @@
 """Declared pointwise programs run inside NPT without a Python step boundary."""
 import cupy as cp
 import pytest
+from ._frame import assert_frame_equal
 from .test_resident_execution import factory, compare
 from pydyn.dynamics.compiler import PointwiseOp, PointwiseProgram, Store, field, timestep, exp
 
@@ -29,7 +30,7 @@ def test_pointwise_native_composition(factory, kind, scales):
     before=sim.state.copy();revision=bias.runtime.revision
     report=sim.prepare(backend='device')
     assert report['execution_type']=='resident',report
-    for name in ('r','p','box'):cp.testing.assert_array_equal(getattr(sim.state,name),getattr(before,name))
+    assert_frame_equal(sim.state, before)
     assert bias.runtime.revision==revision
     nodes=[n for n in report['operator_compilation'] if n['kind']=='pointwise']
     assert len(nodes)==len(scales)
@@ -51,11 +52,11 @@ def test_pointwise_restart_rebind_and_nondefault_stream(factory,tmp_path):
     # A resumed input script can change the damping while keeping the label and order.
     wrong, bias, _ = factory(ramp=True)
     insert(wrong, 'ordered', damping=.2)
-    initial = wrong.state.r.copy()
+    initial = wrong.state.local.r.copy()
     with pytest.raises(ValueError, match=r"parameters\.statements"):
         wrong.restore_checkpoint(path)
     assert wrong.step_count == 0 and bias.runtime.model_calls == 0
-    cp.testing.assert_array_equal(wrong.state.r, initial)
+    cp.testing.assert_array_equal(wrong.state.local.r, initial)
     c=factory(ramp=True);insert(c[0],'ordered')
     c[0].restore_checkpoint(path)
     assert c[0]._execution_plan is None
@@ -63,7 +64,7 @@ def test_pointwise_restart_rebind_and_nondefault_stream(factory,tmp_path):
     ready=cp.cuda.get_current_stream().record()
     with cp.cuda.Stream(non_blocking=True) as stream:
         stream.wait_event(ready)
-        c[0].state.p=c[0].state.p.copy()
+        c[0].state.local.p=c[0].state.local.p.copy()
         c[0].run(2)
         stream.synchronize()
     a[0].run(2);b[0].run(2);compare(a,b);compare(a,c)

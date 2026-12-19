@@ -57,7 +57,7 @@ def main():
 
     def make(artifact, geometry=atoms):
         state = State().from_atoms(geometry)
-        state.p = cp.asarray(velocities * geometry.get_masses()[:, None])
+        state.local.p = cp.asarray(velocities * geometry.get_masses()[:, None])
         physical = NEPForceModel(args.model, library=args.library)
         bias = PyGASForceModel(artifact, cfg, CudaNeighborList(len(atoms), 64, 3.0))
         evaluator = ForceEvaluator.from_model(LinearCombinationForceModel(
@@ -97,7 +97,7 @@ def main():
         packet_errors = []
         for frame in frames:
             sim.step()
-            delta = cp.asnumpy(sim.state.r) - frame.positions
+            delta = cp.asnumpy(sim.state.local.r) - frame.positions
             delta -= np.rint(delta @ np.linalg.inv(atoms.cell.array)) @ atoms.cell.array
             positions.append(float(np.max(np.abs(delta))))
             probe, probe_bias = make(artifact, frame)
@@ -125,8 +125,8 @@ def main():
         assert restored_bias.runtime.last_step == resumed.step_count == 8
         assert restored_bias.runtime.model_calls == 0
         resumed.run(4)
-        cp.testing.assert_array_equal(sim.state.r, resumed.state.r)
-        cp.testing.assert_array_equal(sim.state.p, resumed.state.p)
+        cp.testing.assert_array_equal(sim.state.local.r, resumed.state.local.r)
+        cp.testing.assert_array_equal(sim.state.local.p, resumed.state.local.p)
         row = {"artifact": str(artifact), "position_max_A": max(positions),
                "energy_max_eV": float(errors[0]), "force_max_eV_A": float(errors[1]),
                "virial_max_eV": float(errors[2]), "restart": "exact",

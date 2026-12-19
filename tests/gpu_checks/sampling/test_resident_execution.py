@@ -15,6 +15,7 @@ from pydyn.neighbors import SharedNeighborList
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
 from pydyn.bias import SamplingConfig, PyGASForceModel, BiasedForceEvaluator
 from examples.nep_sampling import MeanDistanceUmbrella
+from ._frame import assert_frame_equal
 
 
 @pytest.fixture
@@ -28,7 +29,7 @@ def factory():
         atoms = (bulk("Si", "diamond", a=5.43, cubic=True) * (3, 3, 3)
                  if physical.symbols == ["Si"] else bulk("GaN", "wurtzite", a=3.19, c=5.19) * (5, 5, 3))
         state=State().from_atoms(atoms)
-        state.p=cp.asarray(np.random.default_rng(123).normal(0,3.,(len(atoms),3)))
+        state.local.p=cp.asarray(np.random.default_rng(123).normal(0,3.,(len(atoms),3)))
         cfg=SamplingConfig('static',tuple(map(int,atoms.numbers)),cv_size,3.,64)
         bias=PyGASForceModel(MeanDistanceUmbrella(2.,.2) if artifact is None else artifact,cfg,CudaNeighborList(len(atoms),64,3.))
         SharedNeighborList.bind({'nep':physical,'bias':bias},skin=.3)
@@ -44,8 +45,7 @@ def factory():
 
 
 def compare(a,b):
-    for name in ('r','p','box'):
-        cp.testing.assert_allclose(getattr(a[0].state,name),getattr(b[0].state,name),rtol=0,atol=1e-10)
+    assert_frame_equal(a[0].state, b[0].state, atol=1e-10)
     for (_,x),(_,y) in zip(a[0].state.iter_extensions(),b[0].state.iter_extensions()):
         for k,v in vars(x).items():
             if isinstance(v,cp.ndarray):cp.testing.assert_allclose(v,getattr(y,k),rtol=0,atol=1e-10)
@@ -61,7 +61,7 @@ def test_resident_native_loop_and_segmented_calls(factory):
     report=b[0].prepare(backend='device')
     assert report['execution_type']=='resident',report
     assert 'Original pyGAS TorchScript forward/backward (dynamic pairs)' in report['optimized']
-    cp.testing.assert_array_equal(initial.p,b[0].state.p)
+    cp.testing.assert_array_equal(initial.local.p,b[0].state.local.p)
     assert b[1].runtime.revision==revision
     # A native run must not accidentally use the Python step loop.
     def forbidden():raise AssertionError('Python step entered')
@@ -89,8 +89,8 @@ def test_native_step_checkpoint_and_state_boundary(factory,tmp_path,ramp):
     compare(a,b);compare(b,c)
     # Replacement and in-place edits import only at the public boundary.
     for trajectory in (a,b):
-        trajectory[0].state.p=trajectory[0].state.p.copy()*.99
-        trajectory[0].state.m[0]*=1.01
+        trajectory[0].state.local.p=trajectory[0].state.local.p.copy()*.99
+        trajectory[0].state.local.m[0]*=1.01
     a[0].run(2);b[0].run(2);compare(a,b)
     b[0].prepare(False);b[0].run(1);a[0].run(1);compare(a,b)
 
@@ -101,14 +101,14 @@ def test_native_observer_order_and_failure_lock(factory):
     def observe(sim):
         assert b[1].runtime.last_step==sim.step_count
         events.append(sim.step_count)
-        sim.state.p*=.999
+        sim.state.local.p*=.999
     b[0].observers=[observe]
-    a[0].observers=[lambda sim: setattr(sim.state,'p',sim.state.p*.999)]
+    a[0].observers=[lambda sim: setattr(sim.state.local,'p',sim.state.local.p*.999)]
     b[0].prepare(backend='device')
     a[0].run(3);b[0].run(3)
     assert events==[1,2,3]
     compare(a,b)
-    b[0].state.p[0,0]=cp.nan
+    b[0].state.local.p[0,0]=cp.nan
     with pytest.raises(RuntimeError,match='finite'):b[0].run(1)
     assert b[0]._failed
     with pytest.raises(RuntimeError,match='fresh'):b[0].run(1)
@@ -125,7 +125,7 @@ def test_native_nondefault_stream_constraint_and_mutations(factory):
     stream.wait_event(cp.cuda.Stream.null.record())
     with stream:b[0].run(3)
     stream.synchronize();compare(a,b)
-    for sim,_,_ in (a,b):sim.state.atomic_number[0]+=1
+    for sim,_,_ in (a,b):sim.state.local.atomic_number[0]+=1
     with pytest.raises(RuntimeError,match='species'):b[0].run(1)
 
 
@@ -139,7 +139,7 @@ def test_native_config_change_is_not_silently_ignored(factory):
 def test_native_geometry_edits_publish_before_observers_and_clear(factory,tmp_path):
     sim,bias,_=factory()
     calls=[]
-    def move(s):s.state.r[0,0]+=.002
+    def move(s):s.state.local.r[0,0]+=.002
     def read(s):
         # The next observer and the scheduled checkpoint see the published edit.
         s.ensemble.force_evaluator.compute(s.state,s.conditions,properties=['forces'])
@@ -151,8 +151,8 @@ def test_native_geometry_edits_publish_before_observers_and_clear(factory,tmp_pa
     assert calls==[1,2] and bias.runtime.revision==3
     frame = read_checkpoint_frame(path)
     assert frame.step == 2
-    np.testing.assert_array_equal(frame.positions, cp.asnumpy(sim.state.r))
-    sim.state.r[0,0]+=.003
+    np.testing.assert_array_equal(frame.positions, cp.asnumpy(sim.state.local.r))
+    sim.state.local.r[0,0]+=.003
     sim.prepare(False)
     sim.observers=[]
     sim.run(1)
@@ -265,7 +265,7 @@ def test_resident_graph_cyclic_clear_waits_for_async_work():
     from types import SimpleNamespace
     from pydyn.dynamics import _native_npt
     from pydyn.dynamics._device_execution import ResidentThermostatGraph
-    state=SimpleNamespace(N=32,p=cp.ones((32,3)),m=cp.ones(32))
+    state = State(r=cp.zeros((32, 3)), p=cp.ones((32, 3)), m=cp.ones(32))
     chain=SimpleNamespace(eta=cp.zeros(4),p_eta=cp.zeros(4),Q=cp.ones(4))
     stream=cp.cuda.Stream(non_blocking=True)
     stream.wait_event(cp.cuda.get_current_stream().record())
@@ -277,8 +277,8 @@ def test_resident_graph_cyclic_clear_waits_for_async_work():
         gc.collect()
     # Destruction must complete queued writes even after cyclic GC. Reading on
     # the default stream here intentionally adds no producer event dependency.
-    assert bool(cp.isfinite(state.p).all())
-    assert bool(cp.any(state.p!=1.))
+    assert bool(cp.isfinite(state.local.p).all())
+    assert bool(cp.any(state.local.p!=1.))
 
 
 def test_resident_graph_stream_switch_orders_parameter_writes():
@@ -287,7 +287,7 @@ def test_resident_graph_stream_switch_orders_parameter_writes():
     from pydyn.dynamics._device_execution import ResidentThermostatGraph
     states=[];chains=[];graphs=[]
     for _ in range(2):
-        state=SimpleNamespace(N=8192,p=cp.ones((8192,3)),m=cp.ones(8192))
+        state = State(r=cp.zeros((8192, 3)), p=cp.ones((8192, 3)), m=cp.ones(8192))
         chain=SimpleNamespace(eta=cp.zeros(4),p_eta=cp.zeros(4),Q=cp.ones(4)*1000)
         states.append(state);chains.append(chain)
         graphs.append(ResidentThermostatGraph(_native_npt,state,chain,3,[.001]))
@@ -299,7 +299,7 @@ def test_resident_graph_stream_switch_orders_parameter_writes():
         with streams[step%2]:
             graphs[1].thermostat(states[1],chains[1],24576.,.02+.01*step,1.)
     for graph in graphs:graph.graph.synchronize()
-    cp.testing.assert_array_equal(states[0].p,states[1].p)
+    cp.testing.assert_array_equal(states[0].local.p,states[1].local.p)
     for name in ('eta','p_eta'):
         cp.testing.assert_array_equal(getattr(chains[0],name),getattr(chains[1],name))
 
@@ -311,7 +311,7 @@ def test_attached_callbacks_keep_native_chunks_and_committed_state(factory):
         def adjust(driver, bias=bias, seen=observed[index]):
             assert bias.runtime.last_step == driver.step_count
             seen.append(('adjust', driver.step_count))
-            driver.state.p *= .999
+            driver.state.local.p *= .999
         def record(driver, seen=observed[index]):
             seen.append(('record', driver.step_count))
         sim.attach(adjust, interval=2)
@@ -356,7 +356,7 @@ def test_boundary_refresh_failure_notifies_sampling_after_publication(factory):
         original(driver, error)
     bias.on_error = on_error
     def corrupt(driver):
-        driver.state.r[:] = cp.inf
+        driver.state.local.r[:] = cp.inf
     sim.attach(corrupt, interval=1)
     assert sim.prepare(backend='device')['execution_type'] == 'resident'
     with pytest.raises(ValueError, match='Geometry must be finite'):

@@ -8,6 +8,7 @@ from pydyn.dynamics import NVTNoseHoover
 from pydyn.forces import ForceEvaluator, LinearCombinationForceModel
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY
 
+from ._frame import assert_frame_equal
 from .engine import HarmonicPair, make_sim
 from .models import PairMetaD, fixture_config
 
@@ -64,8 +65,7 @@ def test_observation_after_deposition(prepared):
         assert runtime.revision == reference.revision == step + 1
         torch.testing.assert_close(runtime.state, reference.state, rtol=0, atol=0)
         torch.testing.assert_close(runtime.current, reference.current, rtol=0, atol=0)
-        for name in ("r", "p", "box"):
-            cp.testing.assert_array_equal(getattr(sim.state, name), getattr(control.state, name))
+        assert_frame_equal(sim.state, control.state)
         for name in ("eta", "p_eta", "Q"):
             cp.testing.assert_array_equal(getattr(sim.state.nh_thermostat, name),
                                           getattr(control.state.nh_thermostat, name))

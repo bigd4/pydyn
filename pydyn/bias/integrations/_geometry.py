@@ -12,13 +12,14 @@ def geometry_matches(state, snapshot):
     """
     if snapshot is None:
         return False
-    arrays = (state.r, snapshot[0], state.box, snapshot[1])
+    positions, box = state.local.r, state.box
+    arrays = (positions, snapshot[0], box, snapshot[1])
     device = cp.cuda.runtime.getDevice()
     if (all(type(a) is cp.ndarray and a.dtype == cp.float64
             and a.flags.c_contiguous and a.device.id == device for a in arrays)
-            and state.r.shape == snapshot[0].shape
-            and state.r.ndim == 2 and state.r.shape[1] == 3
-            and state.box.shape == snapshot[1].shape == (3, 3)):
+            and positions.shape == snapshot[0].shape
+            and positions.ndim == 2 and positions.shape[1] == 3
+            and box.shape == snapshot[1].shape == (3, 3)):
         return contiguous_geometry_equal(*arrays)
-    return (bool(cp.array_equal(state.r, snapshot[0]))
-            and bool(cp.array_equal(state.box, snapshot[1])))
+    return (bool(cp.array_equal(positions, snapshot[0]))
+            and bool(cp.array_equal(box, snapshot[1])))

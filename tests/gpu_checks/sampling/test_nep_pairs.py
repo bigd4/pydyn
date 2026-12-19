@@ -33,6 +33,7 @@ from tools._work_gradient_reference import gradient_path
 from tools._cell_bin_reference import bin_order_path
 from tools._pair_compaction_reference import compaction_path
 from tools._sampling_geometry_reference import geometry_path
+from ._frame import assert_frame_equal
 from .models import PairMetaD
 
 
@@ -64,13 +65,16 @@ def test_user_nep_packets_match_native(inputs):
     for stage in range(3):
         if stage == 1:
             deformation = cp.asarray([[1., .002, 0.], [0., .999, .001], [0., 0., 1.001]])
-            state.r = state.r @ deformation; state.box = state.box @ deformation
+            state.local.r = state.local.r @ deformation
+            state.box = state.box @ deformation
         elif stage == 2:
-            state.r[0] += 2 * state.box[0]
+            state.local.r[0] += 2 * state.box[0]
         direct.compute(state); native.compute(state)
-        assert abs(float(direct.results['potential_energy'] - native.results['potential_energy'])) / state.N < 2e-5
+        energy_error = direct.results['potential_energy'] - native.results['potential_energy']
+        assert abs(float(energy_error)) / state.n_global < 2e-5
         cp.testing.assert_allclose(direct.results['forces'], native.results['forces'], rtol=0, atol=3e-4)
-        cp.testing.assert_allclose(direct.results['virial'] / state.N, native.results['virial'] / state.N, rtol=0, atol=3e-5)
+        cp.testing.assert_allclose(direct.results['virial'] / state.n_global,
+                                   native.results['virial'] / state.n_global, rtol=0, atol=3e-5)
 
 
 @pytest.mark.parametrize('ensemble', ['nve', 'nvt', 'npt'])
@@ -81,7 +85,7 @@ def test_user_nep_pairs_trajectory_and_deposited_restart(inputs, ensemble, tmp_p
                             history_capacity=16, deposit_interval=2)
     def make(strict=False):
         state = State().from_atoms(atoms)
-        state.p = cp.asarray(np.random.default_rng(123).normal(0, 3., (len(atoms), 3)))
+        state.local.p = cp.asarray(np.random.default_rng(123).normal(0, 3., (len(atoms), 3)))
         physical = NEPForceModel(model, library=library, neighbor_backend='pydyn')
         bias = PyGASForceModel(PairMetaD(), config, CudaNeighborList(len(atoms), 128, 3.))
         bias.debug_neighbor_checks = strict
@@ -96,8 +100,7 @@ def test_user_nep_pairs_trajectory_and_deposited_restart(inputs, ensemble, tmp_p
 
     def compare(a, b):
         sim, bias, _ = a; other, other_bias, _ = b
-        for name in ('r', 'p', 'box'):
-            cp.testing.assert_allclose(getattr(sim.state, name), getattr(other.state, name), rtol=0, atol=1e-10)
+        assert_frame_equal(sim.state, other.state, atol=1e-10)
         for descriptor, ext in sim.state.iter_extensions():
             other_ext = other.state.get_extension(descriptor)
             for key, value in vars(ext).items():

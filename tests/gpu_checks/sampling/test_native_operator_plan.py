@@ -1,6 +1,6 @@
 """Real NEP/pyGAS: operator-program execution must follow op_list, not indices."""
-import cupy as cp
 import pytest
+from ._frame import assert_frame_equal
 from .test_resident_execution import factory, compare
 
 
@@ -45,7 +45,7 @@ def test_native_program_uses_actual_composition(factory, variant):
     assert all(len(node.indices) == 1 for node in instructions)
     covered={i for n in instructions for i in n.indices}
     assert covered==set(range(len(compiled[0].ensemble.op_list)))
-    for k in ('r','p','box'): cp.testing.assert_array_equal(getattr(before,k),getattr(compiled[0].state,k))
+    assert_frame_equal(before, compiled[0].state)
     def forbidden(): raise AssertionError('Native program entered Python step')
     compiled[0].step=forbidden
     reference[0].run(4); compiled[0].run(2); compiled[0].run(2)
@@ -64,7 +64,7 @@ def test_native_program_checkpoint_and_layout_boundary(factory,tmp_path):
     assert restored[0]._execution_plan is None
     restored[0].prepare(backend='device')
     # Same-layout replacement at a public boundary is imported, never frozen.
-    restored[0].state.p=restored[0].state.p.copy()
+    restored[0].state.local.p=restored[0].state.local.p.copy()
     reference[0].run(2);compiled[0].run(2);restored[0].run(2)
     compare(reference,compiled);compare(reference,restored)
 

@@ -17,6 +17,7 @@ import torch
 
 from pydyn.bias.base.artifact import ArtifactBundle
 from .engine import make_sim, ENSEMBLES
+from ._frame import frame_pairs
 from .models import MODES, make_bundle, fixture_config
 
 
@@ -26,8 +27,7 @@ def compare(left, right, *, exact):
     assert sim.step_count == other.step_count == bias.runtime.last_step == other_bias.runtime.last_step
     assert sim.time == other.time
     errors = {}
-    for key in ("r", "p", "box"):
-        a, b = getattr(sim.state, key), getattr(other.state, key)
+    for key, a, b in frame_pairs(sim.state, other.state):
         errors[key] = float(cp.max(cp.abs(a - b)))
         if exact:
             cp.testing.assert_array_equal(a, b)

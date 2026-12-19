@@ -67,8 +67,12 @@ def check_boundary(sim, bias, step, calls, *, controller=None, prepared=False):
 
 
 def snapshot(sim, bias):
-    fields = ("r", "p", "m", "box", "atomic_number", "pbc")
-    frame = {key: cp.asnumpy(getattr(sim.state, key)) for key in fields}
+    atoms = sim.state.local
+    frame = {
+        "r": cp.asnumpy(atoms.r), "p": cp.asnumpy(atoms.p), "m": cp.asnumpy(atoms.m),
+        "box": cp.asnumpy(sim.state.box), "atomic_number": cp.asnumpy(atoms.atomic_number),
+        "pbc": cp.asnumpy(sim.state.pbc),
+    }
     for name, extension in sim.state.iter_extensions():
         for key, value in extension.state_dict(sim.state, sim.conditions).items():
             if value is not None:

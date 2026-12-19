@@ -158,7 +158,7 @@ def main():
         geometry = initial.copy()
         geometry.positions, geometry.cell = positions, cell
         state = State().from_atoms(geometry)
-        state.p = cp.asarray(velocities * initial.get_masses()[:, None]) if moving else cp.zeros_like(state.p)
+        state.local.p = cp.asarray(velocities * initial.get_masses()[:, None]) if moving else cp.zeros_like(state.local.p)
         physical = NEPForceModel(args.model, library=args.library)
         bias = PyGASForceModel(artifact, cfg, CudaNeighborList(len(initial), 64, 3.0))
         evaluator = ForceEvaluator.from_model(LinearCombinationForceModel({'physical': physical, 'bias': bias}))
@@ -188,7 +188,7 @@ def main():
         errors['cv_A'].append(abs(float(bias.runtime.current['cv_now'][0]) - colvar[index, 1]))
         if index:
             moving.step()
-        difference = cp.asnumpy(moving.state.r) - frame['positions']
+        difference = cp.asnumpy(moving.state.local.r) - frame['positions']
         difference -= np.rint(difference @ np.linalg.inv(frame['cell'])) @ frame['cell']
         errors['position_A'].append(float(np.max(np.abs(difference))))
     maxima = {name: max(values) for name, values in errors.items()}
