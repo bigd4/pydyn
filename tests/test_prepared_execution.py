@@ -4,7 +4,7 @@ from unittest.mock import patch
 import cupy as cp
 import pytest
 from pydyn import State, SimulationContext
-from pydyn.dynamics import Simulation
+from pydyn.dynamics import Simulation, SimulationHook, VelocityVerlet
 from pydyn.dynamics.ensembles.base import Ensemble, Operator, PositionOp
 
 
@@ -61,6 +61,56 @@ def test_hook_and_observer_order():
         def after_step(self,sim,candidate):events.append('commit')
     sim=make(hooks=[Hook()],observers=[lambda sim:events.append('observe')]);sim.prepare();sim.run(1)
     assert events==['before',('r',),'commit','observe']
+
+
+@pytest.mark.parametrize("trace_geometry", [False, True])
+def test_prepared_verlet_checks_only_active_hooks(mock_state_with_momentum, monkeypatch, trace_geometry):
+    from pydyn.dynamics import _execution
+    from pydyn.forces import ForceEvaluator
+    from tests.test_force_cache import CountingForceModel
+
+    events = []
+
+    class Trace(SimulationHook):
+        def geometry_changed(self, state, context, fields):
+            events.append(fields)
+
+    model = CountingForceModel()
+    sim = Simulation(mock_state_with_momentum, SimulationContext(), .001, [],
+                     VelocityVerlet(ForceEvaluator.from_model(model)),
+                     hooks=[Trace()] if trace_geometry else [])
+    sim.prepare(backend="auto")
+    signature = _execution.signature
+
+    def record_check(current):
+        events.append("check")
+        return signature(current)
+
+    monkeypatch.setattr(_execution, "signature", record_check)
+    sim.run(3)
+    # Run entry, both opaque force requests and each actual geometry callback.
+    geometry = [{"r"}, "check"] if trace_geometry else []
+    assert events == ["check"] + ["check", *geometry, "check"] * 3
+    assert len(model.calls) == 4
+
+
+@pytest.mark.parametrize("override", ["class", "instance"])
+def test_replacing_empty_step_hook_requires_reprepare(monkeypatch, override):
+    events = []
+    hook = SimulationHook()
+    sim = make(hooks=[hook])
+    sim.prepare()
+    if override == "class":
+        monkeypatch.setattr(SimulationHook, "before_step", lambda self, sim: events.append(sim.step_count))
+    else:
+        hook.on_output = lambda sim: events.append(sim.step_count)
+
+    with pytest.raises(RuntimeError, match="prepare"):
+        sim.step()
+    assert sim.step_count == 0 and not events
+    sim.prepare()
+    sim.step()
+    assert events == ([0] if override == "class" else [1])
 
 
 def test_callback_structural_edit_blocks_following_work():

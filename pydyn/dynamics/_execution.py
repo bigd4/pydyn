@@ -1,8 +1,10 @@
 """Instance-local, explicitly prepared operator execution (no state validity cache)."""
 from contextlib import ExitStack
+from types import MethodType
 from ..forces.planning import compile_force_plan, plan_signature
 from .._state_fields import PERSISTENT_FIELDS
 from .ensembles.base import Ensemble, geometry_changes
+from .hooks import _EMPTY_STEP_METHODS
 
 
 def function(value):
@@ -127,6 +129,17 @@ def trusted_hook(hook):
     return hook_is_trusted(hook)
 
 
+def _bind_step_hooks(hooks, name, empty_method):
+    """Omit only bound no-ops. The signature still covers every hook."""
+    for hook in hooks:
+        callback = getattr(hook, name, None)
+        if (type(callback) is MethodType and callback.__self__ is hook
+                and callback.__func__ is empty_method):
+            continue
+        if callable(callback):
+            yield callback, not trusted_hook(hook)
+
+
 def trusted_operator(op):
     from .ensembles import npt, nhc, base
     cls = type(op)
@@ -204,9 +217,8 @@ class ExecutionPlan:
         self.generic = function(sim.ensemble.step) is not Ensemble.step
         self.nodes = []
         self.hook_calls = {
-            name: tuple((getattr(h, name), not trusted_hook(h)) for h in sim.hooks
-                        if callable(getattr(h, name, None)))
-            for name in ('before_step', 'after_step', 'on_output')
+            name: tuple(_bind_step_hooks(sim.hooks, name, empty_method))
+            for name, empty_method in _EMPTY_STEP_METHODS.items()
         }
         self.optimized = []
         self.fallbacks = []
