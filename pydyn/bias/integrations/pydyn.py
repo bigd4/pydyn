@@ -10,7 +10,7 @@ from pydyn.dynamics.hooks import SimulationHook
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from pydyn.forces.base import ForceModel
 from pydyn.forces._validation import validate_neighbor_coverage
-from pydyn.forces.cache import neighbor_parameter_key
+from pydyn.forces.cache import GEOMETRY_FIELDS, neighbor_parameter_key
 from pydyn.forces.evaluator import ForceEvaluator, ForceRegistry, _EXECUTION_ORIGINALS as _BASE_EVALUATOR_ORIGINALS
 from pydyn.forces.composite import LinearCombinationForceModel
 from pydyn.forces.ml import cupy_to_torch, torch_to_cupy
@@ -34,7 +34,7 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
     version = "1.0"
     description = "Explicit-state pyGAS TorchScript/AOTI bias"
     implemented_properties = [POTENTIAL_ENERGY, FORCES, VIRIAL]
-    cache_state_fields = frozenset({"r", "box", "atomic_number", "pbc"})
+    cache_state_fields = GEOMETRY_FIELDS
     cache_context_fields = frozenset()
     geometry_only = True
 
@@ -163,7 +163,7 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
             return value
         self._check_geometry(state)
         self.runtime.load_state_dict(tensors(copy_payload(payload)))
-        self._restore_p = state.p.copy()
+        self._restore_p = state.local.p.copy()
 
     def cache_parameter_key(self):
         # A completed force packet precedes that step's history deposition.
@@ -183,7 +183,7 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
         self._dt = sim.dt
         if self._restore_p is not None:
             # RemoveCOMMomentum during setup must not alter a saved full-step momentum.
-            sim.state.p = self._restore_p.copy()
+            sim.state.local.p = self._restore_p.copy()
             self._restore_p = None
         self._check_geometry(sim.state)
         if self.runtime.last_step >= 0:
@@ -240,13 +240,16 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
 
     def _check_geometry(self, state, *, checked_neighbors=False):
         cfg = self.runtime.config
-        if state.r.dtype != cp.float64 or state.box.dtype != cp.float64:
+        atoms = state.local
+        if atoms.r.dtype != cp.float64 or state.box.dtype != cp.float64:
             raise ValueError("PyDyn sampling geometry must be float64")
-        if state.r.device.id != torch.cuda.current_device() or state.r.device.id != self.runtime.state[next(iter(self.runtime.state))].device.index:
+        if (atoms.r.device.id != torch.cuda.current_device()
+                or atoms.r.device.id != next(iter(self.runtime.state.values())).device.index):
             raise ValueError("CuPy state and pyGAS runtime must use the same current CUDA device")
         if self._expected_numbers is None:
             self._expected_numbers = cp.asarray(cfg.atomic_numbers, dtype=cp.int64)
-        if state.N != len(cfg.atomic_numbers) or not bool(cp.array_equal(state.atomic_number, self._expected_numbers)):
+        if (atoms.n_owned != len(cfg.atomic_numbers)
+                or not bool(cp.array_equal(atoms.atomic_number, self._expected_numbers))):
             raise ValueError("Atom count/order/species differs from SamplingConfig")
         if checked_neighbors:
             return  # The exact built-in view checks current PBC/cell/images below.
@@ -265,7 +268,7 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
             raise ValueError("ABI v1 requires a right-handed cell with all heights > 2 * neighbor_rc")
 
     def _remember_geometry(self, state):
-        self._geometry = (state.r.copy(), state.box.copy())
+        self._geometry = (state.local.r.copy(), state.box.copy())
 
     def _assert_geometry(self, state):
         if not geometry_matches(state, self._geometry):
@@ -291,17 +294,17 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
         if checked:
             self._checked_inputs = True
             if getattr(self.runtime, 'neighbor_protocol', 'pairs_v1') == 'masked_pairs_v1':
-                return (cupy_to_torch(state.r), cupy_to_torch(state.box),
+                return (cupy_to_torch(state.local.r), cupy_to_torch(state.box),
                         *(cupy_to_torch(a) for a in pairs))
-            return cupy_to_torch(state.r), cupy_to_torch(state.box), cupy_to_torch(pairs)
+            return cupy_to_torch(state.local.r), cupy_to_torch(state.box), cupy_to_torch(pairs)
         if getattr(self.runtime, 'neighbor_protocol', 'pairs_v1') == 'masked_pairs_v1':
             raise ValueError('masked_pairs_v1 requires the checked shared neighbor view')
         edges = torch.stack((cupy_to_torch(idx_i), cupy_to_torch(idx_j)), dim=1).to(torch.int64)
-        pos = cupy_to_torch(state.r)
+        pos = cupy_to_torch(state.local.r)
         cell = cupy_to_torch(state.box)
         if edges.numel():
             # Canonical ordering makes replay independent of atomic cell-list insertion order.
-            order = torch.argsort(edges[:, 0] * state.N + edges[:, 1])
+            order = torch.argsort(edges[:, 0] * pos.shape[0] + edges[:, 1])
             edges = edges[order]
             if bool((edges[1:] == edges[:-1]).all(dim=1).any()):
                 raise ValueError("Duplicate/multiple-image edges are not representable by ABI v1")

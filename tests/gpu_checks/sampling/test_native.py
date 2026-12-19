@@ -24,8 +24,8 @@ def test_native_model_is_private_and_restartable(mode, tmp_path):
     resumed, second_bias, _ = make_sim(model_for(mode), config)
     resumed.restore_checkpoint(path)
     resumed.run(4)
-    assert cp.array_equal(sim.state.r, resumed.state.r)
-    assert cp.array_equal(sim.state.p, resumed.state.p)
+    assert cp.array_equal(sim.state.local.r, resumed.state.local.r)
+    assert cp.array_equal(sim.state.local.p, resumed.state.local.p)
     assert bias.runtime.last_step == second_bias.runtime.last_step == 7
     for name in bias.runtime.state:
         torch.testing.assert_close(bias.runtime.state[name], second_bias.runtime.state[name], rtol=0, atol=0)

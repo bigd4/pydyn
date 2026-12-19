@@ -34,8 +34,8 @@ def test_extra_nvt_energy_log_keeps_metad_history(prepared):
     for name in bias.runtime.state:
         torch.testing.assert_close(bias.runtime.state[name], reference_bias.runtime.state[name],
                                    rtol=0, atol=0)
-    for name in ("r", "p"):
-        cp.testing.assert_array_equal(getattr(sim.state, name), getattr(reference.state, name))
+    cp.testing.assert_array_equal(sim.state.local.r, reference.state.local.r)
+    cp.testing.assert_array_equal(sim.state.local.p, reference.state.local.p)
 
 
 def test_metad_log_write_failure_preserves_completed_progress(tmp_path, monkeypatch):
