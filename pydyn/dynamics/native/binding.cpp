@@ -38,12 +38,15 @@ public:
         int device;
         auto status=cudaGetDevice(&device);
         if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
-        auto r=state.attr("r"), p=state.attr("p"), mass=state.attr("m"), box=state.attr("box");
+        py::object local = state.attr("local");
+        auto r=local.attr("r"), p=local.attr("p"), mass=local.attr("m"), box=state.attr("box");
         auto bp=chain.attr("box_p"), w=chain.attr("W");
         py::tuple atoms=py::make_tuple(cfg.n,3), cell=py::make_tuple(3,3), components=py::make_tuple(cfg.count);
         // Check all inputs before allocation/launch. Unsupported storage returns
         // None; no state or borrowed force has been changed on this path.
-        if(py::cast<int64_t>(state.attr("N"))!=cfg.n || !valid(r,atoms,device)
+        // This single-GPU kernel uses the global MTK count for its row bound too.
+        if(py::cast<int64_t>(state.attr("n_global"))!=cfg.n
+            || py::cast<int64_t>(local.attr("n_owned"))!=cfg.n || !valid(r,atoms,device)
             || !valid(p,atoms,device) || !valid(mass,py::make_tuple(cfg.n),device)
             || !valid(box,cell,device) || !valid(bp,components,device)
             || !valid(w,components,device) || (mode!=0 && !valid(force,atoms,device)))

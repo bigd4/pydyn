@@ -5,8 +5,19 @@ from typing import Optional, Any
 from contextlib import ExitStack
 
 from ...forces.planning import compile_force_plan, plan_signature
+from ..._state_fields import CACHE_ALIASES
 from ...constants import Constants
 from ...forces.properties import FORCES
+
+
+_HOOK_GEOMETRY = frozenset(("r", "box"))
+
+
+def geometry_changes(modifies):
+    """Translate operator writes to the position/cell names used by hooks."""
+    if modifies is None:
+        return _HOOK_GEOMETRY
+    return _HOOK_GEOMETRY.intersection(CACHE_ALIASES.get(name, name) for name in modifies)
 
 
 class Ensemble:
@@ -75,13 +86,12 @@ class Ensemble:
                     scopes.enter_context(evaluator.planned_requests(state, requests))
                 op.apply(state, context, dt * ts)
             if hooks:
-                changed = getattr(op, "modifies", None)
-                geometry = {"r", "box"} if changed is None else {"r", "box"}.intersection(changed)
+                geometry = geometry_changes(getattr(op, "modifies", None))
                 if geometry:
                     for hook in hooks:
                         callback = getattr(hook, "geometry_changed", None)
                         if callback is not None:
-                            callback(state, context, frozenset(geometry))
+                            callback(state, context, geometry)
         for constraint in context.constraints:
             constraint.apply(state, context)
 
@@ -177,10 +187,11 @@ class PositionOp(Operator):
         """
         from . import _cupy_kernels as kernels
 
-        if kernels.is_cupy_fp64(state.r, state.p, state.m):
-            kernels.position_update_fp64(state.p, state.m[:, None], dt, state.r)
+        atoms = state.local
+        if kernels.is_cupy_fp64(atoms.r, atoms.p, atoms.m):
+            kernels.position_update_fp64(atoms.p, atoms.m[:, None], dt, atoms.r)
         else:
-            state.r += dt * state.p / state.m[:, None]
+            atoms.r += dt * atoms.p / atoms.m[:, None]
 
 
 class MomentumOp(Operator):
@@ -220,10 +231,10 @@ class MomentumOp(Operator):
         """Consume an already evaluated packet; fallback must not evaluate twice."""
         from . import _cupy_kernels as kernels
 
-        if kernels.is_cupy_fp64(state.p, forces):
-            kernels.momentum_update_fp64(forces, dt * Constants.e_to_mv2, state.p)
+        if kernels.is_cupy_fp64(state.local.p, forces):
+            kernels.momentum_update_fp64(forces, dt * Constants.e_to_mv2, state.local.p)
         else:
-            state.p += dt * forces * Constants.e_to_mv2
+            state.local.p += dt * forces * Constants.e_to_mv2
 
 # Stable identities for optional preparation-time lowering; overrides stay opaque.
 _POINTWISE_ORIGINALS = (PositionOp.apply, MomentumOp.apply, MomentumOp._apply_forces)

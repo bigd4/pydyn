@@ -209,8 +209,8 @@ def test_emt_linear_pressure_ramp_is_continuous_across_split_runs():
     split.run(120)
 
     assert one.step_count == split.step_count == 200
-    assert cp.allclose(one.state.r, split.state.r, rtol=1e-10, atol=1e-12)
-    assert cp.allclose(one.state.p, split.state.p, rtol=1e-10, atol=1e-12)
+    assert cp.allclose(one.state.local.r, split.state.local.r, rtol=1e-10, atol=1e-12)
+    assert cp.allclose(one.state.local.p, split.state.local.p, rtol=1e-10, atol=1e-12)
     assert cp.allclose(
         one.state.box,
         split.state.box,

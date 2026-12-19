@@ -502,10 +502,11 @@ offset 是 FP64 CuPy 数组，满足
 - `required_extensions`：步进前所需的状态扩展。
 - `modifies`：算子修改的状态字段或扩展。
 
-在 State 迁移期间，只更新坐标的自定义算子通过 `state.local.r` 写入时，
-仍需声明 `modifies = ("r",)`。若声明为 `modifies = ("local.r",)`，
-钩子会漏收这次坐标更新的 `geometry_changed` 通知。若在两次运行之间从外部
-修改坐标，请在修改后调用 `sim.invalidate_caches({"local.r"})`。
+只更新坐标的算子通过 `state.local.r` 写入时，可以声明
+`modifies = ("local.r",)` 或 `modifies = ("r",)`。在普通、预备和混合执行中，
+两种写法都会在更新后、下一个算子执行前，向 `geometry_changed` 传递 `{"r"}`。
+写入范围未知（`None`）时，同时通知 `r` 和 `box`。空元组表示没有写入。
+若在两次运行之间从外部修改坐标，请在修改后调用 `sim.invalidate_caches({"local.r"})`。
 
 最小算子：
 
@@ -523,7 +524,7 @@ class MyMomentumOp(Operator):
 
     def apply(self, state, context, dt):
         results = self.force_evaluator.compute(state, context, properties=[FORCES])
-        state.p += dt * results[FORCES]
+        state.local.p += dt * results[FORCES]
 ```
 
 最小系综：

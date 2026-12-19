@@ -49,7 +49,7 @@ class TestMaxwellBoltzmannInitializer:
 
         # Momenta should be zero before
         # 之前动量应该为零
-        assert array_module.allclose(mock_state.p, array_module.zeros((3, 3)))
+        assert array_module.allclose(mock_state.local.p, array_module.zeros((3, 3)))
 
         # Initialize
         # 初始化
@@ -57,7 +57,7 @@ class TestMaxwellBoltzmannInitializer:
 
         # Momenta should now be non-zero
         # 动量现在应该非零
-        assert not array_module.allclose(mock_state.p, array_module.zeros((3, 3)))
+        assert not array_module.allclose(mock_state.local.p, array_module.zeros((3, 3)))
 
     def test_distribution_statistics(self):
         """Test that initialized momenta have correct statistical properties.
@@ -100,13 +100,13 @@ class TestMaxwellBoltzmannInitializer:
 
         # Mean should be near zero (within 5% for large sample)
         # 均值应接近零（大样本为 5% 以内）
-        mean = float(cp.mean(state.p))
+        mean = float(cp.mean(state.local.p))
         assert abs(mean) < 0.05 * sigma_p, \
             f"Mean momentum {mean} far from zero (sigma_p={sigma_p})"
 
         # Variance should match expected (within 10%)
         # 方差应匹配预期（10% 以内）
-        variance_actual = float(cp.var(state.p))
+        variance_actual = float(cp.var(state.local.p))
         relative_error = abs(variance_actual - variance_expected) / variance_expected
         assert relative_error < 0.1, \
             f"Variance mismatch: expected {variance_expected}, got {variance_actual}"
@@ -142,8 +142,8 @@ class TestMaxwellBoltzmannInitializer:
 
         # Higher temperature should give larger momentum magnitudes (on average)
         # 更高的温度应该给出更大的动量大小（平均）
-        rms_low = float(cp.sqrt(cp.mean(state_low.p ** 2)))
-        rms_high = float(cp.sqrt(cp.mean(state_high.p ** 2)))
+        rms_low = float(cp.sqrt(cp.mean(state_low.local.p ** 2)))
+        rms_high = float(cp.sqrt(cp.mean(state_high.local.p ** 2)))
 
         assert rms_high > rms_low, \
             f"Higher temp should give larger momenta: {rms_high} vs {rms_low}"
@@ -186,8 +186,8 @@ class TestMaxwellBoltzmannInitializer:
 
         # Heavy atoms should have ~sqrt(10) times larger momentum variance
         # 重原子应该有 ~sqrt(10) 倍的动量方差
-        var_light = float(cp.var(state_light.p))
-        var_heavy = float(cp.var(state_heavy.p))
+        var_light = float(cp.var(state_light.local.p))
+        var_heavy = float(cp.var(state_heavy.local.p))
 
         expected_ratio = math.sqrt(10.0)
         actual_ratio = math.sqrt(var_heavy / var_light)
@@ -211,7 +211,7 @@ class TestMaxwellBoltzmannInitializer:
         # Momenta should be set
         # 动量应该被设置
         array_module = cp
-        assert not array_module.allclose(mock_state.p, array_module.zeros((3, 3)))
+        assert not array_module.allclose(mock_state.local.p, array_module.zeros((3, 3)))
 
     def test_kinetic_energy_matches_target_temperature(self):
         """Test that initialized KE roughly matches target temperature.
@@ -280,7 +280,7 @@ class TestTSPINMaxwellBoltzmannInitializer:
             cp.asarray([True, False, True]),
         )
         spin = state.get_extension("spin", required=True)
-        atomic_momenta = state.p.copy()
+        atomic_momenta = state.local.p.copy()
         cp.random.seed(20260902)
 
         TSPINMaxwellBoltzmannDistribution(350.0).initialize(
@@ -290,7 +290,7 @@ class TestTSPINMaxwellBoltzmannInitializer:
 
         target_ke = 0.5 * spin.degrees_of_freedom * Constants.kB * 350.0
         assert bool(cp.array_equal(spin.momenta[1], cp.zeros(3)))
-        assert bool(cp.array_equal(state.p, atomic_momenta))
+        assert bool(cp.array_equal(state.local.p, atomic_momenta))
         assert float(spin.kinetic_energy) != pytest.approx(target_ke, rel=1e-12)
         assert abs(float(cp.mean(spin.momenta[spin.active_mask]))) > 1e-12
 

@@ -35,7 +35,7 @@ from pydyn.dynamics.pimd.ringpolymer import (
 )
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from pydyn.schedules import LinearRamp
-from pydyn.state import RingPolymerExtension
+from pydyn.state import RingPolymerExtension, State
 
 N_ATOMS = 4
 MASSES = np.array([1.0, 4.0, 12.0, 16.0])
@@ -70,23 +70,23 @@ class HarmonicProvider:
         if missing:
             raise ValueError(f"cannot provide {missing}")
 
-    def compute_fresh(self, state, context, properties):
+    def compute_fresh(self, view, context, properties):
         self.calls += 1
         result = {}
         if FORCES in properties:
-            result[FORCES] = -self.k * np.asarray(state.r)
+            result[FORCES] = -self.k * np.asarray(view.r)
         if POTENTIAL_ENERGY in properties:
             result[POTENTIAL_ENERGY] = np.array(
-                0.5 * self.k * float(np.sum(np.asarray(state.r) ** 2))
+                0.5 * self.k * float(np.sum(np.asarray(view.r) ** 2))
             )
         if VIRIAL in properties:
             # r (x) f with f = -k r; the convention is positive in compression.
-            r = np.asarray(state.r)
+            r = np.asarray(view.r)
             result[VIRIAL] = np.einsum("na,nb->ab", r, -self.k * r)
         return result
 
 
-class _NumpyState(SimpleNamespace):
+class _NumpyState(State):
     """Test double whose ``volume`` follows ``box``, like the real State.
 
     The real ``State.volume`` is a read-only property; a plain namespace with a
@@ -115,13 +115,11 @@ def _make_system(P: int, *, amplitude: float = 0.05, seed: int = 7):
         box=np.eye(3) * 30.0,
         atomic_number=np.arange(1, N_ATOMS + 1),
         pbc=np.array([True, True, True]),
-        N=N_ATOMS,
-        _extensions={RingPolymerExtension.descriptor: extension},
+        extensions=[extension],
     )
-    state.get_extension = lambda name, required=False: state._extensions.get(name)
 
-    bead_r = state.r[None, :, :] + rng.standard_normal((P, N_ATOMS, 3)) * amplitude
-    bead_r = bead_r - bead_r.mean(axis=0)[None, :, :] + state.r[None, :, :]
+    bead_r = state.local.r[None, :, :] + rng.standard_normal((P, N_ATOMS, 3)) * amplitude
+    bead_r = bead_r - bead_r.mean(axis=0)[None, :, :] + state.local.r[None, :, :]
     extension.bead_r = bead_r
     extension.bead_p = np.zeros((P, N_ATOMS, 3))
     extension.sync_from_beads(state)
@@ -142,18 +140,18 @@ class TestCentroidDrift:
     def test_drift_moves_state_and_beads_together(self):
         state, extension = _make_system(4)
         extension.bead_p[...] = 0.0
-        # ``sync_from_beads`` would overwrite State.p from the bead mean, so the
+        # ``sync_from_beads`` would overwrite State.local.p from the bead mean, so the
         # centroid momentum must be written through the supported path.
-        # sync_from_beads 会用 bead 均值覆盖 State.p，因此质心动量要走受支持入口写入。
+        # sync_from_beads 会用 bead 均值覆盖 State.local.p，因此质心动量要走受支持入口写入。
         extension.broadcast_centroid(state, p=np.tile([[1.0, 0.0, 0.0]], (N_ATOMS, 1)))
 
-        initial_r = state.r.copy()
+        initial_r = state.local.r.copy()
         modes_before = bead_to_mode(extension.bead_r, build_mode_matrix(4, xp=np))
         CentroidDriftOp().apply(state, _context(), 0.5)
         modes_after = bead_to_mode(extension.bead_r, build_mode_matrix(4, xp=np))
 
         expected = initial_r + 0.5 / MASSES[:, None] * np.array([[1.0, 0.0, 0.0]])
-        assert np.allclose(state.r, expected, atol=1e-15)
+        assert np.allclose(state.local.r, expected, atol=1e-15)
         # Mode 0 moved, internal modes did not.
         assert not np.allclose(modes_after[0], modes_before[0])
         assert np.allclose(modes_after[1:], modes_before[1:], atol=1e-15)
@@ -203,11 +201,11 @@ class TestModePropagation:
             (6, N_ATOMS, 3)
         )
         extension.sync_from_beads(state)
-        centroid_r = state.r.copy()
-        centroid_p = state.p.copy()
+        centroid_r = state.local.r.copy()
+        centroid_p = state.local.p.copy()
         ModePropagationOp().apply(state, _context(), 0.0005)
-        assert np.allclose(state.r, centroid_r, atol=1e-15)
-        assert np.allclose(state.p, centroid_p, atol=1e-15)
+        assert np.allclose(state.local.r, centroid_r, atol=1e-15)
+        assert np.allclose(state.local.p, centroid_p, atol=1e-15)
 
     @pytest.mark.parametrize("kind", ["exact", "cayley"])
     def test_single_bead_is_a_noop(self, kind):
@@ -404,10 +402,10 @@ class TestP1Reduction:
         P = 1
         state, extension = _make_system(P, amplitude=0.0, seed=41)
         rng = np.random.default_rng(5)
-        state.r = rng.standard_normal((N_ATOMS, 3)) * 0.05
-        extension.bead_r = state.r[None, :, :].copy()
-        state.p = rng.standard_normal((N_ATOMS, 3)) * 0.02
-        extension.bead_p = state.p[None, :, :].copy()
+        state.local.r = rng.standard_normal((N_ATOMS, 3)) * 0.05
+        extension.bead_r = state.local.r[None, :, :].copy()
+        state.local.p = rng.standard_normal((N_ATOMS, 3)) * 0.02
+        extension.bead_p = state.local.p[None, :, :].copy()
         extension.sync_from_beads(state)
 
         evaluator = BeadForceEvaluator(
@@ -417,8 +415,8 @@ class TestP1Reduction:
         context = _context()
 
         # Independent velocity Verlet on the same data.
-        ref_r = state.r.copy()
-        ref_p = state.p.copy()
+        ref_r = state.local.r.copy()
+        ref_p = state.local.p.copy()
         dt = 0.0005
         force = lambda r: -SPRING_K * r  # noqa: E731
 
@@ -430,8 +428,8 @@ class TestP1Reduction:
 
         assert np.allclose(extension.bead_r[0], ref_r, rtol=0, atol=1e-13)
         assert np.allclose(extension.bead_p[0], ref_p, rtol=1e-13, atol=1e-13)
-        assert np.allclose(extension.bead_r[0], state.r, atol=1e-15)
-        assert np.allclose(extension.bead_p[0], state.p, atol=1e-14)
+        assert np.allclose(extension.bead_r[0], state.local.r, atol=1e-15)
+        assert np.allclose(extension.bead_p[0], state.local.p, atol=1e-14)
 
 
 class TestConservedQuantity:
@@ -522,23 +520,20 @@ class TestOperatorsRequireExtension:
         "operator", [CentroidDriftOp(), ModePropagationOp()]
     )
     def test_missing_extension(self, operator):
-        state = SimpleNamespace(
+        state = State(
             r=np.zeros((N_ATOMS, 3)),
             p=np.zeros((N_ATOMS, 3)),
             m=MASSES.copy(),
-            get_extension=lambda name, required=False: None,
         )
         with pytest.raises(TypeError, match="RingPolymerExtension"):
             operator.apply(state, _context(), 0.1)
 
     def test_uninitialized_polymer(self):
-        state = SimpleNamespace(
+        state = State(
             r=np.zeros((N_ATOMS, 3)),
             p=np.zeros((N_ATOMS, 3)),
             m=MASSES.copy(),
-            get_extension=lambda name, required=False: RingPolymerExtension(
-                P=4, T_ref=300.0, nm_factor=np.ones(4)
-            ),
+            extensions=[RingPolymerExtension(P=4, T_ref=300.0, nm_factor=np.ones(4))],
         )
         with pytest.raises(ValueError, match="not initialized"):
             CentroidDriftOp().apply(state, _context(), 0.1)
@@ -607,7 +602,7 @@ class TestPILE:
         op = PILELangevinOp(rng=np.random.default_rng(1))
         for _ in range(200):
             op.apply(state, _context(), 0.002)
-        assert float(np.abs(state.p).max()) > 0.0
+        assert float(np.abs(state.local.p).max()) > 0.0
 
     def test_seeded_runs_reproduce(self):
         first, extension_a = _make_system(4, seed=3)
@@ -633,9 +628,8 @@ class TestPILE:
             PILELangevinOp(**kwargs)
 
     def test_requires_extension(self):
-        state = SimpleNamespace(
+        state = State(
             r=np.zeros((N_ATOMS, 3)), p=np.zeros((N_ATOMS, 3)), m=MASSES.copy(),
-            get_extension=lambda name, required=False: None,
         )
         with pytest.raises(TypeError, match="RingPolymerExtension"):
             PILELangevinOp().apply(state, _context(), 0.001)
@@ -684,22 +678,22 @@ class TestEstimators:
         state, _ = _make_system(beads)
         evaluator = BeadForceEvaluator(HarmonicProvider(k=0.0), (FORCES, POTENTIAL_ENERGY, VIRIAL))
         estimates = PIMDNVE(evaluator).get_estimators(state, _context())
-        canonical = 1.5 * state.N * Constants.kB * 300.0
+        canonical = 1.5 * state.n_global * Constants.kB * 300.0
         assert estimates["K_vir"] == pytest.approx(canonical)
         assert estimates["K_cv"] == pytest.approx(canonical)
 
     def test_bead_reference_uses_unwrapped_displacements_for_each_atom(self):
         class PeriodicWell(HarmonicProvider):
-            def compute_fresh(self, state, context, properties):
-                lengths = np.diag(state.box)
-                nearest = state.r - np.rint(state.r / lengths) * lengths
+            def compute_fresh(self, view, context, properties):
+                lengths = np.diag(view.box)
+                nearest = view.r - np.rint(view.r / lengths) * lengths
                 return super().compute_fresh(SimpleNamespace(r=nearest), context, properties)
 
         state, extension = _make_system(4)
         ensemble = PIMDNVE(BeadForceEvaluator(PeriodicWell(), (FORCES, POTENTIAL_ENERGY, VIRIAL)))
         coordinates = extension.bead_r.copy()
         forces = -SPRING_K * coordinates
-        ideal = 1.5 * state.N * Constants.kB * 300.0
+        ideal = 1.5 * state.n_global * Constants.kB * 300.0
         estimates = []
         for index in range(extension.P):
             # Cyclically relabel the beads and reimage one whole atomic ring.
@@ -778,8 +772,8 @@ class TestReviewRegressions:
     def test_f2_pressure_with_nonzero_momentum(self):
         """The kinetic term must not be multiplied by two."""
         state, extension, ensemble, context = TestEstimators._system(1)
-        state.p = np.full((N_ATOMS, 3), 1.0)
-        extension.broadcast_centroid(state, p=state.p)
+        state.local.p = np.full((N_ATOMS, 3), 1.0)
+        extension.broadcast_centroid(state, p=state.local.p)
         packet = ensemble.force_evaluator.compute(state, context)
 
         classical = packet.virial[0] + extension.centroid_p().T @ (
@@ -854,13 +848,13 @@ class TestReviewRegressions:
                 self.value = value
                 self.calls = 0
 
-            def compute(self, state, context, properties=None):
-                properties, should = self.begin_compute(state, context, properties)
+            def compute(self, view, context, properties=None):
+                properties, should = self.begin_compute(view, context, properties)
                 if not should:
                     return
                 self.calls += 1
                 if FORCES in properties:
-                    self.results[FORCES] = np.full((state.N, 3), self.value)
+                    self.results[FORCES] = np.full((view.N, 3), self.value)
 
         state, _ = _make_system(2)
         first, second = Constant(1.0), Constant(3.0)
@@ -894,7 +888,7 @@ class TestReviewRegressions:
         # 该投影去掉的是**整体**质心（对原子求和），不是每个原子的动量；因此检查求和后的
         # 总动量，以及审阅指出的关键点：bead 均值跟随了投影。
         assert np.max(np.abs(extension.bead_p.sum(axis=(0, 1)))) < 1e-12
-        assert np.max(np.abs(state.p.sum(axis=0))) < 1e-12
+        assert np.max(np.abs(state.local.p.sum(axis=0))) < 1e-12
         assert extension.centroid_mismatch(state) == (0.0, 0.0)
 
 
@@ -918,7 +912,7 @@ class TestRealContextProtocol:
         ensemble.step(state, context, 0.0005)   # must not raise
 
         assert context.constraints is before
-        assert np.max(np.abs(state.p.sum(axis=0))) < 1e-15
+        assert np.max(np.abs(state.local.p.sum(axis=0))) < 1e-15
         assert extension.centroid_mismatch(state) == (0.0, 0.0)
 
     def test_projection_survives_the_next_step(self):
@@ -933,9 +927,9 @@ class TestRealContextProtocol:
         ).resolve(step=0, time=0.0)
 
         ensemble.step(state, context, 0.0005)
-        after_first = float(np.abs(state.p.sum(axis=0)).max())
+        after_first = float(np.abs(state.local.p.sum(axis=0)).max())
         ensemble.step(state, context, 0.0005)
-        after_second = float(np.abs(state.p.sum(axis=0)).max())
+        after_second = float(np.abs(state.local.p.sum(axis=0)).max())
 
         assert after_first < 1e-15
         assert after_second < 1e-12
@@ -959,13 +953,13 @@ class TestCacheKeyOwnership:
                 self.value = value
                 self.calls = 0
 
-            def compute(self, state, context, properties=None):
-                properties, should = self.begin_compute(state, context, properties)
+            def compute(self, view, context, properties=None):
+                properties, should = self.begin_compute(view, context, properties)
                 if not should:
                     return
                 self.calls += 1
                 for prop in properties:
-                    shape = (state.N, 3) if prop == FORCES else ()
+                    shape = (view.N, 3) if prop == FORCES else ()
                     self.results[prop] = np.full(shape, self.value)
 
         return Model
@@ -1076,10 +1070,9 @@ class TestEstimatorsAgainstAnalytic:
             extension = _make_system(P)[1]
             extension.bead_r = bead_r
             extension.bead_p = bead_p
-            state = SimpleNamespace(
+            state = _NumpyState(
                 r=bead_r.mean(axis=0), p=bead_p.mean(axis=0), m=MASSES.copy(),
-                volume=np.array(1e5), N=MASSES.size,
-                get_extension=lambda name, required=False, _e=extension: _e,
+                box=np.diag([40., 50., 50.]), extensions=[extension],
             )
             ensemble = PIMDBase(
                 SimpleNamespace(
@@ -1207,7 +1200,7 @@ class TestEntryGuard:
 
     def test_rejected_state_stays_rejected_on_retry(self):
         state, extension = _make_system(2)
-        state.p = state.p + 1.0          # desynchronise without fixing the beads
+        state.local.p = state.local.p + 1.0          # desynchronise without fixing the beads
         ensemble = self._ensemble()
         for attempt in range(2):
             with pytest.raises(ValueError, match="disagree"):
@@ -1226,7 +1219,7 @@ class TestEntryGuard:
         ensemble.step(consistent, _context(), 0.0005)
 
         broken, _ = _make_system(2, seed=6)
-        broken.p = broken.p + 1.0
+        broken.local.p = broken.local.p + 1.0
         with pytest.raises(ValueError, match="disagree"):
             ensemble.step(broken, _context(), 0.0005)
 
@@ -1294,7 +1287,7 @@ class TestConstraintSupport:
             target_temp=300.0, constraints=(RemoveCOMMomentum(),)
         )
         self._ensemble().step(state, context, 0.0005)
-        assert np.max(np.abs(state.p.sum(axis=0))) < 1e-12
+        assert np.max(np.abs(state.local.p.sum(axis=0))) < 1e-12
         assert extension.centroid_mismatch(state) == (0.0, 0.0)
 
 
@@ -1334,10 +1327,10 @@ class TestDriverIntegrationHooks:
         assert np.array_equal(extension.bead_r, before)
 
     def test_reconcile_broadcasts_the_projected_centroid(self):
-        """After the driver applies a COM constraint, beads must follow state.p."""
+        """After the driver applies a COM constraint, beads must follow state.local.p."""
         state, extension = _make_system(2)
         extension.broadcast_centroid(state, p=np.ones((N_ATOMS, 3)))
-        state.p = state.p - state.p.mean(axis=0)      # what the constraint does
+        state.local.p = state.local.p - state.local.p.mean(axis=0)      # what the constraint does
         assert extension.centroid_mismatch(state)[1] > 0.0
 
         self._ensemble().reconcile_after_constraints(
@@ -1351,7 +1344,7 @@ class TestDriverIntegrationHooks:
         ensemble = self._ensemble()
         ensemble.step(state, _context(), 0.0005)
 
-        state.p = state.p + 1.0                       # external write
+        state.local.p = state.local.p + 1.0                       # external write
         with pytest.raises(ValueError, match="disagree"):
             ensemble.step(state, _context(), 0.0005)
 
@@ -1364,7 +1357,7 @@ def test_invalid_live_mass_fails_before_thermostat_or_force(mass):
     provider = HarmonicProvider()
     ensemble = PIMDNVT(BeadForceEvaluator(provider, (FORCES,)), seed=1)
     momenta = beads.bead_p.copy()
-    state.m[0] = mass
+    state.local.m[0] = mass
     with pytest.raises(ValueError, match="mass"):
         ensemble.step(state, _context(), 0.0005)
     np.testing.assert_array_equal(beads.bead_p, momenta)

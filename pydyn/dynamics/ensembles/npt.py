@@ -63,7 +63,7 @@ class BoxOp(Operator):
         """
         barostat = state.get_extension("mttk_barostat", required=True)
         updated = _linear_kernels.direct_evolve(self.config, barostat, state.box,
-            dt, state.box, n=state.N, mode='box')
+            dt, state.box, n_owned=state.local.n_owned, n_global=state.n_global, mode='box')
         if updated is not None:
             state.box = updated
             return
@@ -95,20 +95,21 @@ class PositionOp(Operator):
         dr/dt = p/m + box_p / W · r
         """
         barostat = state.get_extension("mttk_barostat", required=True)
-        updated = _linear_kernels.direct_evolve(self.config, barostat, state.r,
-            dt, state.box, n=state.N, mode='position', source=state.p, masses=state.m)
+        updated = _linear_kernels.direct_evolve(self.config, barostat, state.local.r,
+            dt, state.box, n_owned=state.local.n_owned, n_global=state.n_global,
+            mode='position', source=state.local.p, masses=state.local.m)
         if updated is not None:
-            state.r = updated
+            state.local.r = updated
             return
         rate_tensor = self.config.rate_tensor(
             barostat.box_p / barostat.W
         )
-        state.r = _configured_evolution(
+        state.local.r = _configured_evolution(
             self.config,
             rate_tensor,
-            state.r,
+            state.local.r,
             dt,
-            state.p / state.m[:, None],
+            state.local.p / state.local.m[:, None],
         )
 
 
@@ -144,7 +145,7 @@ class BoxMomentumOp(Operator):
         if work is not None and active_stress_is_static(context, self.config.components):
             gradient_tensor = external_work_gradient_tensor(work, state.box)
             if _drive_kernels.update(self.config, drive_input, kinetic_virial,
-                    barostat.box_p, state.N, dt, gradient=gradient_tensor,
+                    barostat.box_p, state.n_global, dt, gradient=gradient_tensor,
                     physical=physical_input):
                 return
             if physical_input:
@@ -155,7 +156,7 @@ class BoxMomentumOp(Operator):
         else:
             volume = state.volume
             if _drive_kernels.update(self.config, drive_input, kinetic_virial,
-                    barostat.box_p, state.N, dt, volume=volume,
+                    barostat.box_p, state.n_global, dt, volume=volume,
                     target=context.target_stress, physical=physical_input):
                 return
             if physical_input:
@@ -168,7 +169,7 @@ class BoxMomentumOp(Operator):
             normal_kinetic = self.config.component_values(kinetic_virial)
             correction = (
                 sum(normal_kinetic[name] for name in active_normals)
-                / (len(active_normals) * state.N)
+                / (len(active_normals) * state.n_global)
             )
             for component in active_normals:
                 drives[component] += correction
@@ -204,18 +205,18 @@ class MomentumOp(Operator):
     def _apply_forces(self, state, context, dt, forces):
         """Apply a previously requested force packet without evaluating it again."""
         barostat = state.get_extension("mttk_barostat", required=True)
-        updated = _linear_kernels.direct_evolve(self.config, barostat, state.p,
-            dt, state.box, n=state.N, mode='momentum', source=forces,
-            force_scale=Constants.e_to_mv2)
+        updated = _linear_kernels.direct_evolve(self.config, barostat, state.local.p,
+            dt, state.box, n_owned=state.local.n_owned, n_global=state.n_global,
+            mode='momentum', source=forces, force_scale=Constants.e_to_mv2)
         if updated is not None:
-            state.p = updated
+            state.local.p = updated
             return
         rates = barostat.box_p / barostat.W
         rate_tensor = self.config.rate_tensor(rates)
         active_normals = self.config.active_normal_components
         if active_normals:
             mtk_rate = sum(rates[self.config.components.index(name)] for name in active_normals) / (
-                len(active_normals) * state.N
+                len(active_normals) * state.n_global
             )
             if len(active_normals) == 3:
                 rate_tensor = rate_tensor + mtk_rate * cp.eye(3)
@@ -227,10 +228,10 @@ class MomentumOp(Operator):
                     axis = COMPONENT_INDICES[name][0]
                     rate_tensor[axis, axis] += mtk_rate
 
-        state.p = _configured_evolution(
+        state.local.p = _configured_evolution(
             self.config,
             -rate_tensor,
-            state.p,
+            state.local.p,
             dt,
             Constants.e_to_mv2 * forces,
         )

@@ -54,13 +54,15 @@ class VolumeWell(ForceModel):
     def compute(self, state, context, properties):
         # One isotropically evolving box; keep the determinant for general row bases.
         u = state.volume / V0
-        kr = state.r * (self.axis_k0 / u**2)
-        kr2 = cp.sum(state.r * kr)
+        atoms = state.local if isinstance(state, State) else state
+        r = atoms.r
+        kr = r * (self.axis_k0 / u**2)
+        kr2 = cp.sum(r * kr)
         # Explicit -V*dU/dV at fixed Cartesian bead positions is isotropic.
         explicit = kr2 - A * KT * (u - 1 / u)
         self.results = {FORCES: -kr,
                         POTENTIAL_ENERGY: kr2 / 2 + A * KT * (u + 1 / u - 2),
-                        VIRIAL: -state.r.T @ kr + explicit * self.identity}
+                        VIRIAL: -r.T @ kr + explicit * self.identity}
 
 
 def reference(beads):

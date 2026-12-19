@@ -169,7 +169,7 @@ def test_context_reports_particle_dof_after_constraints(mock_state):
         target_temp=300.0,
         constraints=[RemoveCOMMomentum()],
     )
-    expected_dof = 3 * mock_state.N - 3
+    expected_dof = 3 * mock_state.n_global - 3
 
     assert context.particle_dof(mock_state) == expected_dof
 

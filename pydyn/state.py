@@ -1271,15 +1271,15 @@ class RingPolymerExtension(Extension):
     """Bead-resolved coordinates and momenta for path-integral MD.
     路径积分分子动力学的 bead 坐标与动量扩展。
 
-    The bead arrays are the primary storage; ``State.r`` and ``State.p`` hold
+    The bead arrays are the primary storage; ``State.local.r`` and ``State.local.p`` hold
     their arithmetic mean, i.e. the physical centroid.  Every operator that
     touches bead data must leave the state restored through
-    :meth:`sync_from_beads`, and every external write to ``State.r``/``State.p``
+    :meth:`sync_from_beads`, and every external write to ``State.local.r``/``State.local.p``
     must go through :meth:`broadcast_centroid`.
 
-    bead 数组是主存储；``State.r`` 与 ``State.p`` 保存它们的算术平均，也就是物理质心。
+    bead 数组是主存储；``State.local.r`` 与 ``State.local.p`` 保存它们的算术平均，也就是物理质心。
     凡是改动 bead 数据的算子，退出前都必须通过 :meth:`sync_from_beads` 恢复状态；凡是
-    外部对 ``State.r``/``State.p`` 的写入，都必经 :meth:`broadcast_centroid`。
+    外部对 ``State.local.r``/``State.local.p`` 的写入，都必经 :meth:`broadcast_centroid`。
 
     Attributes:
         bead_r: Bead coordinates, shape ``(P, N, 3)``, in Angstrom.
@@ -1483,8 +1483,8 @@ class RingPolymerExtension(Extension):
         return self.bead_p.mean(axis=0)
 
     def sync_from_beads(self, state: "State") -> None:
-        """Refresh ``State.r``/``State.p`` from the bead arrays.
-        用 bead 数组刷新 ``State.r``/``State.p``。
+        """Refresh ``State.local.r``/``State.local.p`` from the bead arrays.
+        用 bead 数组刷新 ``State.local.r``/``State.local.p``。
 
         Call this at the end of every operator that touches bead coordinates or
         momenta.  The centroid is the arithmetic mean, so the two
@@ -1498,18 +1498,18 @@ class RingPolymerExtension(Extension):
                 / 要刷新的状态。
         """
         self._check_state_layout(state)
-        state.r, state.p = self.centroid_r(), self.centroid_p()
+        state.local.r, state.local.p = self.centroid_r(), self.centroid_p()
 
     def _check_state_layout(self, state: "State") -> None:
         """Refuse to write bead arrays that do not fit the attached state.
         拒绝把与所附加状态不匹配的 bead 数组写回去。
 
-        ``sync_from_beads`` assigns into ``State.r``/``State.p``, so a bead array
+        ``sync_from_beads`` assigns into ``State.local.r``/``State.local.p``, so a bead array
         whose atom count or last axis disagrees with the state would silently
         rewrite the core layout of the simulation.  Checking here keeps the
         failure at the write boundary instead of the next force call.
 
-        ``sync_from_beads`` 会写入 ``State.r``/``State.p``，因此原子数或末轴与状态不一致的
+        ``sync_from_beads`` 会写入 ``State.local.r``/``State.local.p``，因此原子数或末轴与状态不一致的
         bead 数组会静默改写模拟的核心布局。在这里检查可以把失败留在写入边界，而不是拖到下一次
         力评估。
 
@@ -1524,9 +1524,7 @@ class RingPolymerExtension(Extension):
         if (not isinstance(self.P, (int, np.integer)) or isinstance(self.P, bool)
                 or self.P < 1):
             raise ValueError("P must be a positive integer")
-        state_n = getattr(state, "N", None)
-        if state_n is None:
-            state_n = len(state.r)
+        state_n = state.local.n_owned
         expected = (self.P, state_n, 3)
         for name in ("bead_r", "bead_p"):
             shape = getattr(getattr(self, name), "shape", None)
@@ -1534,12 +1532,12 @@ class RingPolymerExtension(Extension):
                 raise ValueError(f"{name} has shape {shape}, expected {expected} "
                                  f"for P={self.P} and bead atom count {state_n}")
         for name in ("r", "p"):
-            value = getattr(state, name)
+            value = getattr(state.local, name)
             if value is not None and value.shape != expected[1:]:
-                raise ValueError(f"state.{name} has shape {value.shape}, expected {expected[1:]}")
+                raise ValueError(f"state.local.{name} has shape {value.shape}, expected {expected[1:]}")
         # A staged centroid comparison can carry just positions and momenta.
-        if hasattr(state, "m") and getattr(state.m, "shape", None) != (state_n,):
-            raise ValueError(f"state.m has shape {getattr(state.m, 'shape', None)}, "
+        if hasattr(state.local, "m") and getattr(state.local.m, "shape", None) != (state_n,):
+            raise ValueError(f"state.local.m has shape {getattr(state.local.m, 'shape', None)}, "
                              f"expected ({state_n},)")
 
     def broadcast_centroid(
@@ -1554,12 +1552,12 @@ class RingPolymerExtension(Extension):
 
         Shifting every bead by the same vector leaves the internal modes
         untouched, which is exactly what a centroid move should do.  This is the
-        only supported way to move ``State.r``/``State.p`` while a ring polymer
+        only supported way to move ``State.local.r``/``State.local.p`` while a ring polymer
         is registered: assigning those attributes directly would desynchronise
         the two representations.
 
         把每个 bead 平移同一个矢量不会改变内部模，这正是质心移动应有的效果。这是注册了
-        环聚合物时移动 ``State.r``/``State.p`` 的唯一受支持方式：直接给这两个属性赋值会让
+        环聚合物时移动 ``State.local.r``/``State.local.p`` 的唯一受支持方式：直接给这两个属性赋值会让
         两种表示失同步。
 
         Args:
@@ -1586,10 +1584,10 @@ class RingPolymerExtension(Extension):
 
         if r is not None:
             self.bead_r = new_bead_r
-            state.r = self.centroid_r()
+            state.local.r = self.centroid_r()
         if p is not None:
             self.bead_p = new_bead_p
-            state.p = self.centroid_p()
+            state.local.p = self.centroid_p()
 
     def centroid_mismatch(self, state: "State") -> tuple:
         """Largest gap between the state and the bead means.
@@ -1605,13 +1603,13 @@ class RingPolymerExtension(Extension):
                 / 用于比较的状态。
 
         Returns:
-            ``(max|state.r - mean(bead_r)|, max|state.p - mean(bead_p)|)``.
+            ``(max|state.local.r - mean(bead_r)|, max|state.local.p - mean(bead_p)|)``.
         """
         self._check_state_layout(state)
         xp = self._xp()
         return (
-            float(xp.abs(state.r - self.centroid_r()).max()),
-            float(xp.abs(state.p - self.centroid_p()).max()),
+            float(xp.abs(state.local.r - self.centroid_r()).max()),
+            float(xp.abs(state.local.p - self.centroid_p()).max()),
         )
 
     # ------------------------------------------------------------------
@@ -1627,12 +1625,12 @@ class RingPolymerExtension(Extension):
         staged = copy(self)
         if staged.T_ref is None:
             staged.T_ref = payload.get("T_ref")
-        if staged.bead_r is None and state.r is not None:
-            xp = np if isinstance(state.r, np.ndarray) else cp
-            staged.bead_r = xp.broadcast_to(state.r, (staged.P, *state.r.shape))
-        if staged.bead_p is None and state.p is not None:
-            xp = np if isinstance(state.p, np.ndarray) else cp
-            staged.bead_p = xp.broadcast_to(state.p, (staged.P, *state.p.shape))
+        if staged.bead_r is None and state.local.r is not None:
+            xp = np if isinstance(state.local.r, np.ndarray) else cp
+            staged.bead_r = xp.broadcast_to(state.local.r, (staged.P, *state.local.r.shape))
+        if staged.bead_p is None and state.local.p is not None:
+            xp = np if isinstance(state.local.p, np.ndarray) else cp
+            staged.bead_p = xp.broadcast_to(state.local.p, (staged.P, *state.local.p.shape))
         _load_extension_state(staged, payload, ("P", "T_ref", "nm_factor", "coupling"))
         staged.validate_physical_parameters()
         vars(self).update(vars(staged))

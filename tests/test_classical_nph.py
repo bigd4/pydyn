@@ -1,5 +1,6 @@
 """Classical MTK NPH trajectories through the public Simulation driver."""
 
+from operator import attrgetter
 import cupy as cp
 import numpy as np
 import pytest
@@ -19,8 +20,10 @@ class FreeParticles(ForceModel):
     implemented_properties = (FORCES, POTENTIAL_ENERGY, VIRIAL)
 
     def compute(self, state, context, properties=None):
+        # Also used with a flat BeadView by the PIMD piston tests.
+        atoms = state.local if isinstance(state, State) else state
         self.results = {
-            FORCES: cp.zeros_like(state.r),
+            FORCES: cp.zeros_like(atoms.r),
             POTENTIAL_ENERGY: 0.0,
             VIRIAL: cp.zeros((3, 3)),
         }
@@ -55,7 +58,7 @@ def assert_rejected_without_writes(sim, reason, *, direct_step=False):
     extensions = dict(state.iter_extensions())
     extension_snapshots = {name: ext.state_dict(state, sim.conditions)
                            for name, ext in extensions.items()}
-    snapshot = {name: getattr(state, name).copy() for name in ("r", "p", "m", "box")}
+    snapshot = {name: attrgetter(name)(state).copy() for name in ("local.r", "local.p", "local.m", "box")}
     clock = sim.step_count, sim.time
     with pytest.raises((ValueError, RuntimeError), match=reason):
         if direct_step:
@@ -65,7 +68,7 @@ def assert_rejected_without_writes(sim, reason, *, direct_step=False):
     assert (sim.step_count, sim.time) == clock
     assert dict(state.iter_extensions()).keys() == extensions.keys()
     for name, original in snapshot.items():
-        cp.testing.assert_array_equal(getattr(state, name), original)
+        cp.testing.assert_array_equal(attrgetter(name)(state), original)
     for name, ext in extensions.items():
         assert state.get_extension(name) is ext
         np.testing.assert_equal(ext.state_dict(state, sim.conditions), extension_snapshots[name])
@@ -157,7 +160,7 @@ def test_pbc_change_rejects_active_nonperiodic_axis(copy_frame):
 def test_invalid_nph_periodicity_precedes_before_step_writes():
     class MomentumWriter:
         def before_step(self, sim):
-            sim.state.p[0, 0] += 1.0
+            sim.state.local.p[0, 0] += 1.0
 
     sim = simulation(BarostatConfig.iso(0.1), hooks=[MomentumWriter()])
     sim.run(1)
@@ -239,8 +242,8 @@ def test_inactive_z_schedule_preserves_slab_trajectory_and_energy(npt, backend):
         energy = reference.ensemble.get_conserved_energy(reference.state, reference.conditions)
         assert np.isfinite(energy)
         for sim in runs[1:]:
-            for field in ("r", "p", "box"):
-                cp.testing.assert_allclose(getattr(sim.state, field), getattr(reference.state, field),
+            for field in ("local.r", "local.p", "box"):
+                cp.testing.assert_allclose(attrgetter(field)(sim.state), attrgetter(field)(reference.state),
                                            rtol=1e-13, atol=1e-13)
             cp.testing.assert_allclose(sim.state.mttk_barostat.box_p, reference.state.mttk_barostat.box_p,
                                        rtol=1e-13, atol=1e-13)
@@ -297,7 +300,7 @@ def test_coupled_pressure_stops_at_first_resolved_mismatch(npt, backend, direct_
     x, y = RecordedPressure(), RecordedPressure(first_increase=2)
     assert x == y
     sim = simulation(BarostatConfig(("x", "y"), "xy", 0.1), targets={"x": x, "y": y}, npt=npt)
-    sim.state.p[0, 0] = 0.1
+    sim.state.local.p[0, 0] = 0.1
     completed = []
 
     def save_completed_step(sim):
@@ -324,8 +327,8 @@ def test_coupled_pressure_stops_at_first_resolved_mismatch(npt, backend, direct_
     assert (sim.step_count, sim.time) == (step, time) == (2, 2 * sim.dt)
     assert sim.conditions is conditions
     assert 0 < float(saved.volume) < 512
-    for field in ("r", "p", "m", "box"):
-        cp.testing.assert_array_equal(getattr(sim.state, field), getattr(saved, field))
+    for field in ("local.r", "local.p", "local.m", "box"):
+        cp.testing.assert_array_equal(attrgetter(field)(sim.state), attrgetter(field)(saved))
     for name, ext in saved.iter_extensions():
         current = sim.state.get_extension(name, required=True)
         np.testing.assert_equal(current.state_dict(sim.state, sim.conditions),
@@ -345,7 +348,7 @@ def test_initial_coupled_pressure_mismatch_precedes_initializer(npt):
 def test_coupled_pressure_mismatch_precedes_before_step_hook(npt):
     class MomentumWriter:
         def before_step(self, sim):
-            sim.state.p[0, 0] += 1.0
+            sim.state.local.p[0, 0] += 1.0
 
     x, y = RecordedPressure(), RecordedPressure(first_increase=1)
     sim = simulation(BarostatConfig(("x", "y"), "xy", 0.1), targets={"x": x, "y": y},
@@ -425,7 +428,7 @@ def test_energy_query_does_not_begin_a_new_pressure_stage(npt):
 def test_copied_piston_static_pressure_mismatch_precedes_initializer(npt, pressure):
     class InitializationHook:
         def validate(self, sim):
-            sim.state.p += 1.0
+            sim.state.local.p += 1.0
 
     config = BarostatConfig.iso(0.15)
     source = simulation(config, npt=npt)
@@ -457,8 +460,8 @@ def test_equivalent_pressure_units_continue_original_work(npt, copy_frame):
     assert sim.state.mttk_barostat is piston
     np.testing.assert_equal(piston.state_dict(sim.state, sim.conditions),
                             reference.state.mttk_barostat.state_dict(reference.state, reference.conditions))
-    for field in ("r", "p", "box"):
-        cp.testing.assert_array_equal(getattr(sim.state, field), getattr(reference.state, field))
+    for field in ("local.r", "local.p", "box"):
+        cp.testing.assert_array_equal(attrgetter(field)(sim.state), attrgetter(field)(reference.state))
     assert sim.ensemble.get_conserved_energy(sim.state, sim.conditions) == (
         reference.ensemble.get_conserved_energy(reference.state, reference.conditions)
     )
@@ -525,8 +528,8 @@ def test_partial_pressure_update_continues_other_axis(npt, y):
     for axis in config.components:
         assert sim.conditions.get_target_stress(axis, "GPa") == pytest.approx(
             reference.conditions.get_target_stress(axis, "GPa"))
-    for field in ("r", "p", "box"):
-        cp.testing.assert_allclose(getattr(sim.state, field), getattr(reference.state, field),
+    for field in ("local.r", "local.p", "box"):
+        cp.testing.assert_allclose(attrgetter(field)(sim.state), attrgetter(field)(reference.state),
                                    rtol=1e-13, atol=1e-13)
     cp.testing.assert_allclose(sim.state.mttk_barostat.box_p, reference.state.mttk_barostat.box_p,
                                rtol=1e-13, atol=1e-13)
@@ -584,8 +587,8 @@ def test_same_driver_slab_pressure_stage(pressure, backend, npt):
             assert float(box[2, 2]) == pytest.approx(8., abs=1e-13)
         assert sim.step_count == 11
         cp.testing.assert_allclose(first_box, expected_first_box, rtol=1e-13, atol=1e-13)
-        for field in ("r", "p", "box"):
-            cp.testing.assert_allclose(getattr(sim.state, field), getattr(control.state, field),
+        for field in ("local.r", "local.p", "box"):
+            cp.testing.assert_allclose(attrgetter(field)(sim.state), attrgetter(field)(control.state),
                                        rtol=1e-13, atol=1e-13)
         cp.testing.assert_allclose(sim.state.mttk_barostat.box_p, control.state.mttk_barostat.box_p,
                                    rtol=1e-13, atol=1e-13)
@@ -601,10 +604,10 @@ def test_spin_npt_slab_uses_live_pressure_stage():
 
         def compute(self, state, context, properties=None):
             super().compute(state, context, properties)
-            self.results[SPIN_TORQUES] = cp.zeros_like(state.r)
+            self.results[SPIN_TORQUES] = cp.zeros_like(state.local.r)
 
     slab = gas_state(pbc=[True, True, False])
-    slab.register_extension(SpinExtension(cp.ones_like(slab.r)))
+    slab.register_extension(SpinExtension(cp.ones_like(slab.local.r)))
     config = BarostatConfig(("x", "y"), "xy", .25)
     ramp = LinearRamp(0., 1., 0., .01)
     ctx = SimulationContext(300., TargetStress(dict(x=0., y=0., z=ramp), unit="GPa"))
@@ -626,8 +629,8 @@ def test_deviatoric_pressure_stage_preserves_evolved_state(npt):
         def before_step(self, sim):
             if sim.step_count != 2:
                 return
-            for field in ("r", "p", "m", "box"):
-                cp.testing.assert_array_equal(getattr(sim.state, field), getattr(saved, field))
+            for field in ("local.r", "local.p", "local.m", "box"):
+                cp.testing.assert_array_equal(attrgetter(field)(sim.state), attrgetter(field)(saved))
             for name, fields in dynamics.items():
                 extension = sim.state.get_extension(name)
                 assert extension is extensions[name]
@@ -648,7 +651,7 @@ def test_deviatoric_pressure_stage_preserves_evolved_state(npt):
     if npt:
         dynamics["nh_thermostat"] = ("eta", "p_eta", "Q")
     sim = simulation(config, targets={"x": 1., "y": -.5, "xy": .2}, hooks=[CheckStageStart()], npt=npt)
-    sim.state.p[:, 0] = cp.asarray([40., -40., 20., -20.])
+    sim.state.local.p[:, 0] = cp.asarray([40., -40., 20., -20.])
     sim.run(2)
     extensions = dict(sim.state.iter_extensions())
     saved = sim.state.copy()
@@ -716,7 +719,7 @@ def test_nph_missing_piston_checked_before_momentum_hook(backend):
     class MomentumWriter:
         def before_step(self, sim):
             calls.append(sim.step_count)
-            sim.state.p += 1.0
+            sim.state.local.p += 1.0
 
     calls = []
     sim = simulation(BarostatConfig.iso(0.1), hooks=[MomentumWriter()])
@@ -759,7 +762,7 @@ def test_copied_piston_with_same_dof_but_different_coupling_rejected_before_writ
 @pytest.mark.parametrize("target_npt", [False, True], ids=["nph", "npt"])
 def test_replaced_piston_with_same_dof_but_different_axes_is_rejected(backend, direct_step, target_npt):
     source = simulation(BarostatConfig(tuple("xyz"), "xy", 0.2))
-    source.state.p[:] = cp.outer(cp.asarray([1., -1., 1., -1.]), cp.asarray([10., 20., 30.]))
+    source.state.local.p[:] = cp.outer(cp.asarray([1., -1., 1., -1.]), cp.asarray([10., 20., 30.]))
     source.run(1)
     momentum = source.state.mttk_barostat.box_p
     assert momentum[0] == momentum[1] and momentum[1] != momentum[2]
@@ -880,8 +883,8 @@ def test_partial_mtk_keeps_transverse_momentum_and_enthalpy(components, backend)
     sim = simulation(config, targets=dict.fromkeys(components, 0.0))
     sim.initialize()
     state = sim.state
-    state.p[:, 2] = cp.asarray([100., -100., 100., -100.])
-    transverse_p = state.p[:, 2].copy()
+    state.local.p[:, 2] = cp.asarray([100., -100., 100., -100.])
+    transverse_p = state.local.p[:, 2].copy()
     piston = state.mttk_barostat
     piston.box_p[:] = 0.5 * piston.W
     enthalpy = sim.ensemble.get_conserved_energy
@@ -889,7 +892,7 @@ def test_partial_mtk_keeps_transverse_momentum_and_enthalpy(components, backend)
     if backend:
         sim.prepare(backend=backend)
     sim.run(10)
-    cp.testing.assert_array_equal(state.p[:, 2], transverse_p)
+    cp.testing.assert_array_equal(state.local.p[:, 2], transverse_p)
     assert enthalpy(state, sim.conditions) == pytest.approx(initial, abs=1e-10, rel=0)
 
 
@@ -903,8 +906,8 @@ def test_transverse_momentum_follows_only_the_particle_thermostat(npt, backend, 
     # yz shear mixes y and z momenta; x is still transverse to that entire flow.
     slab = gas_state(pbc=[axis != transverse for axis in range(3)])
     initial_p = cp.asarray([60., -60., 40., -40.])
-    slab.p[:, transverse] = initial_p
-    initial_r = slab.r[:, transverse].copy()
+    slab.local.p[:, transverse] = initial_p
+    initial_r = slab.local.r[:, transverse].copy()
     sim = simulation(config, state=slab, npt=npt)
     if backend:
         sim.prepare(backend=backend)
@@ -912,14 +915,14 @@ def test_transverse_momentum_follows_only_the_particle_thermostat(npt, backend, 
 
     assert float(slab.volume) < 8.**3
     assert float(slab.box[transverse, transverse]) == pytest.approx(8., abs=1e-13, rel=0)
-    assert bool(cp.all((slab.r[:, transverse] - initial_r) * initial_p > 0))
+    assert bool(cp.all((slab.local.r[:, transverse] - initial_r) * initial_p > 0))
     if npt:
         # For free transverse motion, d(log |p|) = -d(eta[0]) from the particle NHC.
         scale = cp.exp(-slab.nh_thermostat.eta[0])
         assert abs(float(scale) - 1.) > 1e-8
-        cp.testing.assert_allclose(slab.p[:, transverse], scale * initial_p, rtol=1e-13, atol=0)
+        cp.testing.assert_allclose(slab.local.p[:, transverse], scale * initial_p, rtol=1e-13, atol=0)
     else:
-        cp.testing.assert_allclose(slab.p[:, transverse], initial_p, rtol=1e-14, atol=0)
+        cp.testing.assert_allclose(slab.local.p[:, transverse], initial_p, rtol=1e-14, atol=0)
 
 
 @pytest.mark.parametrize("npt", [False, True], ids=["nph", "npt"])
@@ -927,7 +930,7 @@ def test_thermal_slab_extended_energy_converges_as_timestep_halves(npt):
     config = BarostatConfig(("x", "y"), "xy", p_tau=0.15)
     targets = {"x": 1.0, "y": 1.0, "z": LinearRamp(0.0, 1.0, 0.0, 0.01)}
     slab = gas_state(pbc=[True, True, False])
-    slab.p[:, 2] = cp.asarray([60., -60., 40., -40.])
+    slab.local.p[:, 2] = cp.asarray([60., -60., 40., -40.])
     errors = []
     for steps in (12, 24, 48):
         sim = simulation(config, state=slab.copy(), npt=npt, targets=targets, dt=0.005 / steps)
@@ -954,7 +957,7 @@ def test_piston_chain_counts_and_drives_independent_axes(components, couple, dof
     sim = simulation(config, targets=dict.fromkeys(components, 0.0), npt=npt)
     state = sim.state
     # Unequal kinetic stresses exercise coupling even with identical pressure targets.
-    state.p[:] = cp.outer(cp.asarray([1., -1., 1., -1.]), cp.asarray([10., 20., 30.]))
+    state.local.p[:] = cp.outer(cp.asarray([1., -1., 1., -1.]), cp.asarray([10., 20., 30.]))
     sim.run(2)
     piston = state.mttk_barostat
     assert piston.pressure_dof == dof
@@ -1015,7 +1018,7 @@ def test_scheduled_targets_do_not_report_conserved_enthalpy(schedule_temperature
     pressure = 0.0 if schedule_temperature else LinearRamp(0.0, 1.0, 0.0, 0.0005)
     sim = simulation(BarostatConfig(("x",), p_tau=0.1), temperature=ramp, targets={"x": pressure})
     sim.run(2)
-    assert bool(cp.isfinite(sim.state.r).all())
+    assert bool(cp.isfinite(sim.state.local.r).all())
     assert bool(cp.all(sim.state.mttk_barostat.W > 0.0))
     if schedule_temperature:
         assert sim.conditions.target_temp == 0.0

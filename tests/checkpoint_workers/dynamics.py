@@ -51,7 +51,7 @@ def make(kind):
     atoms = bulk("Cu", "fcc", a=3.67, cubic=True)
     atoms.positions[0, 0] += 0.04
     state = State().from_atoms(atoms)
-    state.p = cp.asarray(np.random.default_rng(142).normal(0, 12, state.r.shape))
+    state.local.p = cp.asarray(np.random.default_rng(142).normal(0, 12, state.local.r.shape))
     evaluator = ForceEvaluator.from_model(EMTForceModel())
     barostat = BarostatConfig.iso(0.15)
     temperature = 300.0
@@ -88,7 +88,7 @@ def make(kind):
         if kind == "pimd_nvt_seeded":
             root_seed = 42
     elif kind == "optimized":
-        state.p = None
+        state.local.p = None
         initializers = [MaxwellBoltzmannDistribution(300)]
         ensemble = OptimizedVelocityVerlet(ForceEvaluator.from_model(GeometryOnlyEMT()))
     elif kind == "berendsen":
@@ -103,7 +103,8 @@ def make(kind):
 
 
 def frame(sim):
-    result = {field: cp.asnumpy(getattr(sim.state, field)) for field in ("r", "p", "box")}
+    atoms = sim.state.local
+    result = {"r": cp.asnumpy(atoms.r), "p": cp.asnumpy(atoms.p), "box": cp.asnumpy(sim.state.box)}
     result["step"] = np.asarray(sim.step_count)
     result["time"] = np.asarray(sim.time)
     result["target_temp"] = np.asarray(sim.conditions.target_temp)
@@ -160,14 +161,14 @@ def main():
         if args.kind == "pimd_nve":
             mismatched = make(args.kind)
             mismatched.state.register_extension(RingPolymerExtension(P=8))
-            original = mismatched.state.r
+            original = mismatched.state.local.r
             try:
                 mismatched.restore_checkpoint(checkpoint)
             except ValueError as error:
                 assert "configuration differs: P" in str(error)
             else:
                 raise AssertionError("Restore accepted a different ring bead count")
-            assert mismatched.state.r is original
+            assert mismatched.state.local.r is original
             assert not mismatched._failed and mismatched.step_count == 0
             mismatched.run(1)
         steps = TOTAL - PREFIX

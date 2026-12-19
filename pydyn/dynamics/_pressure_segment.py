@@ -22,10 +22,10 @@ def capture_drive(sim,module,op,dt,state,dummy,virial):
     coupled = sum(1<<CELL_COMPONENTS.index(c) for c in COUPLING_COMPONENTS[config.couple])
     def drive(s):
         b = s.mttk_barostat
-        velocity = s.p/s.m[:,None]
+        velocity = s.local.p/s.local.m[:,None]
         raw = cp.empty((3,3))
         stream = cp.cuda.get_current_stream().ptr
-        blas.kinetic(s.p.data.ptr,velocity.data.ptr,raw.data.ptr,s.N,stream)
+        blas.kinetic(s.local.p.data.ptr,velocity.data.ptr,raw.data.ptr,s.local.n_owned,stream)
         kinetic = raw*Constants.mv2_to_e
         cp.copyto(lu,s.box)
         blas.lu(addresses.data.ptr,piv.data.ptr,info.data.ptr,stream)
@@ -34,7 +34,7 @@ def capture_drive(sim,module,op,dt,state,dummy,virial):
             gradient = cp.empty((3,3))
             _work_kernels._gradient((1,),(1,),(s.box,work.deviatoric_sigma,lu,piv,info,
                 np.float64(work.hydrostatic_pressure),gradient))
-            if not _drive_kernels.update(config,virial,kinetic,b.box_p,s.N,dt,gradient=gradient,physical=True):
+            if not _drive_kernels.update(config,virial,kinetic,b.box_p,s.n_global,dt,gradient=gradient,physical=True):
                 raise RuntimeError('Unsupported pressure drive capture')
         else:
             diag = cp.diag(lu)
@@ -43,7 +43,7 @@ def capture_drive(sim,module,op,dt,state,dummy,virial):
             logdet = cp.log(cp.abs(diag)).sum()
             gradient = cp.abs(cp.where(info>0,0.,signs)*cp.exp(cp.where(info>0,-cp.inf,logdet)))
             dynamic((1,),(1,),(virial,kinetic,virial,gradient,b.box_p,np.int32(active),np.int32(coupled),
-                np.int64(s.N),np.float64(dt),np.int32(1),np.int32(1),stress))
+                np.int64(s.n_global),np.float64(dt),np.int32(1),np.int32(1),stress))
         return velocity,raw,kinetic,gradient
     segment = CapturedSegment(module,lambda:drive(dummy),lambda:drive(state))
     segment.resources = (blas,lu,piv,info,addresses,dynamic)

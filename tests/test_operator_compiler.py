@@ -15,7 +15,7 @@ from ase.build import bulk
 
 def make(ops, hooks=()):
     state = State().from_atoms(bulk('Cu', 'fcc', a=3.61, cubic=True) * (2, 2, 2))
-    state.p = cp.asarray(np.random.default_rng(71).normal(0, 1, (state.N, 3)))
+    state.local.p = cp.asarray(np.random.default_rng(71).normal(0, 1, (state.local.n_owned, 3)))
     ensemble = Ensemble()
     ensemble.op_list = ops
     return Simulation(state, SimulationContext(), .0003, [], ensemble, hooks=hooks)
@@ -31,7 +31,7 @@ def test_negative_literal_negation_compiles_and_executes():
     sim = make([(op, 1.)])
     sim.prepare()
     sim.run(1)
-    cp.testing.assert_array_equal(sim.state.p, cp.ones_like(sim.state.p))
+    cp.testing.assert_array_equal(sim.state.local.p, cp.ones_like(sim.state.local.p))
 
 
 def test_signed_zero_recompiles_and_invalidates_prepared_program():
@@ -43,7 +43,7 @@ def test_signed_zero_recompiles_and_invalidates_prepared_program():
     op.apply(sim.state, sim.conditions, sim.dt)
     op.program = negative
     op.apply(sim.state, sim.conditions, sim.dt)
-    assert bool(cp.signbit(sim.state.p).all())
+    assert bool(cp.signbit(sim.state.local.p).all())
     sim.prepare()
     op.program = positive
     with pytest.raises(RuntimeError, match='prepare'):
@@ -60,13 +60,13 @@ def test_arbitrary_combinations_match_independent_kernels(sequence):
     before = prepared.state.copy()
     report = prepared.prepare()
     assert prepared.step_count == 0
-    cp.testing.assert_array_equal(before.r, prepared.state.r)
-    cp.testing.assert_array_equal(before.p, prepared.state.p)
+    cp.testing.assert_array_equal(before.local.r, prepared.state.local.r)
+    cp.testing.assert_array_equal(before.local.p, prepared.state.local.p)
     kernels = [r for r in report['operator_compilation'] if r['kind'].endswith('kernel')]
     assert len(kernels) == 1 and kernels[0]['kind'] == 'fused_kernel'
     reference.run(5); prepared.run(5)
-    cp.testing.assert_allclose(reference.state.r, prepared.state.r, rtol=0, atol=1e-13)
-    cp.testing.assert_allclose(reference.state.p, prepared.state.p, rtol=0, atol=1e-13)
+    cp.testing.assert_allclose(reference.state.local.r, prepared.state.local.r, rtol=0, atol=1e-13)
+    cp.testing.assert_allclose(reference.state.local.p, prepared.state.local.p, rtol=0, atol=1e-13)
     region = prepared._execution_plan.compiler_regions[0][0].compiled_region
     assert region.launch_count == 5
     assert region.source == kernels[0]['cuda_source']
@@ -77,7 +77,7 @@ def test_force_requests_and_geometry_notifications_remain_boundaries():
         evaluator = ForceEvaluator.from_model(EMTForceModel())
         class Hook:
             def geometry_changed(self, state, context, fields):
-                events.append((fields, cp.asnumpy(state.r).copy()))
+                events.append((fields, cp.asnumpy(state.local.r).copy()))
         return make([(MomentumOp(evaluator), .5), (PositionOp(), 1.),
                      (MomentumOp(evaluator), .5)], hooks=[Hook()])
     events_a, events_b = [], []
@@ -86,8 +86,8 @@ def test_force_requests_and_geometry_notifications_remain_boundaries():
     assert [x['operator_indices'] for x in report['operator_compilation']] == [[0, 1], [2]]
     reference.run(4); prepared.run(4)
     assert len(events_a) == len(events_b) == 4
-    cp.testing.assert_allclose(reference.state.r, prepared.state.r, rtol=0, atol=1e-12)
-    cp.testing.assert_allclose(reference.state.p, prepared.state.p, rtol=0, atol=1e-12)
+    cp.testing.assert_allclose(reference.state.local.r, prepared.state.local.r, rtol=0, atol=1e-12)
+    cp.testing.assert_allclose(reference.state.local.p, prepared.state.local.p, rtol=0, atol=1e-12)
     for a, b in zip(events_a, events_b):
         assert a[0] == b[0]
         np.testing.assert_allclose(a[1], b[1], rtol=0, atol=1e-12)
@@ -96,7 +96,7 @@ def test_force_requests_and_geometry_notifications_remain_boundaries():
 def test_two_geometry_updates_are_not_fused_across_hook():
     calls = []
     class Hook:
-        def geometry_changed(self, state, context, fields): calls.append(state.r.copy())
+        def geometry_changed(self, state, context, fields): calls.append(state.local.r.copy())
     sim = make([(PositionOp(), .4), (PositionOp(), .6)], hooks=[Hook()])
     report = sim.prepare()
     assert [r['operator_indices'] for r in report['operator_compilation']] == [[0], [1]]
@@ -119,7 +119,7 @@ def test_opaque_node_preserves_order_and_checks():
     calls = []
     class Custom(PositionOp):
         def apply(self, state, context, dt):
-            calls.append(cp.asnumpy(state.r).copy())
+            calls.append(cp.asnumpy(state.local.r).copy())
             super().apply(state, context, dt)
     sim = make([(PositionOp(), 1.), (Custom(), 1.), (PositionOp(), 1.)])
     report = sim.prepare()
@@ -133,23 +133,23 @@ def test_nondefault_stream_and_current_arrays():
     b.prepare()
     cp.cuda.get_current_stream().synchronize()
     with cp.cuda.Stream(non_blocking=True) as stream:
-        a.state.p = cp.ones_like(a.state.p) * 2
-        b.state.p = cp.ones_like(b.state.p) * 2
+        a.state.local.p = cp.ones_like(a.state.local.p) * 2
+        b.state.local.p = cp.ones_like(b.state.local.p) * 2
         a.run(3); b.run(3)
         stream.synchronize()
-    cp.testing.assert_allclose(a.state.r, b.state.r, rtol=0, atol=1e-13)
-    cp.testing.assert_allclose(a.state.p, b.state.p, rtol=0, atol=1e-13)
+    cp.testing.assert_allclose(a.state.local.r, b.state.local.r, rtol=0, atol=1e-13)
+    cp.testing.assert_allclose(a.state.local.p, b.state.local.p, rtol=0, atol=1e-13)
 
 
 def test_aliasing_selects_reference_before_mutation():
     sim = make([(PositionOp(), 1.)])
-    sim.state.r = sim.state.p
+    sim.state.local.r = sim.state.local.p
     report = sim.prepare()
     assert report['operator_compilation'][0]['kind'] == 'boundary'
-    before = sim.state.r.copy()
-    expected = before + sim.dt * before / sim.state.m[:, None]
+    before = sim.state.local.r.copy()
+    expected = before + sim.dt * before / sim.state.local.m[:, None]
     sim.run(1)
-    cp.testing.assert_allclose(sim.state.r, expected, atol=1e-13, rtol=0)
+    cp.testing.assert_allclose(sim.state.local.r, expected, atol=1e-13, rtol=0)
 
 
 @pytest.mark.parametrize('expr', [Expr('field', ('r; bad()',)), Expr('call', ('raw CUDA',)), Expr('constant', (float('nan'),))])
@@ -168,25 +168,25 @@ def test_codegen_matches_standalone_and_fused_math():
 def test_bounded_regions_and_independent_numpy_reference():
     rate = .17
     sim = make([(damp(rate), .5)] * 10)
-    initial = cp.asnumpy(sim.state.p)
+    initial = cp.asnumpy(sim.state.local.p)
     report = sim.prepare()
     assert [len(r['operator_indices']) for r in report['operator_compilation']] == [8, 2]
     sim.run(3)
     expected = initial.copy()
     for _ in range(30):
         expected *= np.exp(-rate * sim.dt * .5)
-    np.testing.assert_allclose(cp.asnumpy(sim.state.p), expected, rtol=2e-14, atol=1e-14)
+    np.testing.assert_allclose(cp.asnumpy(sim.state.local.p), expected, rtol=2e-14, atol=1e-14)
 
 
 def test_runtime_alias_fallback_preserves_original_order():
     sim = make([(PositionOp(), .3), (PositionOp(), .7)])
     sim.prepare()
-    sim.state.r = sim.state.p
-    expected = sim.state.r.copy()
+    sim.state.local.r = sim.state.local.p
+    expected = sim.state.local.r.copy()
     for scale in (.3, .7):
-        expected += sim.dt * scale * expected / sim.state.m[:, None]
+        expected += sim.dt * scale * expected / sim.state.local.m[:, None]
     sim.run(1)
-    cp.testing.assert_allclose(sim.state.r, expected, atol=1e-13, rtol=0)
+    cp.testing.assert_allclose(sim.state.local.r, expected, atol=1e-13, rtol=0)
     assert sim._execution_plan.compiler_regions[0][0].compiled_region.launch_count == 0
 
 
@@ -226,15 +226,15 @@ def test_force_array_is_borrowed_readonly_and_bound_each_launch():
     program, reason = lower(MomentumOp(evaluator))
     assert reason is None
     kernel = CompiledRegion([program])
-    force = cp.arange(sim.state.N * 3, dtype=cp.float64).reshape(sim.state.N, 3)
+    force = cp.arange(sim.state.local.n_owned * 3, dtype=cp.float64).reshape(sim.state.local.n_owned, 3)
     saved = force.copy()
-    before = sim.state.p.copy()
+    before = sim.state.local.p.copy()
     kernel.launch(sim.state, [sim.dt], force)
     cp.testing.assert_array_equal(force, saved)
-    assert not cp.array_equal(before, sim.state.p)
-    sim.state.p = before.copy()
+    assert not cp.array_equal(before, sim.state.local.p)
+    sim.state.local.p = before.copy()
     kernel.launch(sim.state, [sim.dt], cp.zeros_like(force))
-    cp.testing.assert_array_equal(sim.state.p, before)
+    cp.testing.assert_array_equal(sim.state.local.p, before)
 
 
 def test_class_effect_override_retains_original_notifications(monkeypatch):

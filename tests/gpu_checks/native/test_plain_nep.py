@@ -1,4 +1,5 @@
 """Real-GPU ordinary NEP trajectories; model and native library are supplied externally."""
+from operator import attrgetter
 import gc
 import os
 
@@ -28,7 +29,7 @@ def make_plain():
         atoms = (bulk("Si", "diamond", a=5.43, cubic=True) * (3, 3, 3)
                  if physical.symbols == ["Si"] else bulk("GaN", "wurtzite", a=3.19, c=5.19) * (5, 5, 3))
         state = State().from_atoms(atoms)
-        state.p = cp.asarray(np.random.default_rng(123).normal(0, 3., (len(atoms), 3)))
+        state.local.p = cp.asarray(np.random.default_rng(123).normal(0, 3., (len(atoms), 3)))
         SharedNeighborList.bind({"nep": physical}, skin=.3)
         evaluator = ForceEvaluator.from_model(physical)
         ensemble = VelocityVerlet(evaluator) if kind == "nve" else NVTNoseHoover(.1, evaluator)
@@ -54,14 +55,14 @@ def test_plain_native_matches_unprepared_steps(make_plain, kind):
     assert native_support(native, instructions) is None
     report = native.prepare(backend="device")
     assert report["execution_type"] == "resident", report
-    for name in ("r", "p", "box"):
-        cp.testing.assert_array_equal(getattr(before, name), getattr(native.state, name))
+    for name in ("local.r", "local.p", "box"):
+        cp.testing.assert_array_equal(attrgetter(name)(before), attrgetter(name)(native.state))
     native.step = lambda: (_ for _ in ()).throw(AssertionError("Entered Python step"))
     reference.run(3)
     native.run(1)
     native.run(2)
-    for name in ("r", "p", "box"):
-        cp.testing.assert_allclose(getattr(reference.state, name), getattr(native.state, name), rtol=0, atol=1e-10)
+    for name in ("local.r", "local.p", "box"):
+        cp.testing.assert_allclose(attrgetter(name)(reference.state), attrgetter(name)(native.state), rtol=0, atol=1e-10)
     assert physical.evaluation_count > 0
 
 
@@ -91,8 +92,8 @@ def test_resident_npt_inactive_pressure_ramp_keeps_static_work(make_plain, monke
 
     reference.run(4)
     native.run(4)
-    for field in ("r", "p", "box"):
-        cp.testing.assert_allclose(getattr(native.state, field), getattr(reference.state, field),
+    for field in ("local.r", "local.p", "box"):
+        cp.testing.assert_allclose(attrgetter(field)(native.state), attrgetter(field)(reference.state),
                                    rtol=0, atol=1e-10)
     cp.testing.assert_allclose(native.state.mttk_barostat.box_p, reference.state.mttk_barostat.box_p,
                                rtol=0, atol=1e-10)
@@ -134,8 +135,8 @@ def test_resident_npt_pressure_stage_matches_ordinary_steps(make_plain, boundary
     assert native.step_count == reference.step_count and native.time == reference.time
     assert native.conditions.get_target_stress("x", "GPa") == pytest.approx(1.)
     assert float(native.state.mttk_barostat.reference_target_stress[0, 0]) == native.conditions.target_stress["x"]
-    for field in ("r", "p", "box"):
-        cp.testing.assert_allclose(getattr(native.state, field), getattr(reference.state, field),
+    for field in ("local.r", "local.p", "box"):
+        cp.testing.assert_allclose(attrgetter(field)(native.state), attrgetter(field)(reference.state),
                                    rtol=0, atol=1e-10)
     for name, fields in (("mttk_barostat", ("box_p", "xi", "p_xi", "reference_box")),
                          ("nh_thermostat", ("eta", "p_eta"))):
@@ -164,8 +165,8 @@ def test_resident_npt_checks_live_coupled_ramps_at_prepare(make_plain, y_stop):
         with pytest.raises(ValueError, match="coupled|Coupled"):
             sim.prepare(backend="device")
         assert (sim.step_count, sim.time) == (0, 0.)
-        for field in ("r", "p", "box"):
-            cp.testing.assert_array_equal(getattr(sim.state, field), getattr(before, field))
+        for field in ("local.r", "local.p", "box"):
+            cp.testing.assert_array_equal(attrgetter(field)(sim.state), attrgetter(field)(before))
         for field in ("box_p", "W", "R", "xi", "p_xi"):
             cp.testing.assert_array_equal(getattr(sim.state.mttk_barostat, field),
                                           getattr(before.mttk_barostat, field))
@@ -202,8 +203,8 @@ def test_resident_npt_partial_and_full_pressure_updates(make_plain, reprepare):
     reference.run(2)
     native.run(2)
     assert native.conditions.target_stress == reference.conditions.target_stress
-    for field in ("r", "p", "box"):
-        cp.testing.assert_allclose(getattr(native.state, field), getattr(reference.state, field),
+    for field in ("local.r", "local.p", "box"):
+        cp.testing.assert_allclose(attrgetter(field)(native.state), attrgetter(field)(reference.state),
                                    rtol=0, atol=1e-10)
     cp.testing.assert_allclose(native.state.mttk_barostat.box_p, reference.state.mttk_barostat.box_p,
                                rtol=0, atol=1e-10)
@@ -221,8 +222,8 @@ def test_resident_npt_partial_and_full_pressure_updates(make_plain, reprepare):
             native.run(1)
     assert (native.step_count, native.time) == clock
     assert native.conditions is accepted
-    for field in ("r", "p", "box"):
-        cp.testing.assert_array_equal(getattr(native.state, field), getattr(before, field))
+    for field in ("local.r", "local.p", "box"):
+        cp.testing.assert_array_equal(attrgetter(field)(native.state), attrgetter(field)(before))
     for name in ("mttk_barostat", "nh_thermostat"):
         np.testing.assert_equal(getattr(native.state, name).state_dict(native.state, accepted),
                                 getattr(before, name).state_dict(before, accepted))
@@ -265,8 +266,8 @@ def test_class_evaluator_override_preserves_checked_force_composition(make_plain
     reference.run(3)
     compiled.run(3)
     assert calls
-    for name in ('r', 'p', 'box'):
-        cp.testing.assert_allclose(getattr(reference.state, name), getattr(compiled.state, name),
+    for name in ("local.r", "local.p", "box"):
+        cp.testing.assert_allclose(attrgetter(name)(reference.state), attrgetter(name)(compiled.state),
                                    rtol=0, atol=1e-10)
 
 
@@ -287,13 +288,13 @@ def test_operator_owned_nep_enters_resident(make_plain, compatibility):
     report = sim.prepare(backend='device')
     assert report['execution_type'] == 'resident', report
     assert sim._execution_plan.resident_execution.binding.base is evaluator
-    for name in ('r', 'p', 'box'):
-        cp.testing.assert_array_equal(getattr(sim.state, name), getattr(before, name))
+    for name in ("local.r", "local.p", "box"):
+        cp.testing.assert_array_equal(attrgetter(name)(sim.state), attrgetter(name)(before))
     sim.step = lambda: (_ for _ in ()).throw(AssertionError('Entered Python step'))
     reference.run(2)
     sim.run(2)
-    for name in ('r', 'p', 'box'):
-        cp.testing.assert_allclose(getattr(sim.state, name), getattr(reference.state, name),
+    for name in ("local.r", "local.p", "box"):
+        cp.testing.assert_allclose(attrgetter(name)(sim.state), attrgetter(name)(reference.state),
                                    rtol=0, atol=1e-10)
 
 
@@ -318,7 +319,7 @@ def test_nep_guard_on_shared_views_before_device_preparation():
         "other": physical.neighbor_cutoff + 1.,
     })
     state = State().from_atoms(atoms)
-    state.p = cp.asarray(np.random.default_rng(123).normal(0, 3., (len(atoms), 3)))
+    state.local.p = cp.asarray(np.random.default_rng(123).normal(0, 3., (len(atoms), 3)))
     initial = state.copy()
 
     def simulation(current, provider):
@@ -331,16 +332,16 @@ def test_nep_guard_on_shared_views_before_device_preparation():
             simulation(state, physical).prepare(backend="device")
         with pytest.raises(ValueError, match=reason):
             physical.compute_fresh(state)
-        cp.testing.assert_array_equal(state.p, initial.p)
-        cp.testing.assert_array_equal(state.r, initial.r)
+        cp.testing.assert_array_equal(state.local.p, initial.local.p)
+        cp.testing.assert_array_equal(state.local.r, initial.local.r)
         assert physical.evaluation_count == 0
 
     physical.neighbor_list = service.view("nep")
     reference = NEPForceModel(model, library=library, neighbor_backend="gpumd")
     reference.compute(initial)
     physical.compute(state)
-    for prop, atol in (("potential_energy", 2e-5 * state.N), ("forces", 3e-4),
-                       ("virial", 3e-5 * state.N)):
+    for prop, atol in (("potential_energy", 2e-5 * state.n_global), ("forces", 3e-4),
+                       ("virial", 3e-5 * state.n_global)):
         cp.testing.assert_allclose(physical.results[prop], reference.results[prop], rtol=0, atol=atol)
 
     sim = simulation(state, physical)
@@ -349,8 +350,8 @@ def test_nep_guard_on_shared_views_before_device_preparation():
     assert report["execution_type"] == "resident", report
     sim.run(2)
     control.run(2)
-    for field in ("r", "p"):
-        cp.testing.assert_allclose(getattr(state, field), getattr(initial, field), rtol=0, atol=1e-10)
+    for field in ("local.r", "local.p"):
+        cp.testing.assert_allclose(attrgetter(field)(state), attrgetter(field)(initial), rtol=0, atol=1e-10)
 
 
 def test_enable_resident_saves_after_warmup(make_plain, tmp_path):

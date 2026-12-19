@@ -73,13 +73,13 @@ _kinetic_terms = cp.ElementwiseKernel(
 
 def atomic_chain_step(state, thermostat, n, dof, kt, dt, kinetic_scale):
     """Return scale, or None for unsupported storage; recompute kinetic each call."""
-    arrays = (state.p, state.m, thermostat.eta, thermostat.p_eta, thermostat.Q)
+    arrays = (state.local.p, state.local.m, thermostat.eta, thermostat.p_eta, thermostat.Q)
     if (not compatible(*arrays) or any(type(a) is not cp.ndarray for a in arrays)
-            or state.p.shape != (state.N, 3) or state.m.shape != (state.N,)):
+            or state.local.p.shape != (state.local.n_owned, 3) or state.local.m.shape != (state.local.n_owned,)):
         return None
     # CuPy power uses pow with default compilation flags; disabling FMA also
     # changes libdevice pow rounding for some inputs. Keep the same flags.
     # Keep the existing CuPy sum (including its reduction order) and multiply
     # by the energy conversion only after summation, inside the chain kernel.
-    kinetic = cp.sum(_kinetic_terms(state.p, state.m[:, None]))
+    kinetic = cp.sum(_kinetic_terms(state.local.p, state.local.m[:, None]))
     return chain_step(thermostat, kinetic, n, dof, kt, dt, kinetic_scale)

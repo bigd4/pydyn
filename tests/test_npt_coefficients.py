@@ -33,7 +33,7 @@ def test_flow_matches_matrix_reference(components, mode, dt):
     expected=npt._configured_evolution(config,A,X,dt,b)
     cp.cuda.get_current_stream().synchronize()
     with cp.cuda.Stream(non_blocking=True) as stream:
-        actual=kernels.direct_evolve(config,barostat,X,dt,box,n=n,mode=mode,
+        actual=kernels.direct_evolve(config,barostat,X,dt,box,n_owned=n,n_global=n,mode=mode,
             source=source,masses=mass,force_scale=Constants.e_to_mv2)
         stream.synchronize()
     cp.testing.assert_allclose(actual,expected,rtol=2e-14,atol=2e-14)
@@ -49,4 +49,4 @@ def test_unsupported_inputs_fall_back(layout):
     X=cp.ones((3,3), dtype=cp.float32 if layout=='float32' else cp.float64)
     if layout=='strided':X=cp.ones((3,6))[:,::2]
     with patch.object(kernels, '_coefficients', side_effect=AssertionError('unsafe dispatch')):
-        assert kernels.direct_evolve(config,b,X,.001,cp.eye(3),n=3,mode='box') is None
+        assert kernels.direct_evolve(config,b,X,.001,cp.eye(3),n_owned=3,n_global=3,mode='box') is None

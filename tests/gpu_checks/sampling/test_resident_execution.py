@@ -265,7 +265,7 @@ def test_resident_graph_cyclic_clear_waits_for_async_work():
     from types import SimpleNamespace
     from pydyn.dynamics import _native_npt
     from pydyn.dynamics._device_execution import ResidentThermostatGraph
-    state=SimpleNamespace(N=32,p=cp.ones((32,3)),m=cp.ones(32))
+    state = State(r=cp.zeros((32, 3)), p=cp.ones((32, 3)), m=cp.ones(32))
     chain=SimpleNamespace(eta=cp.zeros(4),p_eta=cp.zeros(4),Q=cp.ones(4))
     stream=cp.cuda.Stream(non_blocking=True)
     stream.wait_event(cp.cuda.get_current_stream().record())
@@ -277,8 +277,8 @@ def test_resident_graph_cyclic_clear_waits_for_async_work():
         gc.collect()
     # Destruction must complete queued writes even after cyclic GC. Reading on
     # the default stream here intentionally adds no producer event dependency.
-    assert bool(cp.isfinite(state.p).all())
-    assert bool(cp.any(state.p!=1.))
+    assert bool(cp.isfinite(state.local.p).all())
+    assert bool(cp.any(state.local.p!=1.))
 
 
 def test_resident_graph_stream_switch_orders_parameter_writes():
@@ -287,7 +287,7 @@ def test_resident_graph_stream_switch_orders_parameter_writes():
     from pydyn.dynamics._device_execution import ResidentThermostatGraph
     states=[];chains=[];graphs=[]
     for _ in range(2):
-        state=SimpleNamespace(N=8192,p=cp.ones((8192,3)),m=cp.ones(8192))
+        state = State(r=cp.zeros((8192, 3)), p=cp.ones((8192, 3)), m=cp.ones(8192))
         chain=SimpleNamespace(eta=cp.zeros(4),p_eta=cp.zeros(4),Q=cp.ones(4)*1000)
         states.append(state);chains.append(chain)
         graphs.append(ResidentThermostatGraph(_native_npt,state,chain,3,[.001]))
@@ -299,7 +299,7 @@ def test_resident_graph_stream_switch_orders_parameter_writes():
         with streams[step%2]:
             graphs[1].thermostat(states[1],chains[1],24576.,.02+.01*step,1.)
     for graph in graphs:graph.graph.synchronize()
-    cp.testing.assert_array_equal(states[0].p,states[1].p)
+    cp.testing.assert_array_equal(states[0].local.p,states[1].local.p)
     for name in ('eta','p_eta'):
         cp.testing.assert_array_equal(getattr(chains[0],name),getattr(chains[1],name))
 

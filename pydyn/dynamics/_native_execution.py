@@ -20,14 +20,15 @@ def load_native():
 
 def prepare_native(sim, config):
     module=load_native()
-    if module is None or sim.state.N > (2**31-1)//3:
+    if module is None or sim.state.local.n_owned > (2**31-1)//3:
         return None
     if len(config.active_normal_components) < 3 and not getattr(module, 'active_axis_mtk', False):
         return None
     axes=[config.components.index(a) if a in config.components else -1 for a in ('x','y','z')]
-    executor=module.Executor(sim.state.N,axes,sim.dt,Constants.e_to_mv2)
+    executor=module.Executor(sim.state.n_global,axes,sim.dt,Constants.e_to_mv2)
     # Warm the kernels/allocator only on unrelated arrays, without force calls.
-    dummy=SimpleNamespace(N=2,r=cp.zeros((2,3)),p=cp.zeros((2,3)),m=cp.ones(2),box=cp.eye(3))
+    from ..state import State
+    dummy=State(r=cp.zeros((2,3)),p=cp.zeros((2,3)),m=cp.ones(2),box=cp.eye(3))
     chain=SimpleNamespace(box_p=cp.zeros(len(config.components)),W=cp.ones(len(config.components)))
     warm=module.Executor(2,axes,sim.dt,Constants.e_to_mv2)
     forces=cp.zeros((2,3))
@@ -52,27 +53,27 @@ def remaining_nodes(sim, executor):
         result=executor.momentum(state,chain,forces)
         if result is None:
             apply = lambda: momentum._apply_forces(state,context,dt,forces)
-            retain_storage(state, ('p',), apply) if isinstance(executor, ResidentAffine) else apply()
+            retain_storage(state.local, ('p',), apply) if isinstance(executor, ResidentAffine) else apply()
         else:
-            state.p=result
+            state.local.p=result
     from ._native_chains import compile_nodes
     return {5:box,6:second_momentum,**compile_nodes(sim,load_native())}
 
 
-def retain_storage(state, names, apply):
+def retain_storage(owner, names, apply):
     """Publish reference outputs into resident buffers before the next node."""
-    owned = {name: getattr(state, name) for name in names}
+    owned = {name: getattr(owner, name) for name in names}
     try:
         apply()
     finally:
         for name, original in owned.items():
-            result = getattr(state, name)
+            result = getattr(owner, name)
             if result is not original:
                 if (type(result) is not cp.ndarray or result.shape != original.shape
                         or result.dtype != original.dtype or result.device != original.device):
                     raise RuntimeError('Reference fallback changed resident storage layout')
                 cp.copyto(original, result)
-                setattr(state, name, original)
+                setattr(owner, name, original)
 
 
 class ResidentAffine:

@@ -1,4 +1,5 @@
 """Device execution follows operator routes without an ensemble force owner."""
+from operator import attrgetter
 import cupy as cp
 import pytest
 
@@ -19,7 +20,7 @@ def routed_simulation(count):
     sim = make([(MomentumOp(evaluators[0]), 0.5), (PositionOp(), 1.0),
                 (MomentumOp(evaluators[-1]), 0.5)])
     sim.dt = 1e-4
-    sim.state.r[:] = 0.2
+    sim.state.local.r[:] = 0.2
     return sim, models, evaluators
 
 
@@ -32,7 +33,7 @@ def test_force_free_resident_has_explicit_reason():
     report = sim.prepare(backend='device')
     assert any('no operator force evaluator' in entry for entry in report['fallbacks'])
     sim.run(1)
-    cp.testing.assert_allclose(sim.state.r, 0.01)
+    cp.testing.assert_allclose(sim.state.local.r, 0.01)
 
 
 @pytest.mark.parametrize('count', [1, 2])
@@ -49,16 +50,16 @@ def test_operator_owned_routes_match_ordinary_execution(native, count):
         assert 'different force routing' in resident_reason
     else:
         assert 'different force routing' not in reason
-    before = sim.state.r.copy()
+    before = sim.state.local.r.copy()
     report = sim.prepare(backend='device')
     assert report['execution_type'] == 'hybrid', report
     if count == 2:
         assert any('different force routing' in entry for entry in report['fallbacks'])
-    cp.testing.assert_array_equal(sim.state.r, before)
+    cp.testing.assert_array_equal(sim.state.local.r, before)
     reference.run(3)
     sim.run(3)
-    for name in ('r', 'p', 'box'):
-        cp.testing.assert_allclose(getattr(sim.state, name), getattr(reference.state, name),
+    for name in ("local.r", "local.p", "box"):
+        cp.testing.assert_allclose(attrgetter(name)(sim.state), attrgetter(name)(reference.state),
                                    rtol=0, atol=1e-10)
     assert all(model.calls for model in models)
 
@@ -94,7 +95,7 @@ def test_device_freezes_compatibility_evaluator_route(native):
     sim.ensemble.force_evaluator = ForceEvaluator.from_model(CountingForceModel())
     with pytest.raises(RuntimeError, match='prepare'):
         sim.step()
-    cp.testing.assert_array_equal(sim.state.r, 0)
+    cp.testing.assert_array_equal(sim.state.local.r, 0)
 
 
 def test_opaque_boundary_invalidates_all_unique_routes(native, monkeypatch):

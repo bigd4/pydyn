@@ -92,9 +92,9 @@ def test_forced_mode_with_thermostat(numpy_state, kind):
     for sim in drivers:
         sim.prepare()
         initial_box = sim.state.box.copy()
-        initial_centroid = sim.state.r.copy()
+        initial_centroid = sim.state.local.r.copy()
         sim.step()
-        assert not np.array_equal(sim.state.r, initial_centroid)
+        assert not np.array_equal(sim.state.local.r, initial_centroid)
         np.testing.assert_array_equal(sim.state.box, initial_box)
 
     angle = OMEGA_RING * DT

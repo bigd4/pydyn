@@ -1,10 +1,10 @@
-from types import SimpleNamespace
 import cupy as cp
 import pytest
 from tests.test_native_chains import native, chain, clone, simulation
 from pydyn.dynamics._device_execution import ResidentThermostatGraph
 from pydyn.dynamics.ensembles.nhc import FOURTH_ORDER_COEFFS
 from pydyn.constants import Constants
+from pydyn.state import State
 
 
 def require_verified_pressure_capture():
@@ -19,41 +19,41 @@ def require_verified_pressure_capture():
 def test_graph_matches_native_with_live_parameters(native, atoms, loops):
     times = [c*.0005/loops for _ in range(loops) for c in FOURTH_ORDER_COEFFS]
     reference = native.ChainExecutor(atoms, 3, times)
-    state = SimpleNamespace(N=atoms, p=cp.arange(atoms*3,dtype=cp.float64).reshape(atoms,3)*.01, m=cp.ones(atoms)*10)
+    state = State(r=cp.zeros((atoms, 3)), p=cp.arange(atoms*3,dtype=cp.float64).reshape(atoms,3)*.01, m=cp.ones(atoms)*10)
     c = chain(3)
     graph = ResidentThermostatGraph(native, state, c, 3, times)
-    old, old_c = clone(state), clone(c)
+    old, old_c = state.copy(), clone(c)
     for temp in (.026, .030, .019):
         cp.get_default_memory_pool().free_all_blocks()
         trash = cp.zeros((100000,), dtype=cp.float64)
         with cp.cuda.Stream(non_blocking=True) as stream:
             cp.cuda.Stream.null.synchronize()
-            alias = state.p
+            alias = state.local.p
             assert graph.thermostat(state,c,3.*atoms-1,temp,Constants.mv2_to_e)
             assert reference.thermostat(old,old_c,3.*atoms-1,temp,Constants.mv2_to_e)
-            assert state.p is alias
-            cp.testing.assert_array_equal(state.p,old.p)
+            assert state.local.p is alias
+            cp.testing.assert_array_equal(state.local.p,old.local.p)
             for name in ('eta','p_eta','Q'):
                 cp.testing.assert_array_equal(getattr(c,name),getattr(old_c,name))
             stream.synchronize()
     assert graph.call_count == 3
-    before = state.p.copy()
-    state.m = state.m.astype(cp.float32)
+    before = state.local.p.copy()
+    state.local.m = state.local.m.astype(cp.float32)
     with pytest.raises(RuntimeError, match="rebound"):
         graph.thermostat(state,c,3.*atoms,.026,1.)
-    cp.testing.assert_array_equal(state.p,before)
+    cp.testing.assert_array_equal(state.local.p,before)
 
 
 def test_device_prepare_no_mutation_and_clear(native):
     require_verified_pressure_capture()
     sim = simulation();sim.initialize()
-    before = sim.state.p.copy()
+    before = sim.state.local.p.copy()
     c = sim.state.get_extension('nh_thermostat'); old = clone(c)
     report = sim.prepare(backend='device')
     assert report['backend'] == 'device' and report['execution_type'] == 'hybrid'
     assert {i for node in report['operator_compilation'] for i in node['operator_indices']} == set(range(len(sim.ensemble.op_list)))
     assert report['buffer_bytes'] > 0
-    cp.testing.assert_array_equal(sim.state.p,before)
+    cp.testing.assert_array_equal(sim.state.local.p,before)
     for name in ('eta','p_eta','Q'):cp.testing.assert_array_equal(getattr(c,name),getattr(old,name))
     sim.run(2)
     executor=sim._execution_plan.hybrid_execution
@@ -70,7 +70,7 @@ def test_structure_invalidation_and_failure_lock(native):
     with pytest.raises(RuntimeError, match='prepare'):sim.run(1)
     sim.prepare(backend='device')
     sim.run(1)
-    sim.state.p = sim.state.p.astype(cp.float32)
+    sim.state.local.p = sim.state.local.p.astype(cp.float32)
     with pytest.raises(RuntimeError, match='prepare'):sim.step()
 
 
@@ -89,10 +89,10 @@ def test_graph_failure_never_replays_reference(native, monkeypatch):
         def fail(self):
             original.fail()
     executor.program=BrokenProgram()
-    before=sim.state.p.copy()
+    before=sim.state.local.p.copy()
     with pytest.raises(RuntimeError,match='injected'):sim.step()
     assert calls==[1]
-    cp.testing.assert_array_equal(sim.state.p,before)
+    cp.testing.assert_array_equal(sim.state.local.p,before)
     assert sim._failed
     with pytest.raises(RuntimeError, match='fresh checkpoint'):
         sim.prepare(backend='device')
@@ -120,7 +120,7 @@ def test_completed_step_observer_failure_locks_device_plan(native):
 
 def test_resident_graph_async_clear(native):
     import gc
-    state=SimpleNamespace(N=3,p=cp.ones((3,3)),m=cp.ones(3))
+    state=State(r=cp.zeros((3, 3)), p=cp.ones((3,3)),m=cp.ones(3))
     c=chain(3)
     graph=ResidentThermostatGraph(native,state,c,3,[.001])
     with cp.cuda.Stream(non_blocking=True) as stream:
@@ -129,7 +129,7 @@ def test_resident_graph_async_clear(native):
         del graph
         gc.collect()
         stream.synchronize()
-    assert bool(cp.isfinite(state.p).all())
+    assert bool(cp.isfinite(state.local.p).all())
 
 
 @pytest.mark.parametrize('opaque', [False, True])
@@ -138,17 +138,17 @@ def test_device_prepare_plain_ensemble(native, opaque):
     from pydyn.dynamics.ensembles.base import Operator, PositionOp
     class Kick(Operator):
         def apply(self, state, context, dt):
-            state.p += 1.0
+            state.local.p += 1.0
     sim = make([(Kick(), 1.0), (PositionOp(), 1.0)] if opaque else None)
     assert not hasattr(sim.ensemble, 'force_evaluator')
-    before = sim.state.r.copy()
+    before = sim.state.local.r.copy()
     report = sim.prepare(backend='device')
     assert report['execution_type'] == 'hybrid'
     assert report['backend'] == 'device'
-    cp.testing.assert_array_equal(sim.state.r, before)
+    cp.testing.assert_array_equal(sim.state.local.r, before)
     sim.run(2)
-    cp.testing.assert_allclose(sim.state.r, 0.05 if opaque else 0.02)
-    cp.testing.assert_allclose(sim.state.p, 3.0 if opaque else 1.0)
+    cp.testing.assert_allclose(sim.state.local.r, 0.05 if opaque else 0.02)
+    cp.testing.assert_allclose(sim.state.local.p, 3.0 if opaque else 1.0)
     assert sim.step_count == 2
 
 
@@ -161,7 +161,7 @@ def test_device_prepare_plain_ensemble_without_native(monkeypatch):
     assert report['execution_type'] == 'fallback'
     assert report['fallbacks']
     sim.run(2)
-    cp.testing.assert_allclose(sim.state.r, 0.02)
+    cp.testing.assert_allclose(sim.state.local.r, 0.02)
     assert sim.step_count == 2
 
 

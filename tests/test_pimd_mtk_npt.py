@@ -38,7 +38,8 @@ class QuarticWell(ForceModel):
         return self.k
 
     def compute(self, state, context, properties=None):
-        r = state.r
+        atoms = state.local if isinstance(state, State) else state
+        r = atoms.r
         r2 = cp.sum(r**2, axis=1)
         f = -self.k * r2[:, None] * r
         self.results = {FORCES: f, POTENTIAL_ENERGY: self.k * cp.sum(r2**2) / 4,
@@ -72,7 +73,7 @@ def test_cold_isotropic_hydrostatic_first_step(classical):
     sim = _simulation(BarostatConfig.iso(TAU), dict.fromkeys("xyz", target), classical=classical)
     sim.initialize()
     assert sim.ensemble.get_pressure(sim.state, sim.conditions) == 0.
-    np.testing.assert_array_equal(sim.state.p.get(), 0)
+    np.testing.assert_array_equal(sim.state.local.p.get(), 0)
     sim.run(1)
     mass = (len(MASSES) + int(classical)) * Constants.kB * T * TAU**2
     volume = np.linalg.det(BOX)

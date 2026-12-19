@@ -28,7 +28,7 @@ import pytest
 from pydyn.constants import Constants
 from pydyn.dynamics import RingPolymerInitializer
 from pydyn.dynamics.pimd import bead_to_mode, build_mode_matrix, mode_lambdas
-from pydyn.state import RingPolymerExtension
+from pydyn.state import RingPolymerExtension, State
 
 N_ATOMS = 48
 MASSES = np.linspace(1.0, 40.0, N_ATOMS)
@@ -40,13 +40,12 @@ def _make_state(P: int, seed: int = 3, coupling: str = "rpmd"):
     extension = RingPolymerExtension(
         P=P, T_ref=1.0, nm_factor=np.ones(P), coupling=coupling
     )
-    state = SimpleNamespace(
+    state = State(
         r=rng.standard_normal((N_ATOMS, 3)),
         p=np.zeros((N_ATOMS, 3)),
         m=MASSES.copy(),
-        _extensions={RingPolymerExtension.descriptor: extension},
+        extensions=[extension],
     )
-    state.get_extension = lambda name, required=False: state._extensions.get(name)
     return state, extension
 
 
@@ -64,16 +63,16 @@ class TestCentroidContract:
     @pytest.mark.parametrize("P", [1, 2, 3, 8, 9])
     def test_centroid_positions_preserved(self, P):
         state, _ = _make_state(P)
-        original = state.r.copy()
+        original = state.local.r.copy()
         extension = _initialize(state)
-        assert np.allclose(state.r, original, atol=1e-15)
+        assert np.allclose(state.local.r, original, atol=1e-15)
         assert np.allclose(extension.bead_r.mean(axis=0), original, atol=1e-15)
 
     @pytest.mark.parametrize("P", [1, 2, 3, 8, 9])
     def test_centroid_momentum_matches_bead_mean(self, P):
         state, _ = _make_state(P)
         extension = _initialize(state)
-        assert np.allclose(extension.bead_p.mean(axis=0), state.p, atol=1e-14)
+        assert np.allclose(extension.bead_p.mean(axis=0), state.local.p, atol=1e-14)
 
     def test_centroid_mismatch_is_zero(self):
         state, _ = _make_state(8)
@@ -87,7 +86,7 @@ class TestCentroidContract:
 
 
 class TestCentroidKineticEnergy:
-    """``State.p`` is the bead *mean*, so it lives at the physical temperature.
+    """``State.local.p`` is the bead *mean*, so it lives at the physical temperature.
 
     Mode 0 is ``sqrt(P)`` times this mean, which is what places mode 0 at
     ``T_eff``.  Sampling the mean at ``T_eff`` would give mode 0 ``P`` times too
@@ -98,7 +97,7 @@ class TestCentroidKineticEnergy:
     def test_centroid_mean_is_at_physical_temperature(self, P):
         state, _ = _make_state(P)
         _initialize(state, temperature=300.0)
-        kinetic = 0.5 * float(np.sum(state.p**2 / MASSES[:, None])) * Constants.mv2_to_e
+        kinetic = 0.5 * float(np.sum(state.local.p**2 / MASSES[:, None])) * Constants.mv2_to_e
         target = 1.5 * N_ATOMS * Constants.kB * 300.0
         assert math.isclose(kinetic, target, rel_tol=1e-13)
 
@@ -110,7 +109,7 @@ class TestCentroidKineticEnergy:
         modes_p = bead_to_mode(
             extension.bead_p, build_mode_matrix(P, xp=np)
         )
-        assert np.allclose(modes_p[0], np.sqrt(P) * state.p, atol=1e-13)
+        assert np.allclose(modes_p[0], np.sqrt(P) * state.local.p, atol=1e-13)
 
     def test_mode_zero_variance_is_t_eff(self):
         """Mode 0 carries ``m*k_B*T_eff`` although the mean carries ``m*k_B*T``."""
@@ -151,7 +150,7 @@ class TestInternalModes:
         total = 0.0
         for seed in range(n_samples):
             state, extension = _make_state(P, seed=seed)
-            state.m = np.full(N_ATOMS, mass)
+            state.local.m = np.full(N_ATOMS, mass)
             _initialize(state, temperature=temperature, seed=seed + 5000)
             deviation = extension.bead_r - extension.bead_r.mean(axis=0)
             total += float(np.mean(deviation**2))
@@ -187,16 +186,16 @@ class TestP1Reduction:
         state, extension = _make_state(1)
         _initialize(state)
         assert extension.bead_r.shape == (1, N_ATOMS, 3)
-        assert np.allclose(extension.bead_r[0], state.r, atol=1e-15)
-        assert np.allclose(extension.bead_p[0], state.p, atol=1e-14)
+        assert np.allclose(extension.bead_r[0], state.local.r, atol=1e-15)
+        assert np.allclose(extension.bead_p[0], state.local.p, atol=1e-14)
 
     def test_single_bead_has_no_internal_contribution(self):
         """At ``P = 1`` there is no mode to contribute to the momenta."""
         state, extension = _make_state(1)
         _initialize(state, temperature=300.0)
         # Exact equality, not tolerance: the transform at P=1 is the identity.
-        assert np.array_equal(extension.bead_p[0], state.p)
-        assert np.array_equal(extension.bead_r[0], state.r)
+        assert np.array_equal(extension.bead_p[0], state.local.p)
+        assert np.array_equal(extension.bead_r[0], state.local.r)
 
     def test_nm_factor_is_ones(self):
         state, extension = _make_state(1)
@@ -214,7 +213,7 @@ class TestReproducibility:
         _initialize(second_state, seed=42)
         assert np.array_equal(first.bead_r, second.bead_r)
         assert np.array_equal(first.bead_p, second.bead_p)
-        assert np.array_equal(first_state.p, second_state.p)
+        assert np.array_equal(first_state.local.p, second_state.local.p)
 
     def test_different_seed_differs(self):
         first_state, first = _make_state(8, seed=1)
@@ -228,9 +227,8 @@ class TestValidation:
     """Misconfiguration must raise instead of producing a plausible state."""
 
     def test_requires_extension(self):
-        state = SimpleNamespace(
+        state = State(
             r=np.zeros((4, 3)), p=np.zeros((4, 3)), m=np.ones(4),
-            get_extension=lambda name, required=False: None,
         )
         with pytest.raises(TypeError, match="RingPolymerExtension"):
             RingPolymerInitializer().initialize(
@@ -270,7 +268,7 @@ class TestValidation:
 
     def test_rejects_mass_length_mismatch(self):
         state, _ = _make_state(4)
-        state.m = np.ones(N_ATOMS - 1)
+        state.local.m = np.ones(N_ATOMS - 1)
         with pytest.raises(ValueError, match="expected N"):
             RingPolymerInitializer().initialize(
                 state, SimpleNamespace(target_temp=300.0)

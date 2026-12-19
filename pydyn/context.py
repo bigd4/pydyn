@@ -168,7 +168,7 @@ class TargetStress:
 
 def particle_dof(state: StateLike, constraints: Sequence[ConstraintLike]) -> int:
     """Return particle thermal degrees of freedom after constraints."""
-    return 3 * state.N - sum(item.removed_dof for item in constraints)
+    return 3 * state.n_global - sum(item.removed_dof for item in constraints)
 
 
 def _temperature(state: StateLike, constraints: Sequence[ConstraintLike]) -> float:

@@ -1,4 +1,5 @@
 """Diagonal NPT flow versus spectral and independent scalar solutions."""
+from operator import attrgetter
 from unittest.mock import patch
 
 import cupy as cp
@@ -78,8 +79,8 @@ def test_npt_flow_trajectory(components, couple):
     with patch.object(_linear_kernels, 'compatible', return_value=False):
         ref = make_copper_simulation(target_stress=target, barostat=config)
         ref.run(40)
-    for field in ('r', 'p', 'box'):
-        cp.testing.assert_allclose(getattr(fast.state, field), getattr(ref.state, field),
+    for field in ("local.r", "local.p", "box"):
+        cp.testing.assert_allclose(attrgetter(field)(fast.state), attrgetter(field)(ref.state),
                                    rtol=1e-11, atol=1e-11)
     for ext, fields in [('nh_thermostat', ('eta', 'p_eta')),
                         ('mttk_barostat', ('xi', 'p_xi', 'box_p'))]:

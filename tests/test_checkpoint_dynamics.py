@@ -73,15 +73,15 @@ def test_npt_restore_preserves_thermostat_aliases_across_registration_order(tmp_
     original.step()
     restored.step()
     np.testing.assert_array_equal(bath.eta.get(), original.state.nh_thermostat.eta.get())
-    np.testing.assert_array_equal(restored.state.p.get(), original.state.p.get())
+    np.testing.assert_array_equal(restored.state.local.p.get(), original.state.local.p.get())
 
     # An omitted registration in the restart script must fail before writes.
     missing, _ = configured("nh_thermostat")
-    before = missing.state.r.get()
+    before = missing.state.local.r.get()
     with pytest.raises(ValueError, match="component layout"):
         missing.restore_checkpoint(path)
     assert missing.step_count == 0 and not missing.state.has_extension("mttk_barostat")
-    np.testing.assert_array_equal(missing.state.r.get(), before)
+    np.testing.assert_array_equal(missing.state.local.r.get(), before)
 
 
 def test_piston_inertia_survives_bath_changes_and_republication(tmp_path):
@@ -115,12 +115,12 @@ def test_resume_rejects_incompatible_bound_piston_before_writes(tmp_path):
     config = make("nph")
     config.context.target_temp = 0.0
     driver = Simulation(state, config.context, config.dt, [], config.ensemble)
-    before = state.r.get()
+    before = state.local.r.get()
     piston = state.mttk_barostat
     with pytest.raises(ValueError, match="pressure differs"):
         driver.restore_checkpoint(path)
     assert driver.step_count == 0 and state.mttk_barostat is piston
-    np.testing.assert_array_equal(before, state.r.get())
+    np.testing.assert_array_equal(before, state.local.r.get())
 
 
 def test_pimd_ring_and_initializer_identity_checked_before_restore(tmp_path):
@@ -143,12 +143,12 @@ def test_pimd_ring_and_initializer_identity_checked_before_restore(tmp_path):
     assert source.state.ring_polymer.T_ref == 375.
     for reference, sampling in ((300., 375.), (375., 300.)):
         fresh = configured(reference, sampling)
-        before = fresh.state.r.get()
+        before = fresh.state.local.r.get()
         ring = fresh.state.ring_polymer
         with pytest.raises(ValueError, match="T_ref"):
             fresh.restore_checkpoint(path)
         assert fresh.step_count == 0 and fresh.time == 0
-        np.testing.assert_array_equal(fresh.state.r.get(), before)
+        np.testing.assert_array_equal(fresh.state.local.r.get(), before)
         assert fresh.state.ring_polymer is ring and ring.T_ref == reference
         assert ring.bead_r is None and ring.bead_p is None
         assert not fresh.state.has_extension("mttk_barostat")
@@ -161,6 +161,6 @@ def test_pimd_ring_and_initializer_identity_checked_before_restore(tmp_path):
         fresh.step()
         np.testing.assert_array_equal(fresh.state.ring_polymer.bead_r.get(),
                                       source.state.ring_polymer.bead_r.get())
-        np.testing.assert_array_equal(fresh.state.p.get(), source.state.p.get())
+        np.testing.assert_array_equal(fresh.state.local.p.get(), source.state.local.p.get())
         fresh.finalize()
     source.finalize()

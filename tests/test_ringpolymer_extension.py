@@ -1,7 +1,5 @@
 """Ring-polymer construction, centroid synchronization and independent copies."""
 
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 
@@ -28,15 +26,9 @@ def _extension(seed: int = 5, P: int = P_DEFAULT, **kwargs):
     return ext, bead_r, bead_p
 
 
-def _fake_state(N: int = N_ATOMS):
-    """Minimal stand-in for a State: the extension only needs r and p.
-
-    A real ``State`` allocates on the GPU, so a plain namespace keeps these
-    tests runnable on a login node.  The extension touches no other attribute.
-    """
-    return SimpleNamespace(
-        r=np.zeros((N, 3)), p=np.zeros((N, 3)), m=np.ones(N), N=N
-    )
+def _numpy_state(N: int = N_ATOMS):
+    """Use the real field layout with NumPy centroid data."""
+    return State(r=np.zeros((N, 3)), p=np.zeros((N, 3)), m=np.ones(N))
 
 
 class TestConstruction:
@@ -97,7 +89,7 @@ class TestConstruction:
 
 
 class TestCentroid:
-    """``State.r``/``State.p`` are the arithmetic bead means."""
+    """``State.local.r``/``State.local.p`` are the arithmetic bead means."""
 
     def test_centroid_is_mean(self):
         ext, bead_r, bead_p = _extension()
@@ -106,22 +98,22 @@ class TestCentroid:
 
     def test_sync_updates_state(self):
         ext, bead_r, bead_p = _extension()
-        state = _fake_state()
+        state = _numpy_state()
         ext.sync_from_beads(state)
-        assert np.allclose(state.r, bead_r.mean(axis=0))
-        assert np.allclose(state.p, bead_p.mean(axis=0))
+        assert np.allclose(state.local.r, bead_r.mean(axis=0))
+        assert np.allclose(state.local.p, bead_p.mean(axis=0))
 
     def test_mismatch_reports_zero_after_sync(self):
         ext, _, _ = _extension()
-        state = _fake_state()
+        state = _numpy_state()
         ext.sync_from_beads(state)
         assert ext.centroid_mismatch(state) == (0.0, 0.0)
 
     def test_mismatch_reports_gap(self):
         ext, _, _ = _extension()
-        state = _fake_state()
+        state = _numpy_state()
         ext.sync_from_beads(state)
-        state.r = state.r + 1.0
+        state.local.r = state.local.r + 1.0
         assert ext.centroid_mismatch(state)[0] == pytest.approx(1.0)
 
 
@@ -130,14 +122,14 @@ class TestBroadcast:
 
     def test_broadcast_position_only(self):
         ext, bead_r, bead_p = _extension()
-        state = _fake_state()
+        state = _numpy_state()
         ext.sync_from_beads(state)
         before_modes = bead_r - bead_r.mean(axis=0)
 
         target = np.arange(N_ATOMS * 3, dtype=float).reshape(N_ATOMS, 3)
         ext.broadcast_centroid(state, r=target)
 
-        assert np.allclose(state.r, target)
+        assert np.allclose(state.local.r, target)
         assert np.allclose(ext.centroid_r(), target)
         # Internal shape unchanged: a common shift cannot alter it.
         assert np.allclose(ext.bead_r - ext.bead_r.mean(axis=0), before_modes)
@@ -146,31 +138,31 @@ class TestBroadcast:
 
     def test_broadcast_momentum_only(self):
         ext, bead_r, bead_p = _extension()
-        state = _fake_state()
+        state = _numpy_state()
         ext.sync_from_beads(state)
         before_modes = bead_p - bead_p.mean(axis=0)
 
         target = np.full((N_ATOMS, 3), 2.5)
         ext.broadcast_centroid(state, p=target)
 
-        assert np.allclose(state.p, target)
+        assert np.allclose(state.local.p, target)
         assert np.allclose(ext.centroid_p(), target)
         assert np.allclose(ext.bead_p - ext.bead_p.mean(axis=0), before_modes)
         assert np.allclose(ext.bead_r, bead_r)
 
     def test_broadcast_both(self):
         ext, _, _ = _extension()
-        state = _fake_state()
+        state = _numpy_state()
         ext.sync_from_beads(state)
         r = np.ones((N_ATOMS, 3))
         p = np.full((N_ATOMS, 3), -3.0)
         ext.broadcast_centroid(state, r=r, p=p)
-        assert np.allclose(state.r, r) and np.allclose(state.p, p)
+        assert np.allclose(state.local.r, r) and np.allclose(state.local.p, p)
         assert ext.centroid_mismatch(state) == (0.0, 0.0)
 
     def test_broadcast_none_is_a_noop(self):
         ext, bead_r, bead_p = _extension()
-        state = _fake_state()
+        state = _numpy_state()
         ext.sync_from_beads(state)
         ext.broadcast_centroid(state)
         assert np.allclose(ext.bead_r, bead_r)
@@ -253,21 +245,21 @@ class TestLayoutContract:
     def test_sync_rejects_atom_count_mismatch(self):
         """A (P, N, 3) array must not rewrite a State with a different N."""
         ext, _, _ = _extension()
-        state = _fake_state(N=N_ATOMS + 1)
-        before_r = state.r.copy()
+        state = _numpy_state(N=N_ATOMS + 1)
+        before_r = state.local.r.copy()
         with pytest.raises(ValueError, match="bead atom count"):
             ext.sync_from_beads(state)
-        assert np.array_equal(state.r, before_r)
+        assert np.array_equal(state.local.r, before_r)
 
     def test_broadcast_rejects_atom_count_mismatch(self):
         ext, _, _ = _extension()
-        state = _fake_state(N=N_ATOMS + 1)
+        state = _numpy_state(N=N_ATOMS + 1)
         with pytest.raises(ValueError, match="bead atom count"):
             ext.broadcast_centroid(state, r=np.zeros((N_ATOMS + 1, 3)))
 
     def test_sync_rejects_mass_mismatch(self):
         ext, _, _ = _extension()
-        state = _fake_state()
-        state.m = np.ones(N_ATOMS - 1)
-        with pytest.raises(ValueError, match="state.m has"):
+        state = _numpy_state()
+        state.local.m = np.ones(N_ATOMS - 1)
+        with pytest.raises(ValueError, match="state.local.m has"):
             ext.sync_from_beads(state)

@@ -1,5 +1,6 @@
 """Classical MTK pressure response and cell admission through Simulation."""
 
+from operator import attrgetter
 import cupy as cp
 import numpy as np
 import pytest
@@ -22,10 +23,10 @@ class FreeParticles(ForceModel):
 
     def compute(self, state, context, properties=None):
         self.results = {
-            FORCES: cp.zeros_like(state.r),
+            FORCES: cp.zeros_like(state.local.r),
             VIRIAL: cp.zeros((3, 3)),
             POTENTIAL_ENERGY: 0.0,
-            SPIN_TORQUES: cp.zeros_like(state.r),
+            SPIN_TORQUES: cp.zeros_like(state.local.r),
         }
 
 
@@ -54,7 +55,7 @@ def snapshot(sim):
     state = sim.state
     return {
         "clock": (sim.step_count, sim.time),
-        "particles": {name: cp.asnumpy(getattr(state, name)) for name in ("r", "p", "m", "box")},
+        "particles": {name: cp.asnumpy(attrgetter(name)(state)) for name in ("local.r", "local.p", "local.m", "box")},
         "extensions": {name: copy_payload(vars(ext)) for name, ext in state.iter_extensions()},
     }
 
@@ -72,7 +73,7 @@ def test_positive_external_pressure_contracts_a_right_handed_cold_gas():
     assert sim.step_count == 1
     assert 0 < float(cp.linalg.det(sim.state.box)) < initial_volume
     assert bool(cp.all(cp.diag(sim.state.box) < 8.0))
-    cp.testing.assert_array_equal(sim.state.p, cp.zeros_like(sim.state.p))
+    cp.testing.assert_array_equal(sim.state.local.p, cp.zeros_like(sim.state.local.p))
 
 
 @pytest.mark.parametrize("ensemble", [VelocityVerlet, NVTNoseHoover])

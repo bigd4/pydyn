@@ -75,6 +75,9 @@ def native_support(sim, instructions=None):
     from ._execution import function
     if type(sim.state) is not State or type(sim.context) is not SimulationContext or 'resolve' in vars(sim.context):
         return 'Custom state/context execution retains Python boundaries'
+    # The single-GPU native flow uses its row bound as the MTK denominator.
+    if sim.state.local.n_owned != sim.state.n_global:
+        return 'Native integration requires all atoms to be owned on one device'
     target = sim.context.target_stress
     if (function(sim.context.resolve) is not _RESIDENT_RESOLVERS[0]
             or (target is not None and (type(target) is not TargetStress
@@ -175,28 +178,28 @@ class ResidentExecution:
         self.tensors = {}
         def tensor(a):
             return torch.from_dlpack(a)
-        arrays = dict(r=state.r, p=state.p, m=state.m, h=state.box,
+        arrays = dict(r=state.local.r, p=state.local.p, m=state.local.m, h=state.box,
                       **({n:getattr(barostat,n) for n in ('xi','p_xi','R','box_p','W')} if barostat is not None else {}))
-        self.buffers = dict(force=cp.empty_like(state.r), virial=cp.empty((3,3)),
+        self.buffers = dict(force=cp.empty_like(state.local.r), virial=cp.empty((3,3)),
                             physical_virial=cp.empty((3,3)), energy=cp.empty(()),stress=cp.zeros(6))
         arrays.update(self.buffers)
         thermal = plan.device_executors
         if instructions is None:
             arrays.update(thermal0=thermal[0].parameters,thermal1=thermal[1].parameters)
         else:
-            shared_parameters = thermal[0].parameters if thermal else cp.asarray([3.*state.N,.026,1.])
+            shared_parameters = thermal[0].parameters if thermal else cp.asarray([3.*state.n_global,.026,1.])
             arrays.update(thermal0=shared_parameters,thermal1=shared_parameters)
-        self.engine = self.physical._new_engine(state.N, state.r.device.id)
+        self.engine = self.physical._new_engine(state.local.n_owned, state.local.r.device.id)
         elements = np.asarray([atomic_numbers[s] for s in self.physical.symbols])
-        numbers = cp.asnumpy(state.atomic_number)
+        numbers = cp.asnumpy(state.local.atomic_number)
         if not np.isin(numbers,elements).all():
             raise ValueError('State contains species absent from NEP')
         order = np.argsort(elements)
         types = np.ascontiguousarray(order[np.searchsorted(elements[order],numbers)],dtype=np.int32)
         self.physical._check(self.physical._lib.pydyn_nep_configure_types(self.engine.ptr,types.ctypes.data))
-        self.energy = self.engine.array(0,(state.N,))
-        self.force = self.engine.array(1,(3,state.N)).T
-        self.virial = self.engine.array(2,(9,state.N))
+        self.energy = self.engine.array(0,(state.local.n_owned,))
+        self.force = self.engine.array(1,(3,state.local.n_owned)).T
+        self.virial = self.engine.array(2,(9,state.local.n_owned))
         arrays['physical_force'] = self.force
         if instructions is None:
             op,scale = sim.ensemble.op_list[0]
@@ -233,10 +236,10 @@ class ResidentExecution:
             coupled=sum(1<<CELL_COMPONENTS.index(c) for c in COUPLING_COMPONENTS[config.couple])
         def drive(s,b,v,dt):
             from .ensembles._work_kernels import _gradient
-            velocity=s.p/s.m[:,None]
+            velocity=s.local.p/s.local.m[:,None]
             raw=cp.empty((3,3))
             stream=cp.cuda.get_current_stream().ptr
-            self.blas.kinetic(s.p.data.ptr,velocity.data.ptr,raw.data.ptr,s.N,stream)
+            self.blas.kinetic(s.local.p.data.ptr,velocity.data.ptr,raw.data.ptr,s.local.n_owned,stream)
             kinetic=raw*Constants.mv2_to_e
             cp.copyto(lu,s.box)
             self.blas.lu(self.lu_addresses.data.ptr,piv.data.ptr,info.data.ptr,stream)
@@ -244,7 +247,7 @@ class ResidentExecution:
             if active_stress_is_static(sim.conditions, config.components) and work is not None:
                 gradient=cp.empty((3,3))
                 _gradient((1,),(1,),(s.box,work.deviatoric_sigma,lu,piv,info,np.float64(work.hydrostatic_pressure),gradient))
-                if not _drive_kernels.update(config,v,kinetic,b.box_p,s.N,dt,gradient=gradient,physical=True):
+                if not _drive_kernels.update(config,v,kinetic,b.box_p,s.n_global,dt,gradient=gradient,physical=True):
                     raise RuntimeError('Unsupported resident box drive')
             else:
                 # Original determinant sign/log/exp order on the same pivoted LU.
@@ -254,7 +257,7 @@ class ResidentExecution:
                 logdet=cp.log(cp.abs(diag)).sum()
                 volume=cp.abs(cp.where(info>0,0.,signs)*cp.exp(cp.where(info>0,-cp.inf,logdet)))
                 self.dynamic_drive((1,),(1,),(v,kinetic,v,volume,b.box_p,np.int32(active),np.int32(coupled),
-                    np.int64(s.N),np.float64(dt),np.int32(1),np.int32(1),self.buffers['stress']))
+                    np.int64(s.n_global),np.float64(dt),np.int32(1),np.int32(1),self.buffers['stress']))
                 gradient=volume
             return velocity,raw,kinetic,gradient
         drive_times = [sim.dt*.5]*2 if instructions is None else [node.dt for node in instructions if node.kind == DRIVE]
@@ -289,7 +292,7 @@ class ResidentExecution:
                 # Compile and execute warmup only on independent state. Capture
                 # binds resident addresses without advancing the live trajectory.
                 segment = CapturedSegment(_native_npt,
-                    lambda r=region, dt=node.dt: r.launch(dummy, [dt], cp.zeros_like(dummy.r) if r.needs_force else None),
+                    lambda r=region, dt=node.dt: r.launch(dummy, [dt], cp.zeros_like(dummy.local.r) if r.needs_force else None),
                     lambda r=region, dt=node.dt: r.launch(state, [dt], self.buffers['force'] if r.needs_force else None))
                 segment.region = region  # Own the generated kernel through every replay.
                 self.pointwise_segments[index] = segment
@@ -388,7 +391,7 @@ class ResidentExecution:
         from ._atomic_nodes import thermal_methods_supported
         if not thermal_methods_supported(self.sim):
             raise RuntimeError("Temperature/DOF semantics changed; call prepare() again")
-        if cp.cuda.runtime.getDevice()!=self.sim.state.r.device.id:
+        if cp.cuda.runtime.getDevice()!=self.sim.state.local.r.device.id:
             raise RuntimeError("Current CUDA device differs from resident state")
         if self._model_signature() != self.model_signature:
             raise RuntimeError('Native sampling model/configuration changed; call prepare() again')
