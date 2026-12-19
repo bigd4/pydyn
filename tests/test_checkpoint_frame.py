@@ -29,7 +29,7 @@ def make_emt_driver(kind):
     context = SimulationContext(target_temp=300.0)
     if kind == "fire":
         return Minimization(AtomDOF(state), FIRE(), evaluator, context)
-    state.p = cp.asarray([[70., -10., 0.], [-26., 5., 7.]])
+    state.local.p = cp.asarray([[70., -10., 0.], [-26., 5., 7.]])
     return Simulation(state, context, 0.0005, [], VelocityVerlet(evaluator))
 
 
@@ -42,10 +42,10 @@ def test_read_frame_in_analysis_process(tmp_path, kind):
         driver.run(2)
     assert driver.step_count == 2
     state = driver.state
-    reference = dict(positions=cp.asnumpy(state.r), atomic_numbers=cp.asnumpy(state.atomic_number),
-                     masses=cp.asnumpy(state.m), cell=cp.asnumpy(state.box), pbc=cp.asnumpy(state.pbc))
-    if state.p is not None:
-        reference["momenta"] = cp.asnumpy(state.p)
+    reference = dict(positions=cp.asnumpy(state.local.r), atomic_numbers=cp.asnumpy(state.local.atomic_number),
+                     masses=cp.asnumpy(state.local.m), cell=cp.asnumpy(state.box), pbc=cp.asnumpy(state.pbc))
+    if state.local.p is not None:
+        reference["momenta"] = cp.asnumpy(state.local.p)
     np.savez(tmp_path / "expected.npz", **reference)
 
     path = driver.save_checkpoint(tmp_path / "checkpoint.npz")
@@ -61,7 +61,7 @@ def test_read_frame_in_analysis_process(tmp_path, kind):
 def test_nve_extxyz_reimport_preserves_velocities_and_temperature(tmp_path):
     sim = make_emt_driver("nve")
     sim.run(2)
-    velocities = cp.asnumpy(sim.state.p / sim.state.m[:, None])
+    velocities = cp.asnumpy(sim.state.local.p / sim.state.local.m[:, None])
     temperature = sim.context.get_temperature(sim.state)
     assert temperature > 0
 
@@ -72,11 +72,11 @@ def test_nve_extxyz_reimport_preserves_velocities_and_temperature(tmp_path):
     atoms = read(extxyz)
     imported = State().from_atoms(atoms)
     # ASE's extxyz format rounds the per-atom momentum columns to eight decimals.
-    np.testing.assert_allclose(cp.asnumpy(imported.p / imported.m[:, None]), velocities,
+    np.testing.assert_allclose(cp.asnumpy(imported.local.p / imported.local.m[:, None]), velocities,
                                rtol=0, atol=1e-8)
     assert sim.context.get_temperature(imported) == pytest.approx(temperature, rel=0, abs=1e-6)
 
     # Legacy scripts stored their native PyDyn momenta directly in the ASE container.
-    atoms.set_momenta(cp.asnumpy(sim.state.p))
+    atoms.set_momenta(cp.asnumpy(sim.state.local.p))
     legacy = State().from_atoms(atoms, momentum_units="pydyn")
-    np.testing.assert_array_equal(cp.asnumpy(legacy.p), cp.asnumpy(sim.state.p))
+    np.testing.assert_array_equal(cp.asnumpy(legacy.local.p), cp.asnumpy(sim.state.local.p))

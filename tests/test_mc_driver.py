@@ -212,8 +212,8 @@ def test_monte_carlo_runs_real_spin_sampler_without_touching_atomic_state():
             inertias=1.0,
         )
     )
-    before_r = state.r.copy()
-    before_p = state.p.copy()
+    before_r = state.local.r.copy()
+    before_p = state.local.p.copy()
     before_pi = state.spin.momenta.copy()
     before_spins = state.spin.spins.copy()
     model = LandauHeisenbergForceModel(a=0.0, b=0.0, J=0.0)
@@ -234,7 +234,7 @@ def test_monte_carlo_runs_real_spin_sampler_without_touching_atomic_state():
     mc.run(2)
 
     assert not bool(cp.array_equal(state.spin.spins, before_spins))
-    cp.testing.assert_array_equal(state.r, before_r)
-    cp.testing.assert_array_equal(state.p, before_p)
+    cp.testing.assert_array_equal(state.local.r, before_r)
+    cp.testing.assert_array_equal(state.local.p, before_p)
     cp.testing.assert_array_equal(state.spin.momenta, before_pi)
     assert 0.0 <= sampler.acceptance_rate <= 1.0

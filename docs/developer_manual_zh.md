@@ -698,6 +698,13 @@ if delta is None:
 全能量接受时，provider 已缓存 trial state。全能量拒绝会 revert，并使 trial
 缓存失效。MD 等外部所有者修改状态后必须调用 `synchronize()`。
 
+`MetropolisSampler.synchronize(state, conditions)` 在刷新能量前调用各 move
+可选的 `synchronize_state(state, conditions)`。该钩子只刷新派生数据，
+不抽取随机数，也不推进计数器。每个磁性 move 在设备上独立保存掩码快照。
+同步时将当前掩码与快照比较，绑定或内容变化时重建活跃位点索引。
+嵌入式 updater 在每个到期批次开始时同步一次。批次内的 proposal 只核对
+对象身份并复用索引，不扫描掩码。
+
 `MetropolisSampler.state_dict()` 序列化的是能量缓存，而 `load_state_dict`
 会拒绝能量与缓存不一致的恢复状态。嵌入式场景中两次 MC 更新之间缓存有意
 保持过期，因此嵌入式 checkpoint 必须经过 `MonteCarloUpdater.state_dict()`，

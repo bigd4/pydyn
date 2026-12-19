@@ -988,6 +988,12 @@ print(mc.step_count, mc.attempt_count, mc.acceptance_rate)
 两者都要求 `CanonicalSpinExtension` 中存在 active 位点，不改变自旋动量，且
 只使用 sampler 注入的随机生成器。
 
+如果在 `mc.initialize()` 之后、首次试探之前为同一晶格载入另一套自旋初态，
+请保持非活跃位点的自旋和自旋动量为零。载入后调用
+`sampler.synchronize(mc.state, mc.conditions)` 刷新能量和活跃位点，
+用 `cupy.copyto` 原位写入已有数组时也需要这一步。同步会保留随机流
+和初始化时确定的每轮试探次数。
+
 一次 attempt 是一次 proposal 和接受判决。一次 sweep 包含配置的
 `attempts_per_sweep`；默认情况下，磁性 move 请求每个 active 位点一次尝试。
 attempt 和 sweep 都不表示物理时间。canonical target 要求有限、严格为正的

@@ -19,10 +19,10 @@ class QuadraticEnergyModel(ForceModel):
 
     @staticmethod
     def expected(state):
-        return float(cp.sum(state.r**2))
+        return float(cp.sum(state.local.r**2))
 
     def compute(self, state, context, properties=None):
-        self.results = {MAGNETIC_ENERGY: cp.sum(state.r**2)}
+        self.results = {MAGNETIC_ENERGY: cp.sum(state.local.r**2)}
 
 
 def test_force_evaluator_energy_sums_requested_scalar_properties(mock_state):
@@ -120,7 +120,7 @@ def test_force_evaluator_energy_uses_provider_local_delta(mock_state):
 
     proposal = PatchProposal(
         mock_state,
-        [ArrayPatch(mock_state.r, (0, 0), cp.asarray(0.0), cp.asarray(2.0))],
+        [ArrayPatch(mock_state.local.r, (0, 0), cp.asarray(0.0), cp.asarray(2.0))],
         metadata={"old": 0.0, "new": 2.0},
     )
     energy = ForceEvaluatorEnergy(
@@ -131,7 +131,7 @@ def test_force_evaluator_energy_uses_provider_local_delta(mock_state):
         mock_state, proposal, SimulationContext()
     ) == pytest.approx(4.0)
     assert proposal.status == "pending"
-    assert float(mock_state.r[0, 0]) == 0.0
+    assert float(mock_state.local.r[0, 0]) == 0.0
 
 
 def test_force_evaluator_energy_falls_back_for_multiple_providers(mock_state):

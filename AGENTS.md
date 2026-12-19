@@ -421,6 +421,10 @@
   structural protocols shared. Preserve lightweight package and plugin imports.
 - Keep dynamics, Monte Carlo, and minimization driver semantics distinct;
   compose embedded MC updates through the updater protocol.
+- Refresh magnetic MC site indices on external sampler synchronization,
+  including in-place active-mask changes. Reuse validated indices between
+  synchronizations without scanning the mask on each proposal. Checkpoint
+  energy refresh must preserve the random stream and attempt counters.
 
 - Classical `MTTKNPT` and `MTTKNPH` count each coupled normal group, independent
   active normal and active shear as one piston thermostat degree of freedom.

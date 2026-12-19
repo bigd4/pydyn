@@ -1134,6 +1134,13 @@ draws uniformly from a spherical cap and preserves each selected site's
 length. Both require active sites in `CanonicalSpinExtension`, leave spin
 momenta unchanged, and use only the sampler-injected random generator.
 
+If you load another initial spin configuration on the same lattice after
+`mc.initialize()` and before the first attempt, keep inactive spin and spin
+momentum rows zero. After loading, call
+`sampler.synchronize(mc.state, mc.conditions)` to refresh the energy and
+active sites, even when you wrote into existing arrays with `cupy.copyto`.
+This preserves the random stream and the sweep size set at initialization.
+
 One attempt is one proposal and acceptance decision. One sweep contains the
 configured `attempts_per_sweep`; by default, the magnetic moves request one
 attempt per active site. Neither attempts nor sweeps represent physical time.
