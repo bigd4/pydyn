@@ -50,3 +50,11 @@ class SimulationHook:
 
     def on_finalize(self, sim):
         pass
+
+
+# Capture the empty implementations before any class-level overrides.
+_EMPTY_STEP_METHODS = {
+    "before_step": SimulationHook.before_step,
+    "after_step": SimulationHook.after_step,
+    "on_output": SimulationHook.on_output,
+}
