@@ -5,6 +5,7 @@ from typing import Any, Iterable, List, Optional
 import numpy as np
 
 from .._driver_checkpoint import CheckpointDriver
+from .._execution_scope import SINGLE_GPU
 from .._validation import _validate_positive_real
 from ..observers import finalize_observers, initialize_observers, notify_observers
 
@@ -42,7 +43,7 @@ class MonteCarlo(CheckpointDriver):
         attempts_per_sweep: Optional[int] = None,
         observers: Optional[Iterable[Any]] = None,
         *,
-        execution_scope: str = "single_gpu",
+        execution_scope: str = SINGLE_GPU,
     ) -> None:
         super().__init__(execution_scope=execution_scope)
         self.state = state
@@ -69,6 +70,8 @@ class MonteCarlo(CheckpointDriver):
 
     def _check_entry(self):
         self._require_active()
+        if self._initialized:
+            self._check_observer_scope()
         self._checkpoint_started = True
 
     @property

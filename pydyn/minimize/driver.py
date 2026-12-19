@@ -6,6 +6,7 @@ from typing import List, Optional, Any
 import cupy as cp
 
 from .._driver_checkpoint import CheckpointDriver
+from .._execution_scope import SINGLE_GPU
 from ..observers import finalize_observers, initialize_observers, notify_observers
 from ..protocols import DOFAdapterLike, ForceEvaluatorLike, ObserverCallable, OptimizerLike
 
@@ -68,7 +69,7 @@ class Minimization(CheckpointDriver):
         context: Any,
         observers: Optional[List[ObserverCallable]] = None,
         *,
-        execution_scope: str = "single_gpu",
+        execution_scope: str = SINGLE_GPU,
     ) -> None:
         """
         Args:
@@ -107,6 +108,8 @@ class Minimization(CheckpointDriver):
         if not self._checkpoint_started:
             self._check_scope()
             self._checkpoint_started = True
+        else:
+            self._check_observer_scope()
 
     @staticmethod
     def _checkpoint_adapter():

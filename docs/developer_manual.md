@@ -410,8 +410,14 @@ or `set` of names. A bare string raises `TypeError` and a collection missing
 the bound scope raises `ValueError`. Keep this declaration stable. The drivers
 check configured components, including children exposed by built-in wrappers,
 before startup writes or restore. MD also checks when preparing a plan
-and checks a new callback at `sim.attach()`. Keep this traversal out of
-the integration loop.
+and checks a new callback at `sim.attach()`.
+
+At public `run()` and direct `step()` entry, check additions to
+`driver.observers`, including writers added after restore, before opening
+output or advancing the trajectory. In MD, check newly resolved constraints
+before rebinding pressure or publishing conditions. Limit these checks to
+the affected components to avoid a recursive scan of all components each
+step. After a structural change, call `prepare()` again to rebuild the MD plan.
 
 `MTTKBarostatExtension.static_external_work()` retains a function-local import
 of the dynamics external-work data type. State extensions remain in `state.py`,

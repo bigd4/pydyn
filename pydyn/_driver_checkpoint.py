@@ -10,7 +10,7 @@ import tempfile
 
 import numpy as np
 
-from ._execution_scope import SINGLE_GPU, bind_scope, check_components
+from ._execution_scope import SINGLE_GPU, bind_scope, check_components, check_registrations
 from ._state_fields import PERSISTENT_FIELDS, extension_owners
 from .checkpoint import (
     _CORE_FIELDS, _DRIVER_SCHEMA, _DRIVER_UNITS, _MODEL_STATE_SCHEMA,
@@ -181,8 +181,9 @@ class CheckpointDriver:
     _checkpoint_interval = None
     _output_segments = None
 
-    def __init__(self, *, execution_scope):
+    def __init__(self, *, execution_scope=SINGLE_GPU):
         self._execution_scope = bind_scope(execution_scope)
+        self._checked_observers = ()
 
     @property
     def execution_scope(self) -> str:
@@ -200,6 +201,19 @@ class CheckpointDriver:
 
     def _check_scope(self):
         check_components(self.execution_scope, self._scope_components())
+        self._checked_observers = self._observer_bindings()
+
+    def _observer_bindings(self):
+        if not self.observers:
+            return ()
+        from .observers import CallbackObserver
+        # Track both the registration and the callable a wrapper will invoke.
+        return (*self.observers, *(o.callback for o in self.observers if isinstance(o, CallbackObserver)))
+
+    def _check_observer_scope(self):
+        self._checked_observers = check_registrations(
+            self.execution_scope, self._checked_observers, self._observer_bindings(),
+        )
 
     def _mark_failed(self, error):
         """Lock first, then give each registered hook one error notification."""

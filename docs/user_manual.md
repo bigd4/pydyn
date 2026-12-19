@@ -426,6 +426,13 @@ and restore. In MD, `sim.prepare()["execution_scope"]` reports the same scope
 for either backend, including fallback. Clearing the plan with
 `sim.prepare(optimize=False)` also reports and preserves it.
 
+Components default to single-GPU support. If a component declares
+`supported_execution_scopes`, keep that declaration fixed.
+MD checks callbacks when you call `sim.attach()` and rejects incompatible
+constraints as soon as the context resolves them, before advancing that step.
+If you change observer registrations after preparing MD, repeat your
+`sim.prepare()` call before continuing.
+
 ### State
 
 Read and write the atoms owned by this GPU through `state.local`. The cell
@@ -1760,8 +1767,9 @@ Restored built-in text and trajectory outputs begin a new segment. For example,
 choose the next available part. Observer cadence continues from the restored
 global step. A new segment starts with the next scheduled output. You can add a
 table log or trajectory writer to `driver.observers` before or after
-`restore_checkpoint()`. The writer keeps the same segment across subsequent
-`step()` and `run()` calls.
+`restore_checkpoint()`. If you add an observer between calls, including
+after restore, the next `step()` or `run()` checks its execution scope before
+opening output or advancing. The writer keeps the same segment across calls.
 
 The [copper NVE example](../examples/dynamics/unified-checkpoint/run.py) uses ASE
 EMT with Maxwell–Boltzmann initialization, a table log and a trajectory writer.

@@ -9,7 +9,7 @@ SINGLE_GPU = "single_gpu"
 def bind_scope(scope):
     """Select a supported scope without creating a communicator or probing devices."""
     if not isinstance(scope, str) or scope != SINGLE_GPU:
-        raise ValueError(f"Unsupported execution_scope {scope!r}. Only 'single_gpu' is available")
+        raise ValueError(f"Unsupported execution_scope {scope!r}. Only {SINGLE_GPU!r} is available")
     return SINGLE_GPU
 
 
@@ -40,3 +40,15 @@ def check_components(scope, components):
 
     for component in components:
         check(component)
+
+
+def check_registrations(scope, previous, current):
+    """Check only new owners. Keep references to avoid equality and recycled IDs."""
+    if not current:
+        return ()
+    if len(current) == len(previous) and all(a is b for a, b in zip(current, previous)):
+        return previous
+    snapshot = tuple(current)
+    known = {id(item) for item in previous}
+    check_components(scope, (item for item in snapshot if id(item) not in known))
+    return snapshot

@@ -33,8 +33,16 @@ def driver(kind, state, **kwargs):
                       VelocityVerlet(evaluator), **kwargs)
 
 
+def test_checkpoint_base_preserves_no_argument_construction():
+    from pydyn._driver_checkpoint import CheckpointDriver
+
+    assert CheckpointDriver().execution_scope == "single_gpu"
+    with pytest.raises(ValueError, match="execution_scope"):
+        CheckpointDriver(execution_scope=None)
+
+
 @pytest.mark.parametrize("kind", ["md", "mc", "fire"])
-@pytest.mark.parametrize("scope", ["partitioned", "auto"])
+@pytest.mark.parametrize("scope", ["partitioned", "auto", None])
 def test_invalid_layout_is_never_a_backend_fallback(kind, scope):
     state = copper()
     before = state.local.r.copy(), state.local.p.copy()

@@ -14,7 +14,7 @@ import time
 
 from .hooks import StepCandidate
 from .._driver_checkpoint import CheckpointDriver
-from .._execution_scope import check_components
+from .._execution_scope import SINGLE_GPU, check_components, check_registrations
 from ..forces._validation import validate_provider_neighbors
 from ..forces.cache import normalize_fields
 from ..forces.planning import operator_effects
@@ -70,7 +70,7 @@ class Simulation(CheckpointDriver):
         hooks: Optional[List[Any]] = None,
         *,
         trajectory_seed: Optional[int] = None,
-        execution_scope: str = "single_gpu",
+        execution_scope: str = SINGLE_GPU,
     ) -> None:
         """Initialize a molecular dynamics simulation.
         初始化分子动力学模拟。
@@ -126,6 +126,7 @@ class Simulation(CheckpointDriver):
         self._execution_plan = None
         self._prepared_run_depth = 0
         self._step_from_run = False
+        self._checked_constraints = ()
 
     def _scope_components(self):
         yield from super()._scope_components()
@@ -139,7 +140,9 @@ class Simulation(CheckpointDriver):
 
     def _check_resolved_scope(self, conditions):
         # A custom context may supply constraints only when it resolves.
-        check_components(self.execution_scope, conditions.constraints)
+        self._checked_constraints = check_registrations(
+            self.execution_scope, self._checked_constraints, conditions.constraints,
+        )
 
     @property
     def execution_boundaries(self):
@@ -219,6 +222,7 @@ class Simulation(CheckpointDriver):
             step=self.step_count,
             time=self.time,
         )
+        self._check_resolved_scope(conditions)
         validate = getattr(self.ensemble, "validate_resolved_targets", None)
         if validate is not None:
             validate(conditions)
@@ -319,7 +323,6 @@ class Simulation(CheckpointDriver):
         if check_entry is None:
             check_entry = getattr(self.ensemble, "check_step_entry", None)
         conditions = self._resolve_conditions(check_entry)
-        self._check_resolved_scope(conditions)
         self._call_hooks("validate", self)
         self._check_commit_callbacks()
 
@@ -512,6 +515,7 @@ class Simulation(CheckpointDriver):
         if not self._initialized:
             self.initialize()
         elif not from_run:
+            self._check_observer_scope()
             self._validate_neighbor_bindings()
             self._validate_mtk_entry()
         if self._execution_plan is not None and not self._prepared_run_depth:
@@ -629,6 +633,8 @@ class Simulation(CheckpointDriver):
         if not self._initialized:
             # begin_run can open provider batches before the first step.
             self._check_scope()
+        else:
+            self._check_observer_scope()
         if nsteps <= 0:
             self._run(nsteps)
             return

@@ -173,7 +173,11 @@
 - Bind `execution_scope="single_gpu"` on each driver, independent of the
   optimization backend. Preflight declared `supported_execution_scopes` before
   startup or restore writes, including children of built-in wrappers and
-  newly attached callbacks. Save the scope label, never a plan or communicator.
+  newly attached callbacks. At public entry check late observer registrations
+  before opening output or advancing. Check new MD constraints at resolution
+  before pressure rebinding or publication. Compare stable owners by identity
+  and keep full component traversal out of ordinary steps.
+  Save the scope label, never a plan or communicator.
   Keep MD boundary inspection side-effect free. Preserve source occurrences,
   substep reductions and event order. Leave unknown implementations opaque.
 - Keep retired top-level State field names unavailable for assignment and extension registration. Resolve observer paths on the live owner. Short operator and force dependency keys and NPZ field names do not imply State attributes. Keep the driver's State handle stable. Reacquire fields and slices in each callback and after driving, preparation, clearing, restore or rebinding. Track atoms by ID across migration even at equal row counts.

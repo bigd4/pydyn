@@ -416,6 +416,11 @@ python examples/spin/llg-vse2/run.py 300 --steps 20
 在 MD 中，无论选择哪种后端或是否发生回退，`sim.prepare()["execution_scope"]`
 都报告相同的范围。用 `sim.prepare(optimize=False)` 清除计划时也会保留并报告该值。
 
+组件默认支持单卡执行。若组件声明了 `supported_execution_scopes`，请保持该声明不变。
+MD 在调用 `sim.attach()` 时检查回调，在上下文解析出约束时就检查其兼容性。
+若约束不支持当前执行范围，该步不会推进。若在准备 MD 计划后更改了观察器注册，
+请在继续运行前按原配置重新调用 `sim.prepare()`。
+
 ### 状态
 
 通过 `state.local` 读写当前 GPU 拥有的原子数据。晶胞 `state.box`（Å）、
@@ -1517,7 +1522,9 @@ PIMD 调整浴温后续跑时，在新驱动器上配置当前浴温。默认环
 `trajectory.part001.xyz`。已有分段保留，后续恢复选取下一个可用分段编号。
 观察器继续使用恢复后的全局步数，新分段从下次满足输出间隔的步开始记录。
 可以在 `restore_checkpoint()` 之前或之后将表格日志或轨迹写入器加入
-`driver.observers`。后续多次调用 `step()` 或 `run()` 时，同一写入器继续使用该分段。
+`driver.observers`。若在两次调用之间或恢复后添加观察器，下次调用 `step()` 或
+`run()` 时，驱动器会先检查其执行范围，再打开输出文件或推进轨迹。
+后续多次调用时，同一写入器继续使用该分段。
 
 [铜 NVE 示例](../examples/dynamics/unified-checkpoint/run.py) 使用 ASE EMT、
 Maxwell–Boltzmann 初始化器、表格日志和轨迹写入器。请在仓库根目录运行以下命令。
