@@ -28,8 +28,9 @@ public:
  }
  uint64_t call_count() const {return calls;}
  bool thermostat(py::object state,py::object chain,double dof,double kt,double units,py::object parameters=py::none()) {
-  auto p=state.attr("p"),m=state.attr("m"),eta=chain.attr("eta"),q=chain.attr("Q"),pe=chain.attr("p_eta");int dev=device();
-  if(py::cast<int64_t>(state.attr("N"))!=atoms || !valid(p,atom_shape,dev) || !valid(m,mass_shape,dev)
+  py::object local = state.attr("local");
+  auto p=local.attr("p"),m=local.attr("m"),eta=chain.attr("eta"),q=chain.attr("Q"),pe=chain.attr("p_eta");int dev=device();
+  if(py::cast<int64_t>(local.attr("n_owned"))!=atoms || !valid(p,atom_shape,dev) || !valid(m,mass_shape,dev)
     || !valid(eta,chain_shape,dev) || !valid(q,chain_shape,dev) || !valid(pe,chain_shape,dev))return false;
   if(!parameters.is_none() && !valid(parameters,py::make_tuple(3),dev))return false;
   if(!parameters.is_none())captured_storage=py::list();

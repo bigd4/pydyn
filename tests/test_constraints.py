@@ -37,7 +37,7 @@ class TestRemoveCOMMomentum:
 
         # Before constraint: total momentum should be non-zero
         # 约束前：总动量应该是非零的
-        total_momentum_before = array_module.sum(state.p, axis=0)
+        total_momentum_before = array_module.sum(state.local.p, axis=0)
         assert array_module.linalg.norm(total_momentum_before) > 1e-10
 
         # Apply constraint
@@ -48,7 +48,7 @@ class TestRemoveCOMMomentum:
 
         # After constraint: total momentum should be zero
         # 约束后：总动量应该为零
-        total_momentum_after = array_module.sum(state.p, axis=0)
+        total_momentum_after = array_module.sum(state.local.p, axis=0)
         assert array_module.allclose(total_momentum_after, array_module.zeros(3), atol=1e-10)
 
     def test_apply_with_different_masses(self):
@@ -84,7 +84,7 @@ class TestRemoveCOMMomentum:
 
         # Total momentum should be zero
         # 总动量应该为零
-        total_momentum = array_module.sum(state.p, axis=0)
+        total_momentum = array_module.sum(state.local.p, axis=0)
         assert array_module.allclose(total_momentum, array_module.zeros(3), atol=1e-10)
 
     def test_constraint_preserves_kinetic_energy_shape(self, mock_state_with_momentum):
@@ -119,7 +119,7 @@ class TestRemoveCOMMomentum:
 
         # Should be unchanged (zero momentum stays zero)
         # 应该保持不变（零动量保持零）
-        assert array_module.allclose(state.p, state_copy.p)
+        assert array_module.allclose(state.local.p, state_copy.local.p)
 
     def test_multiple_applications_idempotent(self, mock_state_with_momentum):
         """Test that applying constraint multiple times is idempotent.
@@ -134,12 +134,12 @@ class TestRemoveCOMMomentum:
         # Apply once
         # 应用一次
         constraint.apply(state, context)
-        momentum_after_first = state.p.copy()
+        momentum_after_first = state.local.p.copy()
 
         # Apply again
         # 再次应用
         constraint.apply(state, context)
-        momentum_after_second = state.p.copy()
+        momentum_after_second = state.local.p.copy()
 
         # Should be the same (since total momentum was already zero)
         # 应该相同（因为总动量已经为零）
@@ -170,12 +170,12 @@ class TestRemoveCOMMomentum:
 
         # Total momentum should be [2, 0, 0]
         # 总动量应该是 [2, 0, 0]
-        total_p = array_module.sum(state.p, axis=0)
+        total_p = array_module.sum(state.local.p, axis=0)
         assert array_module.allclose(total_p, array_module.array([2.0, 0.0, 0.0]))
 
         # Total mass is 2
         # 总质量是 2
-        total_m = array_module.sum(state.m)
+        total_m = array_module.sum(state.local.m)
         assert total_m == 2.0
 
         # COM velocity should be p_total / m_total = [1, 0, 0]
@@ -188,4 +188,4 @@ class TestRemoveCOMMomentum:
 
         # After constraint, total momentum should be zero
         # 约束后，总动量应该为零
-        assert array_module.allclose(array_module.sum(state.p, axis=0), array_module.zeros(3), atol=1e-10)
+        assert array_module.allclose(array_module.sum(state.local.p, axis=0), array_module.zeros(3), atol=1e-10)

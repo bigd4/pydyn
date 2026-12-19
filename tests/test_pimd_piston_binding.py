@@ -1,5 +1,6 @@
 """MTK mass conventions and in-memory piston adoption at public driver entry."""
 
+from operator import attrgetter
 import cupy as cp
 import numpy as np
 import pytest
@@ -24,7 +25,7 @@ class FreeSpins(FreeParticles):
 
     def compute(self, state, context, properties=None):
         super().compute(state, context, properties)
-        self.results[SPIN_TORQUES] = cp.zeros_like(state.r)
+        self.results[SPIN_TORQUES] = cp.zeros_like(self.results[FORCES])
 
 
 def make_sim(family, config, state, temperature=300., initializers=()):
@@ -42,8 +43,8 @@ def make_sim(family, config, state, temperature=300., initializers=()):
 
 def add_ring(state, reference=None, *, beads=4):
     state.register_extension(RingPolymerExtension(
-        bead_r=cp.repeat(state.r[None], beads, axis=0),
-        bead_p=cp.repeat(state.p[None], beads, axis=0),
+        bead_r=cp.repeat(state.local.r[None], beads, axis=0),
+        bead_p=cp.repeat(state.local.p[None], beads, axis=0),
         T_ref=reference,
     ))
 
@@ -98,8 +99,8 @@ def test_ring_resampling_conflict_precedes_rng_and_writes(sampling_temp, bath_te
     assert (sim.step_count, sim.time) == (0, 0.)
     assert frame.mttk_barostat is piston
     assert frame.ring_polymer.T_ref == source.ring_polymer.T_ref == 300.
-    for name in ("r", "p", "box"):
-        cp.testing.assert_array_equal(getattr(frame, name), getattr(source, name))
+    for name in ("local.r", "local.p", "box"):
+        cp.testing.assert_array_equal(attrgetter(name)(frame), attrgetter(name)(source))
     for name in ("bead_r", "bead_p"):
         cp.testing.assert_array_equal(getattr(frame.ring_polymer, name), getattr(source.ring_polymer, name))
     np.testing.assert_equal(piston.state_dict(frame, None), source.mttk_barostat.state_dict(source, None))
@@ -140,21 +141,21 @@ def test_incompatible_copied_piston_rejected_before_initializers(source, target)
     if source == "ring":
         add_ring(state, beads=2)
     if source == "spin":
-        state.register_extension(SpinExtension(cp.ones_like(state.r)))
+        state.register_extension(SpinExtension(cp.ones_like(state.local.r)))
     origin = make_sim(source, config, state)
     origin.initialize()
     frame = state.copy()
     if target == "ring":
         add_ring(frame, beads=2)
     if target == "spin":
-        frame.register_extension(SpinExtension(cp.ones_like(frame.r)))
+        frame.register_extension(SpinExtension(cp.ones_like(frame.local.r)))
     sim = make_sim(target, config, frame, initializers=[UnexpectedInitializer()])
-    momenta = frame.p.copy()
+    momenta = frame.local.p.copy()
     piston = frame.mttk_barostat
     np.testing.assert_allclose(piston.W.get(), 2 * Constants.kB * 300. * .5**2, rtol=1e-15)
     with pytest.raises(ValueError, match="Classical and PIMD piston masses are incompatible"):
         sim.run(1)
-    cp.testing.assert_array_equal(frame.p, momenta)
+    cp.testing.assert_array_equal(frame.local.p, momenta)
     cp.testing.assert_array_equal(piston.W, state.mttk_barostat.W)
     assert frame.mttk_barostat is piston and sim.step_count == 0
 

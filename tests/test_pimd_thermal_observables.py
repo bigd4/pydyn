@@ -1,5 +1,6 @@
 """Physical and centroid diagnostics through the shared Thermal API."""
 
+from operator import attrgetter
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -51,13 +52,13 @@ def _pimd_driver(properties, target_temp=300.0, observers=None, *, beads=4):
 
 
 def _momentum_kinetic_energy(state):
-    return np.sum(state.p * state.p / state.m[:, None]) * (0.5 * Constants.mv2_to_e)
+    return np.sum(state.local.p * state.local.p / state.local.m[:, None]) * (0.5 * Constants.mv2_to_e)
 
 
 def _harmonic_kinetic_energy(sim, target_temp):
     beads = sim.state.ring_polymer.bead_r
     deviation = beads - beads.mean(axis=0)
-    thermal_term = 1.5 * sim.state.N * Constants.kB * target_temp
+    thermal_term = 1.5 * sim.state.n_global * Constants.kB * target_temp
     return thermal_term + 0.5 * SPRING_K * np.sum(deviation**2) / len(beads)
 
 
@@ -74,7 +75,7 @@ def test_four_bead_harmonic_witness():
     assert thermal.centroid_kinetic_energy == pytest.approx(centroid_energy, rel=1e-14)
     assert thermal.centroid_kinetic_energy == pytest.approx(0.0726636295, abs=1e-10)
     assert thermal.centroid_temperature == pytest.approx(
-        2 * centroid_energy / (3 * sim.state.N * Constants.kB)
+        2 * centroid_energy / (3 * sim.state.n_global * Constants.kB)
     )
     assert thermal.temperature == thermal.centroid_temperature
     assert thermal.target_temperature == 300.0
@@ -87,15 +88,15 @@ def test_single_bead_com_pressure_keeps_classical_momentum_virial():
     sim.initialize()
 
     state = sim.state
-    np.testing.assert_allclose(state.p.sum(axis=0), 0.0, atol=2e-14)
-    virial = state.r.T @ (-SPRING_K * state.r)
+    np.testing.assert_allclose(state.local.p.sum(axis=0), 0.0, atol=2e-14)
+    virial = state.local.r.T @ (-SPRING_K * state.local.r)
     scale = pressure_from_eVA3(1.0, "GPa") / state.volume
     stress = (virial + state.kinetic_virial) * scale
     estimators = sim.ensemble.get_estimators(state, sim.conditions)
     np.testing.assert_allclose(estimators["stress_cv"], stress, atol=1e-14)
     assert estimators["p_cv"] == pytest.approx(np.trace(stress) / 3, abs=1e-14)
     assert estimators["p_prim"] == pytest.approx(
-        ((state.N - 1) * Constants.kB * temperature + np.trace(virial) / 3) * scale,
+        ((state.n_global - 1) * Constants.kB * temperature + np.trace(virial) / 3) * scale,
         abs=1e-14,
     )
 
@@ -116,8 +117,8 @@ def test_four_bead_com_pressure_removes_one_global_translation():
     assert result["p_prim"] == pytest.approx(
         reference["p_prim"] - Constants.kB * temperature * scale, abs=1e-14,
     )
-    total_p = control.state.p.sum(axis=0)
-    com_virial = (total_p @ total_p) * Constants.mv2_to_e / control.state.m.sum()
+    total_p = control.state.local.p.sum(axis=0)
+    com_virial = (total_p @ total_p) * Constants.mv2_to_e / control.state.local.m.sum()
     assert result["p_cv"] == pytest.approx(reference["p_cv"] - com_virial * scale / 3, abs=1e-14)
 
 
@@ -160,7 +161,7 @@ def test_zero_volume_has_no_pressure_or_stress_even_with_virial():
 
 def test_classical_momentum_and_constraint_temperature_are_preserved():
     state = State().from_atoms(_atoms())
-    state.p = np.array([[3.0, 4.0, 5.0], [-3.0, -4.0, -5.0]])
+    state.local.p = np.array([[3.0, 4.0, 5.0], [-3.0, -4.0, -5.0]])
     context = SimulationContext(constraints=[RemoveCOMMomentum()])
     thermal = Thermal(SimpleNamespace(state=state, context=context))
 
@@ -187,7 +188,7 @@ def test_pressure_and_stress_units(kind):
         sim.step()
     else:
         state = State().from_atoms(_atoms())
-        state.p = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+        state.local.p = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
         virial = np.array([[1.0, -0.25, 0.0], [-0.25, -2.0, 0.0], [0.0, 0.0, 4.0]])
         evaluator = SimpleNamespace(
             compute=lambda state, context, properties: {VIRIAL: virial}
@@ -306,9 +307,9 @@ def test_table_logger_reads_both_energies_without_changing_seeded_trajectory(tmp
         for step in range(1, 6):
             reference.step()
             observed.step()
-            for field in ("r", "p", "box"):
+            for field in ("local.r", "local.p", "box"):
                 np.testing.assert_array_equal(
-                    getattr(observed.state, field), getattr(reference.state, field)
+                    attrgetter(field)(observed.state), attrgetter(field)(reference.state)
                 )
             for field in ("bead_r", "bead_p"):
                 np.testing.assert_array_equal(

@@ -606,11 +606,12 @@ Operators declare metadata:
 - `required_extensions`: state extensions required before stepping.
 - `modifies`: state fields or extensions modified by the operator.
 
-During the State migration, a custom operator that updates only positions
-through `state.local.r` must still declare `modifies = ("r",)`. With
-`modifies = ("local.r",)`, hooks miss the `geometry_changed` notification
-for that update. If you edit positions between runs, call
-`sim.invalidate_caches({"local.r"})` after the edit.
+A position operator that writes through `state.local.r` can declare either
+`modifies = ("local.r",)` or `modifies = ("r",)`. Both spellings notify
+`geometry_changed` with `{"r"}` after the update and before the next operator
+in ordinary, prepared and hybrid execution. Unknown writes (`None`) notify
+both `r` and `box`. An empty tuple reports no writes. After editing positions
+between runs, call `sim.invalidate_caches({"local.r"})`.
 
 Minimal operator:
 
@@ -628,7 +629,7 @@ class MyMomentumOp(Operator):
 
     def apply(self, state, context, dt):
         results = self.force_evaluator.compute(state, context, properties=[FORCES])
-        state.p += dt * results[FORCES]
+        state.local.p += dt * results[FORCES]
 ```
 
 Minimal ensemble:

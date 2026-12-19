@@ -110,7 +110,7 @@ class SIBSpinOp(Operator):
             spin.inv_magnitude * kT * dt
         )
 
-        noise = self.draw_noise(state.N)
+        noise = self.draw_noise(state.local.n_owned)
         omega = self.calc_omega(state, context, noise)
         spins_predict = sib_transform(spin.vector, omega)
         state_p = state.copy()

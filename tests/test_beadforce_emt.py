@@ -22,7 +22,7 @@ def test_bead_emt_matches_independent_ase_geometries(distances):
     state = State().from_atoms(atoms)
     evaluator = ForceEvaluator.from_model(EMTForceModel())
     classical = evaluator.compute(state, None, properties)
-    coords = cp.stack([state.r.copy() for _ in distances])
+    coords = cp.stack([state.local.r.copy() for _ in distances])
     coords[:, 1, 0] = cp.asarray(distances)
     state.register_extension(RingPolymerExtension(coords, cp.zeros_like(coords), T_ref=300.0))
     packet = BeadForceEvaluator(evaluator, properties).evaluate(state)

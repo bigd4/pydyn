@@ -15,7 +15,7 @@ def test_empty_requests_avoid_interpreter_contexts():
     with patch.object(_execution,'ExitStack',side_effect=AssertionError('interpreted')):
         with patch.object(_execution,'trusted_hook',side_effect=AssertionError('runtime decision')):
             sim.run(2)
-    cp.testing.assert_allclose(sim.state.r,.02)
+    cp.testing.assert_allclose(sim.state.local.r,.02)
 
 
 def test_known_hook_decisions_are_prebound():
@@ -63,7 +63,7 @@ def test_large_sequence_retains_interpreter():
             pass
     sim=make([(PositionOp(),1.) for _ in range(129)], hooks=[Hook()]);report=sim.prepare()
     assert any('Large operator' in s for s in report['fallbacks'])
-    sim.run(1);cp.testing.assert_allclose(sim.state.r,1.29)
+    sim.run(1);cp.testing.assert_allclose(sim.state.local.r,1.29)
 
 
 def test_prebound_request_method_mutation_invalidates():
@@ -97,4 +97,4 @@ def test_long_pointwise_sequence_compacts_before_dispatch_limit():
     assert len(sim._execution_plan.nodes) == 17
     assert not any('Large operator' in s for s in report['fallbacks'])
     sim.run(1)
-    cp.testing.assert_allclose(sim.state.r, 1.29)
+    cp.testing.assert_allclose(sim.state.local.r, 1.29)

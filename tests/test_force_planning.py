@@ -32,9 +32,9 @@ def run_ops(state, ops):
 def test_same_input_properties_are_batched(mock_state):
     model = CountingForceModel()
     evaluator = ForceEvaluator.from_model(model)
-    mock_state.p.fill(1)
+    mock_state.local.p.fill(1)
     energy = ReadPropertyOp(evaluator, POTENTIAL_ENERGY)
-    initial_energy = float(0.5 * cp.sum(mock_state.r ** 2))
+    initial_energy = float(0.5 * cp.sum(mock_state.local.r ** 2))
     run_ops(mock_state, [ReadPropertyOp(evaluator, FORCES), energy,
                          PositionOp(), ReadPropertyOp(evaluator, FORCES)])
     assert model.calls == [frozenset((FORCES, POTENTIAL_ENERGY)), frozenset((FORCES,))]
@@ -44,11 +44,11 @@ def test_same_input_properties_are_batched(mock_state):
 def test_geometry_write_splits_requests(mock_state):
     model = CountingForceModel()
     evaluator = ForceEvaluator.from_model(model)
-    mock_state.p.fill(1)
+    mock_state.local.p.fill(1)
     energy = ReadPropertyOp(evaluator, POTENTIAL_ENERGY)
     run_ops(mock_state, [ReadPropertyOp(evaluator, FORCES), PositionOp(), energy])
     assert model.calls == [frozenset((FORCES,)), frozenset((POTENTIAL_ENERGY,))]
-    assert float(energy.values[0][POTENTIAL_ENERGY]) == float(0.5 * cp.sum(mock_state.r ** 2))
+    assert float(energy.values[0][POTENTIAL_ENERGY]) == float(0.5 * cp.sum(mock_state.local.r ** 2))
 
 
 def test_unknown_subclass_does_not_inherit_planning_contract(mock_state):

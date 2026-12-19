@@ -36,7 +36,7 @@ def supported(sim):
     evaluators = device_evaluators(sim.ensemble)
     if any(has_optional_integration(e) for e in evaluators):
         return "Optional force integrations rejected by their resident adapter retain their original path"
-    arrays = [sim.state.r, sim.state.p, sim.state.m, sim.state.box]
+    arrays = [sim.state.local.r, sim.state.local.p, sim.state.local.m, sim.state.box]
     for _, extension in sim.state.iter_extensions():
         for name, value in vars(extension).items():
             if isinstance(value, cp.ndarray):
@@ -64,7 +64,7 @@ def supported(sim):
            for op,_ in sim.ensemble.op_list):
         # Re-preparation may follow a valid mask edit. Refresh derived DOF before
         # freezing it; no spin coordinate, momentum or history is evolved.
-        sim.state.spin.validate_atom_count(sim.state.N)
+        sim.state.spin.validate_atom_count(sim.state.local.n_owned)
     return None
 
 
@@ -144,7 +144,7 @@ class HybridExecution:
         self.planned = compile_force_plan([
             (Opaque() if reason else op, scale)
             for (op, scale), reason in zip(sim.ensemble.op_list, self.reasons)])
-        self.force = cp.zeros_like(sim.state.r)
+        self.force = cp.zeros_like(sim.state.local.r)
         self.virial = cp.zeros((3,3),dtype=cp.float64)
         self.predictor = None
         self.sib_storage = []
@@ -211,11 +211,13 @@ class HybridExecution:
                 name = {npt.PositionOp:'r',npt.MomentumOp:'p',npt.BoxOp:'box'}[cls]
                 mode = {npt.PositionOp:'position',npt.MomentumOp:'momentum',npt.BoxOp:'box'}[cls]
                 def affine(s,op=op,dt=dt,name=name,mode=mode):
-                    result = direct_evolve(op.config,s.mttk_barostat,getattr(s,name),dt,s.box,n=s.N,mode=mode,
-                        source=s.p if mode=='position' else self.force if mode=='momentum' else None,
-                        masses=s.m if mode=='position' else None,force_scale=Constants.e_to_mv2 if mode=='momentum' else 1.)
+                    target = getattr(s if mode == 'box' else s.local, name)
+                    result = direct_evolve(op.config, s.mttk_barostat, target, dt, s.box,
+                        n_owned=s.local.n_owned, n_global=s.n_global, mode=mode,
+                        source=s.local.p if mode=='position' else self.force if mode=='momentum' else None,
+                        masses=s.local.m if mode=='position' else None,force_scale=Constants.e_to_mv2 if mode=='momentum' else 1.)
                     if result is None: raise RuntimeError('Unsupported native affine storage')
-                    cp.copyto(getattr(s,name),result)
+                    cp.copyto(target, result)
                     return result
                 self.capture(affine,state,dummy)
             elif cls is npt.BoxMomentumOp:
@@ -223,8 +225,7 @@ class HybridExecution:
                 from ._pressure_segment import capture_drive
                 segment = capture_drive(sim,module,op,dt,state,dummy,self.virial)
                 self.add_graph(segment)
-            changed = getattr(op, 'modifies', None)
-            geometry = frozenset({'r','box'} if changed is None else {'r','box'}.intersection(changed))
+            geometry = base.geometry_changes(getattr(op, 'modifies', None))
             if geometry and sim.hooks:
                 def notify(geometry=geometry):
                     for hook in sim.hooks:
@@ -307,13 +308,13 @@ class HybridExecution:
 
     def sib(self,index,op,dt,state,dummy):
         from . import _spin_nodes as nodes
-        noise = cp.empty_like(state.r)
-        drift, factor = cp.empty(state.N),cp.empty(state.N)
-        predicted = cp.empty_like(state.r)
+        noise = cp.empty_like(state.local.r)
+        drift, factor = cp.empty(state.local.n_owned),cp.empty(state.local.n_owned)
+        predicted = cp.empty_like(state.local.r)
         self.sib_storage.extend((noise,drift,factor,predicted))
         self.scalar_snapshots.append((op,op.noise_base.copy()))
         self.capture(lambda s:nodes.sib_factors(s.spin,op,dt,self.parameters,drift,factor),state,dummy)
-        self.boundary(index,'CuPy random draw',lambda:cp.copyto(noise,op.draw_noise(state.N)))
+        self.boundary(index,'CuPy random draw',lambda:cp.copyto(noise,op.draw_noise(state.local.n_owned)))
         self.request(index,op,SPIN_TORQUES,self.force)
         self.capture(lambda s:nodes.sib_update(s.spin.vector,s.spin.vector,self.force,noise,drift,factor,
             op.alpha_t,predicted,True),state,dummy)
@@ -359,7 +360,7 @@ class HybridExecution:
         for extension, mask, dof in self.frozen_masks:
             if not bool(cp.array_equal(extension.active_mask,mask)) or extension.degrees_of_freedom!=dof:
                 raise RuntimeError('Active spin mask/DOF changed; call prepare() again')
-            extension.validate_atom_count(self.sim.state.N)
+            extension.validate_atom_count(self.sim.state.local.n_owned)
         for op, noise_base in self.scalar_snapshots:
             if not bool(cp.array_equal(op.noise_base,noise_base)):
                 raise RuntimeError('SIB coefficients changed; call prepare() again')

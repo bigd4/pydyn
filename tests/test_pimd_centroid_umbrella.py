@@ -42,9 +42,9 @@ class HarmonicModel(ForceModel):
         return {FORCES: force, POTENTIAL_ENERGY: 0.5 * self.k * (r**2).sum(axis=(-1, -2)),
                 VIRIAL: r.swapaxes(-1, -2) @ force}
 
-    def compute(self, state, context, properties=None):
+    def compute(self, view, context, properties=None):
         self.calls += 1
-        self.results = self.values(state.r)
+        self.results = self.values(view.r)
         self.results[POTENTIAL_ENERGY] = float(self.results[POTENTIAL_ENERGY])
 
 
@@ -55,7 +55,7 @@ class BatchedHarmonicModel(HarmonicModel):
 
     def compute_batch(self, states, context, *, properties):
         self.batch_calls += 1
-        return self.values(self.xp.stack([state.r for state in states]))
+        return self.values(self.xp.stack([view.r for view in states]))
 
 
 def _state(xp, positions, beads, *, bead_r=None, bead_p=None):
@@ -108,7 +108,7 @@ def test_one_bead_nvt_matches_classical_langevin_umbrella(numpy_state):
     ensemble = PIMDNVT(biased, tau=tau, rng=np.random.default_rng(8))
     sim = Simulation(state, SimulationContext(TEMPERATURE), dt, [], ensemble)
     observed = []
-    sim.attach(lambda driver: observed.append((driver.state.r.copy(), driver.state.p.copy())))
+    sim.attach(lambda driver: observed.append((driver.state.local.r.copy(), driver.state.local.p.copy())))
     sim.run(5)
 
     # Classical OU / velocity-Verlet / OU splitting with the same bath draws.

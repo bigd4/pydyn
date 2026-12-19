@@ -190,11 +190,11 @@ class PIMDBase(Ensemble):
         # is non-finite, including matching infinities in both representations.
         if not math.isfinite(mismatch_r) or not math.isfinite(mismatch_p):
             raise ValueError("non-finite bead or centroid coordinates or momenta at step entry")
-        scale_r = max(1.0, float(abs(state.r).max()))
-        scale_p = max(1.0, float(abs(state.p).max()))
+        scale_r = max(1.0, float(abs(state.local.r).max()))
+        scale_p = max(1.0, float(abs(state.local.p).max()))
         if mismatch_r > 1e-10 * scale_r or mismatch_p > 1e-10 * scale_p:
             raise ValueError(
-                "state.r/state.p disagree with the bead means at the start of "
+                "state.local.r/state.local.p disagree with the bead means at the start of "
                 f"the step (dr={mismatch_r:.3e}, dp={mismatch_p:.3e}). "
                 "Use sync_from_beads after editing beads, or broadcast_centroid "
                 "to apply a centroid edit to the beads."
@@ -205,7 +205,7 @@ class PIMDBase(Ensemble):
         self.check_constraints(getattr(context, "constraints", ()))
         _extension_geometry(state).validate_physical_parameters()
         _validate_temperature(context.target_temp)
-        validate_mass(state.m, xp=_array_module(state.m), n_atoms=state.N)
+        validate_mass(state.local.m, xp=_array_module(state.local.m), n_atoms=state.local.n_owned)
 
     def check_step_entry(self, state: Any, context: Any) -> None:
         """Validate the live frame before a step callback or a PIMD operator runs."""
@@ -216,13 +216,13 @@ class PIMDBase(Ensemble):
         """Integrate one step with constraints routed through the centroid bridge.
         积分一步，约束经质心桥接。
 
-        ``Ensemble.step`` applies ``context.constraints`` to ``State.p`` only.
+        ``Ensemble.step`` applies ``context.constraints`` to ``State.local.p`` only.
         For a ring polymer that is silently wrong: the bead momenta keep the old
         centroid, and the next operator restores it from their mean, undoing the
         projection.  The constraints are therefore applied here and immediately
         broadcast, which is the same rule the operators follow.
 
-        ``Ensemble.step`` 只把约束作用在 ``State.p`` 上。对环聚合物这是静默错误：bead 动量
+        ``Ensemble.step`` 只把约束作用在 ``State.local.p`` 上。对环聚合物这是静默错误：bead 动量
         仍带着旧质心，下一个算子又用它们的均值把质心恢复回去，投影等于没做。因此这里接管约束
         并立刻广播，与算子遵循同一规则。
 
@@ -321,10 +321,10 @@ class PIMDBase(Ensemble):
         """Broadcast the centroid to the beads after constraints have run.
         约束运行后把质心广播到 bead。
 
-        Without this the initialization leaves ``state.p`` projected while the
+        Without this the initialization leaves ``state.local.p`` projected while the
         beads still hold the unprojected momentum, and the first kick restores it.
 
-        没有这一步，初始化会留下"``state.p`` 已投影、bead 仍持未投影动量"的状态，首个力踢就会
+        没有这一步，初始化会留下"``state.local.p`` 已投影、bead 仍持未投影动量"的状态，首个力踢就会
         把它恢复回来。
 
         Args:
@@ -332,7 +332,7 @@ class PIMDBase(Ensemble):
             context: Simulation context. / 模拟环境。
         """
         extension = _extension(state)
-        extension.broadcast_centroid(state, p=state.p)
+        extension.broadcast_centroid(state, p=state.local.p)
 
     def apply_constraints(self, state: Any, context: Any) -> None:
         """Apply the configured constraints to the centroid and broadcast.
@@ -357,7 +357,7 @@ class PIMDBase(Ensemble):
         if not constraints:
             return
         extension = _extension(state)
-        xp = _array_module(state.r, state.p)
+        xp = _array_module(state.local.r, state.local.p)
         # Reject unsupported constraints *before* running any of them: the check
         # used to happen after, so a failed configuration had already written to
         # the state.  A runtime refusal at the entry is what makes an unsupported
@@ -365,7 +365,7 @@ class PIMDBase(Ensemble):
         # 在施加**之前**拒绝不支持的约束：原来的检查在之后，失败的配置已经写进了状态。
         # 在入口处运行时拒绝，才能让不支持的 driver 配置直接失败，而不是在首步力踢时被弹回去。
         self.check_constraints(constraints)
-        centroid_before = xp.array(state.r, copy=True)
+        centroid_before = xp.array(state.local.r, copy=True)
         for constraint in constraints:
             constraint.apply(state, context)
 
@@ -375,13 +375,13 @@ class PIMDBase(Ensemble):
         # rejected rather than silently treated as one.
         # 改变质心位置的约束在这里无法被正确实现：下一次 ``sync_from_beads`` 会用 bead 坐标
         # 把它覆盖掉。此处只支持模 0 的动量投影，未知约束显式拒绝而不是默认当作动量投影。
-        if not bool(xp.array_equal(state.r, centroid_before)):
+        if not bool(xp.array_equal(state.local.r, centroid_before)):
             raise NotImplementedError(
                 "only mode-0 momentum constraints are supported by the PIMD "
                 "ensemble; a constraint that moves the centroid would be undone "
                 "by the next sync_from_beads"
             )
-        extension.broadcast_centroid(state, p=state.p)
+        extension.broadcast_centroid(state, p=state.local.p)
 
     def _packet(self, state: Any, context: Any) -> Any:
         """Return the packet, requiring the virial for pressure outputs."""
@@ -400,7 +400,7 @@ class PIMDBase(Ensemble):
         packet = self.force_evaluator.compute(state, context, properties=(FORCES,))
         tensor = _centroid_virial_tensor(extension, packet.forces, xp)
         return kinetic_cv(
-            int(extension.P), context.target_temp, int(state.m.shape[0]), float(xp.trace(tensor))
+            int(extension.P), context.target_temp, state.n_global, float(xp.trace(tensor))
         )
 
     def get_estimators(self, state: Any, context: Any) -> Dict[str, Any]:
@@ -510,11 +510,11 @@ class PIMDBase(Ensemble):
             )
         kinetic = (
             0.5
-            * xp.sum(extension.bead_p**2 / state.m[None, :, None])
+            * xp.sum(extension.bead_p**2 / state.local.m[None, :, None])
             * Constants.mv2_to_e
         )
         modes_q = bead_to_mode(extension.bead_r, build_mode_matrix(P, xp=xp))
-        springs = spring_energy(modes_q, P, temperature, state.m, xp=xp)
+        springs = spring_energy(modes_q, P, temperature, state.local.m, xp=xp)
         return float(kinetic + xp.sum(packet.energy) + springs)
 
     def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:

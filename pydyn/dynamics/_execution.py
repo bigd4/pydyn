@@ -1,7 +1,8 @@
 """Instance-local, explicitly prepared operator execution (no state validity cache)."""
 from contextlib import ExitStack
 from ..forces.planning import compile_force_plan, plan_signature
-from .ensembles.base import Ensemble
+from .._state_fields import PERSISTENT_FIELDS
+from .ensembles.base import Ensemble, geometry_changes
 
 
 def function(value):
@@ -29,12 +30,11 @@ def layout(value):
 
 
 def state_layout(state):
-    fields = tuple((k, layout(getattr(state, k, None))) for k in
-                   ('r', 'p', 'box', 'm', 'atomic_number', 'pbc'))
+    fields = tuple((field.name, layout(field.read(state))) for field in PERSISTENT_FIELDS)
     extensions = tuple((k, type(v), tuple((name, layout(a)) for name, a in
                        sorted(vars(v).items()) if hasattr(a, 'shape')))
                        for k, v in sorted(getattr(state, '_extensions', {}).items()))
-    return state.N, fields, extensions
+    return state.local.n_owned, state.n_global, fields, extensions
 
 
 def ownership_key(obj):
@@ -242,18 +242,17 @@ class ExecutionPlan:
         while index < len(planned):
             op, scale = sim.ensemble.op_list[index]
             changed = getattr(op, 'modifies', None)
-            geometry = frozenset({'r', 'box'} if changed is None else {'r', 'box'}.intersection(changed))
             count = 1
             apply = native_nodes.get(index, op.apply)
             if fused is not None and index == fused.first_index:
                 apply = fused
-                geometry = frozenset({'r'})
+                changed = ('r',)
                 count = 2
                 self.optimized.append('NPT momentum half-step + position full-step')
             elif index in self.compiler_regions:
                 apply, count, changed = self.compiler_regions[index]
-                geometry = frozenset({'r', 'box'}.intersection(changed))
                 self.optimized.append(f'IR-generated CUDA region: operators {index}..{index + count - 1}')
+            geometry = geometry_changes(changed)
             callbacks = tuple(getattr(h, 'geometry_changed') for h in sim.hooks
                               if geometry and callable(getattr(h, 'geometry_changed', None)))
             opaque = index not in self.compiler_regions and (

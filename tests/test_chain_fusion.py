@@ -1,4 +1,5 @@
 """Compare fused chains with the retained recurrence, including full NPT motion."""
+from operator import attrgetter
 from unittest.mock import patch
 
 import cupy as cp
@@ -46,7 +47,7 @@ def test_chain_matches_reference(kind, chain, loops, dt):
     with patch.object(_chain_kernels, 'compatible', return_value=False):
         for _ in range(5):
             op.apply(reference, context, dt)
-    cp.testing.assert_allclose(state.p, reference.p, rtol=2e-13, atol=2e-14)
+    cp.testing.assert_allclose(state.local.p, reference.local.p, rtol=2e-13, atol=2e-14)
     for field in fields:
         cp.testing.assert_allclose(getattr(ext, field),
             getattr(reference.get_extension(descriptor), field), rtol=2e-13, atol=2e-14)
@@ -70,7 +71,7 @@ def test_chain_falls_back_for_other_storage(layout):
         setattr(ext, name, value)
     with patch.object(_chain_kernels, 'chain_step', side_effect=AssertionError('unsafe raw dispatch')):
         op.apply(state, context, .001)
-    assert bool(cp.isfinite(state.p).all())
+    assert bool(cp.isfinite(state.local.p).all())
 
 
 @pytest.mark.parametrize('kind', ['atomic', 'barostat'])
@@ -119,8 +120,8 @@ def test_fused_npt_trajectory(config, stress):
         reference_paths.enter_context(patch.object(_work_kernels, 'gradient', new=lambda *a, **kw: None))
         reference = make_copper_simulation(target_stress=target, barostat=config)
         reference.run(40)
-    for field in ('r', 'p', 'box'):
-        cp.testing.assert_allclose(getattr(fast.state, field), getattr(reference.state, field),
+    for field in ("local.r", "local.p", "box"):
+        cp.testing.assert_allclose(attrgetter(field)(fast.state), attrgetter(field)(reference.state),
                                    rtol=1e-11, atol=1e-11)
     for descriptor, fields in [('nh_thermostat', ('eta', 'p_eta')),
                               ('mttk_barostat', ('xi', 'p_xi', 'box_p'))]:

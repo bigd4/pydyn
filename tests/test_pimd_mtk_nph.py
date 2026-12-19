@@ -94,8 +94,8 @@ def test_nph_adopts_pimd_npt_piston_from_an_in_memory_state_copy():
                   m=cp.asarray(MASSES), box=cp.asarray(BOX), atomic_number=cp.array([1, 2]),
                   pbc=cp.ones(3, dtype=bool))
     state.register_extension(RingPolymerExtension(
-        bead_r=cp.repeat(state.r[None], 4, axis=0),
-        bead_p=cp.repeat(state.p[None], 4, axis=0),
+        bead_r=cp.repeat(state.local.r[None], 4, axis=0),
+        bead_p=cp.repeat(state.local.p[None], 4, axis=0),
         T_ref=T,
     ))
     pressure = TargetStress.constant(dict.fromkeys("xyz", 0.004), unit="eV/A^3")

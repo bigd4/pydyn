@@ -69,7 +69,7 @@ _apply_coefficients = cp.ElementwiseKernel(
     ''', 'pydyn_apply_flow_coefficients', options=('--fmad=false',))
 
 
-def direct_evolve(config, barostat, X, dt, box, *, n, mode, source=None, masses=None,
+def direct_evolve(config, barostat, X, dt, box, *, n_owned, n_global, mode, source=None, masses=None,
                   force_scale=1.):
     """Prepare axis coefficients once, then update owned output in one pass.
 
@@ -79,7 +79,7 @@ def direct_evolve(config, barostat, X, dt, box, *, n, mode, source=None, masses=
     import numpy as np
     if not compatible(config, box, X, source):
         return None
-    if (n < 1 or not config.components or 'rate_tensor' in vars(config)
+    if (n_owned < 1 or n_global < 1 or not config.components or 'rate_tensor' in vars(config)
             or config.components != tuple(c for c in ('x', 'y', 'z') if c in config.components)):
         return None
     arrays = (barostat.box_p, barostat.W, X) + (() if source is None else (source,))
@@ -91,9 +91,9 @@ def direct_evolve(config, barostat, X, dt, box, *, n, mode, source=None, masses=
     count = len(config.components)
     if barostat.box_p.shape != (count,) or barostat.W.shape != (count,):
         return None
-    if mode != 'box' and X.shape != (n, 3):
+    if mode != 'box' and X.shape != (n_owned, 3):
         return None
-    if mode == 'position' and (masses is None or masses.shape != (n,)):
+    if mode == 'position' and (masses is None or masses.shape != (n_owned,)):
         return None
     if mode != 'box' and source is None:
         return None
@@ -102,7 +102,7 @@ def direct_evolve(config, barostat, X, dt, box, *, n, mode, source=None, masses=
             for axis in ('x', 'y', 'z')]
     coefficients = cp.empty(6, dtype=cp.float64)
     _coefficients((1,), (32,), (barostat.box_p, barostat.W,
-        *(np.int32(axis) for axis in axes), np.int32(count), np.int64(n),
+        *(np.int32(axis) for axis in axes), np.int32(count), np.int64(n_global),
         np.int32(code), np.float64(dt), coefficients))
     return _apply_coefficients(X, X if source is None else source,
         barostat.W if masses is None else masses, coefficients, dt, force_scale, code)

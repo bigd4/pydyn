@@ -30,14 +30,14 @@ from pydyn.state import SpinExtension, State
 def test_maxwell_rejects_invalid_temperature_before_mutation(
     mock_state, temperature, error, from_context
 ):
-    before = mock_state.p.copy()
+    before = mock_state.local.p.copy()
     initializer = MaxwellBoltzmannDistribution(
         None if from_context else temperature
     )
     context = SimulationContext(target_temp=temperature if from_context else 300)
     with pytest.raises(error, match="target_temp"):
         initializer.initialize(mock_state, context)
-    cp.testing.assert_array_equal(mock_state.p, before)
+    cp.testing.assert_array_equal(mock_state.local.p, before)
 
 
 def test_maxwell_requires_temperature(mock_state):
@@ -48,8 +48,8 @@ def test_maxwell_requires_temperature(mock_state):
 def test_maxwell_then_com_projection_has_unbiased_temperature(mock_state, monkeypatch):
     # A complete orthonormal set has the same second moment as isotropic draws.
     # This checks the ensemble average exactly without a flaky random tolerance.
-    basis = cp.eye(3 * mock_state.N).reshape(-1, mock_state.N, 3)
-    mock_state.m = cp.asarray([1.0, 2.0, 5.0])
+    basis = cp.eye(3 * mock_state.local.n_owned).reshape(-1, mock_state.local.n_owned, 3)
+    mock_state.local.m = cp.asarray([1.0, 2.0, 5.0])
     constraint = RemoveCOMMomentum()
     context = SimulationContext(target_temp=300.0, constraints=[constraint])
     temperatures = []
@@ -77,12 +77,12 @@ def test_berendsen_rejects_invalid_relaxation_time(tau, error):
 def test_berendsen_rejects_invalid_target_before_mutation(
     mock_state, temperature, error
 ):
-    before = mock_state.p.copy()
+    before = mock_state.local.p.copy()
     with pytest.raises(error, match="target_temp"):
         BerendsenTemperatureOp(0.1).apply(
             mock_state, SimulationContext(target_temp=temperature), 0.001
         )
-    cp.testing.assert_array_equal(mock_state.p, before)
+    cp.testing.assert_array_equal(mock_state.local.p, before)
 
 
 @pytest.mark.parametrize("ratio,dt,expected", [
@@ -90,11 +90,11 @@ def test_berendsen_rejects_invalid_target_before_mutation(
     (0.5, 0.01, np.sqrt(0.95)), (1.0, 0.01, 1.0),
 ])
 def test_berendsen_bounds_scale_before_sqrt(mock_state, ratio, dt, expected):
-    mock_state.p[...] = 1.0
+    mock_state.local.p[...] = 1.0
     context = SimulationContext()
     context.target_temp = context.get_temperature(mock_state) * ratio
     BerendsenTemperatureOp(0.1).apply(mock_state, context, dt)
-    cp.testing.assert_allclose(mock_state.p, expected)
+    cp.testing.assert_allclose(mock_state.local.p, expected)
 
 
 @pytest.mark.parametrize("name", [

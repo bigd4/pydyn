@@ -34,11 +34,11 @@ class ErrorRecorder:
 def test_partial_force_failure(mock_state_with_momentum, tmp_path, hooks, prepared):
     """An inference error after the drift must stop even a hook-free run."""
     failure = RuntimeError("force inference failed")
-    initial = mock_state_with_momentum.r.copy()
+    initial = mock_state_with_momentum.local.r.copy()
 
     class Provider(CountingForceModel):
         def compute(self, state, context, properties=None):
-            if not cp.array_equal(state.r, initial):
+            if not cp.array_equal(state.local.r, initial):
                 raise failure
             super().compute(state, context, properties)
 
@@ -54,7 +54,7 @@ def test_partial_force_failure(mock_state_with_momentum, tmp_path, hooks, prepar
     with pytest.raises(RuntimeError, match="force inference") as raised:
         sim.run(2)
     assert raised.value is failure
-    assert not cp.array_equal(sim.state.r, initial)
+    assert not cp.array_equal(sim.state.local.r, initial)
     assert (sim.step_count, sim.time) == (0, 0.)
     assert_locked(sim, path)
     assert not observed and not path.exists()

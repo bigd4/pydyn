@@ -22,10 +22,10 @@ PROPERTIES = (FORCES, POTENTIAL_ENERGY, VIRIAL)
 def check_single_bead(kind):
     atoms = Atoms("CuAg", positions=[[1, 2, 3], [3.4, 2.1, 3.2]], cell=[8, 9, 10], pbc=True)
     classical = State().from_atoms(atoms)
-    classical.p = cp.asarray([[1.0, -1.0, 0.5], [-0.3, 2.0, 0.6]])
+    classical.local.p = cp.asarray([[1.0, -1.0, 0.5], [-0.3, 2.0, 0.6]])
     quantum = classical.copy()
     quantum.register_extension(
-        RingPolymerExtension(quantum.r[None].copy(), quantum.p[None].copy(), T_ref=300.0)
+        RingPolymerExtension(quantum.local.r[None].copy(), quantum.local.p[None].copy(), T_ref=300.0)
     )
     ctx = SimulationContext(target_temp=300.0)
     ref = Simulation(classical, ctx, 0.00025, [], VelocityVerlet(ForceEvaluator.from_model(EMTForceModel())))
@@ -36,8 +36,8 @@ def check_single_bead(kind):
     for _ in range(16):
         ref.step()
         sim.step()
-        max_r = max(max_r, float(cp.abs(quantum.r - classical.r).max()))
-        max_p = max(max_p, float(cp.abs(quantum.p - classical.p).max()))
+        max_r = max(max_r, float(cp.abs(quantum.local.r - classical.local.r).max()))
+        max_p = max(max_p, float(cp.abs(quantum.local.p - classical.local.p).max()))
     print(f"P=1 {kind} vs velocity Verlet over 16 steps: max |dr|={max_r:.3g} Å, "
           f"max |dp|={max_p:.3g} amu Å/ps")
     assert max_r < 1e-11 and max_p < 1e-9
@@ -56,16 +56,16 @@ class HarmonicWells(ForceModel):
     def cache_parameter_key(self):
         return self.stiffness
 
-    def compute(self, state, context, properties):
-        properties, needed = self.begin_compute(state, context, properties)
+    def compute(self, view, context, properties):
+        properties, needed = self.begin_compute(view, context, properties)
         if needed:
-            forces = -self.stiffness * state.r
+            forces = -self.stiffness * view.r
             if FORCES in properties:
                 self.results[FORCES] = forces
             if POTENTIAL_ENERGY in properties:
-                self.results[POTENTIAL_ENERGY] = -0.5 * cp.sum(forces * state.r)
+                self.results[POTENTIAL_ENERGY] = -0.5 * cp.sum(forces * view.r)
             if VIRIAL in properties:
-                self.results[VIRIAL] = state.r.T @ forces
+                self.results[VIRIAL] = view.r.T @ forces
 
 
 def check_harmonic_kinetic():

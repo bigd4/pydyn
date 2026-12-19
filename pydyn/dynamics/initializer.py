@@ -89,14 +89,14 @@ class MaxwellBoltzmannDistribution(VelocityInitializer):
             raise ValueError("target_temp must be finite and strictly positive")
         target_temp = _validate_positive_real(target_temp, "target_temp")
         sigma_p = cp.sqrt(
-            state.m[:, None] * Constants.kB * target_temp * Constants.e_to_mv2
+            state.local.m[:, None] * Constants.kB * target_temp * Constants.e_to_mv2
         )
-        state.p = cp.random.standard_normal((state.N, 3)) * sigma_p
+        state.local.p = cp.random.standard_normal((state.local.n_owned, 3)) * sigma_p
         # Sample/rescale all 3N components before the driver projects constraints.
-        target_ke = 1.5 * state.N * Constants.kB * target_temp
+        target_ke = 1.5 * state.n_global * Constants.kB * target_temp
         current_ke = state.kinetic_energy
         if current_ke > 0:
-            state.p *= cp.sqrt(target_ke / current_ke)
+            state.local.p *= cp.sqrt(target_ke / current_ke)
 
 
 class TSPINMaxwellBoltzmannDistribution(VelocityInitializer):
@@ -118,7 +118,7 @@ class TSPINMaxwellBoltzmannDistribution(VelocityInitializer):
                 "TSPINMaxwellBoltzmannDistribution requires a populated "
                 "CanonicalSpinExtension"
             )
-        spin.validate_atom_count(state.N)
+        spin.validate_atom_count(state.local.n_owned)
 
         target_temp = (
             self.target_temp
