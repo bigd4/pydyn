@@ -93,8 +93,8 @@ def test_step_refuses_invalid_live_ring_before_force_or_noise(edit, error, entry
     assert all(a is b for a, b in zip(original, (sim.state.local.r, sim.state.local.p, sim.state.box)))
 
 
-@pytest.mark.parametrize("prepared", [False, True])
-def test_driver_projects_only_the_centroid_on_initialization_and_step(prepared, numpy_state):
+@pytest.mark.parametrize("backend", [None, "auto", "checked"])
+def test_driver_projects_only_the_centroid_on_initialization_and_step(backend, numpy_state):
     from pydyn.constraints import RemoveCOMMomentum
 
     properties = (FORCES, POTENTIAL_ENERGY, VIRIAL)
@@ -102,8 +102,8 @@ def test_driver_projects_only_the_centroid_on_initialization_and_step(prepared, 
     control.initialize()
     sim = _pimd_driver(properties)
     sim.context.constraints = [RemoveCOMMomentum()]
-    if prepared:
-        sim.prepare()
+    if backend:
+        sim.prepare(backend=backend)
     else:
         sim.initialize()
     beads = sim.state.ring_polymer

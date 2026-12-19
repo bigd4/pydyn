@@ -48,24 +48,29 @@ def test_npt_substeps_and_completed_step_events(mock_state):
     sim.attach(lambda s: events.append(("observer", s.step_count)), interval=2)
 
     assert component_reductions(sim.initializer[0]) == ("kinetic_energy",)
-    assert list(operator_reductions(ensemble, context)) == [
+    reductions = [
         (0, PISTON, 3), (1, ("kinetic_energy",), 3), (2, PRESSURE, 1),
         (7, PRESSURE, 1), (8, ("kinetic_energy",), 3), (9, PISTON, 3),
     ]
+    assert list(operator_reductions(ensemble, context)) == reductions
     assert not events and not model.calls and sim.conditions is None
     sim.step()
     assert component_reductions(sim.conditions.constraints[0]) == ("total_momentum", "total_mass")
     sim.prepare()
+    assert list(sim._execution_plan.reductions) == reductions
+    sim.step()
+    sim.prepare(backend="checked")
+    assert list(sim._execution_plan.reductions) == reductions
     sim.step()
     sim.prepare(False)
     sim.step()
     expected = ["initialize_updater"]
-    for k in range(3):
+    for k in range(4):
         expected.extend(["before_step", ("geometry_changed", ("r",)),
                          ("geometry_changed", ("box",)), "update",
                          ("after_step", k, k + 1), ("on_output", k + 1)])
-        if k == 1:
-            expected.append(("observer", 2))
+        if (k + 1) % 2 == 0:
+            expected.append(("observer", k + 1))
     assert events == expected
 
 

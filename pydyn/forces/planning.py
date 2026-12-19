@@ -79,20 +79,20 @@ def plan_signature(op_list):
     return tuple(signature)
 
 
-def compile_force_plan(op_list):
-    """Union reads until the next dependency write, independently per provider."""
+def compile_force_plan(op_list, *, effects=None):
+    """Union reads up to the next dependency write, using known effects if supplied."""
     pending = {}
     steps = [{} for _ in op_list]
     for index in reversed(range(len(op_list))):
         op, _ = op_list[index]
-        effects = operator_effects(op)
-        routes = _routed(op, effects)
+        effect = operator_effects(op) if effects is None else effects[index]
+        routes = _routed(op, effect)
         if routes is None:
             pending.clear()
             continue
         # All reads of a declared atomic op precede all its writes.
         for key, (provider, _) in list(pending.items()):
-            if fields_intersect(effects.writes,
+            if fields_intersect(effect.writes,
                                 getattr(provider, 'cache_state_fields', None)):
                 del pending[key]
         for evaluator, provider, props in routes:
