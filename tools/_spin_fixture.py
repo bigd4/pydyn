@@ -25,20 +25,21 @@ def make(kind, empty=False, pair=False):
     else:
         atoms = bulk('Cu',cubic=True)*(2,2,2)
     state = State().from_atoms(atoms)
+    n = state.local.n_owned
     rng = np.random.default_rng(913)
-    state.p = cp.asarray(rng.normal(0,1.,(state.N,3)))
-    moments = cp.asarray(rng.normal(0,1.,(state.N,3)))
+    state.local.p = cp.asarray(rng.normal(0,1.,(n,3)))
+    moments = cp.asarray(rng.normal(0,1.,(n,3)))
     if kind.startswith('tspin'):
-        mask = cp.arange(state.N)%3!=0
+        mask = cp.arange(n)%3!=0
         if empty: mask[:] = False
-        momenta = cp.asarray(rng.normal(0,.2,(state.N,3)))
+        momenta = cp.asarray(rng.normal(0,.2,(n,3)))
         moments[~mask]=0.;momenta[~mask]=0.
-        state.register_extension(CanonicalSpinExtension(moments,momenta,cp.ones(state.N),mask))
-        evaluator = ForceEvaluator.from_model(LandauHeisenbergForceModel(a=.7,b=.1,J=.01,cutoff=3.,neighbor_list=CudaNeighborList(state.N,64,3.)))
+        state.register_extension(CanonicalSpinExtension(moments,momenta,cp.ones(n),mask))
+        evaluator = ForceEvaluator.from_model(LandauHeisenbergForceModel(a=.7,b=.1,J=.01,cutoff=3.,neighbor_list=CudaNeighborList(n,64,3.)))
         ensemble = TSPINNVE(evaluator) if kind=='tspin_nve' else TSPINNVT(.1,evaluator)
     else:
         state.register_extension(SpinExtension(moments))
-        magnetic = HeisenbergForceModel(J=.01,cutoff=3.,neighbor_list=CudaNeighborList(state.N,64,3.))
+        magnetic = HeisenbergForceModel(J=.01,cutoff=3.,neighbor_list=CudaNeighborList(n,64,3.))
         registry = ForceRegistry.from_model(EMTForceModel())
         registry.register([SPIN_TORQUES,MAGNETIC_ENERGY],magnetic)
         evaluator = ForceEvaluator(registry)

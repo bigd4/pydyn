@@ -19,7 +19,13 @@ import sys
 from time import perf_counter
 
 WORKLOADS = ("quiet", "production", "frequent")
-CORE_FIELDS = ("r", "p", "m", "atomic_number", "box", "pbc")
+
+
+def _core_fields(state):
+    """Keep the original NVE fingerprint order independent of checkpoint layout."""
+    atoms = state.local
+    return (("r", atoms.r), ("p", atoms.p), ("m", atoms.m),
+            ("atomic_number", atoms.atomic_number), ("box", state.box), ("pbc", state.pbc))
 
 
 def sha256(path):
@@ -36,8 +42,8 @@ def hash_state(state):
     import numpy as np
 
     result = hashlib.sha256(b"PyDyn-NVE-Angstrom-amu-ps-v1")
-    for name in CORE_FIELDS:
-        field = np.asarray(cp.asnumpy(getattr(state, name)))
+    for name, value in _core_fields(state):
+        field = np.asarray(cp.asnumpy(value))
         result.update(json.dumps([name, field.dtype.str, field.shape]).encode())
         result.update(field.tobytes())
     return result.hexdigest()
@@ -92,7 +98,7 @@ def build_system(args):
         rng = np.random.default_rng(args.seed)
         p = rng.normal(size=(len(atoms), 3)) * np.sqrt(masses * Constants.kB * args.temperature / Constants.mv2_to_e)
         p -= masses * (p.sum(axis=0) / masses.sum())
-        state.p = cp.asarray(p)
+        state.local.p = cp.asarray(p)
     if args.potential == "nep":
         model = NEPForceModel(args.model, library=args.library, neighbor_backend="pydyn")
     elif args.potential == "flash":
@@ -164,8 +170,8 @@ def provenance(args, sim, model):
         "entry": "pydyn.dynamics.Simulation.run", "ensemble": type(sim.ensemble).__name__,
         "execution": "unprepared", "provider": type(model).__name__,
         "model": model_identity(model), "structure_sha256": sha256(args.structure),
-        "initial_state_sha256": hash_state(sim.state), "atoms": sim.state.N,
-        "cell_A": sim.state.box.get().tolist(), "state_dtype": str(sim.state.r.dtype),
+        "initial_state_sha256": hash_state(sim.state), "atoms": sim.state.n_global,
+        "cell_A": sim.state.box.get().tolist(), "state_dtype": str(sim.state.local.r.dtype),
         "momentum_seed_if_missing": args.seed, "temperature_K_if_missing": args.temperature,
         "dt_ps": sim.dt, "skin_A": args.skin, "revision": git("rev-parse", "HEAD"),
         "pydyn_tree": git("rev-parse", "HEAD:pydyn"),
@@ -376,8 +382,7 @@ def measure(args, sim, neighbors, case, diagnostics, trace):
     # Logical device arrays serialized by core_payload. This excludes metadata,
     # incidental transfers and the cost of any intermediate copies.
     output["checkpoint_core_d2h_payload_bytes"] = len(saved) * sum(
-        field.nbytes for name in CORE_FIELDS
-        if isinstance(field := getattr(sim.state, name), cp.ndarray))
+        field.nbytes for _, field in _core_fields(sim.state) if isinstance(field, cp.ndarray))
     return {"output": output, "seconds": elapsed, "ms_per_step": 1000 * elapsed / args.steps,
             "ns_per_day": 86.4 * args.dt * args.steps / elapsed,
             "rebuilds": neighbors.rebuild_count - builds, "final_state_sha256": hash_state(sim.state)}

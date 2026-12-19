@@ -17,7 +17,7 @@ def main():
 
     def assemble():
         state = State().from_atoms(bulk('Cu', 'fcc', a=3.61, cubic=True) * (2, 2, 2))
-        state.p = cp.ones((state.N, 3), dtype=cp.float64)
+        state.local.p = cp.ones((state.local.n_owned, 3), dtype=cp.float64)
         damping = PointwiseOp(PointwiseProgram((
             Store('p', field('p') * exp(-0.2 * timestep())),
         )), label='Example damping')
@@ -35,8 +35,8 @@ def main():
             print(region['cuda_source'])
     reference.run(args.steps)
     compiled.run(args.steps)
-    cp.testing.assert_allclose(reference.state.r, compiled.state.r, rtol=0, atol=1e-13)
-    cp.testing.assert_allclose(reference.state.p, compiled.state.p, rtol=0, atol=1e-13)
+    cp.testing.assert_allclose(reference.state.local.r, compiled.state.local.r, rtol=0, atol=1e-13)
+    cp.testing.assert_allclose(reference.state.local.p, compiled.state.local.p, rtol=0, atol=1e-13)
     print(f'{args.steps} steps: standalone and fused results agree.')
     compiled.prepare(False)
 

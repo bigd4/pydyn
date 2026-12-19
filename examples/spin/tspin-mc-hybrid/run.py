@@ -104,7 +104,7 @@ def main():
             active_mask=active_mask,
         )
     )
-    initial_positions = state.r.copy()
+    initial_positions = state.local.r.copy()
     pair_i, pair_j = simple_cubic_pairs(size)
 
     class FixedPairModel(LandauHeisenbergForceModel):
@@ -156,7 +156,7 @@ def main():
         cp.all(state.spin.spins[~state.spin.active_mask] == 0)
         and cp.all(state.spin.momenta[~state.spin.active_mask] == 0)
     )
-    atomic_change = float(cp.max(cp.abs(state.r - initial_positions)))
+    atomic_change = float(cp.max(cp.abs(state.local.r - initial_positions)))
     thermostat = state.tspin_nh_thermostat
     finite = all(
         bool(cp.all(cp.isfinite(array)))

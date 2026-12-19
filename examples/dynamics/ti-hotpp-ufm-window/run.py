@@ -313,7 +313,7 @@ def main():
 
     metadata = {
         "path": args.path, "window": args.window, "nwin": args.nwin,
-        "lambda": lam, "atoms": state.N,
+        "lambda": lam, "atoms": state.n_global,
         "volume_A3": float(state.volume),
         "structure_sha256": structure_hash,
         "target_model_sha256": model_hash,

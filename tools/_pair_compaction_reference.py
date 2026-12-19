@@ -51,7 +51,7 @@ def mask_minimum_pairs(self, state):
     request = self._request
     if request.image_mode != 'minimum':
         raise ValueError('Declare a minimum-image request before execution')
-    if state.r.dtype != cp.float64 or state.box.dtype != cp.float64:
+    if state.local.r.dtype != cp.float64 or state.box.dtype != cp.float64:
         raise ValueError('Minimum-image pairs require FP64 geometry')
     self.service._prepare(state)
     if request in self.service._pairs:
