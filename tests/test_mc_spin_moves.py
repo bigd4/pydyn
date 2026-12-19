@@ -8,7 +8,7 @@ from pydyn.context import SimulationContext
 from pydyn.forces.evaluator import ForceEvaluator
 from pydyn.forces.landau_heisenberg_force import LandauHeisenbergForceModel
 from pydyn.forces.properties import MAGNETIC_ENERGY
-from pydyn.mc import CanonicalTarget, ForceEvaluatorEnergy, MetropolisSampler
+from pydyn.mc import CanonicalTarget, ForceEvaluatorEnergy, MetropolisSampler, MonteCarlo
 from pydyn.mc.moves import CartesianSpinMove, SpinRotationMove
 from pydyn.state import CanonicalSpinExtension, SpinExtension, State
 
@@ -233,10 +233,9 @@ def test_spin_move_uses_replacement_extension_and_its_active_sites(move):
 
 
 @pytest.mark.parametrize("move_type", [CartesianSpinMove, SpinRotationMove])
-def test_spin_sampler_rebinds_active_sites_on_ase_import(move_type):
-    """Reimport a frame with another magnetic site, keeping the extension.
-    重导入同样大小的帧并保留扩展对象，磁性位点随新帧更新。
-    """
+@pytest.mark.parametrize("load", ["ase", "in_place"])
+def test_spin_sampler_refreshes_active_sites_after_external_load(move_type, load):
+    """Load another magnetic configuration into the initialized sampler."""
     conditions = context_300k()
 
     def frame(sites):
@@ -260,21 +259,76 @@ def test_spin_sampler_rebinds_active_sites_on_ase_import(move_type):
         sampler.initialize(state, conditions)
         return sampler
 
+    def load_frame(target):
+        extension = state.spin
+        if load == "ase":
+            state.from_atoms(target.to_atoms())
+        else:
+            for field in ("spins", "momenta", "inertias", "active_mask"):
+                cp.copyto(getattr(extension, field), getattr(target.spin, field))
+        assert state.spin is extension
+        sampler.synchronize(state, conditions)
+
     state = frame([0])
-    extension = state.spin
     sampler = initialized(state)
     fresh = frame([1])
     control = initialized(fresh)
     before = fresh.spin.spins.copy()
-    state.from_atoms(fresh.to_atoms())
-    assert state.spin is extension
-    sampler.synchronize(state, conditions)
+    load_frame(fresh)
+    assert sampler.attempt_count == 0
+    assert sampler.current_energy == control.current_energy
     assert control.attempt(fresh, conditions)
     assert sampler.attempt(state, conditions)
     cp.testing.assert_array_equal(state.spin.spins, fresh.spin.spins)
     assert not cp.array_equal(state.spin.spins[1], before[1])
     assert sampler.current_energy == control.current_energy
 
-    state.from_atoms(frame([0, 2]).to_atoms())
-    sampler.synchronize(state, conditions)
+    load_frame(frame([0, 2]))
     assert sampler.default_attempts(state) == 2
+
+
+def test_mixed_spin_moves_scan_the_mask_only_at_synchronization(monkeypatch, tmp_path):
+    """Reuse a GPU buffer for a different initial frame, then run many trials."""
+    state = canonical_spin_state()
+    model = LandauHeisenbergForceModel(a=0.2, b=0.1, J=0.0)
+    energy = ForceEvaluatorEnergy(ForceEvaluator.from_model(model), [MAGNETIC_ENERGY])
+    moves = [CartesianSpinMove(0.1), SpinRotationMove(0.4)]
+    sampler = MetropolisSampler(moves, energy, CanonicalTarget(), seed=71)
+    mc = MonteCarlo(state, SimulationContext(target_temp=300.0), sampler)
+    mc.initialize()
+    spin = state.spin
+    for array in (spin.spins, spin.momenta, spin.active_mask):
+        cp.copyto(array, cp.roll(array, 1, axis=0))
+
+    comparisons = rebuilds = 0
+    array_equal, flatnonzero = cp.array_equal, cp.flatnonzero
+
+    def count_comparisons(a, b, *args, **kwargs):
+        nonlocal comparisons
+        if a is spin.active_mask or b is spin.active_mask:
+            comparisons += 1
+        return array_equal(a, b, *args, **kwargs)
+
+    def count_rebuilds(a):
+        nonlocal rebuilds
+        if a is spin.active_mask:
+            rebuilds += 1
+        return flatnonzero(a)
+
+    monkeypatch.setattr(cp, "array_equal", count_comparisons)
+    monkeypatch.setattr(cp, "flatnonzero", count_rebuilds)
+    sampler.synchronize(state, mc.conditions)
+    assert rebuilds == len(moves)
+    sampler.synchronize(state, mc.conditions)
+    assert comparisons == 2 * len(moves)
+    assert rebuilds == len(moves)
+    assert sampler.default_attempts(state) == 3
+    assert sampler.attempt_count == 0
+    at_boundary = comparisons, rebuilds
+    mc.run(12)
+    assert mc.attempt_count == 36
+    assert all(item.attempted > 0 for item in mc.statistics.values())
+    sampler.state_dict(state, mc.conditions)
+    assert (comparisons, rebuilds) == at_boundary
+    cp.testing.assert_array_equal(spin.spins[~spin.active_mask], 0.0)
+    assert mc.save_checkpoint(tmp_path / "mc.npz").exists()

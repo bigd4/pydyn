@@ -859,6 +859,15 @@ provider already caches the trial state. A full-energy rejection reverts and
 invalidates the trial cache. `synchronize()` must be called after an external
 owner such as MD modifies the state.
 
+`MetropolisSampler.synchronize(state, conditions)` calls each move's optional
+`synchronize_state(state, conditions)` before refreshing energy. This hook
+refreshes derived data without drawing random numbers or advancing counters.
+Each magnetic move keeps its own device mask snapshot. At synchronization,
+it checks the mask against that snapshot and rebuilds the active indices if
+the binding or mask changed. The embedded updater synchronizes once per due
+batch. Within a batch, proposals check object identity and reuse the indices
+without scanning the mask.
+
 `MetropolisSampler.state_dict()` serializes the cached energy, and
 `load_state_dict` rejects a restored state whose energy disagrees with it.
 Between embedded MC updates the cache is intentionally stale, so an embedded

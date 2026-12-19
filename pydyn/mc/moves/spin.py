@@ -33,6 +33,7 @@ class _ActiveSites:
         self.spin = _canonical_spin(state)
         self.mask = self.spin.active_mask
         self.indices = _active_indices(self.spin)
+        self.mask_snapshot = self.mask.copy()
 
     def matches(self, state: Any) -> bool:
         # ASE reimport can keep the extension but replace its active mask.
@@ -43,7 +44,33 @@ class _ActiveSites:
         )
 
 
-class CartesianSpinMove:
+class _SpinMove:
+    """Share site selection metadata between synchronization boundaries."""
+
+    _sites: Optional[_ActiveSites] = None
+
+    def validate(self, state: Any, conditions: Any) -> None:
+        """Validate canonical spin storage and cache active host indices."""
+        self._sites = _ActiveSites(state)
+
+    def synchronize_state(self, state: Any, conditions: Any) -> None:
+        """Check mask contents only at the external synchronization boundary."""
+        sites = self._sites
+        if (
+            sites is None
+            or not sites.matches(state)
+            or not cp.array_equal(sites.mask, sites.mask_snapshot)
+        ):
+            self.validate(state, conditions)
+
+    def default_attempts(self, state: Any) -> int:
+        """Use one attempted update per active spin as the natural sweep."""
+        if self._sites is not None and self._sites.matches(state):
+            return int(self._sites.indices.size)
+        return int(_ActiveSites(state).indices.size)
+
+
+class CartesianSpinMove(_SpinMove):
     """Symmetric Gaussian displacement of one full Cartesian spin."""
 
     def __init__(self, width: float, name: str = "spin_cartesian") -> None:
@@ -51,17 +78,6 @@ class CartesianSpinMove:
         if not isinstance(name, str) or not name:
             raise ValueError("name must be a nonempty string")
         self.name = name
-        self._sites: Optional[_ActiveSites] = None
-
-    def validate(self, state: Any, conditions: Any) -> None:
-        """Validate canonical spin storage and cache active host indices."""
-        self._sites = _ActiveSites(state)
-
-    def default_attempts(self, state: Any) -> int:
-        """Use one attempted update per active spin as the natural sweep."""
-        if self._sites is not None and self._sites.matches(state):
-            return int(self._sites.indices.size)
-        return int(_ActiveSites(state).indices.size)
 
     def propose(self, state: Any, conditions: Any, rng: Any) -> PatchProposal:
         """Create a pending single-site Cartesian spin displacement."""
@@ -103,7 +119,7 @@ class CartesianSpinMove:
         }
 
 
-class SpinRotationMove:
+class SpinRotationMove(_SpinMove):
     """Uniformly rotate one spin direction within a spherical cap."""
 
     def __init__(
@@ -115,7 +131,6 @@ class SpinRotationMove:
         if not isinstance(name, str) or not name:
             raise ValueError("name must be a nonempty string")
         self.name = name
-        self._sites: Optional[_ActiveSites] = None
 
     def validate(self, state: Any, conditions: Any) -> None:
         """Validate active, nonzero canonical spins and cache their indices."""
@@ -126,12 +141,6 @@ class SpinRotationMove:
                 "SpinRotationMove cannot rotate an active zero-length spin"
             )
         self._sites = sites
-
-    def default_attempts(self, state: Any) -> int:
-        """Use one attempted rotation per active spin as the natural sweep."""
-        if self._sites is not None and self._sites.matches(state):
-            return int(self._sites.indices.size)
-        return int(_ActiveSites(state).indices.size)
 
     @staticmethod
     def _orthogonal_basis(direction: np.ndarray):
