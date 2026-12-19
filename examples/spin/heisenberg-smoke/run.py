@@ -108,7 +108,7 @@ def get_magnetization(sim):
     """Calculate total magnetization. / 计算总磁化强度。"""
     spin_vector = sim.state.spin.vector
     total_spin = cp.sum(spin_vector, axis=0)
-    magnitude = cp.linalg.norm(total_spin) / sim.state.N
+    magnitude = cp.linalg.norm(total_spin) / sim.state.n_global
     return float(magnitude)
 
 

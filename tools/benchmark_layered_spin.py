@@ -63,7 +63,8 @@ def main():
     cp.cuda.runtime.deviceSynchronize()
     elapsed=time.perf_counter()-start
     args.output.parent.mkdir(parents=True,exist_ok=True)
-    arrays={key:cp.asnumpy(getattr(sim.state,key)) for key in ('r','p','box')}
+    arrays = dict(r=cp.asnumpy(sim.state.local.r), p=cp.asnumpy(sim.state.local.p),
+                  box=cp.asnumpy(sim.state.box))
     arrays.update({name+'.'+key:cp.asnumpy(value) for name,ext in sim.state.iter_extensions()
                    for key,value in vars(ext).items() if isinstance(value,cp.ndarray)})
     np.savez(args.output.with_suffix('.state.npz'),**arrays)
@@ -71,14 +72,14 @@ def main():
     paths=[*list((root/'pydyn/dynamics').rglob('*.py')),*list((root/'pydyn/dynamics').glob('*.so')),
            root/'tools/_spin_fixture.py',Path(__file__)]
     result=dict(ensemble=args.ensemble,backend=args.backend,ms_per_step=1000*elapsed/args.steps,
-        steps=args.steps,warmup=args.warmup,atoms=sim.state.N,temperature=300.,dt=sim.dt,
+        steps=args.steps,warmup=args.warmup,atoms=sim.state.n_global,temperature=300.,dt=sim.dt,
         preparation=report,provider_evaluations={k:v-before.get(k,0) for k,v in provider_calls.items()},
         python_boundaries={k:v-boundaries.get(k,0) for k,v in hybrid.counts.items()} if hybrid else None,
         native_instruction_dispatches=hybrid.program.instruction_dispatches-instructions if hybrid else 0,
         device=torch.cuda.get_device_name(),device_uuid=str(torch.cuda.get_device_properties(0).uuid),
         cupy=cp.__version__,torch=torch.__version__,commit=subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip(),
         package_root=str(root/'pydyn'),sha256={str(p):digest(p) for p in paths},
-        fixture=f'{sim.state.N} Cu sites ({args.fixture}); Heisenberg/Landau; SpinNVT/NPT atomic forces use ASE EMT; no sampling',
+        fixture=f'{sim.state.n_global} Cu sites ({args.fixture}); Heisenberg/Landau; SpinNVT/NPT atomic forces use ASE EMT; no sampling',
         measurement='Wall time; synchronization only at timed interval boundaries; no probes')
     args.output.write_text(json.dumps(result,indent=2)+'\n')
 

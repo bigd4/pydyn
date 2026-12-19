@@ -4,8 +4,10 @@ from contextlib import contextmanager
 
 def separate_geometry_guard(self, state):
     import cupy as cp
+    # The standalone guard oracle also accepts a flat array probe.
+    atoms = getattr(state, "local", state)
     if (self._geometry is None
-            or not bool(cp.array_equal(state.r, self._geometry[0]))
+            or not bool(cp.array_equal(atoms.r, self._geometry[0]))
             or not bool(cp.array_equal(state.box, self._geometry[1]))):
         raise ValueError('Geometry changed without a supported integration notification')
 

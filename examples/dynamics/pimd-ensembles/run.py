@@ -97,7 +97,7 @@ def main():
     )
     sim.initialize()
     print(
-        f"ensemble={args.ensemble} atoms={state.N} beads={args.beads} "
+        f"ensemble={args.ensemble} atoms={state.n_global} beads={args.beads} "
         f"reference_temperature_K={args.temperature:g} dt_fs={args.dt_fs:g} seed={args.seed}"
     )
     if target_stress is not None:

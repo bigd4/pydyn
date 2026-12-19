@@ -312,7 +312,7 @@ class FixedCubicHeisenbergEnergy:
         self.neighbors = cp.asarray(neighbors)
 
     def validate(self, state, conditions):
-        if state.N != self.n_sites:
+        if state.local.n_owned != self.n_sites:
             raise ValueError("state size does not match the cubic topology")
 
     def total_energy(self, state, conditions):
@@ -473,7 +473,7 @@ def reference_energy_checks(size):
     proposal.revert()
     return {
         "size": size,
-        "ground_energy_per_site": ground_energy / state.N,
+        "ground_energy_per_site": ground_energy / state.n_global,
         "expected_single_spin_delta": 6.0 * energy.exchange,
         "local_single_spin_delta": local_delta,
         "full_single_spin_delta": full_delta,
@@ -516,7 +516,7 @@ def run_chain(
     )
 
     state = build_state(size, seed)
-    initial_positions = state.r.copy()
+    initial_positions = state.local.r.copy()
     energy = FixedCubicHeisenbergEnergy(size)
     sampler = MetropolisSampler(
         moves=[SpinRotationMove(theta_max=theta_max)],
@@ -549,7 +549,7 @@ def run_chain(
 
     exact_energy = energy.total_energy(state, driver.conditions)
     energy_error = abs(exact_energy - float(sampler.current_energy))
-    atomic_change = float(cp.max(cp.abs(state.r - initial_positions)))
+    atomic_change = float(cp.max(cp.abs(state.local.r - initial_positions)))
     blocks = block_summaries(
         magnetizations,
         energies,
@@ -577,7 +577,7 @@ def run_checkerboard_chain(
     import cupy as cp
 
     state = build_state(size, seed)
-    initial_positions = state.r.copy()
+    initial_positions = state.local.r.copy()
     energy = FixedCubicHeisenbergEnergy(size)
     sampler = CheckerboardHeisenbergSampler(
         state=state,
@@ -610,7 +610,7 @@ def run_checkerboard_chain(
     maximum_length_error = float(cp.max(length_errors))
     exact_energy = energy.total_energy(state, conditions=None)
     energy_error = abs(exact_energy - float(sampler.current_energy))
-    atomic_change = float(cp.max(cp.abs(state.r - initial_positions)))
+    atomic_change = float(cp.max(cp.abs(state.local.r - initial_positions)))
     blocks = block_summaries(
         magnetizations_host,
         energies_host,

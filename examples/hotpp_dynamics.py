@@ -37,7 +37,7 @@ def main():
     cp.random.seed(args.seed)
     model = torch.load(args.model, map_location='cuda', weights_only=False)
     state = State().from_atoms(read(args.structure))
-    neighbor = VerletCudaNeighborList(state.N,64,float(model.cutoff),skin=args.skin)
+    neighbor = VerletCudaNeighborList(state.local.n_owned,64,float(model.cutoff),skin=args.skin)
     properties = (POTENTIAL_ENERGY,FORCES,VIRIAL) if args.ensemble=='npt' else (POTENTIAL_ENERGY,FORCES)
     provider = OptimizedMiaoForceModel(neighbor,model,runtime_properties=properties)
     evaluator = ForceEvaluator.from_model(provider)

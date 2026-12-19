@@ -55,7 +55,7 @@ cutoff = float(
     else raw_cutoff
 )
 neighbor = VerletCudaNeighborList(
-    state.N,
+    state.local.n_owned,
     args.max_neighbors,
     cutoff,
     skin=args.skin,

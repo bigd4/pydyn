@@ -92,3 +92,38 @@ def test_export_with_runtime_only_then_memcpy_activities(tmp_path):
         """)
     assert cuda_trace(path)["memcpy"] == {
         "HtoD": {"calls": 1, "bytes": 32}, "DtoH": {"calls": 2, "bytes": 12}}
+
+
+def test_fingerprints_follow_same_layout_import_in_original_field_order():
+    """Rebuild an input on the same State handle before comparing two runs.
+    使用同一状态句柄重新导入构型，保留两个历史基线各自的字段顺序。
+    """
+    import hashlib
+    import json
+
+    import numpy as np
+    from ase import Atoms
+    from pydyn import State
+    from tools.benchmark_nve import hash_state
+    from tools.npt_statistics import _initial_hash
+
+    atoms = Atoms("CuAg", positions=[[1., 2., 3.], [3.6, 2., 3.]], cell=[10.] * 3, pbc=True)
+    atoms.set_momenta([[13., 2., 0.], [-13., -2., 0.]])
+    state = State()
+    fingerprints = []
+    for shift in (0., 0.02):
+        atoms.positions[0, 0] += shift
+        state.from_atoms(atoms, momentum_units="pydyn")
+        inputs = dict(r=atoms.positions, p=atoms.get_momenta(), m=atoms.get_masses(),
+                      atomic_number=atoms.numbers, box=atoms.cell.array, pbc=atoms.pbc)
+        nve = hashlib.sha256(b"PyDyn-NVE-Angstrom-amu-ps-v1")
+        for name, value in inputs.items():
+            nve.update(json.dumps([name, value.dtype.str, value.shape]).encode())
+            nve.update(value.tobytes())
+        npt = hashlib.sha256()
+        for name in ("r", "p", "m", "box", "atomic_number", "pbc"):
+            npt.update(inputs[name].tobytes())
+        actual = hash_state(state), _initial_hash(state)
+        assert actual == (nve.hexdigest(), npt.hexdigest())
+        fingerprints.append(actual)
+    assert all(a != b for a, b in zip(*fingerprints))

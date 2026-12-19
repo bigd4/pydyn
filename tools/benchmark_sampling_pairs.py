@@ -142,7 +142,7 @@ def worker(a):
     momenta = rng.normal(size=(len(atoms), 3)) * np.sqrt(atoms.get_masses()[:, None] * Constants.kB * a.temperature / Constants.mv2_to_e)
     # Fixed deterministic initialization for both paths; no claim of exact target temperature.
     momenta -= atoms.get_masses()[:, None] * (momenta.sum(axis=0) / atoms.get_masses().sum())
-    state.p = cp.asarray(momenta)
+    state.local.p = cp.asarray(momenta)
     raw = json.loads(a.sampling_config.read_text())
     numbers = tuple(map(int, atoms.numbers))
     if 'atomic_numbers' in raw and tuple(raw['atomic_numbers']) != numbers:

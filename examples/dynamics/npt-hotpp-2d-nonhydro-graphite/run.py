@@ -108,7 +108,7 @@ def main():
     )
 
     neighbor_list = CudaNeighborList(
-        state.N,
+        state.local.n_owned,
         args.max_neighbors,
         args.cutoff,
     )
@@ -152,7 +152,7 @@ def main():
     sim.finalize()
     final_box = cp.asnumpy(state.box)
 
-    print(f"atoms={state.N}, layers={args.layers}, steps={args.steps}")
+    print(f"atoms={state.n_global}, layers={args.layers}, steps={args.steps}")
     print("initial box:")
     print(initial_box)
     print("final box:")

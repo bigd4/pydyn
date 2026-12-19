@@ -120,7 +120,7 @@ def main():
     errors = []
     for reference in read(run/"dump.xyz", index=":"):
         ensemble.step(state, context, 0.001)
-        delta = cp.asnumpy(state.r)-reference.positions
+        delta = cp.asnumpy(state.local.r)-reference.positions
         frac = delta @ np.linalg.inv(atoms.cell.array)
         delta -= np.rint(frac) @ atoms.cell.array
         errors.append(float(np.max(abs(delta))))

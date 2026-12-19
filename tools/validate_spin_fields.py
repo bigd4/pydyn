@@ -62,7 +62,7 @@ def packet(provider, state):
 def ase_oracle(model, state, cutoff, dtype=torch.float32):
     """Original eager forward on fresh inputs and independent ASE neighbors."""
     from ase import Atoms
-    atoms = Atoms(numbers=cp.asnumpy(state.atomic_number), positions=cp.asnumpy(state.r),
+    atoms = Atoms(numbers=cp.asnumpy(state.local.atomic_number), positions=cp.asnumpy(state.local.r),
                   cell=cp.asnumpy(state.box), pbc=cp.asnumpy(state.pbc))
     i, j, shifts = neighbor_list('ijS', atoms, cutoff, self_interaction=False)
     def tensor(value, kind=dtype):
@@ -71,8 +71,8 @@ def ase_oracle(model, state, cutoff, dtype=torch.float32):
             'idx_i': tensor(i, torch.int64), 'idx_j': tensor(j, torch.int64),
             'coordinate': tensor(atoms.positions), 'offset': tensor(shifts @ atoms.cell.array),
             'spin': tensor(cp.asnumpy(state.spin.spins)).requires_grad_(True),
-            'n_atoms': tensor([state.N], torch.int64), 'n_edges': tensor([len(i)], torch.int64),
-            'batch': tensor(np.zeros(state.N), torch.int64),
+            'n_atoms': tensor([len(atoms)], torch.int64), 'n_edges': tensor([len(i)], torch.int64),
+            'batch': tensor(np.zeros(len(atoms)), torch.int64),
             'cell': tensor(atoms.cell.array).reshape(1, 3, 3),
             'scaling': torch.eye(3, device='cuda', dtype=dtype).reshape(1, 3, 3),
             'volume': tensor([float(state.volume)]),
@@ -88,7 +88,7 @@ def short_sib(provider, initial, steps=4):
     if not 1 <= steps <= 8:
         raise ValueError('This validation entry accepts 1..8 SIB steps')
     state = initial.copy()
-    nominal, geometry = state.spin.magnitude.copy(), state.r.copy()
+    nominal, geometry = state.spin.magnitude.copy(), state.local.r.copy()
     op = SIBSpinOp(ForceEvaluator.from_model(provider), alpha_t=ALPHA)
     cp.random.seed(SEED)
     for _ in range(steps):
@@ -96,7 +96,7 @@ def short_sib(provider, initial, steps=4):
         cp.testing.assert_array_equal(state.spin.magnitude, nominal)
         assert bool(cp.isfinite(state.spin.spins).all())
         cp.testing.assert_array_equal(state.spin.spins[nominal == 0], cp.zeros_like(state.spin.spins[nominal == 0]))
-    cp.testing.assert_array_equal(state.r, geometry)
+    cp.testing.assert_array_equal(state.local.r, geometry)
     active = nominal > .01
     error = float(cp.max(cp.abs(cp.linalg.norm(state.spin.vector[active], axis=1) - 1))) if bool(active.any()) else 0.
     if error > 1e-12:

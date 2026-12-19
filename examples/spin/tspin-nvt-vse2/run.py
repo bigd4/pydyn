@@ -150,7 +150,7 @@ def main():
             active_mask=active_mask,
         )
     )
-    initial_positions = state.r.copy()
+    initial_positions = state.local.r.copy()
 
     neighbor_list = CudaNeighborList(len(atoms), 60, 6.0)
     model = MiaoForceModel(
@@ -266,7 +266,7 @@ def main():
     inactive_zero = bool(cp.all(state.spin.spins[inactive] == 0)) and bool(
         cp.all(state.spin.momenta[inactive] == 0)
     )
-    positions_fixed = bool(cp.array_equal(state.r, initial_positions))
+    positions_fixed = bool(cp.array_equal(state.local.r, initial_positions))
     ferromagnetic, in_plane_ferromagnetic = classify_order(
         final["alignment"],
         final["in_plane"],

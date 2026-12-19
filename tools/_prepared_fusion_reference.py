@@ -40,8 +40,8 @@ def supported(config, state, barostat, forces=None):
     if (type(config) is not BarostatConfig or 'rate_tensor' in vars(config)
             or not config.components or config.components != tuple(c for c in ('x','y','z') if c in config.components)):
         return False
-    n=state.N;count=len(config.components)
-    specs=[(state.r,(n,3)),(state.p,(n,3)),(state.m,(n,)),(state.box,(3,3)),
+    n=state.local.n_owned;count=len(config.components)
+    specs=[(state.local.r,(n,3)),(state.local.p,(n,3)),(state.local.m,(n,)),(state.box,(3,3)),
            (barostat.box_p,(count,)),(barostat.W,(count,))]
     if forces is not None:specs.append((forces,(n,3)))
     return n>0 and all(type(a) is cp.ndarray and a.dtype==cp.float64 and a.shape==shape
@@ -53,8 +53,8 @@ def flow(config,state,barostat,forces,dtp,dtr):
     axes=[config.components.index(a) if a in config.components else -1 for a in ('x','y','z')]
     coefficients=cp.empty(12,dtype=cp.float64)
     _COEFFICIENTS((1,),(32,),(barostat.box_p,barostat.W,*(np.int32(a) for a in axes),
-        np.int32(len(config.components)),np.int64(state.N),np.float64(dtp),np.float64(dtr),coefficients))
-    return _FLOW(state.p,state.r,forces,state.m,coefficients,dtp,dtr,Constants.e_to_mv2)
+        np.int32(len(config.components)),np.int64(state.n_global),np.float64(dtp),np.float64(dtr),coefficients))
+    return _FLOW(state.local.p,state.local.r,forces,state.local.m,coefficients,dtp,dtr,Constants.e_to_mv2)
 
 
 _TYPES=(nhc.MTTKNPTBarostatOp,nhc.NoseHooverChainThermostatOp,npt.BoxMomentumOp,
@@ -83,7 +83,8 @@ def compile_fragment(sim):
     # Compile/launch on unrelated small arrays. Never evaluate a real force,
     # mutate real state, or commit any sampling history during preparation.
     from types import SimpleNamespace
-    dummy=SimpleNamespace(N=2,r=cp.zeros((2,3)),p=cp.zeros((2,3)),m=cp.ones(2),box=cp.eye(3))
+    from pydyn.state import State
+    dummy=State(r=cp.zeros((2,3)),p=cp.zeros((2,3)),m=cp.ones(2),box=cp.eye(3))
     chain=SimpleNamespace(box_p=cp.zeros_like(barostat.box_p),W=cp.ones_like(barostat.W))
     flow(config,dummy,chain,cp.zeros((2,3)),.001,.002)
     cp.cuda.get_current_stream().synchronize()
@@ -98,5 +99,5 @@ def compile_fragment(sim):
         if outputs is None:
             momentum._apply_forces(state,context,dtp,result[FORCES]);position.apply(state,context,position_dt)
             return
-        state.p,state.r=outputs
+        state.local.p,state.local.r=outputs
     return apply
