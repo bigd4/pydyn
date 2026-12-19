@@ -426,6 +426,14 @@ python examples/spin/llg-vse2/run.py 300 --steps 20
 构造器关键字保持不变，例如 `State(r=r, p=p, m=m, atomic_number=z)`。
 [驱动器检查点](#保存与续跑完整任务)也保留原字段名。
 
+**自定义扩展更名。** `State.register_extension()` 检查实际注册名的首段
+（`name=` 优先于 `descriptor`）。`atom`、`system` 和 `local` 是保留命名空间，
+带点的名称如 `atom.anchor` 也受此限制。发生冲突时，注册接口在修改状态前
+抛出 `ValueError` 并提示更名。若牵引点扩展原名为 `atom`，可改用 `tip` 注册，
+并同步更新扩展查询、力模型依赖、算子声明和缓存失效调用。
+用 `tip.position` 表示牵引点位置，`atom.position` 仍表示 `state.local.r`。
+详见[弹簧示例](developer_manual_zh.md#状态扩展)。
+
 **保存快照。** 同一驱动器中的 `sim.state` 对象保持不变。借用的 `state.local`、
 数组和切片仅在本次回调或本次公开访问期间有效。每次进入回调，以及每次
 `run()`、`step()`、`prepare()`、清除计划、恢复存档、替换数组或重新绑定后，

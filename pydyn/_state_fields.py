@@ -77,6 +77,9 @@ CACHE_FIELDS = {key: field for field in CORE_FIELDS
                 for key in (field.field_id, field.name, field.path)}
 CACHE_ALIASES = {key: field.name for key, field in CACHE_FIELDS.items()}
 CACHE_ROOTS = frozenset(CACHE_ALIASES.values())
+# Reserve the first segment of every dotted core ID and storage path.
+# An extension slot there would give the same dependency key two owners.
+CORE_FIELD_NAMESPACES = frozenset(key.partition(".")[0] for key in CACHE_FIELDS if "." in key)
 
 
 @lru_cache(maxsize=256)
@@ -86,7 +89,7 @@ def _canonical_effects(fields):
     for name in fields:
         field = CACHE_FIELDS.get(name)
         if field is None:
-            if not name or name.startswith(("atom.", "system.", "local.")):
+            if not name or ("." in name and name.partition(".")[0] in CORE_FIELD_NAMESPACES):
                 return None
             ordered[name] = name  # Extension slot or an extension subfield.
         else:

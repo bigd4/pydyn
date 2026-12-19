@@ -897,7 +897,12 @@ Rules:
   existing State data, methods or properties. Registration failures leave the
   registry unchanged. Re-registering an existing extension name replaces it;
   removing an unregistered name is a no-op and cannot delete core State fields.
-- Register through `state.register_extension(extension)`.
+- `state.register_extension(extension)` uses `extension.descriptor` unless
+  you override it with `name=`. The first segment of the registered name
+  cannot be `atom`, `system` or `local`, even in a dotted name such as
+  `atom.anchor`. PyDyn derives these namespaces from the physical IDs and
+  access paths in `CORE_FIELDS`. On conflict, registration leaves `State`
+  unchanged and raises `ValueError` asking you to rename the extension.
 - Implement `copy()` so cached states and copied states are independent.
 - Implement `configure_same_as(other)` so caches and reused simulations can
   detect incompatible configurations.
@@ -913,6 +918,23 @@ spin = state.get_extension("spin", required=True)
 ```
 
 `required=True` raises with a useful message if the extension is absent.
+
+**Migrating an extension.** If a spring's anchor used the slot `atom`,
+register it as `state.register_extension(anchor, name="tip")` before building
+the simulation. Update all slot references, including operator `reads` and
+`modifies` where applicable. The force model should look up the anchor with
+`state.get_extension("tip", required=True)`. In the model, declare both
+dependencies with `cache_state_fields = frozenset({"atom.position", "tip.position"})`.
+The core ID `atom.position` still identifies `state.local.r`. After moving
+the anchor by 0.05 Å along x between runs, report the change to `tip.position`.
+For a custom extension the driver may conservatively invalidate other cached results too.
+
+```python
+sim.run(1)
+sim.state.get_extension("tip", required=True).position[0] += 0.05
+sim.invalidate_caches({"tip.position"})
+sim.run(1)
+```
 
 Fixed-spin temperature uses the direction-based estimator implemented by
 `SpinExtension.get_spin_temperature`; `SpinMTTKNPT` delegates to it, including

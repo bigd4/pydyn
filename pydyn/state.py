@@ -11,7 +11,7 @@ import math
 from typing import Optional, Dict, Any, Literal, Union, overload
 import cupy as cp
 import numpy as np
-from ._state_fields import CORE_FIELDS, PERSISTENT_FIELDS
+from ._state_fields import CORE_FIELDS, CORE_FIELD_NAMESPACES, PERSISTENT_FIELDS
 from .constants import Constants
 from ase import Atoms, units
 
@@ -131,8 +131,10 @@ class State:
 
         Raises:
             ValueError: If extension is None, the name is invalid, or the name
-                conflicts with a core attribute. Existing extensions may be replaced.
-                / 扩展为空、名称无效或与核心属性冲突时抛出；允许替换已注册扩展。
+                conflicts with a core attribute or field namespace. Existing
+                extensions may be replaced.
+                / 扩展为空、名称无效或与核心属性或字段命名空间冲突时抛出。
+                允许替换已注册扩展。
         """
         if extension is None:
             raise ValueError("Extension cannot be None")
@@ -144,6 +146,12 @@ class State:
             )
         if name.startswith("_"):
             raise ValueError("Extension name cannot use a reserved private name")
+        namespace = name.partition(".")[0]
+        if namespace in CORE_FIELD_NAMESPACES:
+            raise ValueError(
+                f"Extension name {name!r} uses reserved State field namespace {namespace!r}. "
+                "Rename the descriptor or pass a different name to register_extension()."
+            )
         if name not in self._extensions and (
             name in _RETIRED_FIELDS
             or name in vars(self)

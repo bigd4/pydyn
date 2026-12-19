@@ -171,6 +171,9 @@
 - Use the [architecture specification](docs/architecture.md) for cross-module refactoring contracts. Cite affected section IDs in the tracking issue and PR. Keep the [Chinese specification](docs/architecture_zh.md) aligned when contracts change.
 - For P07 and distributed work, use `state.local` for owned atom fields and `state.local.n_owned` on one or more GPUs. Keep `state.n_global` and `state.box` global. Exclude model ghost slots from owned counts and avoid top-level atom aliases. Bind scope before initialization or restore. Preserve it through fallback and plan clearing. Keep single-GPU execution independent of communication setup.
 - Keep retired top-level State field names unavailable for assignment and extension registration. Resolve observer paths on the live owner. Short operator and force dependency keys and NPZ field names do not imply State attributes. Keep the driver's State handle stable. Reacquire fields and slices in each callback and after driving, preparation, clearing, restore or rebinding. Track atoms by ID across migration even at equal row counts.
+- Reserve the namespaces derived from dotted core field IDs and storage paths.
+  Reject extension names with a reserved first segment before binding the slot
+  or attribute. A cache dependency must have one unambiguous owner.
 - Declare direct State reads and writes with the physical IDs in
   `pydyn._state_fields`. Resolve compatible spellings through the same table.
   Aggregate `reads` and `modifies` separately in first-use order. A single

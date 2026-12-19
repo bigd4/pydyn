@@ -436,6 +436,16 @@ center and input slot counts when sizing model buffers. Keep the original
 constructor keywords, for example `State(r=r, p=p, m=m, atomic_number=z)`.
 [Driver checkpoints](#save-and-resume-a-complete-run) keep the same field names.
 
+**Renaming custom extensions.** `State.register_extension()` checks the
+first segment of the registered name (`name=` overrides `descriptor`).
+The namespaces `atom`, `system` and `local` are reserved, including dotted
+names such as `atom.anchor`. On conflict, registration leaves the state
+unchanged and raises `ValueError` asking you to rename the extension.
+If your anchor was named `atom`, register it as `tip` and update lookups,
+force dependencies, operator declarations and cache invalidation calls.
+Use `tip.position` for the anchor and `atom.position` for `state.local.r`.
+See the [spring example](developer_manual.md#state-extensions).
+
 **Keeping a snapshot.** A driver keeps the same `sim.state` object. Borrow
 `state.local`, arrays and slices only for the current callback or public
 access. Reacquire them on every callback and after each `run()`, `step()`,

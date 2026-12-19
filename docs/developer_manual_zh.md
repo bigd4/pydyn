@@ -724,7 +724,11 @@ amu·Å/ps。`CheckpointFrame.to_atoms()` 导出时除以同一因子。
 - 扩展名必须为非空字符串，不得以 `_` 开头或覆盖 State 的数据、方法、属性。
   注册失败不修改注册表；重复注册已有扩展名会替换扩展；删除未注册名称为空操作，
   不会删除 State 核心字段。
-- 通过 `state.register_extension(extension)` 注册。
+- `state.register_extension(extension)` 默认使用 `extension.descriptor`，
+  可用 `name=` 指定其他名称。实际注册名的首段不能是 `atom`、`system` 或
+  `local`，带点的名称如 `atom.anchor` 也受此限制。PyDyn 从 `CORE_FIELDS`
+  中的物理标识和访问路径自动派生这些保留命名空间。发生冲突时，注册接口在
+  修改 `State` 前抛出 `ValueError` 并提示更名。
 - 实现 `copy()`，使缓存状态与复制状态相互独立。
 - 实现 `configure_same_as(other)`，使缓存和复用的模拟能够检测不兼容配置。
 - 对于动态辅助变量，将配置元数据与动态变量分开存储。例如，
@@ -738,6 +742,22 @@ spin = state.get_extension("spin", required=True)
 ```
 
 若扩展不存在，`required=True` 会抛出包含有用信息的异常。
+
+**迁移扩展。** 若弹簧的牵引点原先使用 `atom` 槽位，请在构造模拟前改用
+`state.register_extension(anchor, name="tip")` 注册。同步更新所有槽位引用，
+包括引用该扩展的算子 `reads` 和 `modifies` 声明。力模型通过
+`state.get_extension("tip", required=True)` 获取牵引点，并用
+`cache_state_fields = frozenset({"atom.position", "tip.position"})`
+声明对两个位置的依赖。核心标识 `atom.position` 仍指向 `state.local.r`。
+在两段运行之间将牵引点沿 x 方向移动 0.05 Å 后，通知驱动 `tip.position` 已变化。
+对于自定义扩展，驱动可能保守地同时清除其他缓存结果。
+
+```python
+sim.run(1)
+sim.state.get_extension("tip", required=True).position[0] += 0.05
+sim.invalidate_caches({"tip.position"})
+sim.run(1)
+```
 
 定长自旋温度使用 `SpinExtension.get_spin_temperature` 的方向矢量估计式；
 `SpinMTTKNPT` 委托给该实现，并复用分母接近零时的处理。对于只依赖方向的
