@@ -81,10 +81,12 @@ These defaults are a short-run starting point, not universal production settings
 - `--ensemble npt --pressure-gpa 0 --t-tau-ps 0.1 --p-tau-ps 1`: MTTK with coupled `xyz` cell and energy/force/virial graph.
 
 Keep `torch.set_float32_matmul_precision("highest")`, FP64 PyDyn geometry, and a
-full directed neighbor list with the model's physical cutoff. Skin affects
-candidate reuse, not the potential cutoff. Runtime properties are fixed at graph
-construction; NPT must include virial. Notify `simulation.invalidate_caches()`
-after external state edits, and copy outputs retained across evaluations.
+full directed neighbor list with the model's physical cutoff. When building
+a `VerletCudaNeighborList`, pass `state.local.n_owned` as its first argument.
+Skin affects candidate reuse. The potential cutoff stays fixed. Select
+runtime properties at graph construction and include virial for NPT.
+Notify `simulation.invalidate_caches()` after external state edits, and
+copy outputs retained across evaluations.
 
 Validate a <=256-atom structure with:
 
@@ -324,11 +326,12 @@ should return persistent changed fields from `update()`, such as `{"r"}` or
 `{"spin.spins"}`. Return an empty set for no change; an omitted declaration
 refreshes conservatively. Built-in MC updaters report accepted move changes.
 
-After writing arrays outside Simulation, notify caches before the next step:
+After writing arrays outside the simulation, notify the caches before
+the next step. Both `{"local.r"}` and the short label `{"r"}` identify a position change.
 
 ```python
-sim.state.r[0, 0] += 0.01
-sim.invalidate_caches({"r"})
+sim.state.local.r[0, 0] += 0.01
+sim.invalidate_caches({"local.r"})
 # Unknown changes or model parameters not represented in cache keys:
 sim.invalidate_caches()
 ```
@@ -412,20 +415,46 @@ python examples/spin/llg-vse2/run.py 300 --steps 20
 
 ### State
 
-Use `state.local` for the atom rows owned by this GPU. It holds positions
-`r` (Å), momenta `p` (amu·Å/ps), masses `m` (amu) and atomic numbers
-`atomic_number`. Use `state.local.n_owned` to size atom arrays and
-`state.n_global` for whole-system normalization. These read-only counts
-agree on one GPU. The cell `state.box` (Å), periodic flags `state.pbc`
-and extensions such as spins and thermostats remain on `State`.
+Read and write the atoms owned by this GPU through `state.local`. The cell
+`state.box` (Å), periodic flags `state.pbc` and extensions such as spins and
+thermostats remain on `State`.
 
-Reacquire `state.local` and its arrays on callback entry and after
-`run()`, `step()`, preparation, clearing, array replacement or restore.
-Keep history with `state.local.r.copy()` or `state.copy()`. After editing
-coordinates between runs, call `sim.invalidate_caches({"local.r"})`.
-The integration branch temporarily forwards `state.r`, `state.p`, `state.m`,
-`state.atomic_number` and `state.N`. Use the new paths in new code.
-Constructor keyword arguments and NPZ field names are unchanged.
+**Migrating scripts.** Reading or assigning a removed top-level attribute
+raises `AttributeError`. Update callbacks and custom operators too.
+
+| Removed attribute on `State` | Current access | Meaning |
+| --- | --- | --- |
+| `r` | `state.local.r` | Positions in Å |
+| `p` | `state.local.p` | Momenta in amu·Å/ps |
+| `m` | `state.local.m` | Masses in amu |
+| `atomic_number` | `state.local.atomic_number` | Atomic numbers |
+| `N` | `state.local.n_owned` | Number of rows for atom arrays and neighbor lists |
+| `N` | `state.n_global` | Total atom count for whole-system normalization |
+
+Both counts are read-only and agree on one GPU. Use the model's own
+center and input slot counts when sizing model buffers. Keep the original
+constructor keywords, for example `State(r=r, p=p, m=m, atomic_number=z)`.
+[Driver checkpoints](#save-and-resume-a-complete-run) keep the same field names.
+
+**Keeping a snapshot.** A driver keeps the same `sim.state` object. Borrow
+`state.local`, arrays and slices only for the current callback or public
+access. Reacquire them on every callback and after each `run()`, `step()`,
+`prepare()`, plan clearing, restore, array replacement or rebinding.
+This also applies to `backend="auto"`. Old CuPy or DLPack views may still
+be readable after the storage has changed. This callback copies the first
+atom's position while the view is current.
+
+```python
+history = []
+
+def record_first_atom(sim):
+    history.append((sim.step_count, sim.state.local.r[0].copy()))
+
+sim.attach(record_first_atom, interval=100)
+```
+
+Use `state.copy()` to copy the state and its extensions independently.
+After editing coordinates between runs, call `sim.invalidate_caches({"local.r"})`.
 
 If you register one spin extension as both `spin` and `moments`, then
 `branch = state.copy()` gives the branch its own extension. Both
@@ -939,10 +968,11 @@ CUDA, the initializer draws from CuPy's global stream and each PILE-L operator
 draws its generator's seed from that stream. The operator owns the subsequent
 draws, so trajectories can differ from older global-stream runs with the same seed.
 
-Bead coordinates and momenta have shape `(P, N, 3)`. Store each atom's ring
-in a common unwrapped image. The public `state.r` and `state.p` are bead
-means. The initializer samples internal modes and momenta at the requested
-temperature. Use `Thermal(sim).kinetic_energy` for the physical kinetic
+Bead coordinates and momenta have shape `(P, state.local.n_owned, 3)`.
+Store each atom's ring in a common unwrapped image. The public
+`state.local.r` and `state.local.p` are the means over beads. The initializer
+samples internal modes and momenta at the requested temperature.
+Use `Thermal(sim).kinetic_energy` for the physical kinetic
 estimator and `Thermal(sim).centroid_kinetic_energy` for the instantaneous
 energy of the centroid momenta. Check convergence in bead count and timestep
 for the observable of interest. Full estimator output also includes
@@ -1229,7 +1259,9 @@ Common observers:
 - `TableLogger`: tab-separated scalar log file.
 - `ConsoleLogger`: scalar log to stdout.
 - `HistoryRecorder`: in-memory scalar history for diagnostics and tests.
-- `StateValidator`: raises on NaN or Inf in selected state fields.
+- `StateValidator` raises on NaN or Inf. Its `fields` are attribute paths
+  relative to `sim.state`, with defaults `("local.r", "local.p", "box")`.
+  Use these paths when selecting fields explicitly.
 - `TrajectoryWriter`: append atomic configurations to an ASE-supported file.
 - `CheckpointWriter`: overwrite a single-frame checkpoint.
 
@@ -1239,7 +1271,7 @@ Example:
 from pydyn import TableLogger, TrajectoryWriter, StateValidator
 
 observers = [
-    StateValidator(fields=("r", "p", "box"), interval=1),
+    StateValidator(fields=("local.r", "local.p", "box"), interval=1),
     TableLogger(
         "outputs/log.txt",
         {
@@ -1459,7 +1491,7 @@ class ScaleMomentum(Operator):
     modifies = ("p",)
 
     def apply(self, state, context, dt):
-        state.p *= 0.99
+        state.local.p *= 0.99
 
 register_pointwise(
     ScaleMomentum,
@@ -1617,8 +1649,15 @@ that reference.
 
 [中文](user_manual_zh.md#保存与续跑完整任务)
 
-A supported driver saves its completed state to one `.npz` file. Create a fresh
-driver with the same scientific configuration, then call
+A supported driver saves its completed state to one `.npz` file. The move to
+`state.local` keeps the core field names and units in driver NPZ v1 and v2.
+The driver uses v2 when saving physical model history and v1 otherwise.
+Offline frame names such as `frame.positions` and `frame.momenta` are unchanged.
+
+To roll back, use the previous PyDyn version with its matching script and
+last trusted checkpoint. Keep that file separate when trying the new version.
+
+Create a fresh driver with the same scientific configuration, then call
 `driver.restore_checkpoint(path)` before initialization, preparation or execution.
 Keep the normal initializers in the constructor. Restore uses the saved state and
 skips the startup initializers. Omit the restore call for a fresh run.

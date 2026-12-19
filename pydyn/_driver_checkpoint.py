@@ -117,11 +117,11 @@ def validate_core(state, saved):
             expected = np.asarray(expected)
         if (not isinstance(data, np.ndarray) or expected is None
                 or expected.shape != data.shape or expected.dtype != data.dtype):
-            raise ValueError(f"Checkpoint State.{name} layout differs")
+            raise ValueError(f"Checkpoint State.{field.path} layout differs")
         if field.match_on_restore:
-            require_match(data, copy_payload(expected), f"State.{name}")
+            require_match(data, copy_payload(expected), f"State.{field.path}")
         if not np.isfinite(data).all():
-            raise ValueError(f"Nonfinite checkpoint State.{name}")
+            raise ValueError(f"Nonfinite checkpoint State.{field.path}")
     return devices
 
 

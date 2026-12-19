@@ -1,5 +1,7 @@
 """Public driver checkpoints must publish atom fields to the current owner."""
 
+import re
+
 import cupy as cp
 import numpy as np
 import pytest
@@ -13,9 +15,9 @@ from tests.test_checkpoint_frame import make_emt_driver
 
 def _fields(state):
     atoms = state.local
-    assert atoms.n_owned == state.n_global == state.N == len(atoms.r)
-    for name in ("r", "p", "m", "atomic_number"):
-        assert getattr(atoms, name) is getattr(state, name), name
+    assert atoms.n_owned == state.n_global == len(atoms.r)
+    assert len(atoms.m) == len(atoms.atomic_number) == atoms.n_owned
+    assert atoms.p is None or len(atoms.p) == atoms.n_owned
     return (atoms.r, atoms.p, atoms.m, atoms.atomic_number, state.box, state.pbc)
 
 
@@ -76,7 +78,8 @@ def test_incompatible_structure_rejected_before_publication(tmp_path, field):
     owner = state.local
     original = _fields(state)
     before = [value.copy() for value in original]
-    with pytest.raises(ValueError, match=rf"State\.{field}"):
+    expected_path = "State.pbc" if field == "pbc" else f"State.local.{field}"
+    with pytest.raises(ValueError, match=re.escape(expected_path)):
         fresh.restore_checkpoint(path)
     assert fresh.step_count == 0 and state.local is owner
     for actual, previous, expected in zip(_fields(state), original, before):

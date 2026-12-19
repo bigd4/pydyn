@@ -60,7 +60,7 @@ NEP 驻留循环与普通 Python 读取分别使用独立的引擎。`SharedNeig
 内部搜索路径在 GPU 上把 AoS 坐标转换并周期性包裹为 SoA。CuPy 输出视图保留 engine 所有者，
 在模型对象销毁或原子数变化后，旧视图仍保持有效；同一 engine 的下次求值会覆盖力。
 原生 virial 顺序 `xx yy zz xy xz yz yx zx zy` 转为完整笛卡尔张量。
-普通调用以 N、坐标、盒子、元素和 PBC 的精确快照缓存完整 E/F/virial，
+普通调用以模型输入行数、坐标、盒子、元素和 PBC 的精确快照缓存完整 E/F/virial，
 不依赖 context；动量和偏置历史变化不使物理势失效，几何/元素原位编辑须失效。
 固定盒子的 fresh 调用复用元数据。
 `invalidate_results()` 同时清除结果与静态绑定，保留 GPU 分配。
@@ -381,7 +381,7 @@ PIMD MTK 在为 `trajectory_seed` 包装初始化器列表之前检查是否缺�
 - 不要返回诸如 `"energy"` 的临时属性名称；应使用 `POTENTIAL_ENERGY` 或
   `MAGNETIC_ENERGY`。
 
-最小力模型：
+这个最小力模型接收 `State`，读取 `state.local.r`，用短名称 `"r"` 声明缓存依赖。
 
 ```python
 import cupy as cp
@@ -407,9 +407,9 @@ class HarmonicForce(ForceModel):
             return
 
         if FORCES in properties:
-            self.results[FORCES] = -self.k * state.r
+            self.results[FORCES] = -self.k * state.local.r
         if POTENTIAL_ENERGY in properties:
-            self.results[POTENTIAL_ENERGY] = 0.5 * self.k * cp.sum(state.r**2)
+            self.results[POTENTIAL_ENERGY] = 0.5 * self.k * cp.sum(state.local.r**2)
         if VIRIAL in properties:
             self.results[VIRIAL] = cp.zeros((3, 3), dtype=float)
 ```
@@ -447,16 +447,16 @@ DPA4C 是限定版本的适配器，要求 Torch 2.11.0 / CUDA 12.8。升级时�
 全量失效也必须清除无 State 依赖的 provider 结果。
 通过 evaluator 计算发生异常时清除失败 provider 的结果，不发布部分输出。
 
-精确快照只复制声明字段，比较值、shape、dtype、设备、扩展类型、`N` 和参数键，
+精确快照只复制声明字段，比较值、shape、dtype、设备、扩展类型、模型输入行数和参数键，
 不使用数值容差。扩展字段写作 `spin.spins` 等属性路径；context 字段是 context
 属性名。legacy 自旋方向、模长和完整磁矩在修改通知中属于同一失效域，
 `spin.momenta` 独立。参数键可含标量、数组和嵌套 list/tuple/dict；参数或权重未纳入键时，
 更改后必须显式调用 `sim.invalidate_caches()`，编译模型权重变更应重建 provider。
 动能、kinetic virial 和完整 conserved energy 仍按当前动量与扩展状态组装。
 
-优化 Verlet 自己保存独立力数组，并检查 provider 身份、`N` 和参数键；它要求
-geometry-only、无约束和无 hook。外部原地修改几何后调用
-`sim.invalidate_caches({"r"})`，同时通知积分器和 provider。
+优化 Verlet 自己保存独立力数组，并检查 provider 身份、`state.local.n_owned` 和参数键。
+它要求力仅依赖几何，且无约束和 hook。在外部修改坐标后调用
+`sim.invalidate_caches({"local.r"})`，同时通知积分器和 provider。
 
 `OptimizedMiaoForceModel` 与 `DPA4CForceModel` 支持构造参数
 `publish_fresh_cache=False`。开启后 fresh 成功即保存精确快照供普通读取复用；
@@ -489,7 +489,7 @@ MC proposal 的 `metadata["changed_fields"]` 仅在接受并 commit 后汇总到
 变胞与显式失效。默认安全检查可在 `every`/`delay` 调度允许复用之前提前重建。
 
 offset 是 FP64 CuPy 数组，满足
-`edge = state.r[j] - state.r[i] + offset`；`last_image_shifts` 提供相应的
+`edge = state.local.r[j] - state.local.r[i] + offset`；`last_image_shifts` 提供相应的
 整数镜像。消费者必须根据自身累加约定选择全表或半表。checkpoint 不保存邻居缓存，
 因此恢复运行时应调用 `invalidate("restart")`。
 
@@ -562,8 +562,9 @@ amu·Å/ps。`CheckpointFrame.to_atoms()` 导出时除以同一因子。
 ## State 核心字段
 
 `pydyn._state_fields.CORE_FIELDS` 只描述字段。稳定标识和版本定义物理含义。
-`path` 从当前 `State` 解析，六个持久化字段的 `name` 仍是原 NPZ 键。
-临时别名只在集成分支生效，与下表的路径共用同一存储。
+`path` 从当前 `State` 解析。通过 `state.local` 读写原子字段。
+访问已移除的顶层属性会引发 `AttributeError`。注册扩展时这些名称仍为保留名。
+替代方式见[脚本迁移表](user_manual_zh.md#状态)。
 
 | 字段标识（版本 1） | 访问路径 | 轴顺序 | 单位 |
 | --- | --- | --- | --- |
@@ -578,15 +579,27 @@ amu·Å/ps。`CheckpointFrame.to_atoms()` 导出时除以同一因子。
 `State._bind_core` 为构造、ASE 导入、MD 恢复预检和三个驱动的恢复发布建立
 新的 `LocalAtoms` 容器。预检暂存的浅副本不写入原容器。绑定时使用已有数组，
 不额外复制。同布局替换不改变 `state.local.n_owned`，单卡上的
-`state.n_global` 直接读取该计数。模型输入容量不参与计数。缓存通知在过渡期
-将 `local.r` 等路径映射到现有短名称，未知路径仍保守失效。
+`state.n_global` 直接读取该计数。本地数组按归属原子数分配，全体系归一化使用原子总数。
+模型使用各自的中心数和输入槽数，边界副本不计入归属原子数。
 
+`CACHE_FIELDS` 和 `CACHE_ALIASES` 将依赖名和路径映射到同一字段。
+算子和力提供者仍可用 `"r"`、`"p"` 等短名称声明依赖。依赖原子总数时声明
+`"n_global"`，已移除的 `"N"` 不再参与映射。遇到未知修改仍保守失效。
+`BeadView` 等扁平的模型输入保留自己的数组和表示本次求值行数的 `N`。
+
+保留 `State` 原有的构造器关键字。驱动器 NPZ v1 和 v2 按各持久化字段的 `name`
+存储数据，六个键仍为 `r`、`p`、`m`、`atomic_number`、`box` 和 `pbc`。
 原子总数由单卡布局确定，不单独写入 NPZ。初始化前动量可以为空，
 周期性标志可以是主机端元数据。现有 NPZ 单位表省略无量纲字段。
 离线读帧程序无需 GPU 库即可导入这些描述。
+回退时请一起恢复原代码、配套脚本和对应存档。
 
-在使用时通过 `field.read(state)` 获取当前值。准备执行、替换数组、
-清除执行计划或恢复存档后须重新读取。需要保留历史时应独立复制。
+保持同一驱动器内的 `State` 对象身份不变。使用时解析 `state.local`，
+通过 `field.read(state)` 获取当前值。每次进入回调，以及每次 `run()`、`step()`、
+准备、清除计划、恢复存档、替换数组或重新绑定后，重新获取所有者、数组和切片。
+`backend="auto"` 也遵循此规则。旧的 CuPy 和 DLPack 视图可能指向已复用的存储。
+在访问有效期内用 `.copy()` 或 `State.copy()` 保留历史。
+
 模块导入时从 `r`、`box`、`atomic_number` 和 `pbc` 确定几何依赖，
 常规力求值不遍历描述表。在配置或存档边界，`extension_owners(state)`
 按对象身份对当前注册名分组。注册发生变化后须重新分组。
@@ -601,8 +614,7 @@ amu·Å/ps。`CheckpointFrame.to_atoms()` 导出时除以同一因子。
 `RESIDENT_FIELDS` 排除可作为主机元数据的周期标志。每个扩展的数组只
 绑定一次，同时保留全部槽位与对象的对应关系。若同布局的 ASE 导入替换了
 `state.local`，则在导入数组或清除计划并解除绑定前重新确定当前所有者。
-力缓存快照通过 `CACHE_FIELDS` 从两种字段写法找到同一个当前值。
-珠子视图等扁平的模型输入仍提供自己的数组。
+力缓存快照通过 `CACHE_FIELDS` 从本地字段的两种写法找到同一个当前值。
 
 ## 状态扩展
 
@@ -649,7 +661,7 @@ spin = state.get_extension("spin", required=True)
 - [atomic-fire](../examples/minimize/atomic-fire/README.md)
 - [spin-fire-vse2](../examples/minimize/spin-fire-vse2/README.md)
 
-`AtomDOF.set_x` 和 `CellDOF.set_x` 可将 `state.r` / `state.box` 替换为输入
+`AtomDOF.set_x` 和 `CellDOF.set_x` 可将 `state.local.r` / `state.box` 替换为输入
 坐标的视图。旧数组引用和 DLPack 视图不会跟随替换。提供器必须重新读取当前数组，
 并在存储身份或布局改变时重建视图及捕获执行；调用方不可假设最小化各步之间几何
 缓冲区身份不变。
@@ -727,14 +739,14 @@ old/new 信息。所有热力学项都应留在 move 外部；非对称 proposal
 proposal-density ratio。新的 target 可独立在 `log_weight_ratio` 中加入化学势、
 压力、Jacobian 或其他系综项。
 
-原子位移 move 可以使用同一事务机制 patch `state.r` 的一行，但必须使力和邻居
+原子位移 move 可以使用同一事务机制 patch `state.local.r` 的一行，但必须使力和邻居
 缓存失效，并保持元素种类、动量和所有 extension 不变。元素交换必须明确质量、
-电荷、按元素索引参数、动量和 extension 数据策略；只改变 `atomic_number` 不是
-有效实现。
+电荷、按元素索引参数、动量和 extension 数据策略。只改变 `state.local.atomic_number`
+会遗漏这些处理。
 
 插入/删除和 GCMC 需要单独设计 `StateTopologyEditor`。它必须同步 resize 所有
-核心数组，让每个 extension 声明插入/删除行为，重建邻居/力缓存，支持变化 `N`
-的 observer 和 checkpoint，并保存完整的被删除粒子记录以便回滚。target 和
+核心数组，让每个 extension 声明插入/删除行为，重建邻居/力缓存，让 observer 和 checkpoint
+支持原子数变化，并保存完整的被删除粒子记录以便回滚。target 和
 proposal 还必须加入化学势、体积、粒子数因子与 proposal 概率。不得用固定行
 patch 类伪装 GCMC。
 
@@ -760,7 +772,8 @@ GPU 热路径中应避免每个 proposal 都进行全数组验证或 host 同步
 - `TableLogger`：用于标量文本日志。
 - `ConsoleLogger`：用于终端诊断。
 - `HistoryRecorder`：用于测试。
-- `StateValidator`：用于 NaN/Inf 检查。
+- `StateValidator` 从 `sim.state` 按实际属性路径检查 NaN/Inf，
+  默认路径为 `("local.r", "local.p", "box")`。算子和缓存的短名称不适用于这里。
 - `TrajectoryWriter`：用于 ASE 轨迹输出。
 - `CheckpointWriter`：用于最新状态的检查点输出。
 
@@ -907,7 +920,7 @@ PIMD MTK 控压系综在入口检查系综和算子的求力路由，并拒绝�
 
 压缩为正的应力乘以体积等于 `K_c + (W_sum - G_sum)/P`。`K_c` 是质心动能维里，`W_sum` 是逐珠维里之和，`G_sum = Σ (r_b - r_c) ⊗ F_b` 对珠和原子求和。估计量与活塞驱动使用同一分子项。受控目标为静态时扣除外功梯度，随时间变化时扣除瞬时目标应力乘以体积。若受控法向轴集合 `A` 非空，每个受控法向加上 `sum(K_c[a,a] for a in A) / (len(A) * N)`，再对耦合轴的驱动取平均。剪切分量取对称的非对角应力。单珠时位移项为零。
 
-珠初始化完成后，将各活塞质量设为 `W_i = P * N * kB * T_ref * tau_i**2`（eV ps²）。运行初始化器之前，可以只声明珠数。创建或接纳活塞之前，须确认两个珠数组的形状均为 `(P, State.N, 3)`。重新采样已有活塞的环时，须在抽取随机数或写入采样结果之前，将实际采样温度与活塞绑定的参考温度核对。环已设定 `T_ref` 时使用该值，否则取热浴的初始参考温度。两种情况下，活塞热浴链的质量均取决于热浴的初始参考温度。热浴目标变化时保留绑定的参考惯量。复制状态时保留活塞来源，并在公开驱动入口、速度或珠初始化器写入前校验。经典普通与自旋 NPT 均须执行该检查。行列式、周期子空间、受控分量耦合及外功均复用共享 MTK 校验。回归覆盖首次控压产生的晶胞变化、多珠应力与活塞驱动、复制活塞的兼容性。
+珠初始化完成后，用 `N = state.n_global` 计算各活塞质量 `W_i = P * N * kB * T_ref * tau_i**2`（eV ps²）。运行初始化器之前，可以只声明珠数。创建或接纳活塞之前，须确认两个珠数组的形状均为 `(P, state.local.n_owned, 3)`。重新采样已有活塞的环时，须在抽取随机数或写入采样结果之前，将实际采样温度与活塞绑定的参考温度核对。环已设定 `T_ref` 时使用该值，否则取热浴的初始参考温度。两种情况下，活塞热浴链的质量均取决于热浴的初始参考温度。热浴目标变化时保留绑定的参考惯量。复制状态时保留活塞来源，并在公开驱动入口、速度或珠初始化器写入前校验。经典普通与自旋 NPT 均须执行该检查。行列式、周期子空间、受控分量耦合及外功均复用共享 MTK 校验。回归覆盖首次控压产生的晶胞变化、多珠应力与活塞驱动、复制活塞的兼容性。
 
 `PIMDMTKNPH` 沿用同一算子顺序，省去两个 PILE-L 半步。首尾两个半步仍积分 Nosé–Hoover 活塞链。
 解析后的目标温度和受控应力恒定时，以 eV 报告 `H_RP/P + K_piston + E_chain + W_ext`。
@@ -1305,7 +1318,7 @@ class ScaleMomentum(Operator):
     required_extensions = ()
 
     def apply(self, state, context, dt):
-        state.p *= 0.99
+        state.local.p *= 0.99
 
 register_pointwise(
     ScaleMomentum,
@@ -1330,7 +1343,7 @@ class CustomMomentumOp(Operator):
 
     def apply(self, state, context, dt):
         # 保留无法由当前 IR 表达的自定义逻辑。
-        state.p = state.p.copy() * 0.99
+        state.local.p = state.local.p.copy() * 0.99
 ```
 
 若无法准确声明修改字段，使用 `modifies = None`，它表示未知修改，不等于空元组。该边界阻断属性预取，调用前后完整失效提供者结果；随后检查计划结构、导入允许的数组替换，再继续下一条原生指令。具有未知修改的算子保留位置和晶胞几何通知。提供者必须支持结果失效，否则不建立这种局部混合计划。

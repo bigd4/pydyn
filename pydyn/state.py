@@ -11,9 +11,15 @@ import math
 from typing import Optional, Dict, Any, Literal, Union, overload
 import cupy as cp
 import numpy as np
-from ._state_fields import PERSISTENT_FIELDS
+from ._state_fields import CORE_FIELDS, PERSISTENT_FIELDS
 from .constants import Constants
 from ase import Atoms, units
+
+
+_RETIRED_FIELDS = {
+    field.name: f"state.{field.path}" for field in CORE_FIELDS if field.owner == "state.local"
+}
+_RETIRED_FIELDS["N"] = "state.local.n_owned for owned rows or state.n_global for the total"
 
 
 class LocalAtoms:
@@ -102,42 +108,12 @@ class State:
         """On one GPU all atoms belong to this layout."""
         return self._local.n_owned
 
-    # Temporary forwarding for the State integration branch only (P07a5).
-    @property
-    def N(self) -> int:
-        return self.n_global
-
-    @property
-    def r(self):
-        return self._local.r
-
-    @r.setter
-    def r(self, value):
-        self._local.r = value
-
-    @property
-    def p(self):
-        return self._local.p
-
-    @p.setter
-    def p(self, value):
-        self._local.p = value
-
-    @property
-    def m(self):
-        return self._local.m
-
-    @m.setter
-    def m(self, value):
-        self._local.m = value
-
-    @property
-    def atomic_number(self):
-        return self._local.atomic_number
-
-    @atomic_number.setter
-    def atomic_number(self, value):
-        self._local.atomic_number = value
+    def __setattr__(self, name: str, value: Any) -> None:
+        # An assignment to a retired name would otherwise create a detached
+        # attribute and silently leave the live simulation arrays unchanged.
+        if name in _RETIRED_FIELDS:
+            raise AttributeError(f"State.{name} was removed. Use {_RETIRED_FIELDS[name]}.")
+        super().__setattr__(name, value)
 
     def register_extension(self, extension: Any, name: Optional[str] = None) -> None:
         """Register an extension with validation.
@@ -169,7 +145,8 @@ class State:
         if name.startswith("_"):
             raise ValueError("Extension name cannot use a reserved private name")
         if name not in self._extensions and (
-            name in vars(self)
+            name in _RETIRED_FIELDS
+            or name in vars(self)
             or any(name in cls.__dict__ for cls in type(self).__mro__)
         ):
             raise ValueError(f"Extension name '{name}' conflicts with a State attribute")

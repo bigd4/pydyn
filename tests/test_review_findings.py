@@ -98,7 +98,7 @@ def test_berendsen_bounds_scale_before_sqrt(mock_state, ratio, dt, expected):
 
 
 @pytest.mark.parametrize("name", [
-    "r", "p", "box", "N", "copy", "volume", "_extensions", "__dict__",
+    "local", "n_global", "box", "pbc", "copy", "volume", "_extensions", "__dict__",
 ])
 def test_extension_name_collision_preserves_state(mock_state, name):
     before = getattr(mock_state, name)
@@ -111,6 +111,15 @@ def test_extension_name_collision_preserves_state(mock_state, name):
         cp.testing.assert_array_equal(after, before)
     else:
         assert after is before or after == before
+
+
+@pytest.mark.parametrize("name", ["r", "p", "m", "atomic_number", "N"])
+def test_extension_cannot_reintroduce_retired_atom_attributes(mock_state, name):
+    extension = SimpleNamespace(descriptor=name)
+    with pytest.raises(ValueError, match="conflict|reserved"):
+        mock_state.register_extension(extension)
+    assert list(mock_state.iter_extensions()) == []
+    assert not hasattr(mock_state, name)
 
 
 @pytest.mark.parametrize("name", [5, [], "", "  ", "_private"])
@@ -155,7 +164,9 @@ def test_failed_extension_assignment_preserves_registry(replace_existing):
         assert not state.has_extension("plugin")
 
 
-@pytest.mark.parametrize("name", ["r", "p", "N", "_extensions", "copy", "absent"])
+@pytest.mark.parametrize("name", [
+    "local", "n_global", "box", "pbc", "_extensions", "copy", "absent",
+])
 def test_removing_unregistered_extension_does_not_remove_core_state(mock_state, name):
     before = dict(vars(mock_state))
     mock_state.remove_extension(name)

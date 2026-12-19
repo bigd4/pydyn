@@ -51,31 +51,29 @@ class StateField:
         return value
 
 
-# Keep the driver NPZ field order. Only the integration branch retains
-# top-level aliases. The single-GPU count is reconstructed from the layout.
+# Keep the driver NPZ field order. The single-GPU count comes from the layout.
 _POSITION = StateField("atom.position", "r", "angstrom", ("atom", "cartesian"),
-                       geometry=True, owner="state.local", aliases=("r",))
+                       geometry=True, owner="state.local")
 CORE_FIELDS = (
     _POSITION,
     StateField("atom.momentum", "p", "amu*angstrom/ps", ("atom", "cartesian"),
-               owner="state.local", aliases=("p",), layout_if_absent=_POSITION),
+               owner="state.local", layout_if_absent=_POSITION),
     StateField("atom.mass", "m", "amu", ("atom",),
-               owner="state.local", aliases=("m",), match_on_restore=True),
+               owner="state.local", match_on_restore=True),
     StateField("atom.atomic_number", "atomic_number", "1", ("atom",), geometry=True,
-               owner="state.local", aliases=("atomic_number",), match_on_restore=True),
+               owner="state.local", match_on_restore=True),
     StateField("system.cell", "box", "angstrom", ("cell_vector", "cartesian"), geometry=True),
     StateField("system.periodicity", "pbc", "1", ("cell_vector",), geometry=True,
                host_metadata=True, match_on_restore=True),
-    StateField("system.atom_count", "n_global", "1", (), persistent=False, aliases=("N",)),
+    StateField("system.atom_count", "n_global", "1", (), persistent=False),
 )
 PERSISTENT_FIELDS = tuple(field for field in CORE_FIELDS if field.persistent)
 RESIDENT_FIELDS = tuple(field for field in PERSISTENT_FIELDS if not field.host_metadata)
 GEOMETRY_FIELDS = frozenset(field.name for field in CORE_FIELDS if field.geometry)
-# Existing operators and providers use short dependency names until P07a4.
-# Map only the declared spellings so that unknown paths stay conservative.
-CACHE_FIELDS = {key: field for field in CORE_FIELDS for key in (field.path, *field.aliases)}
-CACHE_ALIASES = {key: field.aliases[0] if field.aliases else field.name
-                 for key, field in CACHE_FIELDS.items()}
+# Operators and providers can declare a short dependency key or a live path.
+# Resolve both on the declared owner, independently of State attribute aliases.
+CACHE_FIELDS = {key: field for field in CORE_FIELDS for key in (field.name, field.path)}
+CACHE_ALIASES = {key: field.name for key, field in CACHE_FIELDS.items()}
 CACHE_ROOTS = frozenset(CACHE_ALIASES.values())
 
 
