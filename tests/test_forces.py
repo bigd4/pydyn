@@ -47,7 +47,7 @@ class SimpleForceModel(ForceModel):
             return
         array_module = cp
         if FORCES in properties:
-            self.results[FORCES] = array_module.ones_like(state.r) * 0.1
+            self.results[FORCES] = array_module.ones_like(state.local.r) * 0.1
         if POTENTIAL_ENERGY in properties:
             self.results[POTENTIAL_ENERGY] = 10.0
 
@@ -79,7 +79,7 @@ class IncompleteForceModel(ForceModel):
         if not should_compute:
             return
         if FORCES in properties:
-            self.results[FORCES] = cp.ones_like(state.r)
+            self.results[FORCES] = cp.ones_like(state.local.r)
 
 
 class TestForceProperties:
@@ -329,7 +329,7 @@ class TestForceModelResultCaching:
         model.compute(mock_state, context, properties=[FORCES])
 
         state2 = mock_state.copy()
-        state2.atomic_number[0] = 29
+        state2.local.atomic_number[0] = 29
 
         assert model.need_compute(state2, context, [FORCES]) is True
 
@@ -349,9 +349,9 @@ class TestForceModelResultCaching:
     ):
         """Canonical momenta must not invalidate a spin-potential result."""
         spin = CanonicalSpinExtension(
-            cp.ones((mock_state.N, 3)),
-            cp.zeros((mock_state.N, 3)),
-            cp.ones(mock_state.N),
+            cp.ones((mock_state.local.n_owned, 3)),
+            cp.zeros((mock_state.local.n_owned, 3)),
+            cp.ones(mock_state.local.n_owned),
         )
         mock_state.register_extension(spin)
         model = MiaoForceModel.__new__(MiaoForceModel)
@@ -376,7 +376,7 @@ class TestForceModelResultCaching:
     def test_spin_miao_cache_invalidates_geometry_inputs(self, mock_state, field):
         """Geometry changes must invalidate spin-potential results."""
         mock_state.register_extension(
-            CanonicalSpinExtension(cp.ones((mock_state.N, 3)), inertias=1.0)
+            CanonicalSpinExtension(cp.ones((mock_state.local.n_owned, 3)), inertias=1.0)
         )
         model = MiaoForceModel.__new__(MiaoForceModel)
         ForceModel.__init__(model)
@@ -387,9 +387,10 @@ class TestForceModelResultCaching:
         context = SimulationContext()
 
         assert model.need_compute(mock_state, context, [MAGNETIC_FORCES]) is True
-        model.results[MAGNETIC_FORCES] = cp.zeros((mock_state.N, 3))
+        model.results[MAGNETIC_FORCES] = cp.zeros((mock_state.local.n_owned, 3))
 
-        getattr(mock_state, field)[0, 0] += 1.0
+        array = mock_state.local.r if field == "r" else mock_state.box
+        array[0, 0] += 1.0
         assert model.need_compute(mock_state, context, [MAGNETIC_FORCES]) is True
 
 
@@ -515,7 +516,7 @@ class TestForceModelProperties:
         """Test that begin_compute reuses cached matching results."""
         model = SimpleForceModel()
         model.begin_compute(mock_state, SimulationContext(), [FORCES])
-        model.results[FORCES] = cp.ones_like(mock_state.r)
+        model.results[FORCES] = cp.ones_like(mock_state.local.r)
 
         properties, should_compute = model.begin_compute(
             mock_state, SimulationContext(), [FORCES]
@@ -663,9 +664,9 @@ class TestLandauHeisenbergForceModel:
                 return super()._neighbor_pairs(state)
 
         spin = CanonicalSpinExtension(
-            cp.ones((mock_state.N, 3)),
-            cp.zeros((mock_state.N, 3)),
-            cp.ones(mock_state.N),
+            cp.ones((mock_state.local.n_owned, 3)),
+            cp.zeros((mock_state.local.n_owned, 3)),
+            cp.ones(mock_state.local.n_owned),
         )
         mock_state.register_extension(spin)
         model = CountingLandauHeisenbergForceModel()
@@ -681,7 +682,7 @@ class TestLandauHeisenbergForceModel:
         model.compute(mock_state, context, [MAGNETIC_FORCES])
         assert model.evaluations == 2
 
-        mock_state.r[0, 0] += 1.0
+        mock_state.local.r[0, 0] += 1.0
         model.compute(mock_state, context, [MAGNETIC_FORCES])
         assert model.evaluations == 3
 
@@ -726,7 +727,7 @@ class TestLandauHeisenbergForceModel:
     def test_rejects_legacy_direction_only_spin_state(self, mock_state):
         """A lossy legacy spin representation must not enter this Hamiltonian."""
         mock_state.register_extension(
-            SpinExtension(cp.asarray([[1.0e-6, 0.0, 0.0]] * mock_state.N))
+            SpinExtension(cp.asarray([[1.0e-6, 0.0, 0.0]] * mock_state.local.n_owned))
         )
         model = LandauHeisenbergForceModel(a=2.0, b=0.0, J=0.0)
 
@@ -737,8 +738,8 @@ class TestLandauHeisenbergForceModel:
         """Direct model calls must not return one magnetic force per spin only."""
         mock_state.register_extension(
             CanonicalSpinExtension(
-                cp.ones((mock_state.N - 1, 3)),
-                inertias=cp.ones(mock_state.N - 1),
+                cp.ones((mock_state.local.n_owned - 1, 3)),
+                inertias=cp.ones(mock_state.local.n_owned - 1),
             )
         )
         model = LandauHeisenbergForceModel(
@@ -1077,7 +1078,7 @@ class TestLandauHeisenbergForceModel:
             model.delta_energy(state, proposal, SimulationContext(), MAGNETIC_ENERGY)
         assert counter.calls == 1
 
-        state.r[3] = cp.asarray([3.0, 5.0, 0.0])
+        state.local.r[3] = cp.asarray([3.0, 5.0, 0.0])
         proposal = self._spin_delta_proposal(state, 0, cp.asarray([0.9, 0.0, 0.0]))
         model.delta_energy(state, proposal, SimulationContext(), MAGNETIC_ENERGY)
         assert counter.calls == 2
@@ -1209,11 +1210,11 @@ class TestLandauHeisenbergForceModel:
 
     def test_local_delta_returns_none_for_non_spin_proposal(self, mock_state):
         mock_state.register_extension(
-            CanonicalSpinExtension(cp.ones((mock_state.N, 3)), inertias=1.0)
+            CanonicalSpinExtension(cp.ones((mock_state.local.n_owned, 3)), inertias=1.0)
         )
         proposal = PatchProposal(
             mock_state,
-            [ArrayPatch(mock_state.r, 0, mock_state.r[0].copy(), cp.ones(3))],
+            [ArrayPatch(mock_state.local.r, 0, mock_state.local.r[0].copy(), cp.ones(3))],
             metadata={"domain": "atomic_position", "site": 0},
         )
 
@@ -1229,7 +1230,7 @@ class TestLandauHeisenbergForceModel:
 
     def test_local_delta_skips_revalidating_full_spin_arrays(self, mock_state, monkeypatch):
         mock_state.register_extension(
-            CanonicalSpinExtension(cp.ones((mock_state.N, 3)), inertias=1.0)
+            CanonicalSpinExtension(cp.ones((mock_state.local.n_owned, 3)), inertias=1.0)
         )
         model = LandauHeisenbergForceModel(a=1.0, b=0.5, J=0.0)
         model.compute(mock_state, SimulationContext(), [MAGNETIC_ENERGY])
@@ -1266,7 +1267,7 @@ class TestLandauHeisenbergForceModel:
 class TestForceEvaluator:
     @pytest.mark.parametrize("properties", [None, [FORCES]])
     def test_fresh_falls_back_to_ordinary_provider(self, mock_state, properties):
-        model = PropertyForceModel({FORCES: lambda state: cp.ones_like(state.r)})
+        model = PropertyForceModel({FORCES: lambda state: cp.ones_like(state.local.r)})
         model.implemented_properties = [FORCES]
         evaluator = ForceEvaluator.from_model(model)
         results = evaluator.compute_fresh(mock_state, SimulationContext(), properties)
@@ -1277,7 +1278,7 @@ class TestForceEvaluator:
         class FreshModel(IncompleteForceModel):
             def compute_fresh(self, state, context, properties=None):
                 self.requested = properties
-                self.results = {FORCES: cp.ones_like(state.r)}
+                self.results = {FORCES: cp.ones_like(state.local.r)}
 
         model = FreshModel()
         evaluator = ForceEvaluator(ForceRegistry({FORCES: model, VIRIAL: model}))
@@ -1305,7 +1306,7 @@ class TestForceEvaluator:
     """Test routing force properties to one or more providers."""
 
     def test_from_model_creates_default_registry(self, mock_state):
-        model = PropertyForceModel({FORCES: lambda state: cp.ones_like(state.r)})
+        model = PropertyForceModel({FORCES: lambda state: cp.ones_like(state.local.r)})
         evaluator = ForceEvaluator.from_model(model)
 
         assert isinstance(evaluator, ForceEvaluator)
@@ -1318,22 +1319,22 @@ class TestForceEvaluator:
         )
 
         assert model.calls == [[FORCES]]
-        assert bool(cp.allclose(results[FORCES], cp.ones_like(mock_state.r)))
+        assert bool(cp.allclose(results[FORCES], cp.ones_like(mock_state.local.r)))
 
     def test_validate_properties_accepts_explicitly_registered_properties(self):
-        model = PropertyForceModel({FORCES: lambda state: cp.ones_like(state.r)})
+        model = PropertyForceModel({FORCES: lambda state: cp.ones_like(state.local.r)})
         evaluator = ForceEvaluator(ForceRegistry({FORCES: model}))
 
         evaluator.validate_properties([FORCES])
 
     def test_validate_properties_accepts_default_model_without_declared_properties(self):
-        model = PropertyForceModel({SPIN_TORQUES: lambda state: cp.ones_like(state.r)})
+        model = PropertyForceModel({SPIN_TORQUES: lambda state: cp.ones_like(state.local.r)})
         evaluator = ForceEvaluator.from_model(model)
 
         evaluator.validate_properties([SPIN_TORQUES])
 
     def test_validate_properties_reads_instance_declared_properties(self):
-        model = PropertyForceModel({SPIN_TORQUES: lambda state: cp.ones_like(state.r)})
+        model = PropertyForceModel({SPIN_TORQUES: lambda state: cp.ones_like(state.local.r)})
         model.implemented_properties = [SPIN_TORQUES]
         evaluator = ForceEvaluator.from_model(model)
 
@@ -1359,10 +1360,10 @@ class TestForceEvaluator:
 
     def test_routes_properties_to_different_models(self, mock_state):
         force_model = PropertyForceModel(
-            {FORCES: lambda state: cp.ones_like(state.r)}
+            {FORCES: lambda state: cp.ones_like(state.local.r)}
         )
         spin_model = PropertyForceModel(
-            {SPIN_TORQUES: lambda state: cp.ones_like(state.r) * 2}
+            {SPIN_TORQUES: lambda state: cp.ones_like(state.local.r) * 2}
         )
         registry = ForceRegistry(
             {
@@ -1382,12 +1383,12 @@ class TestForceEvaluator:
         assert SPIN_TORQUES in results
         assert force_model.calls == [[FORCES]]
         assert spin_model.calls == [[SPIN_TORQUES]]
-        assert bool(cp.allclose(results[SPIN_TORQUES], cp.ones_like(mock_state.r) * 2))
+        assert bool(cp.allclose(results[SPIN_TORQUES], cp.ones_like(mock_state.local.r) * 2))
 
     def test_groups_properties_for_the_same_model(self, mock_state):
         model = PropertyForceModel(
             {
-                FORCES: lambda state: cp.ones_like(state.r),
+                FORCES: lambda state: cp.ones_like(state.local.r),
                 VIRIAL: lambda state: cp.eye(3),
             }
         )
@@ -1407,7 +1408,7 @@ class TestForceEvaluator:
     def test_compute_returns_only_requested_results(self, mock_state):
         model = PropertyForceModel(
             {
-                FORCES: lambda state: cp.ones_like(state.r),
+                FORCES: lambda state: cp.ones_like(state.local.r),
                 VIRIAL: lambda state: cp.eye(3),
             }
         )
@@ -1424,16 +1425,16 @@ class TestForceEvaluator:
 
     def test_momentum_op_accepts_force_registry(self, mock_state):
         model = PropertyForceModel(
-            {FORCES: lambda state: cp.ones_like(state.r) * 0.1}
+            {FORCES: lambda state: cp.ones_like(state.local.r) * 0.1}
         )
         registry = ForceRegistry({FORCES: model})
         op = MomentumOp(ForceEvaluator(registry))
-        p0 = mock_state.p.copy()
+        p0 = mock_state.local.p.copy()
 
         op.apply(mock_state, SimulationContext(), dt=0.5)
 
         assert model.calls == [[FORCES]]
-        assert not bool(cp.allclose(mock_state.p, p0))
+        assert not bool(cp.allclose(mock_state.local.p, p0))
 
     def test_missing_property_without_default_model_raises(self, mock_state):
         evaluator = ForceEvaluator(ForceRegistry({}))
@@ -1456,7 +1457,7 @@ class TestForceEvaluator:
             )
 
     def test_compute_rejects_missing_result_from_one_provider(self, mock_state):
-        force_model = PropertyForceModel({FORCES: lambda state: cp.ones_like(state.r)})
+        force_model = PropertyForceModel({FORCES: lambda state: cp.ones_like(state.local.r)})
         virial_model = IncompleteForceModel()
         evaluator = ForceEvaluator(
             ForceRegistry({FORCES: force_model, VIRIAL: virial_model})

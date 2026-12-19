@@ -63,7 +63,7 @@ def reject_other_table(args, checkpoint):
     """A restart script accidentally selects a different radial approximation."""
     sim, model = trajectory(args, "inline" if args.radial_table == "off" else "off")
     change(sim)
-    before = [getattr(sim.state, k).get() for k in ("r", "p", "box")]
+    before = (sim.state.local.r.get(), sim.state.local.p.get(), sim.state.box.get())
     try:
         sim.restore_checkpoint(checkpoint)
     except ValueError as exc:
@@ -71,8 +71,8 @@ def reject_other_table(args, checkpoint):
             raise
         if sim.step_count or sim.time or model.evaluation_count or list(sim.state.iter_extensions()):
             raise RuntimeError("Changed the fresh simulation before rejecting the table") from exc
-        for name, data in zip(("r", "p", "box"), before):
-            np.testing.assert_array_equal(getattr(sim.state, name).get(), data)
+        for array, data in zip((sim.state.local.r, sim.state.local.p, sim.state.box), before):
+            np.testing.assert_array_equal(array.get(), data)
         return str(exc)
     raise RuntimeError("Accepted an incompatible radial approximation")
 
@@ -102,7 +102,7 @@ def run(args):
         i, j, _ = view.find_neighbor(sim.state)
         images = image_digest(cp.asnumpy(i), cp.asnumpy(j), cp.asnumpy(view.last_image_shifts))
         np.savez(out / f"{leg}-{sim.step_count}.npz", **values, pressure=cp.asnumpy(pressure),
-                 images=images, edges=len(i), z=cp.asnumpy(sim.state.atomic_number))
+                 images=images, edges=len(i), z=cp.asnumpy(sim.state.local.atomic_number))
 
     sim.attach(observe, interval=STRIDE)
     info = dict(flash=flash_info(model), torch=str(torch.__version__), cupy=cp.__version__,

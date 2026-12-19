@@ -6,6 +6,7 @@ import numbers
 import cupy as cp
 import numpy as np
 
+from .._state_fields import model_atoms
 from .libneighbor import NeighborList as _CudaNeighborBackend
 
 
@@ -117,9 +118,10 @@ class CudaNeighborList:
 
     def _validate_state(self, state):
         """Reject incompatible states and unsupported periodic small cells."""
-        if state.N != self.N:
+        _, n_centers = model_atoms(state)
+        if n_centers != self.N:
             raise ValueError(
-                f"CudaNeighborList atom count is {self.N}, but state.N is {state.N}"
+                f"CudaNeighborList atom count is {self.N}, but the input has {n_centers} rows"
             )
 
         box32 = cp.asarray(state.box, dtype=cp.float32)
@@ -173,9 +175,10 @@ class CudaNeighborList:
         """Run one CUDA search with the currently allocated capacity."""
         h = box.transpose(1, 0).reshape(-1).tolist()
         self.nb.update_box(h, state.pbc[0], state.pbc[1], state.pbc[2])
-        x = state.r[:, 0].astype(cp.float32)
-        y = state.r[:, 1].astype(cp.float32)
-        z = state.r[:, 2].astype(cp.float32)
+        atoms, _ = model_atoms(state)
+        x = atoms.r[:, 0].astype(cp.float32)
+        y = atoms.r[:, 1].astype(cp.float32)
+        z = atoms.r[:, 2].astype(cp.float32)
         # libneighbor launches on CUDA's legacy default stream. It must wait
         # for coordinates produced on a nonblocking CuPy stream.
         stream = cp.cuda.get_current_stream()

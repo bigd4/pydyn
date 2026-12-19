@@ -35,7 +35,7 @@ def values(provider, state):
 
 def oracle(state, bonds=BONDS, normals=NORMALS, J=.001, D0=.00055):
     """Independent CPU scalar triple products, no provider helper reuse."""
-    r, s = cp.asnumpy(state.r), cp.asnumpy(state.spin.vector)
+    r, s = cp.asnumpy(state.local.r), cp.asnumpy(state.spin.vector)
     mu = cp.asnumpy(state.spin.magnitude)
     result, energy = np.zeros_like(s), 0.
     for (i, j), normal in zip(bonds, normals):
@@ -105,7 +105,7 @@ def test_o3_axial_spin_and_polar_normal(reflection):
     if (np.linalg.det(q) < 0) != reflection:
         q[:, 0] *= -1
     transformed = state.copy()
-    transformed.r = state.r @ cp.asarray(q.T)
+    transformed.local.r = state.local.r @ cp.asarray(q.T)
     transformed.box = state.box @ cp.asarray(q.T)
     transformed.spin.vector = state.spin.vector @ cp.asarray(np.linalg.det(q) * q.T)
     out = values(InterfacialDMIForceModel(BONDS, normals=NORMALS @ q.T), transformed)
@@ -121,7 +121,7 @@ def test_permutation_including_marker_and_bond_orientation():
     inverse = np.argsort(perm)
     other = state.copy()
     for name in ("r", "p", "m", "atomic_number"):
-        setattr(other, name, getattr(state, name)[perm].copy())
+        setattr(other.local, name, getattr(state.local, name)[perm].copy())
     for name in ("vector", "magnitude", "inv_magnitude"):
         setattr(other.spin, name, getattr(state.spin, name)[perm].copy())
     result = values(InterfacialDMIForceModel(inverse[BONDS], normals=NORMALS,
@@ -157,7 +157,7 @@ def test_exact_cache_invalidation_and_owned_old_results(mutation):
     old = provider.results[SPIN_TORQUES]
     old_copy = old.copy()
     assert provider.cache_matches(state, SimulationContext())
-    if mutation == "position": state.r[1, 2] += .1
+    if mutation == "position": state.local.r[1, 2] += .1
     elif mutation == "box": state.box[0, 0] += .1
     elif mutation == "normal": provider.normals[0, 0] += .1
     elif mutation == "D": provider.D0 *= 2
@@ -221,7 +221,7 @@ def test_copy_retains_nonunit_nominal_representation_independently(extension_typ
 def test_sib_shared_entry_preserves_nominal_midpoint_and_marker():
     state = make_state()
     nominal = state.spin.magnitude.copy()
-    positions = state.r.copy()
+    positions = state.local.r.copy()
     provider = model()
     evaluator = ForceEvaluator.from_model(provider)
     compute, calls = evaluator.compute, []
@@ -238,4 +238,4 @@ def test_sib_shared_entry_preserves_nominal_midpoint_and_marker():
     assert bool(cp.any(cp.linalg.norm(calls[1][1][:3], axis=1) < 1 - 1e-10))
     cp.testing.assert_allclose(cp.linalg.norm(state.spin.vector[:3], axis=1), 1., atol=2e-15)
     cp.testing.assert_array_equal(state.spin.spins[3], cp.zeros(3))
-    cp.testing.assert_array_equal(state.r, positions)
+    cp.testing.assert_array_equal(state.local.r, positions)

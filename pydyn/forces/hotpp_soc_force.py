@@ -9,6 +9,7 @@ from pathlib import Path
 import cupy as cp
 import torch
 
+from .._state_fields import model_atoms
 from .ml import TorchMLForceModel
 from .checkpoint import eager_model_fingerprint, neighbor_identity
 from ._fixed_spin import fixed_spin_inputs, validate_spin_geometry, validate_spin_packet
@@ -93,20 +94,21 @@ class EagerSOCMiaoForceModel(TorchMLForceModel):
         def owned(value, dtype):
             return self.cupy_to_torch(value, dtype=dtype).detach().clone()
 
+        atoms, n = model_atoms(state)
         device = f"cuda:{self.device}"
         return {
-            "atomic_number": owned(state.atomic_number, torch.int64),
+            "atomic_number": owned(atoms.atomic_number, torch.int64),
             "idx_i": owned(i, torch.int64),
             "idx_j": owned(j, torch.int64),
-            "coordinate": owned(state.r, torch.float32),
+            "coordinate": owned(atoms.r, torch.float32),
             "offset": owned(offset, torch.float32),
             "cell": owned(state.box, torch.float32).reshape(1, 3, 3),
             "scaling": torch.eye(3, dtype=torch.float32, device=device).reshape(1, 3, 3),
             "volume": owned(state.volume.reshape(1), torch.float32),
             "spin": owned(spin.spins, torch.float32).requires_grad_(True),
-            "n_atoms": torch.tensor([state.N], dtype=torch.int64, device=device),
+            "n_atoms": torch.tensor([n], dtype=torch.int64, device=device),
             "n_edges": torch.tensor([i.size], dtype=torch.int64, device=device),
-            "batch": torch.zeros(state.N, dtype=torch.int64, device=device),
+            "batch": torch.zeros(n, dtype=torch.int64, device=device),
             "n_batch": torch.tensor(1, dtype=torch.int64, device=device),
             "n_dim": torch.tensor(3, dtype=torch.int64, device=device),
         }
@@ -121,7 +123,8 @@ class EagerSOCMiaoForceModel(TorchMLForceModel):
                 raise ValueError("Unsupported eager SOC field property request")
             validate_spin_geometry(state)
             spin, _ = fixed_spin_inputs(state, self.magnetic_mask)
-            if state.N < 1 or state.r.device.id != self.device or torch.cuda.current_device() != self.device:
+            atoms, n = model_atoms(state)
+            if n < 1 or atoms.r.device.id != self.device or torch.cuda.current_device() != self.device:
                 raise ValueError("State and eager SOC model must share the current CUDA device and be nonempty")
             # Parameter freezing is independent of autograd on fresh m. This
             # also supports callers whose surrounding context uses no_grad.
@@ -130,7 +133,7 @@ class EagerSOCMiaoForceModel(TorchMLForceModel):
                 outputs = self.model(inputs, ["energy", "magnetic_forces"], create_graph=False)
             energy, force = outputs["energy_p"], outputs["magnetic_forces_p"]
             for value, shape, name in ((energy, (1,), "energy_p"),
-                                       (force, (state.N, 3), "magnetic_forces_p")):
+                                       (force, (n, 3), "magnetic_forces_p")):
                 if (type(value) is not torch.Tensor or tuple(value.shape) != shape
                         or value.dtype != torch.float32 or value.device.index != self.device
                         or not value.is_cuda):

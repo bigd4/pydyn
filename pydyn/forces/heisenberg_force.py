@@ -15,6 +15,7 @@ Reference:
 
 import cupy as cp
 from typing import Optional, List, Tuple
+from .._state_fields import model_atoms
 from .base import ForceModel
 from ._validation import validate_neighbor_coverage
 from .checkpoint import neighbor_identity
@@ -119,13 +120,13 @@ class HeisenbergForceModel(ForceModel):
 
         # Get spin vectors (unit vectors)
         spins = state.get_extension("spin", required=True).vector  # shape (N, 3)
-        N = state.N
+        atoms, N = model_atoms(state)
         
         # Build or use neighbor list
         if self.neighbor_list is not None:
             self.validate_neighbor_binding(properties)
             idx_i, idx_j, offsets = self.neighbor_list.find_neighbor(state)
-            displacements = state.r[idx_j] - state.r[idx_i] + offsets
+            displacements = atoms.r[idx_j] - atoms.r[idx_i] + offsets
             mask = cp.linalg.norm(displacements, axis=1) < self.cutoff
             idx_i = idx_i[mask]
             idx_j = idx_j[mask]
@@ -194,7 +195,7 @@ class HeisenbergForceModel(ForceModel):
                     "Use SmallCellNeighborList for this periodic small cell."
                 )
 
-        N = state.N
+        atoms, N = model_atoms(state)
         
         idx_i_list = []
         idx_j_list = []
@@ -204,7 +205,7 @@ class HeisenbergForceModel(ForceModel):
         for i in range(N):
             for j in range(i + 1, N):  # Only i < j to avoid double counting
                 # Calculate distance with periodic boundary conditions
-                dr = state.r[j] - state.r[i]
+                dr = atoms.r[j] - atoms.r[i]
                 
                 # Apply minimum image convention for PBC
                 if state.pbc is not None and state.box is not None:

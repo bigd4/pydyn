@@ -4,6 +4,7 @@ import math
 
 import cupy as cp
 
+from .._state_fields import model_atoms
 from .base import ForceModel
 from .cache import GEOMETRY_FIELDS
 from ._fixed_spin import fixed_spin_inputs, validate_spin_geometry, validate_spin_packet
@@ -64,7 +65,8 @@ class InterfacialDMIForceModel(ForceModel):
                 self.normals, self.magnetic_mask)
 
     def _validate_bonds(self, state):
-        device = state.r.device.id
+        atoms, n = model_atoms(state)
+        device = atoms.r.device.id
         for value, width, name in ((self.bonds, 2, "bonds"), (self.images, 3, "images")):
             if (not isinstance(value, cp.ndarray) or value.ndim != 2
                     or value.shape[1] != width or value.dtype != cp.int64
@@ -74,7 +76,7 @@ class InterfacialDMIForceModel(ForceModel):
                 raise ValueError(f"{name} exceeds the supported signed integer range")
         if len(self.images) != len(self.bonds):
             raise ValueError("images must have one row per bond")
-        if bool(cp.any((self.bonds < 0) | (self.bonds >= state.N))):
+        if bool(cp.any((self.bonds < 0) | (self.bonds >= n))):
             raise ValueError("Bond index is outside the state atom range")
         if bool(cp.any(self.images[:, ~state.pbc] != 0)):
             raise ValueError("Bond images require a periodic axis")
@@ -95,9 +97,10 @@ class InterfacialDMIForceModel(ForceModel):
     def _current_d(self, state):
         if not math.isfinite(self.J) or not math.isfinite(self.D0):
             raise ValueError("J and D0 must be finite")
+        atoms, _ = model_atoms(state)
         value = self.d_vectors if self.d_vectors is not None else self.normals
         if (not isinstance(value, cp.ndarray) or value.dtype != cp.float64
-                or value.device.id != state.r.device.id
+                or value.device.id != atoms.r.device.id
                 or not bool(cp.isfinite(value).all())):
             raise ValueError("D vectors/normals must be finite FP64 arrays on the state device")
         if self.d_vectors is not None:
@@ -110,7 +113,7 @@ class InterfacialDMIForceModel(ForceModel):
         if bool(cp.any(norm == 0)) or not bool(cp.isfinite(norm).all()):
             raise ValueError("Normals must have finite nonzero lengths")
         i, j = self.bonds.T
-        displacement = state.r[j] - state.r[i] + self.images @ state.box
+        displacement = atoms.r[j] - atoms.r[i] + self.images @ state.box
         length = cp.linalg.norm(displacement, axis=1, keepdims=True)
         if bool(cp.any(length == 0)) or not bool(cp.isfinite(length).all()):
             raise ValueError("Normal-derived D requires finite nonzero bond lengths")
@@ -140,7 +143,7 @@ class InterfacialDMIForceModel(ForceModel):
         i, j, d = i[keep], j[keep], d[keep]
         si, sj = spin.vector[i], spin.vector[j]
         energy = -cp.sum(self.J * cp.sum(si * sj, axis=1) + cp.sum(d * cp.cross(si, sj), axis=1))
-        field = cp.zeros((state.N, 3), dtype=cp.float64)
+        field = cp.zeros((spin.vector.shape[0], 3), dtype=cp.float64)
         cp.add.at(field, i, self.J * sj + cp.cross(sj, d))
         cp.add.at(field, j, self.J * si + cp.cross(d, si))
         packet = {MAGNETIC_ENERGY: energy,

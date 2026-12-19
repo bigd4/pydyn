@@ -2,6 +2,7 @@
 import math
 from typing import Iterable, Optional
 
+from .._state_fields import model_atoms
 from ..protocols import ForceProviderLike
 from .base import ForceModel
 from .properties import FORCES, POTENTIAL_ENERGY, VIRIAL
@@ -101,15 +102,16 @@ def validate_physical_result(value, property_name, state, *, provider_name,
     """Require one canonical FP64 physical value without eager backend imports."""
     import cupy as cp
 
+    atoms, n = model_atoms(state)
     shapes = {
         POTENTIAL_ENERGY: (),
-        FORCES: (state.N, 3),
+        FORCES: (n, 3),
         VIRIAL: (3, 3),
     }
     expected_shape = shapes[property_name]
-    positions = getattr(state, "r", None)
-    if not isinstance(positions, cp.ndarray) or positions.shape != (state.N, 3):
-        raise ValueError("state.r must be a CuPy array with shape (N, 3)")
+    positions = getattr(atoms, "r", None)
+    if not isinstance(positions, cp.ndarray) or positions.shape != (n, 3):
+        raise ValueError("Positions must be a CuPy array with shape (N, 3)")
     if (not isinstance(value, cp.ndarray) or value.dtype != cp.float64
             or value.shape != expected_shape
             or value.device.id != positions.device.id
@@ -153,9 +155,10 @@ def validate_neighbor_packet(packet, state, *, consumer, checked_internal=False,
     if not isinstance(packet, (tuple, list)) or len(packet) != 3:
         raise ValueError(f"{consumer} neighbor list must return (idx_i, idx_j, offsets)")
     idx_i, idx_j, offsets = packet
-    positions = getattr(state, "r", None)
-    if not isinstance(positions, cp.ndarray) or positions.shape != (state.N, 3):
-        raise ValueError("state.r must be a CuPy array with shape (N, 3)")
+    atoms, n = model_atoms(state)
+    positions = getattr(atoms, "r", None)
+    if not isinstance(positions, cp.ndarray) or positions.shape != (n, 3):
+        raise ValueError("Positions must be a CuPy array with shape (N, 3)")
     device = positions.device.id
     for indices, name in ((idx_i, "idx_i"), (idx_j, "idx_j")):
         if (not isinstance(indices, cp.ndarray) or indices.ndim != 1
@@ -175,7 +178,7 @@ def validate_neighbor_packet(packet, state, *, consumer, checked_internal=False,
             "(edges, 3) on the state device"
         )
     if not checked_internal and idx_i.size and bool(cp.any(
-            (idx_i < 0) | (idx_i >= state.N) | (idx_j < 0) | (idx_j >= state.N))):
+            (idx_i < 0) | (idx_i >= n) | (idx_j < 0) | (idx_j >= n))):
         raise ValueError(f"{consumer} neighbor indices are outside the state atom range")
     if not checked_internal and offsets.size and not bool(cp.isfinite(offsets).all()):
         raise ValueError(f"{consumer} neighbor offsets must be finite")

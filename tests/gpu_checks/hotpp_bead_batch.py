@@ -93,7 +93,7 @@ def periodic_pair():
     coords = state.ring_polymer.bead_r
     coords[:] = 0.
     coords[:, 1, 0] = cp.asarray([1.9, 1.5])
-    state.r = coords.mean(axis=0)
+    state.local.r = coords.mean(axis=0)
     return state
 
 
@@ -113,12 +113,12 @@ def test_legacy_minimum_image_cell_checked_before_thermostat(model_file):
         sim = Simulation(state, SimulationContext(target_temp=300., constraints=[]),
                          .0001, [], NVTBerendsen(.1, ForceEvaluator.from_model(model)))
         if height == 4. and isinstance(neighbors, cuda.CudaNeighborList):
-            r, p = state.r.copy(), state.p.copy()
+            r, p = state.local.r.copy(), state.local.p.copy()
             with pytest.raises(ValueError, match="periodic cell height"):
                 sim.run(1)
             assert sim.step_count == sim.time == 0
-            cp.testing.assert_array_equal(state.r, r)
-            cp.testing.assert_array_equal(state.p, p)
+            cp.testing.assert_array_equal(state.local.r, r)
+            cp.testing.assert_array_equal(state.local.p, p)
         else:
             sim.run(1)
             assert sim.step_count == 1
@@ -216,7 +216,7 @@ def borrowed_ring(p=5):
     coords[:, 1, 0] = cp.asarray([1.2, 1.9, 1.5, 0., 1.8][:p])
     if p > 3:
         coords[3, 1, 1] = 3.
-    state.r = coords.mean(axis=0)
+    state.local.r = coords.mean(axis=0)
     return state
 
 
@@ -297,7 +297,7 @@ def test_unchecked_verlet_schedule_checks_each_bead(model_file, monkeypatch, bat
     coords[:] = 0.0
     # Both rings cross the physical cutoff. Only the large jump needs a rebuild.
     coords[:, 1, 0] = cp.array(distances)
-    state.r = coords.mean(axis=0)
+    state.local.r = coords.mean(axis=0)
     neighbor = VerletCudaNeighborList(2, 16, 2.3, skin=0.1, every=10, safety_check=False)
     model, evaluator = make(model_file, batch_size, neighbor=neighbor)
     calls = count_calls(model, monkeypatch)
@@ -345,8 +345,8 @@ def test_p1_and_custom_scalar_route_use_original_dispatch(model_file, monkeypatc
     one = ring(1)
     batch.evaluate(one)
     assert [n for n, _ in calls] == [1] and model.results
-    def scalar(state, context, properties):
-        model.results = {FORCES: cp.full_like(state.r, 7.)}
+    def scalar(view, context, properties):
+        model.results = {FORCES: cp.full_like(view.r, 7.)}
     monkeypatch.setattr(model, "compute_fresh", scalar, raising=False)
     cp.testing.assert_array_equal(batch.evaluate(ring(), properties=(FORCES,)).forces, 7.)
     assert len(calls) == 1

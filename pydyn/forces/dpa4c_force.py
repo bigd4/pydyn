@@ -18,6 +18,7 @@ import numpy as np
 import torch
 from ase.data import atomic_numbers
 
+from .._state_fields import model_atoms
 from ..plugins import ForcePlugin
 from .ml import cupy_to_torch, torch_to_cupy, require_torch_cuda
 from .properties import POTENTIAL_ENERGY, FORCES, VIRIAL
@@ -514,21 +515,22 @@ class DPA4CForceModel(ForcePlugin):
         )
 
     def _validate_state(self, state):
-        if state.N < 1 or state.r.shape != (state.N, 3) or state.box.shape != (3, 3):
+        atoms, n = model_atoms(state)
+        if n < 1 or atoms.r.shape != (n, 3) or state.box.shape != (3, 3):
             raise ValueError("Expected nonempty (N,3) positions and row-vector (3,3) cell")
-        for value in (state.r, state.box, state.atomic_number):
+        for value in (atoms.r, state.box, atoms.atomic_number):
             if not isinstance(value, cp.ndarray) or value.device.id != torch.cuda.current_device():
                 raise ValueError("State and model must reside on the same CUDA device")
-        if state.r.dtype != cp.float64 or state.box.dtype != cp.float64:
+        if atoms.r.dtype != cp.float64 or state.box.dtype != cp.float64:
             raise ValueError("PyDyn DPA4C geometry must be float64")
-        if state.atomic_number.dtype.kind not in "iu":
+        if atoms.atomic_number.dtype.kind not in "iu":
             raise ValueError("Atomic numbers must have an integer dtype")
         # Checkpoint restore puts even the three PBC flags on CuPy. Only this
         # small metadata crosses to host; positions/forces stay on the GPU.
         pbc = np.asarray(cp.asnumpy(state.pbc), dtype=bool)
         if pbc.shape != (3,) or (pbc.any() and not pbc.all()):
             raise ValueError("DPA4C supports full PBC or fully nonperiodic, not partial PBC")
-        invalid_geometry = (~cp.isfinite(state.r).all()) | (
+        invalid_geometry = (~cp.isfinite(atoms.r).all()) | (
             ~cp.isfinite(state.box).all()
         )
         if pbc.all():
@@ -562,8 +564,9 @@ class DPA4CForceModel(ForcePlugin):
     def _prepare_fast_inputs(self, state):
         """Validate static state fields and retain zero-copy Torch views."""
         pbc = self._validate_state(state)
-        numbers = cupy_to_torch(state.atomic_number, dtype=torch.int64)
-        if numbers.shape != (state.N,):
+        atoms, n = model_atoms(state)
+        numbers = cupy_to_torch(atoms.atomic_number, dtype=torch.int64)
+        if numbers.shape != (n,):
             raise ValueError("Invalid atomic-number shape")
         safe_numbers = torch.clamp(numbers, 0, self._type_lookup.shape[0] - 1)
         types = self._type_lookup[safe_numbers]
@@ -573,10 +576,10 @@ class DPA4CForceModel(ForcePlugin):
         if bool(invalid_types.item()):
             raise ValueError("Invalid atomic number or element absent from DPA4C type_map")
 
-        self._fast_arrays = (state.r, state.box, state.atomic_number)
+        self._fast_arrays = (atoms.r, state.box, atoms.atomic_number)
         self._fast_pbc_object = state.pbc
         self._fast_pbc = pbc.copy()
-        self._fast_coords = cupy_to_torch(state.r).reshape(1, state.N, 3)
+        self._fast_coords = cupy_to_torch(atoms.r).reshape(1, n, 3)
         self._fast_box = (
             cupy_to_torch(state.box).reshape(1, 3, 3) if pbc.all() else None
         )
@@ -585,16 +588,17 @@ class DPA4CForceModel(ForcePlugin):
 
     def _fast_inputs_match(self, state):
         """Check CPU-visible layout invariants without launching or syncing CUDA."""
+        atoms, n = model_atoms(state)
         return (
             self._fast_arrays is not None
-            and state.r is self._fast_arrays[0]
+            and atoms.r is self._fast_arrays[0]
             and state.box is self._fast_arrays[1]
-            and state.atomic_number is self._fast_arrays[2]
+            and atoms.atomic_number is self._fast_arrays[2]
             and state.pbc is self._fast_pbc_object
-            and state.N == self._fast_coords.shape[1]
-            and state.r.shape == (state.N, 3)
+            and n == self._fast_coords.shape[1]
+            and atoms.r.shape == (n, 3)
             and state.box.shape == (3, 3)
-            and state.r.dtype == cp.float64
+            and atoms.r.dtype == cp.float64
             and state.box.dtype == cp.float64
         )
 
@@ -614,17 +618,18 @@ class DPA4CForceModel(ForcePlugin):
     ):
         """Execute graph refresh and AOTI using already prepared inputs."""
         self.state, self.results = None, {}
+        n = coords.shape[1]
         with torch.no_grad():
             graph = self._make_graph(
                 coords,
                 types,
                 box,
-                state.N,
+                n,
                 static_fields=static_fields,
             )
             self._last_edge_count = graph.destination_row_ptr[-1]
             if self.metadata["lower_input_kind"] == "dpa4c_canonical":
-                compact = self._to_canonical_graph(graph, state.N)
+                compact = self._to_canonical_graph(graph, n)
                 inputs = (
                     types,
                     compact.n_node,
@@ -658,7 +663,7 @@ class DPA4CForceModel(ForcePlugin):
         )
         if (
             energy.numel() != 1
-            or tuple(force.shape) not in ((state.N, 3), (1, state.N, 3))
+            or tuple(force.shape) not in ((n, 3), (1, n, 3))
             or tuple(virial.shape)
             not in ((9,), (3, 3), (1, 9), (1, 3, 3))
         ):
@@ -696,7 +701,7 @@ class DPA4CForceModel(ForcePlugin):
             )
         if FORCES in materialized_properties:
             self.results[FORCES] = torch_to_cupy(
-                force.reshape(state.N, 3), dtype=cp.float64
+                force.reshape(n, 3), dtype=cp.float64
             )
         if VIRIAL in materialized_properties:
             self.results[VIRIAL] = torch_to_cupy(
