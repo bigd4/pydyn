@@ -80,7 +80,7 @@ def test_cartesian_spin_move_rejects_invalid_width(width):
 
 def test_cartesian_spin_move_rejects_legacy_spin_extension():
     state = canonical_spin_state()
-    state.register_extension(SpinExtension(cp.ones((state.N, 3))))
+    state.register_extension(SpinExtension(cp.ones((state.local.n_owned, 3))))
 
     with pytest.raises(TypeError, match="CanonicalSpinExtension"):
         CartesianSpinMove(0.2).validate(state, context_300k())
@@ -147,10 +147,10 @@ def test_spin_rotation_move_rejects_active_zero_length_spin():
 def test_spin_move_revert_restores_all_state_exactly(move):
     state = canonical_spin_state()
     before = {
-        "r": state.r.copy(),
-        "p": state.p.copy(),
+        "r": state.local.r.copy(),
+        "p": state.local.p.copy(),
         "box": state.box.copy(),
-        "atomic_number": state.atomic_number.copy(),
+        "atomic_number": state.local.atomic_number.copy(),
         "spins": state.spin.spins.copy(),
         "momenta": state.spin.momenta.copy(),
         "inactive": state.spin.spins[~state.spin.active_mask].copy(),
@@ -161,10 +161,10 @@ def test_spin_move_revert_restores_all_state_exactly(move):
     proposal.apply()
     proposal.revert()
 
-    cp.testing.assert_array_equal(state.r, before["r"])
-    cp.testing.assert_array_equal(state.p, before["p"])
+    cp.testing.assert_array_equal(state.local.r, before["r"])
+    cp.testing.assert_array_equal(state.local.p, before["p"])
     cp.testing.assert_array_equal(state.box, before["box"])
-    cp.testing.assert_array_equal(state.atomic_number, before["atomic_number"])
+    cp.testing.assert_array_equal(state.local.atomic_number, before["atomic_number"])
     cp.testing.assert_array_equal(state.spin.spins, before["spins"])
     cp.testing.assert_array_equal(state.spin.momenta, before["momenta"])
     cp.testing.assert_array_equal(
@@ -201,3 +201,28 @@ def test_validated_spin_move_skips_full_array_validation_per_proposal(
     )
 
     assert proposal.status == "pending"
+
+
+@pytest.mark.parametrize("move", [CartesianSpinMove(0.2), SpinRotationMove(0.4)])
+def test_spin_move_uses_replacement_extension_and_its_active_sites(move):
+    """Reconfigure the magnetic sites before starting the first trial.
+    首次试探前重新配置磁性位点，提案只应作用于新扩展。
+    """
+    state = canonical_spin_state()
+    original = state.spin
+    before = original.spins.copy()
+    move.validate(state, context_300k())
+
+    active = cp.asarray([False, True, False, False])
+    replacement = cp.where(active[:, None], before, 0.0)
+    state.register_extension(CanonicalSpinExtension(
+        spins=replacement, inertias=1.0, active_mask=active,
+    ))
+    assert move.default_attempts(state) == 1
+    proposal = move.propose(state, context_300k(), np.random.default_rng(23))
+    proposal.apply()
+    assert proposal.metadata["site"] == 1
+    assert not cp.array_equal(state.spin.spins[1], replacement[1])
+    cp.testing.assert_array_equal(original.spins, before)
+    proposal.revert()
+    cp.testing.assert_array_equal(state.spin.spins, replacement)

@@ -85,16 +85,16 @@ class AtomDOF(DOFAdapter):
         self.state = state
 
     def get_x(self) -> cp.ndarray:
-        return self.state.r.ravel()
+        return self.state.local.r.ravel()
 
     def set_x(self, x: cp.ndarray) -> None:
-        self.state.r = x.reshape(-1, 3)
+        self.state.local.r = x.reshape(self.state.local.n_owned, 3)
 
     def project_forces(self, results: dict) -> cp.ndarray:
         return results[FORCES].ravel()
 
     def n_dof(self) -> int:
-        return self.state.N * 3
+        return self.state.local.n_owned * 3
 
 
 class CellDOF(DOFAdapter):
@@ -166,14 +166,19 @@ class SpinDOF(DOFAdapter):
                 / 调整此参数以平衡不同自由度类型之间的收敛速率。
         """
         self.state = state
-        self.spin = state.get_extension("spin", required=True)
+        state.get_extension("spin", required=True)
         self.mu = mu
+
+    @property
+    def spin(self):
+        """Resolve the live extension even when the State handle is unchanged."""
+        return self.state.get_extension("spin", required=True)
 
     def get_x(self) -> cp.ndarray:
         return self.spin.vector.ravel()
 
     def set_x(self, x: cp.ndarray) -> None:
-        vecs = x.reshape(self.state.N, 3)
+        vecs = x.reshape(self.state.local.n_owned, 3)
         norms = cp.linalg.norm(vecs, axis=1, keepdims=True)
         self.spin.vector = vecs / cp.maximum(norms, 1e-10)
 
@@ -185,7 +190,7 @@ class SpinDOF(DOFAdapter):
         return ((B_eff - s_dot_B * s) * self.mu).ravel()
 
     def n_dof(self) -> int:
-        return self.state.N * 3
+        return self.state.local.n_owned * 3
 
 
 class CompositeDOF(DOFAdapter):

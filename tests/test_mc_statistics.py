@@ -92,7 +92,7 @@ def test_soft_spin_quartic_radial_second_moment_matches_analytic_distribution():
     initial = np.zeros((n_sites, 3))
     initial[:, 0] = 1.0
     state = spin_state(initial)
-    positions = state.r.copy()
+    positions = state.local.r.copy()
     mc = make_mc(
         state,
         FixedPairLandauHeisenberg(a=0.0, b=1.0, J=0.0),
@@ -124,7 +124,7 @@ def test_soft_spin_quartic_radial_second_moment_matches_analytic_distribution():
     assert abs(estimate - expected) <= 4.0 * standard_error
     assert relative_error < 0.10
     assert 0.20 <= mc.acceptance_rate <= 0.80
-    cp.testing.assert_array_equal(state.r, positions)
+    cp.testing.assert_array_equal(state.local.r, positions)
 
 
 def run_fixed_heisenberg(size, reduced_temperature, seed):
@@ -136,7 +136,7 @@ def run_fixed_heisenberg(size, reduced_temperature, seed):
         spins = rng.normal(size=(size**3, 3))
         spins /= np.linalg.norm(spins, axis=1, keepdims=True)
     state = spin_state(spins, size=size)
-    initial_positions = state.r.copy()
+    initial_positions = state.local.r.copy()
     pair_i, pair_j = simple_cubic_pairs(size)
     exchange = 0.01
     temperature = reduced_temperature * exchange / Constants.kB
@@ -168,10 +168,10 @@ def run_fixed_heisenberg(size, reduced_temperature, seed):
         squared = float(cp.dot(vector, vector))
         magnetization.append(math.sqrt(squared))
         m2.append(squared)
-        energy.append(mc.sampler.current_energy / state.N)
+        energy.append(mc.sampler.current_energy / state.n_global)
     mean_m2 = float(np.mean(m2))
     binder = 1.0 - float(np.mean(np.asarray(m2) ** 2)) / (3.0 * mean_m2**2)
-    cp.testing.assert_array_equal(state.r, initial_positions)
+    cp.testing.assert_array_equal(state.local.r, initial_positions)
     return {
         "magnetization": float(np.mean(magnetization)),
         "energy": float(np.mean(energy)),

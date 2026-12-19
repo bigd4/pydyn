@@ -57,9 +57,11 @@ def make_driver(kind, history, *, changed_model=False, changed_dof=False):
 def snapshot(kind, driver):
     state = driver.state
     result = {
-        name: cp.asnumpy(getattr(state, name)).copy()
-        for name in ("r", "p", "m", "box", "atomic_number", "pbc")
+        name: cp.asnumpy(getattr(state.local, name)).copy()
+        for name in ("r", "p", "m", "atomic_number")
     }
+    result["box"] = cp.asnumpy(state.box).copy()
+    result["pbc"] = cp.asnumpy(state.pbc).copy()
     result["step"] = np.asarray(driver.step_count)
     if kind == "nve":
         result["time"] = np.asarray(driver.time)

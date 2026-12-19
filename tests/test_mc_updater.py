@@ -167,8 +167,8 @@ def test_real_tspin_mc_hybrid_preserves_clock_and_exposes_mc_state_to_next_force
             return super().compute(state, context, properties)
 
     state = hybrid_state()
-    initial_r = state.r.copy()
-    initial_p = state.p.copy()
+    initial_r = state.local.r.copy()
+    initial_p = state.local.p.copy()
     model = RecordingLandauHeisenberg()
     evaluator, sampler = spin_sampler(model)
     updater = MonteCarloUpdater(sampler, interval=1, attempts=2)
@@ -190,8 +190,8 @@ def test_real_tspin_mc_hybrid_preserves_clock_and_exposes_mc_state_to_next_force
     assert simulation.step_count == 2
     assert simulation.time == pytest.approx(0.001)
     assert sampler.attempt_count == 4
-    cp.testing.assert_array_equal(state.r, initial_r)
-    cp.testing.assert_array_equal(state.p, initial_p)
+    cp.testing.assert_array_equal(state.local.r, initial_r)
+    cp.testing.assert_array_equal(state.local.p, initial_p)
     cp.testing.assert_array_equal(state.spin.spins[1], cp.zeros(3))
     cp.testing.assert_array_equal(state.spin.momenta[1], cp.zeros(3))
     assert bool(cp.all(cp.isfinite(state.spin.spins)))
@@ -436,7 +436,7 @@ def test_rejected_spin_trial_consumes_attempt_without_committing_model_history(m
             return rng
 
     # Start at the onsite minimum. The seeded uphill proposal is rejected at 300 K.
-    initial = cp.zeros_like(mock_state.r)
+    initial = cp.zeros_like(mock_state.local.r)
     mock_state.register_extension(CanonicalSpinExtension(spins=initial, inertias=1.))
     model = HistoryModel()
     evaluator = ForceEvaluator.from_model(model)
@@ -450,7 +450,7 @@ def test_rejected_spin_trial_consumes_attempt_without_committing_model_history(m
 
     expected = np.random.default_rng(np.random.SeedSequence([42, 0]))
     expected.choice(1, p=[1.])  # Move selection, site, displacement, acceptance.
-    site = expected.choice(np.arange(mock_state.N))
+    site = expected.choice(np.arange(mock_state.local.n_owned))
     proposal = initial.copy()
     proposal[site] = cp.asarray(move.width * expected.normal(size=3))
     expected.uniform()

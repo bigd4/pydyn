@@ -39,7 +39,7 @@ class InitialFrameRestraint(ForceModel):
         self.reference = cp.asarray(payload["reference"])
 
     def compute(self, state, context, properties=None):
-        coordinates = state.spin.spins if self.spin else state.r
+        coordinates = state.spin.spins if self.spin else state.local.r
         if self.reference is None:
             self.reference = coordinates.copy()
         delta = coordinates - self.reference
@@ -72,7 +72,7 @@ def create(kind):
         evaluator.registry.register(POTENTIAL_ENERGY, restraint)
     if kind == "fire":
         return Minimization(AtomDOF(state), FIRE(), evaluator, context), restraint
-    state.p = cp.asarray([[300., 0., 0.], [-150., 0., 0.]])
+    state.local.p = cp.asarray([[300., 0., 0.], [-150., 0., 0.]])
     return Simulation(state, context, 0.001, [], VelocityVerlet(evaluator)), restraint
 
 
@@ -95,7 +95,7 @@ def main(kind, leg, directory):
         driver.save_checkpoint(path)
         assert model.exports == 1
     assert driver.step_count == (4 if leg == "prefix" else 5)
-    snapshot = {"positions": driver.state.r, "momenta": driver.state.p, "reference": model.reference}
+    snapshot = {"positions": driver.state.local.r, "momenta": driver.state.local.p, "reference": model.reference}
     if kind == "verlet" and leg != "prefix":
         # The uncacheable restraint evaluates at both kicks. Compare the first
         # force actually consumed at step 5 without requesting another one.
