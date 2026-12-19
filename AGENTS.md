@@ -255,6 +255,14 @@
 
 ## Force cache invariants
 
+- Bind a stateless force definition once per trajectory. Factories create
+  fresh providers, workspaces and neighbor services. Preserve repeated
+  definition references within a binding by identity and return the ordinary
+  evaluator and providers for backend selection. Limit internal diagnostic
+  borrows to one actual provider on the calling device and stream. Copy
+  retained values before the next call, input change, invalidation or scope
+  exit. A fallback consumes the acquired forces once.
+
 - Check neighbor coverage on the actual property routes before integration
   writes at public MD entries and after observer callbacks. Recheck the bound
   view at consumption. Its direction, image mode and radius must meet each

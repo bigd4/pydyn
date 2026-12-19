@@ -557,6 +557,44 @@ energy/force/virial outputs, and fresh/cache equivalence with the target stack.
 Keep metadata tests runnable independently of that stack; do not relax the
 version guard without validating actual model execution.
 
+### Trajectory bindings and short reads
+
+For a stateless model on one GPU, the internal `pydyn.forces._binding`
+helpers let two trajectories use the same recipe. Call `bind()` once per
+trajectory. The factory must recreate all mutable resources on the intended
+device, including the NEP engine or HotPP model and any shared neighbor
+service. Keep the configuration and model artifacts fixed. The provider
+supplies its usual capabilities, dependencies and checkpoint identity.
+
+```python
+from pydyn.forces._binding import ForceDefinition, borrow_result
+
+definition = ForceDefinition(lambda: HarmonicForce(k=1.0))
+first = definition.bind()
+second = definition.bind()
+history = []
+
+def record(sim):
+    evaluator = sim.ensemble.force_evaluator
+    with borrow_result(evaluator, sim.state, sim.conditions, [FORCES]) as result:
+        history.append(result.retain()[FORCES])
+```
+
+Pass each ordinary evaluator to its own `VelocityVerlet` and register
+`sim.attach(record)` on the trajectory of interest. For explicit property
+routes, `definition.bind({VIRIAL: definition, POTENTIAL_ENERGY: other})`
+builds the default provider once and assigns energy to a second definition.
+
+Borrow only stateless results from one provider per call. The diagnostic
+checks FP64 CuPy storage, device and physical shape for the requested
+owned force rows or global energy and virial. Provider dependencies refer
+to the current inputs. They confer no reuse permission. Enqueue all reads
+on the calling stream, respecting NEP's default-stream restriction. Treat
+the raw arrays as read-only. Their lifetime ends on leaving the block or
+sooner on an input change, invalidation or another provider call. Only
+`retain()` copies the data. Ordinary kicks keep their direct reads and use
+the acquired force once if a compiled region declines its layout.
+
 ### Model inputs and result scope on one GPU
 
 A Python provider can build a read-only `ModelInput` inside each `compute()`
