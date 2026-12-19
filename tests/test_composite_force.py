@@ -1,10 +1,15 @@
 """Linear physical-force composition and raw component result contracts."""
 import cupy as cp
 import pytest
+from ase.build import bulk
+from ase.calculators.emt import EMT
 
+from pydyn import State
+from pydyn.forces import EMTForceModel, _geometry_cache
 from pydyn.forces.base import ForceModel
 from pydyn.forces.composite import LinearCombinationForceModel
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+from tests.test_force_cache import CountingForceModel
 
 
 class PacketModel(ForceModel):
@@ -166,6 +171,58 @@ def test_cache_hits_then_geometry_and_parameter_changes_recompute(mock_state):
     mixed.compute(mock_state, None, [FORCES])
     assert len(target.calls) == 3
     assert float(mixed.component_result("target", POTENTIAL_ENERGY)) == 11
+
+
+@pytest.mark.parametrize("position_field", ["r", "atom.position", "local.r"])
+def test_emt_and_harmonic_share_one_coordinate_key_per_snapshot(position_field, monkeypatch):
+    atoms = bulk("Cu", "fcc", cubic=True).repeat((4, 4, 4))
+    atoms.positions[0, 0] += 0.04
+    state = State().from_atoms(atoms)
+    emt, spring = EMTForceModel(), CountingForceModel()
+    spring.cache_state_fields = frozenset({position_field})
+    mixed = LinearCombinationForceModel({"emt": emt, "spring": spring})
+    mixed.compute(state, None, [FORCES])
+    saved = mixed.state.values[0]
+    assert set(saved) == {"N", "r", "box", "atomic_number", "pbc"}
+    assert saved["r"].nbytes == 256 * 3 * 8
+    assert len({model.state.values[0]["r"].data.ptr for model in (mixed, emt, spring)}) == 3
+
+    comparisons = []
+    compare = _geometry_cache.geometry_equal
+
+    def trace(old, current):
+        equal = compare(old, current)
+        if old is saved:
+            comparisons.append(equal)
+        return equal
+
+    monkeypatch.setattr(_geometry_cache, "geometry_equal", trace)
+    mixed.compute(state, None, [FORCES])
+    assert comparisons == [True]
+
+    def check_against_fresh_forces():
+        mixed.compute(state, None, [FORCES])
+        reference = state.to_atoms()
+        reference.calc = EMT()
+        expected = cp.asarray(reference.get_forces()) - mixed.weights["spring"] * state.local.r
+        cp.testing.assert_array_equal(mixed.results[FORCES], expected)
+
+    state.local.r[0, 0] += 1e-12
+    check_against_fresh_forces()
+    assert comparisons == [True, False]
+    mixed.set_weights({"emt": 1., "spring": 0.5})
+    check_against_fresh_forces()
+
+
+@pytest.mark.parametrize("fields, calls", [(None, 2), (frozenset(), 1)])
+def test_constant_energy_distinguishes_unknown_and_empty_inputs(mock_state, fields, calls):
+    offset = PacketModel(3, 0, 0)
+    offset.cache_state_fields = fields
+    mixed = LinearCombinationForceModel({"offset": offset})
+    mixed.compute(mock_state, None, [POTENTIAL_ENERGY])
+    assert mixed.cache_matches(mock_state, None) is (fields is not None)
+    mixed.compute(mock_state, None, [POTENTIAL_ENERGY])
+    assert len(offset.calls) == calls
 
 
 def test_fresh_recomputes_and_publishes_wrapper_cache(mock_state):
