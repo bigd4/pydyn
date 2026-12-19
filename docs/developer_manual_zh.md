@@ -1395,7 +1395,8 @@ Canonical spin 的活动掩码和活动自由度被冻结，修改后须重新�
 
 | 调用 | 用途 | 边界 |
 |---|---|---|
-| 不调用 `prepare()` | 原有通用执行 | 按原 `apply()`／系综逻辑运行 |
+| 不调用 `prepare()` | 普通执行，允许符合条件的属性请求前瞻 | 按原 `apply()`／系综逻辑运行 |
+| `prepare(backend="checked")` | 调试时按顺序解释执行 | 跳过属性请求前瞻、生成调度代码、算子融合和图捕获 |
 | `prepare(optimize=True, backend="auto")` | 准备调度并编译可融合的逐原子片段 | 仍可由 Python 驱动，不保证整步原生 |
 | `prepare(optimize=True, backend="device")` | 请求常驻状态和原生指令执行 | 实际可能为 `resident`、`hybrid` 或 `fallback` |
 | `prepare(False)` | 发布状态并清除执行计划 | 不恢复初始状态、不回滚已完成步骤 |
@@ -1423,7 +1424,7 @@ sim.run(1000)
 | `native_numerical_nodes` | 原生数值节点，内部可能含多个核与归约 |
 | `python_operator` | 混合计划中的局部 Python 算子 |
 | `boundary` | 逐原子规划器保留的外部边界 |
-| `execution_type` | 整条计划实际为常驻、混合或回退执行 |
+| `execution_type` | 整条计划实际为受检、常驻、混合或回退执行 |
 | `instruction_range` | 混合计划的半开指令区间，右端不包含在内 |
 | `graph_submissions` | 该混合节点每步的静态图提交数，不是 CUDA 核数量 |
 

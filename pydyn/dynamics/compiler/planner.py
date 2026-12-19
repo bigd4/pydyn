@@ -1,4 +1,4 @@
-"""Partition op_list by effects, never by an ensemble name or fixed sequence."""
+"""Partition the ordered program at its force, geometry and reduction boundaries."""
 from ..ensembles.base import PositionOp, MomentumOp, _POINTWISE_ORIGINALS, original_effects
 from .operators import PointwiseOp
 from .ir import Expr, PointwiseProgram, Store, field, timestep, fma
@@ -49,17 +49,19 @@ def lower(op):
     return None, 'No pointwise lowering: preserve original operator/requests/notifications'
 
 
-def compile_regions(sim, planned):
+def compile_regions(sim, operations, reductions):
     from .codegen import CompiledRegion, supported
     from ...forces.properties import FORCES
-    lowered = [lower(op) for op, _ in sim.ensemble.op_list]
+    barriers = {mark.source_index for mark in reductions}
+    lowered = [(None, 'Reduction boundary') if item.source_index in barriers
+               else lower(item.operator) for item in operations]
     regions, report = {}, []
     index = 0
     while index < len(lowered):
         program, reason = lowered[index]
-        op = sim.ensemble.op_list[index][0]
+        item = operations[index]
         if program is None or not supported(sim.state):
-            report.append({'operator_indices': [index], 'operators': [type(op).__name__],
+            report.append({'operator_indices': [item.source_index], 'operators': [type(item.operator).__name__],
                            'kind': 'boundary', 'reason': reason or 'Unsupported current layout/aliasing'})
             index += 1
             continue
@@ -70,32 +72,33 @@ def compile_regions(sim, planned):
             next_program, _ = lowered[index + 1]
             # Every geometry notification remains at its original boundary,
             # including trusted hooks. Opaque force requests are never hoisted.
-            if sim.hooks and 'r' in programs[-1].writes:
+            if sim.hooks and operations[index].geometry:
                 reason = 'Geometry notification boundary'; break
             if next_program is None:
                 reason = 'External/opaque operator boundary'; break
-            if planned[index + 1].requests or 'force' in next_program.reads:
+            if operations[index + 1].requests or 'force' in next_program.reads:
                 reason = 'Force/property request boundary'; break
             if len(programs) >= 8 or sum(p.operation_count for p in programs) + next_program.operation_count > 96:
                 reason = 'Conservative code-size budget'; break
             programs.append(next_program)
             index += 1
-        entries = tuple(sim.ensemble.op_list[start:index + 1])
-        times = tuple(sim.dt * scale for _, scale in entries)
+        entries = operations[start:index + 1]
+        times = tuple(sim.dt * entry.scale for entry in entries)
         compiled = CompiledRegion(programs)
         compiled.warmup()
 
         def bind(entries, times, compiled):
-            first = entries[0][0]
+            evaluator = entries[0].effects.force_evaluator
             needs_force = compiled.needs_force
             def apply(state, context, unused_dt):
                 force = None
                 if needs_force:
-                    force = first.force_evaluator.compute(state, context, properties=[FORCES])[FORCES]
+                    force = evaluator.compute(state, context, properties=[FORCES])[FORCES]
                 if not supported(state, force):
                     # Only before any region write; consume an existing force
                     # exactly once instead of replaying its provider call.
-                    for offset, ((operator, _), dt) in enumerate(zip(entries, times)):
+                    for offset, (entry, dt) in enumerate(zip(entries, times)):
+                        operator = entry.operator
                         if offset == 0 and needs_force:
                             operator._apply_forces(state, context, dt, force)
                         else:
@@ -109,8 +112,8 @@ def compile_regions(sim, planned):
         writes = frozenset().union(*(p.writes for p in programs))
         regions[start] = (apply, len(programs), writes)
         report.append({
-            'operator_indices': list(range(start, index + 1)),
-            'operators': [getattr(operator, 'label', type(operator).__name__) for operator, _ in entries],
+            'operator_indices': [item.source_index for item in entries],
+            'operators': [getattr(item.operator, 'label', type(item.operator).__name__) for item in entries],
             'kind': 'fused_kernel' if len(programs) > 1 else 'standalone_kernel',
             'reads': sorted(set().union(*(p.reads for p in programs))),
             'writes': sorted(writes), 'reason': reason,

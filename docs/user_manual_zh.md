@@ -12,6 +12,12 @@ PyDyn 支持 Python 3.10 及更高版本，并需要匹配的 CuPy/CUDA 环境�
 
 构造 `Simulation` 后调用 `sim.prepare()`，可启用实例专属的算子调度和受支持的 NPT、恒温器 CUDA 片段。`sim.prepare(backend="device")` 请求实验性的 resident 算子循环；返回报告区分完整 `resident` 执行、带受检 Python 边界的 `hybrid` 执行和 `fallback`。默认 `auto` 后端保留 prepared Python/CuPy 路径。`sim.prepare(optimize=False)` 清除计划。预热使用独立数组，不会推进已初始化轨迹。
 
+调试时可在 `sim.run(nsteps)` 前调用 `sim.prepare(backend="checked")`。
+驱动器按顺序调用原始算子，跳过属性请求前瞻、生成调度代码、算子融合和图捕获。
+自定义整步方法只调用一次，内部算法由该方法决定。模型保留选定的求力后端和精确缓存检查。
+调用 `sim.prepare(False)` 清除计划后恢复普通执行，普通执行仍可合并属性请求。
+从检查点恢复后，如需继续受检执行，请重新选择 `checked`。
+
 device 路径需要可选原生扩展、匹配的 CUDA/Torch 构建、受支持的内置算子和力提供者，以及 FP64 设备数组。普通 NEP 运行不会加载 sampling 包；自定义或不受支持的操作保留受检 Python 路径。解释速度结果前，应检查报告并与普通路径比较完整 MD 步。原生 graph 提交次数不是 kernel 次数；计划和 graph 指针不写入 checkpoint，恢复后应重新 prepare。
 
 算子可各自持有不同的力 evaluator，系综不必统一持有 evaluator。hybrid device 执行保留各算子的路由。完整 resident 执行目前要求恰好一个不同的算子 evaluator；没有或存在多个 evaluator 时，准备报告会明确说明 resident 的回退原因，并继续尝试受支持的 hybrid/Python 路径。
@@ -739,7 +745,8 @@ sim.context.update_target_stress({"x": ramp}, unit="GPa")
 会替换整组目标，此时应写全所有受控分量。若有缺失，程序会在下一步改写状态前抛出
 `ValueError`。新的静压以该步开始时的晶胞为参考。
 粒子动量、活塞动量和热浴链都从当前状态继续演化。仅更改未控 z 分量的目标时，原控压阶段延续。
-换压时若释放了原有执行计划，模拟会自动用普通步进继续。若设置目标后立即调用
+换压时若释放了原有 `auto` 或 `device` 计划，模拟会用普通步进继续。
+显式选择的 `checked` 计划会按新压力阶段重建。若设置目标后立即调用
 `sim.prepare(backend="device")`，会先用当前晶胞绑定新外压，再准备设备执行，时钟仍停在步与步之间。
 
 仅把 0.3 GPa 改写为 3000 bar 会沿用原有外功参考。用等价压力新建驱动，也可以接续复制的 `State`。

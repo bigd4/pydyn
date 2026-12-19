@@ -665,7 +665,8 @@ def test_deviatoric_pressure_stage_preserves_evolved_state(npt):
 
 
 @pytest.mark.parametrize("npt", [False, True], ids=["nph", "npt"])
-@pytest.mark.parametrize("backend", [None, "auto", "device"], ids=["generic", "auto", "device"])
+@pytest.mark.parametrize("backend", [None, "auto", "device", "checked"],
+                         ids=["generic", "auto", "device", "checked"])
 def test_same_driver_static_to_scheduled_to_static_pressure(npt, backend):
     config = BarostatConfig(("x", "y"), "xy", .25)
     sim = simulation(config, targets=dict(x=.5, y=.5), npt=npt)
@@ -684,6 +685,8 @@ def test_same_driver_static_to_scheduled_to_static_pressure(npt, backend):
     sim.run(2)
     cp.testing.assert_array_equal(piston.reference_box, last_box)
     assert np.isfinite(sim.ensemble.get_conserved_energy(sim.state, sim.conditions))
+    if backend == "checked":
+        assert sim._execution_plan.backend == "checked"
 
 
 @pytest.mark.parametrize("backend", [None, "auto", "device"], ids=["generic", "auto", "device"])

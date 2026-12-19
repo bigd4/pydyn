@@ -64,7 +64,8 @@ def test_hook_and_observer_order():
 
 
 @pytest.mark.parametrize("trace_geometry", [False, True])
-def test_prepared_verlet_checks_only_active_hooks(mock_state_with_momentum, monkeypatch, trace_geometry):
+@pytest.mark.parametrize("backend", ["auto", "checked"])
+def test_prepared_verlet_checks_only_active_hooks(mock_state_with_momentum, monkeypatch, trace_geometry, backend):
     from pydyn.dynamics import _execution
     from pydyn.forces import ForceEvaluator
     from tests.test_force_cache import CountingForceModel
@@ -79,7 +80,7 @@ def test_prepared_verlet_checks_only_active_hooks(mock_state_with_momentum, monk
     sim = Simulation(mock_state_with_momentum, SimulationContext(), .001, [],
                      VelocityVerlet(ForceEvaluator.from_model(model)),
                      hooks=[Trace()] if trace_geometry else [])
-    sim.prepare(backend="auto")
+    sim.prepare(backend=backend)
     signature = _execution.signature
 
     def record_check(current):
@@ -121,11 +122,13 @@ def test_callback_structural_edit_blocks_following_work():
     assert sim._failed and sim.step_count==0
 
 
-def test_custom_ensemble_keeps_step_override():
+@pytest.mark.parametrize("backend", ["auto", "checked"])
+def test_custom_ensemble_keeps_step_override(backend):
     sim=make();calls=[]
     sim.ensemble.step=lambda *a,**kw:calls.append(1)
-    report=sim.prepare();assert report['fallbacks']
+    report=sim.prepare(backend=backend);assert report['fallbacks']
     sim.run(2);assert calls==[1,1]
+    cp.testing.assert_array_equal(sim.state.local.r, 0.)
 
 
 def test_run_checks_structure_once_without_callbacks():

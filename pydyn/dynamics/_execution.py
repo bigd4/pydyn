@@ -1,9 +1,12 @@
 """Instance-local, explicitly prepared operator execution (no state validity cache)."""
 from contextlib import ExitStack
+from inspect import getattr_static
 from types import MethodType
-from ..forces.planning import compile_force_plan, plan_signature
+from ..forces.planning import plan_signature
 from .._state_fields import PERSISTENT_FIELDS
-from .ensembles.base import Ensemble, geometry_changes
+from .ensembles.base import (
+    _CHECKED_OVERRIDE, _ORIGINAL_STEP, _apply_constraints, _operator_program,
+)
 from .hooks import _EMPTY_STEP_METHODS
 
 
@@ -171,7 +174,7 @@ def compile_executor(nodes, validate):
     """
     if len(nodes) > 128 or sum(len(node[2]) for node in nodes) > 128:
         return None
-    namespace = {'validate': validate}
+    namespace = {'validate': validate, 'apply_constraints': _apply_constraints}
     lines = ['def execute(state, context, dt):']
     for index, (apply, scale, requests, geometry, callbacks, opaque) in enumerate(nodes):
         namespace[f'apply_{index}'] = apply
@@ -196,8 +199,7 @@ def compile_executor(nodes, validate):
             lines.append(f'    {name}(state, context, geometry_{index})')
             if not trusted_hook(getattr(callback, '__self__', None)):
                 lines.append('    validate()')
-    lines += ['    for constraint in context.constraints:',
-              '        constraint.apply(state, context)', '        validate()']
+    lines.append('    apply_constraints(state, context, validate)')
     source = '\n'.join(lines) + '\n'
     exec(compile(source, '<pydyn prepared execution>', 'exec'), namespace)
     return namespace['execute']
@@ -207,14 +209,15 @@ class ExecutionPlan:
     def __init__(self, sim, *, backend="auto"):
         self.resident_state = None
         self.resident_execution = None
-        self.execution_type = "fallback"
-        self.backend = "auto"
+        checked = backend == "checked"
+        self.execution_type = "checked" if checked else "fallback"
+        self.backend = "checked" if checked else "auto"
         self.captured = []
         self.buffer_bytes = 0
         self.device_executors = []
         self.sim = sim
         self.expected = signature(sim)
-        self.generic = function(sim.ensemble.step) is not Ensemble.step
+        self.generic = getattr_static(sim.ensemble, "step", None) is not _ORIGINAL_STEP
         self.nodes = []
         self.hook_calls = {
             name: tuple(_bind_step_hooks(sim.hooks, name, empty_method))
@@ -226,6 +229,11 @@ class ExecutionPlan:
         self.compiler_regions = {}
         if self.generic:
             self.fallbacks.append('Custom ensemble.step: original execution retained')
+            if checked:
+                self.operator_compilation.append({
+                    "operator_indices": [], "operators": [type(sim.ensemble).__name__ + ".step"],
+                    "kind": "boundary", "reason": "Custom whole-step implementation",
+                })
             return
         if backend == "device":
             from .compiler.npt import prepare
@@ -234,8 +242,20 @@ class ExecutionPlan:
             from ._hybrid_execution import prepare as prepare_hybrid
             if prepare_hybrid(self, sim):
                 return
-            backend = "auto"
-        planned = compile_force_plan(sim.ensemble.op_list)
+
+        from ._boundaries import operator_reductions
+        self.program = _operator_program(sim.ensemble.op_list, lookahead=not checked)
+        self.reductions = tuple(operator_reductions(sim.ensemble, sim.context, program=self.program))
+        if checked:
+            self.operator_compilation = [
+                {"operator_indices": [item.source_index], "operators": [type(item.operator).__name__],
+                 "kind": "boundary", "reason": "Checked operator.apply",
+                 "coefficient": item.scale, "required_properties": item.effects.required_properties}
+                for item in self.program
+            ]
+            self._bind_nodes()
+            return
+
         from ._npt_fusion import compile_fragment
         fused = (None if getattr(self, "block_legacy_device", False) else
                  compile_fragment(sim))
@@ -249,30 +269,8 @@ class ExecutionPlan:
         elif fused is not None:
             self.fallbacks.append("Native NPT extension unavailable or fragment unsupported: CuPy fusion retained")
         from .compiler.planner import compile_regions
-        self.compiler_regions, self.operator_compilation = compile_regions(sim, planned)
-        index = 0
-        while index < len(planned):
-            op, scale = sim.ensemble.op_list[index]
-            changed = getattr(op, 'modifies', None)
-            count = 1
-            apply = native_nodes.get(index, op.apply)
-            if fused is not None and index == fused.first_index:
-                apply = fused
-                changed = ('r',)
-                count = 2
-                self.optimized.append('NPT momentum half-step + position full-step')
-            elif index in self.compiler_regions:
-                apply, count, changed = self.compiler_regions[index]
-                self.optimized.append(f'IR-generated CUDA region: operators {index}..{index + count - 1}')
-            geometry = geometry_changes(changed)
-            callbacks = tuple(getattr(h, 'geometry_changed') for h in sim.hooks
-                              if geometry and callable(getattr(h, 'geometry_changed', None)))
-            opaque = index not in self.compiler_regions and (
-                not trusted_operator(op) or not trusted_evaluator(getattr(op, 'force_evaluator', None)))
-            self.nodes.append((apply, scale, planned[index].requests, geometry, callbacks, opaque))
-            if not trusted_operator(op) and index not in self.compiler_regions:
-                self.fallbacks.append(type(op).__name__ + ': opaque Python operator')
-            index += count
+        self.compiler_regions, self.operator_compilation = compile_regions(sim, self.program, self.reductions)
+        self._bind_nodes(fused)
         compiled = compile_executor(self.nodes, self.validate)
         if compiled is not None:
             self.execute = compiled
@@ -282,6 +280,35 @@ class ExecutionPlan:
         self.optimized.insert(0, 'Prepared force requests and operator dispatch')
         if fused is None:
             self.fallbacks.append('NPT fusion unavailable for this sequence/configuration/hooks/storage')
+
+    def _bind_nodes(self, fused=None):
+        native_nodes = getattr(fused, "native_nodes", {})
+        index = 0
+        while index < len(self.program):
+            item = self.program[index]
+            op = item.operator
+            count = 1
+            apply = native_nodes.get(index, op.apply)
+            if fused is not None and index == fused.first_index:
+                apply = fused
+                count = 2
+                self.optimized.append('NPT momentum half-step + position full-step')
+            elif index in self.compiler_regions:
+                apply, count, _ = self.compiler_regions[index]
+                self.optimized.append(f'IR-generated CUDA region: operators {index}..{index + count - 1}')
+            geometry = item.geometry
+            if count > 1:
+                # Required notifications already end a region at the write.
+                geometry = geometry.union(*(op.geometry for op in self.program[index + 1:index + count]))
+            callbacks = tuple(getattr(h, 'geometry_changed') for h in self.sim.hooks
+                              if geometry and callable(getattr(h, 'geometry_changed', None)))
+            lowered = index in self.compiler_regions
+            unknown = not lowered and not trusted_operator(op)
+            opaque = unknown or (not lowered and not trusted_evaluator(item.effects.force_evaluator))
+            self.nodes.append((apply, item.scale, item.requests, geometry, callbacks, opaque))
+            if unknown:
+                self.fallbacks.append(type(op).__name__ + ': opaque Python operator')
+            index += count
 
     def validate_structure(self):
         if signature(self.sim) != self.expected:
@@ -300,16 +327,25 @@ class ExecutionPlan:
 
     def execute(self, state, context, dt):
         if self.generic:
-            if self.sim.hooks:
-                self.sim.ensemble.step(state, context, dt, hooks=self.sim.hooks)
-            else:
-                self.sim.ensemble.step(state, context, dt)
+            ensemble = self.sim.ensemble
+            token = _CHECKED_OVERRIDE.set(ensemble) if self.backend == "checked" else None
+            try:
+                if self.sim.hooks:
+                    ensemble.step(state, context, dt, hooks=self.sim.hooks)
+                else:
+                    ensemble.step(state, context, dt)
+            finally:
+                if token is not None:
+                    _CHECKED_OVERRIDE.reset(token)
             self.validate()
             return
         for apply, scale, requests, geometry, callbacks, opaque in self.nodes:
-            with ExitStack() as scopes:
-                for evaluator, properties in requests.items():
-                    scopes.enter_context(evaluator.planned_requests(state, properties))
+            if requests:
+                with ExitStack() as scopes:
+                    for evaluator, properties in requests.items():
+                        scopes.enter_context(evaluator.planned_requests(state, properties))
+                    apply(state, context, dt * scale)
+            else:
                 apply(state, context, dt * scale)
             if opaque:
                 self.validate()
@@ -317,9 +353,7 @@ class ExecutionPlan:
                 callback(state, context, geometry)
                 if not trusted_hook(getattr(callback, '__self__', None)):
                     self.validate()
-        for constraint in context.constraints:
-            constraint.apply(state, context)
-            self.validate()
+        _apply_constraints(state, context, self.validate)
 
 
 def custom_conditions(context):

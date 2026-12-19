@@ -1744,7 +1744,8 @@ This chapter describes the current interfaces. Examples assume an existing `pydy
 
 | Call | Purpose | Limit |
 |---|---|---|
-| No preparation | Original generic execution | Original operator/ensemble methods |
+| No preparation | Ordinary execution with eligible property lookahead | Original operator/ensemble methods |
+| `prepare(backend="checked")` | Interpret the declared sequence for debugging | No property lookahead, generated dispatch, fusion or graph capture |
 | `prepare(optimize=True, backend="auto")` | Prepared dispatch and eligible pointwise fusion | May remain Python-driven |
 | `prepare(optimize=True, backend="device")` | Request resident state and native instructions | Actual result may be resident, hybrid or fallback |
 | `prepare(False)` | Publish state and clear the plan | Does not roll back the trajectory |
@@ -1770,7 +1771,7 @@ The pointwise planner combines adjacent eligible programs while preserving order
 | `native_numerical_nodes` | Native nodes, potentially containing multiple kernels |
 | `python_operator` | Local Python operator in a hybrid plan |
 | `boundary` | External boundary retained by the pointwise planner |
-| `execution_type` | Actual resident, hybrid or fallback coverage |
+| `execution_type` | Actual checked, resident, hybrid or fallback coverage |
 | `instruction_range` | Half-open hybrid instruction range |
 | `graph_submissions` | Static per-step graph submissions for that hybrid node, not kernel counts |
 

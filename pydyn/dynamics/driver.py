@@ -247,7 +247,13 @@ class Simulation(CheckpointDriver):
                 self._execution_plan.validate()
         stage = getattr(self.ensemble, "prepare_pressure_step", None)
         if stage is not None:
+            plan = self._execution_plan
             stage(state, self.conditions, conditions, self._clear_execution_plan)
+            # A changed load can replace the piston reference arrays. Keep an
+            # explicit checked request even when that invalidates the plan.
+            if self._execution_plan is None and plan is not None and plan.backend == "checked":
+                from ._execution import ExecutionPlan
+                self._execution_plan = ExecutionPlan(self, backend="checked")
         else:
             check = getattr(self.ensemble, "check_step_entry", None)
             if check is not None:
@@ -384,8 +390,10 @@ class Simulation(CheckpointDriver):
     def prepare(self, optimize=True, *, backend="auto"):
         """Prepare dispatch without advancing dynamics beyond initialization.
 
-        ``auto`` prepares local dispatch/fusion; ``device`` also requests the
-        supported resident backend. The report describes actual coverage.
+        ``checked`` calls the original operations in order without request
+        lookahead or execution optimizations. ``auto`` prepares local dispatch
+        and fusion. ``device`` also requests the supported resident backend.
+        The report describes actual coverage.
         ``optimize=False`` clears the plan while retaining the current state.
         Structural edits require another prepare(); numerical arrays stay live.
         """
@@ -393,8 +401,8 @@ class Simulation(CheckpointDriver):
         if self._checkpoint_busy:
             raise RuntimeError("Cannot prepare during an active MD step")
         self._checkpoint_started = True
-        if backend not in ("auto", "device"):
-            raise ValueError("backend must be auto or device")
+        if backend not in ("auto", "device", "checked"):
+            raise ValueError("backend must be auto, device or checked")
         start = time.perf_counter()
         if optimize and self._initialized:
             self._validate_neighbor_bindings()
