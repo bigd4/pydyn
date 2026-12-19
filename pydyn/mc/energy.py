@@ -19,6 +19,9 @@ class ForceEvaluatorEnergy:
             raise ValueError("properties must contain at least one energy property")
         self.force_evaluator.validate_properties(self.properties)
 
+    def _scope_components(self):
+        return (self.force_evaluator,)
+
     def validate(self, state: Any, conditions: Any) -> None:
         """Validate that every requested property can be routed."""
         self.force_evaluator.validate_properties(self.properties)

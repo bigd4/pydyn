@@ -413,6 +413,19 @@ python examples/spin/llg-vse2/run.py 300 --steps 20
 
 ## Core Concepts
 
+### Execution scope
+
+`Simulation`, `MonteCarlo` and `Minimization` take the keyword-only argument
+`execution_scope="single_gpu"`. This is the default and the only supported
+value. Existing single-GPU scripts need no changes. The constructor rejects
+`"partitioned"` and unknown scopes before changing the trajectory. Making
+more GPUs visible does not join independent runs or set up communication.
+
+The read-only `driver.execution_scope` stays fixed across direct steps, runs
+and restore. In MD, `sim.prepare()["execution_scope"]` reports the same scope
+for either backend, including fallback. Clearing the plan with
+`sim.prepare(optimize=False)` also reports and preserves it.
+
 ### State
 
 Read and write the atoms owned by this GPU through `state.local`. The cell
@@ -696,7 +709,8 @@ An ensemble advances a `State` by one time step. Common choices:
 - `SpinLLG`: spin dynamics through LLG.
 
 The `Simulation` driver owns initialization, stepping, time, step count, and
-observer notification:
+observer notification. To inspect the configured reductions before startup,
+read `sim.execution_boundaries` without preparing or advancing the simulation.
 
 ```python
 from pydyn import SimulationContext
@@ -709,10 +723,19 @@ sim = Simulation(
     dt=0.001,
     initializer=[MaxwellBoltzmannDistribution(300.0)],
     ensemble=ensemble,
+    execution_scope="single_gpu",
 )
+for mark in sim.execution_boundaries:
+    if mark.event == "thermostat":
+        print(mark.source_index, mark.reductions, mark.repeats)
 sim.run(10000)
 sim.finalize()
 ```
+
+This example reports thermostat entries 0 and 4. Each recomputes kinetic
+energy at three substeps. The immutable [boundary records](developer_manual.md#simulation-lifecycle)
+describe the configured physical events. Reading them runs no callbacks
+or collective operations. Use the preparation report for backend coverage.
 
 `MaxwellBoltzmannDistribution` requires a finite, strictly positive temperature;
 only `target_temp=None` falls back to the context. Zero, negative, nonfinite,
@@ -1673,6 +1696,10 @@ A supported driver saves its completed state to one `.npz` file. The move to
 `state.local` keeps the core field names and units in driver NPZ v1 and v2.
 The driver uses v2 when saving physical model history and v1 otherwise.
 Offline frame names such as `frame.positions` and `frame.momenta` are unchanged.
+
+Driver checkpoints record `execution_scope`. Older v1 and v2 files without
+this field imply `"single_gpu"`. Restore rejects a scope mismatch before
+applying saved state.
 
 To roll back, use the previous PyDyn version with its matching script and
 last trusted checkpoint. Keep that file separate when trying the new version.

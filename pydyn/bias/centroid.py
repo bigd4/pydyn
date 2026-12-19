@@ -116,6 +116,9 @@ class CentroidBiasBeadEvaluator:
         self._pairs_provider = pairs_provider
         self._last = None
 
+    def _scope_components(self):
+        return (self._evaluator, self._bias, self._pairs_provider)
+
     def checkpoint_identity(self):
         from ..forces.checkpoint import evaluator_identity
 

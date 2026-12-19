@@ -136,6 +136,9 @@ class TargetStress:
     def components(self):
         return tuple(self._schedules)
 
+    def _scope_components(self):
+        return (schedule.source for schedule in self._schedules.values())
+
     def same_schedule(self, left: str, right: str) -> bool:
         """Return whether two components share an equivalent schedule."""
         try:
@@ -226,6 +229,9 @@ class SimulationContext:
         self.constraints: List[ConstraintLike] = (
             constraints if constraints is not None else []
         )
+
+    def _scope_components(self):
+        return (self.target_temp, self.target_stress)
 
     def update_target_stress(self, components: Mapping[str, object], unit: str = "bar") -> None:
         """Set the named pressure curves and keep the others on their original clock."""

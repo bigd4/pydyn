@@ -67,6 +67,8 @@ class Minimization(CheckpointDriver):
         force_evaluator: ForceEvaluatorLike,
         context: Any,
         observers: Optional[List[ObserverCallable]] = None,
+        *,
+        execution_scope: str = "single_gpu",
     ) -> None:
         """
         Args:
@@ -79,7 +81,10 @@ class Minimization(CheckpointDriver):
             observers: Optional list of observer objects (compatible with
                 pydyn.observers.Observer) invoked after each step.
                 / 每步之后调用的观察者对象列表（兼容 pydyn.observers.Observer）。
+            execution_scope: Trajectory layout, currently only ``"single_gpu"``.
+                / 轨迹执行范围，当前仅支持单 GPU。
         """
+        super().__init__(execution_scope=execution_scope)
         self.adapter = adapter
         self.optimizer = optimizer
         self.force_evaluator = force_evaluator
@@ -90,6 +95,18 @@ class Minimization(CheckpointDriver):
         self.evaluator = DOFForceEvaluator(adapter, force_evaluator, context)
         self.current_forces = None
         self.converged: bool = False
+
+    def _scope_components(self):
+        yield from super()._scope_components()
+        yield self.adapter
+        yield self.optimizer
+        yield self.force_evaluator
+
+    def _check_entry(self):
+        self._require_active()
+        if not self._checkpoint_started:
+            self._check_scope()
+            self._checkpoint_started = True
 
     @staticmethod
     def _checkpoint_adapter():
@@ -118,9 +135,7 @@ class Minimization(CheckpointDriver):
         """Advance the optimization by one step and notify observers.
         将优化推进一步并通知观察者。
         """
-        if getattr(self, "_failed", False):
-            raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
-        self._checkpoint_started = True
+        self._check_entry()
         self._checkpoint_ready = False
         self._checkpoint_busy = True
         try:
@@ -171,9 +186,7 @@ class Minimization(CheckpointDriver):
             Total number of steps taken (including steps before this call).
             / 执行的步骤总数（包括此调用之前的步骤）。
         """
-        if getattr(self, "_failed", False):
-            raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
-        self._checkpoint_started = True
+        self._check_entry()
         try:
             return self._run(max_steps, fmax)
         except BaseException as error:

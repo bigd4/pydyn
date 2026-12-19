@@ -41,7 +41,10 @@ class MonteCarlo(CheckpointDriver):
         sampler: Any,
         attempts_per_sweep: Optional[int] = None,
         observers: Optional[Iterable[Any]] = None,
+        *,
+        execution_scope: str = "single_gpu",
     ) -> None:
+        super().__init__(execution_scope=execution_scope)
         self.state = state
         self.context = context
         self.sampler = sampler
@@ -54,6 +57,10 @@ class MonteCarlo(CheckpointDriver):
         self.conditions: Any = None
         self.step_count = 0
         self._initialized = False
+
+    def _scope_components(self):
+        yield from super()._scope_components()
+        yield self.sampler
 
     @staticmethod
     def _checkpoint_adapter():
@@ -88,6 +95,7 @@ class MonteCarlo(CheckpointDriver):
         self._check_entry()
         if self._initialized:
             return
+        self._check_scope()
         conditions = self._resolve_conditions()
         _validate_positive_real(conditions.target_temp, "target_temp")
         try:

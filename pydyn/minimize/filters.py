@@ -232,6 +232,9 @@ class CompositeDOF(DOFAdapter):
         self.state = state
         self.adapters = adapters
 
+    def _scope_components(self):
+        return self.adapters
+
     @property
     def required_properties(self) -> List[str]:
         """Ordered union of required_properties from all child adapters.

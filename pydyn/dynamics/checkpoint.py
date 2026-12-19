@@ -380,6 +380,7 @@ def validate_progress(sim, step, core, progress):
 def restore(sim, step, core, progress, model_states=()):
     """Restore a validated boundary without replaying startup or changing load."""
     conditions, new_extensions, saved, evaluators = validate_progress(sim, step, core, progress)
+    sim._check_resolved_scope(conditions)
     sim._check_commit_callbacks()
     try:
         sim.state._bind_core(**core)

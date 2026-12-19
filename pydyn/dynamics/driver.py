@@ -5,6 +5,7 @@ This module provides the main Simulation class for running MD simulations
 with configurable ensembles, initializers, and observers.
 """
 
+from collections.abc import Iterator
 from typing import List, Optional, Any
 import inspect
 from numbers import Integral
@@ -13,6 +14,7 @@ import time
 
 from .hooks import StepCandidate
 from .._driver_checkpoint import CheckpointDriver
+from .._execution_scope import check_components
 from ..forces._validation import validate_provider_neighbors
 from ..forces.cache import normalize_fields
 from ..forces.planning import operator_effects
@@ -68,6 +70,7 @@ class Simulation(CheckpointDriver):
         hooks: Optional[List[Any]] = None,
         *,
         trajectory_seed: Optional[int] = None,
+        execution_scope: str = "single_gpu",
     ) -> None:
         """Initialize a molecular dynamics simulation.
         初始化分子动力学模拟。
@@ -90,7 +93,10 @@ class Simulation(CheckpointDriver):
             trajectory_seed: Nonnegative integer for independent PIMD startup and
                 PILE noise streams. Explicit component RNGs and seeds take precedence.
                 / PIMD 初始化和 PILE 噪声的非负整数根种子，组件显式设置优先。
+            execution_scope: Trajectory layout, currently only ``"single_gpu"``.
+                / 轨迹执行范围，当前仅支持单 GPU。
         """
+        super().__init__(execution_scope=execution_scope)
         if trajectory_seed is not None:
             if isinstance(trajectory_seed, bool) or not isinstance(trajectory_seed, Integral):
                 raise TypeError("trajectory_seed must be a nonnegative integer")
@@ -103,7 +109,7 @@ class Simulation(CheckpointDriver):
         self.ensemble = ensemble
         self.context = context
         self.dt = dt
-        self.initializer = initializer
+        self.initializer = list(initializer) if isinstance(initializer, Iterator) else initializer
 
         self.time: float = 0.0
         self.step_count: int = 0
@@ -120,6 +126,26 @@ class Simulation(CheckpointDriver):
         self._execution_plan = None
         self._prepared_run_depth = 0
         self._step_from_run = False
+
+    def _scope_components(self):
+        yield from super()._scope_components()
+        yield from self.initializer
+        yield self.ensemble
+        for op, _ in getattr(self.ensemble, "op_list", ()):
+            yield op
+        yield from self.hooks
+        yield from self.updaters
+        yield from self.force_evaluators()
+
+    def _check_resolved_scope(self, conditions):
+        # A custom context may supply constraints only when it resolves.
+        check_components(self.execution_scope, conditions.constraints)
+
+    @property
+    def execution_boundaries(self):
+        """Describe logical reductions and events without running a trajectory."""
+        from ._boundaries import execution_boundaries
+        return execution_boundaries(self)
 
     @staticmethod
     def _checkpoint_adapter():
@@ -139,6 +165,7 @@ class Simulation(CheckpointDriver):
         """
         self._require_active()
         observer = CallbackObserver(callback, interval=interval)
+        check_components(self.execution_scope, (observer,))
         if self._initialized:
             try:
                 initialize_observers((observer,), self._output_segments)
@@ -275,6 +302,8 @@ class Simulation(CheckpointDriver):
         if self._initialized:
             return
 
+        if not self._prepared_run_depth:
+            self._check_scope()
         self._validate_neighbor_bindings()
         self._validate_mtk_entry()
         if self.hooks:
@@ -290,6 +319,7 @@ class Simulation(CheckpointDriver):
         if check_entry is None:
             check_entry = getattr(self.ensemble, "check_step_entry", None)
         conditions = self._resolve_conditions(check_entry)
+        self._check_resolved_scope(conditions)
         self._call_hooks("validate", self)
         self._check_commit_callbacks()
 
@@ -393,6 +423,7 @@ class Simulation(CheckpointDriver):
             raise ValueError("backend must be auto or device")
         start = time.perf_counter()
         if optimize and self._initialized:
+            self._check_scope()
             self._validate_neighbor_bindings()
         self._clear_execution_plan()
         if not optimize:
@@ -400,6 +431,7 @@ class Simulation(CheckpointDriver):
                 "optimized": [],
                 "fallbacks": [],
                 "backend": "generic",
+                "execution_scope": self.execution_scope,
                 "captured": [],
                 "operator_compilation": [],
                 "execution_type": "fallback",
@@ -443,6 +475,7 @@ class Simulation(CheckpointDriver):
             "optimized": list(plan.optimized),
             "fallbacks": list(plan.fallbacks),
             "backend": plan.backend,
+            "execution_scope": self.execution_scope,
             "execution_type": getattr(plan, "execution_type", "fallback"),
             "native_fragments": native_fragments,
             "python_boundaries": python_boundaries,
@@ -593,6 +626,9 @@ class Simulation(CheckpointDriver):
             raise RuntimeError("Cannot start a run during an active MD step")
         self._checkpoint_started = True
         nsteps = index(nsteps)
+        if not self._initialized:
+            # begin_run can open provider batches before the first step.
+            self._check_scope()
         if nsteps <= 0:
             self._run(nsteps)
             return

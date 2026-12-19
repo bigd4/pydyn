@@ -140,3 +140,6 @@ class TSPINMaxwellBoltzmannDistribution(VelocityInitializer):
         spin.momenta[active] = (
             cp.random.standard_normal((n_active, 3)) * sigma
         )
+
+
+_MAXWELL_INITIALIZE = MaxwellBoltzmannDistribution.initialize

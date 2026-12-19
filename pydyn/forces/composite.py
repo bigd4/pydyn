@@ -102,6 +102,9 @@ class LinearCombinationForceModel(ForceModel):
             "retain_component_energy": self.retain_component_energy,
         }
 
+    def _scope_components(self):
+        return self.components.values()
+
     @property
     def components(self):
         """The fixed, named providers in evaluation order."""

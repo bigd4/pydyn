@@ -108,6 +108,9 @@ class MetropolisSampler:
         self._state: Optional[Any] = None
         self._initialized = False
 
+    def _scope_components(self):
+        return (self.energy, self.target, self.random_stream, *self.schedule.moves)
+
     @property
     def acceptance_rate(self) -> float:
         """Return the aggregate fraction of accepted attempts."""

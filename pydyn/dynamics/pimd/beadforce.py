@@ -429,6 +429,9 @@ class BeadForceEvaluator:
         self._geometry: Optional[Tuple[Any, ...]] = None
         self.evaluations = 0
 
+    def _scope_components(self):
+        return (self._evaluator,)
+
     def checkpoint_identity(self):
         extra_key = None
         if self._extra_key is not None:

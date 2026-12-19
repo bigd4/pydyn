@@ -10,6 +10,7 @@ import tempfile
 
 import numpy as np
 
+from ._execution_scope import SINGLE_GPU, bind_scope, check_components
 from ._state_fields import PERSISTENT_FIELDS, extension_owners
 from .checkpoint import (
     _CORE_FIELDS, _DRIVER_SCHEMA, _DRIVER_UNITS, _MODEL_STATE_SCHEMA,
@@ -142,6 +143,7 @@ def _write(path, payload, validate):
     schema = _MODEL_STATE_SCHEMA if "force_models" in payload else _DRIVER_SCHEMA
     meta = {"schema": schema, "units": _DRIVER_UNITS,
             "driver": payload.pop("driver"), "step": payload.pop("step"),
+            "execution_scope": payload.pop("execution_scope"),
             "data": _encode(copy_payload(payload), arrays)}
     arrays["metadata"] = np.frombuffer(json.dumps(meta, allow_nan=False).encode("utf8"), np.uint8)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -178,6 +180,26 @@ class CheckpointDriver:
     _pending_checkpoints = None
     _checkpoint_interval = None
     _output_segments = None
+
+    def __init__(self, *, execution_scope):
+        self._execution_scope = bind_scope(execution_scope)
+
+    @property
+    def execution_scope(self) -> str:
+        """The execution scope bound at construction, also used on restore."""
+        return self._execution_scope
+
+    def _scope_components(self):
+        yield self.context
+        yield from getattr(self.context, "constraints", ())
+        extensions = getattr(self.state, "iter_extensions", None)
+        if extensions is not None:
+            for _, owner in extensions():
+                yield owner
+        yield from self.observers
+
+    def _check_scope(self):
+        check_components(self.execution_scope, self._scope_components())
 
     def _mark_failed(self, error):
         """Lock first, then give each registered hook one error notification."""
@@ -273,7 +295,7 @@ class CheckpointDriver:
         with capture_models() as models:
             configuration = adapter.configuration(self)
         payload = {"driver": typename(self), "step": self.step_count,
-                   "configuration": configuration,
+                   "execution_scope": self.execution_scope, "configuration": configuration,
                    "state": core_payload(self.state), "progress": adapter.collect(self),
                    "callbacks": layout, "callback_state": callback_state}
         model_records = collect_model_state(
@@ -299,6 +321,9 @@ class CheckpointDriver:
         with np.load(path, allow_pickle=False) as arrays:
             meta = _read_driver_metadata(arrays)
             require_match(meta["driver"], typename(self), "driver")
+            # Earlier driver files described complete systems on one GPU.
+            require_match(meta.get("execution_scope", SINGLE_GPU), self.execution_scope,
+                          "execution_scope")
             step = meta["step"]
             payload = _decode(meta["data"], arrays)
         adapter = self._checkpoint_adapter()
@@ -324,6 +349,7 @@ class CheckpointDriver:
         """Continue a matching, freshly constructed driver from a disk checkpoint."""
         if self._checkpoint_started or getattr(self, "_initialized", False) or self._failed:
             raise RuntimeError("Restore must precede initialize, prepare, step and run")
+        self._check_scope()
         step, core, progress, model_states, components, states = self._stage_checkpoint(path)
         self._checkpoint_adapter().restore(self, step, core, progress, model_states)
         try:
