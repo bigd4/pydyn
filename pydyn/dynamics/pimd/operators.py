@@ -6,12 +6,12 @@ propagator advance the free ring, with exact rotations or a full-step Cayley map
 
 物理力直接作用于各珠子。质心漂移和正常模传播器共同推进自由环，支持精确旋转和整步 Cayley 映射。
 
-Every operator that touches bead data restores ``State.r``/``State.p`` through
+Every operator that touches bead data restores ``State.local.r``/``State.local.p`` through
 ``sync_from_beads`` before returning.  The kick and the thermostat both change
 the centroid momentum, so the two representations would otherwise diverge after
 the first step.
 
-每个改动 bead 数据的算子在返回前都通过 ``sync_from_beads`` 恢复 ``State.r``/``State.p``。
+每个改动 bead 数据的算子在返回前都通过 ``sync_from_beads`` 恢复 ``State.local.r``/``State.local.p``。
 力踢与恒温器都会改变质心动量，否则两种表示在第一步之后就会分叉。
 """
 
@@ -95,8 +95,8 @@ class CentroidDriftOp(Operator):
             dt: Timestep duration in picoseconds. / 时间步长（ps）。
         """
         extension = _extension(state)
-        drift = dt * state.p / state.m[:, None]
-        state.r = state.r + drift
+        drift = dt * state.local.p / state.local.m[:, None]
+        state.local.r = state.local.r + drift
         extension.bead_r = extension.bead_r + drift[None, :, :]
         extension.sync_from_beads(state)
 
@@ -279,7 +279,7 @@ class ModePropagationOp(Operator):
 
         cosine = cos_like[1:].reshape(-1, 1, 1)
         sine = sin_like[1:].reshape(-1, 1, 1)
-        mass_omega = state.m[None, :, None] * omega[1:].reshape(-1, 1, 1)
+        mass_omega = state.local.m[None, :, None] * omega[1:].reshape(-1, 1, 1)
 
         old_q = modes_q[1:].copy()
         old_p = modes_p[1:].copy()
@@ -387,7 +387,7 @@ class PILELangevinOp(Operator):
 
         random_state = None
         if self.seed is None:
-            if rng is np.random or (rng is None and isinstance(state.r, np.ndarray)):
+            if rng is np.random or (rng is None and isinstance(state.local.r, np.ndarray)):
                 random_state = np.random.get_state()
             elif type(rng) is np.random.RandomState:
                 random_state = rng.get_state()
@@ -410,7 +410,7 @@ class PILELangevinOp(Operator):
         rng = self.rng
         random_state = payload["rng"]
         if random_state is not None:
-            if rng is np.random or (rng is None and isinstance(state.r, np.ndarray)):
+            if rng is np.random or (rng is None and isinstance(state.local.r, np.ndarray)):
                 np.random.set_state(random_state)
             elif type(rng) is np.random.RandomState:
                 rng.set_state(random_state)
@@ -419,7 +419,7 @@ class PILELangevinOp(Operator):
             elif type(rng) is cp.random.Generator or rng is None:
                 from .._random_checkpoint import load_cuda_generator_state
 
-                with state.r.device:
+                with state.local.r.device:
                     if rng is None:
                         rng = cp.random.default_rng(0)
                         load_cuda_generator_state(rng, random_state)
@@ -479,12 +479,12 @@ class PILELangevinOp(Operator):
         else:
             rng = self.rng if self.rng is not None else xp.random
         sigma = xp.sqrt(
-            state.m[None, :, None]
+            state.local.m[None, :, None]
             * Constants.kB
             * effective_temp
             * Constants.e_to_mv2
         )
-        samples = rng.standard_normal((P, int(state.m.shape[0]), 3))
+        samples = rng.standard_normal((P, state.local.n_owned, 3))
         if xp is cp and isinstance(samples, np.ndarray):
             with extension.bead_p.device:
                 samples = cp.asarray(samples)

@@ -17,7 +17,7 @@ class ShiftUpdater:
 
     def update(self, state, candidate):
         if candidate.step == 1:
-            state.r[0, 0] += 0.2
+            state.local.r[0, 0] += 0.2
             return frozenset(('r',))
         return frozenset()
 
@@ -34,8 +34,8 @@ def test_geometry_updater_matches_standard_verlet(mock_state):
     optimized, model = make_sim(mock_state.copy(), True, [ShiftUpdater()])
     standard.run(2)
     optimized.run(2)
-    cp.testing.assert_allclose(standard.state.r, optimized.state.r, atol=1e-14, rtol=1e-14)
-    cp.testing.assert_allclose(standard.state.p, optimized.state.p, atol=1e-14, rtol=1e-14)
+    cp.testing.assert_allclose(standard.state.local.r, optimized.state.local.r, atol=1e-14, rtol=1e-14)
+    cp.testing.assert_allclose(standard.state.local.p, optimized.state.local.p, atol=1e-14, rtol=1e-14)
     assert len(model.calls) == 4
 
 
@@ -60,7 +60,7 @@ def test_integrator_owns_forces_across_provider_buffer_reuse(mock_state):
 def test_explicit_unknown_invalidation_refreshes(mock_state):
     sim, model = make_sim(mock_state, True, [])
     sim.step()
-    mock_state.r += 0.01
+    mock_state.local.r += 0.01
     sim.invalidate_caches()
     sim.step()
     assert len(model.calls) == 4
@@ -69,7 +69,7 @@ def test_explicit_unknown_invalidation_refreshes(mock_state):
 def test_updater_exception_discards_pre_update_forces(mock_state):
     class Broken(ShiftUpdater):
         def update(self, state, candidate):
-            state.r += 0.1
+            state.local.r += 0.1
             raise RuntimeError('updater failed')
     sim, model = make_sim(mock_state, True, [Broken()])
     with pytest.raises(RuntimeError, match='updater failed'):
@@ -83,7 +83,7 @@ def test_next_updater_observes_previous_mutation(mock_state):
     class ReadUpdater(ShiftUpdater):
         def update(self, state, candidate):
             result = sim.ensemble.force_evaluator.compute(state, candidate.conditions, [FORCES])
-            cp.testing.assert_array_equal(result[FORCES], -state.r)
+            cp.testing.assert_array_equal(result[FORCES], -state.local.r)
             return frozenset()
     sim.updaters = [ShiftUpdater(), ReadUpdater()]
     sim.step()
@@ -98,8 +98,8 @@ def test_parameter_change_refreshes_saved_verlet_force(mock_state):
     reference.stiffness = model.stiffness = 2.0
     standard.step()
     optimized.step()
-    cp.testing.assert_allclose(standard.state.r, optimized.state.r, atol=1e-14, rtol=1e-14)
-    cp.testing.assert_allclose(standard.state.p, optimized.state.p, atol=1e-14, rtol=1e-14)
+    cp.testing.assert_allclose(standard.state.local.r, optimized.state.local.r, atol=1e-14, rtol=1e-14)
+    cp.testing.assert_allclose(standard.state.local.p, optimized.state.local.p, atol=1e-14, rtol=1e-14)
     assert len(model.calls) == 4
 
 

@@ -28,12 +28,14 @@ def layout(value):
 
 
 def state_layout(state):
-    fields = tuple((k, layout(getattr(state, k, None))) for k in
-                   ('r', 'p', 'box', 'm', 'atomic_number', 'pbc'))
+    atoms = state.local
+    fields = (('r', layout(atoms.r)), ('p', layout(atoms.p)), ('box', layout(state.box)),
+              ('m', layout(atoms.m)), ('atomic_number', layout(atoms.atomic_number)),
+              ('pbc', layout(state.pbc)))
     extensions = tuple((k, type(v), tuple((name, layout(a)) for name, a in
                        sorted(vars(v).items()) if hasattr(a, 'shape')))
                        for k, v in sorted(getattr(state, '_extensions', {}).items()))
-    return state.N, fields, extensions
+    return atoms.n_owned, fields, extensions
 
 
 def callback_key(obj):

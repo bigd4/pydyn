@@ -9,25 +9,27 @@ from .models import PairCV, fixture_config
 
 class PositionHarmonic(ForceModel):
     implemented_properties = [POTENTIAL_ENERGY, FORCES, VIRIAL]
-    cache_state_fields = frozenset({'r'})
+    cache_state_fields = frozenset({'local.r'})
     cache_context_fields = frozenset()
 
     def compute(self, state, context, properties=None):
         _, needed = self.begin_compute(state, context, properties)
         if needed:
-            self.results = {POTENTIAL_ENERGY: .5 * cp.sum(state.r ** 2),
-                            FORCES: -state.r.copy(), VIRIAL: -state.r.T @ state.r}
+            r = state.local.r
+            self.results = {POTENTIAL_ENERGY: .5 * cp.sum(r ** 2),
+                            FORCES: -r.copy(), VIRIAL: -r.T @ r}
 
 
 class MassHarmonic(PositionHarmonic):
-    cache_state_fields = frozenset({'r', 'm'})
+    cache_state_fields = frozenset({'local.r', 'local.m'})
 
     def compute(self, state, context, properties=None):
         _, needed = self.begin_compute(state, context, properties)
         if needed:
-            weighted = state.m[:, None] * state.r
-            self.results = {POTENTIAL_ENERGY: .5 * cp.sum(state.r * weighted),
-                            FORCES: -weighted, VIRIAL: -state.r.T @ weighted}
+            atoms = state.local
+            weighted = atoms.m[:, None] * atoms.r
+            self.results = {POTENTIAL_ENERGY: .5 * cp.sum(atoms.r * weighted),
+                            FORCES: -weighted, VIRIAL: -atoms.r.T @ weighted}
 
 
 def test_legacy_registry_routing_changes_do_not_retain_stale_dependency_union():
@@ -45,11 +47,11 @@ def test_legacy_registry_routing_changes_do_not_retain_stale_dependency_union():
     evaluator.compute(sim.state, sim.conditions, [FORCES])
     base.registry.default_model = MassHarmonic()
     first = evaluator.compute(sim.state, sim.conditions, [FORCES])[FORCES].copy()
-    sim.state.m *= 2
+    sim.state.local.m *= 2
     second = evaluator.compute(sim.state, sim.conditions, [FORCES])[FORCES]
     cp.testing.assert_array_equal(second, 2 * first)
-    sim.state.m *= 2
-    sim.invalidate_caches({'m'})
+    sim.state.local.m *= 2
+    sim.invalidate_caches({'local.m'})
     third = evaluator.compute(sim.state, sim.conditions, [FORCES])[FORCES]
     cp.testing.assert_array_equal(third, 4 * first)
     assert bias.runtime.model_calls == 1 and bias.runtime.last_step == 0

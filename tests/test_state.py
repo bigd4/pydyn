@@ -389,27 +389,68 @@ class TestStateInitialization:
         测试可以使用所有属性创建状态。
         """
         assert mock_state is not None
-        assert mock_state.N == 3
-        assert mock_state.r is not None
-        assert mock_state.p is not None
-        assert mock_state.m is not None
+        assert mock_state.n_global == 3
+        assert mock_state.local.r is not None
+        assert mock_state.local.p is not None
+        assert mock_state.local.m is not None
+        assert mock_state.local.atomic_number is not None
         assert mock_state.box is not None
 
     def test_state_atom_count(self, mock_state):
-        """Test that N reflects the actual number of atoms.
-        测试 N 反映实际原子数。
+        """On one GPU, all atoms have one row in each local array.
+        单卡时每个原子在各本地数组中均占一行。
         """
-        assert mock_state.N == len(mock_state.r)
-        assert mock_state.N == len(mock_state.m)
-        assert mock_state.N == len(mock_state.p)
+        atoms = mock_state.local
+        assert atoms.n_owned == mock_state.n_global
+        assert atoms.n_owned == len(atoms.r) == len(atoms.p)
+        assert atoms.n_owned == len(atoms.m) == len(atoms.atomic_number)
+        assert not hasattr(mock_state, "n_owned")
 
     def test_empty_state_initialization(self):
         """Test that a state with no atoms can be created.
         测试可以创建没有原子的状态。
         """
         state = State()
-        assert state.N == 0
-        assert state.r is None
+        assert state.n_global == state.local.n_owned == 0
+        assert state.local.r is None
+
+    @pytest.mark.parametrize("name", ["r", "p", "m", "atomic_number", "N"])
+    def test_retired_atom_attributes_reject_reads_and_writes(self, mock_state, name):
+        """An old assignment must fail before it can hide a stale atom array.
+        旧脚本向顶层属性赋值时应立即报错，避免实际使用的原子数组未更新。
+        """
+        with pytest.raises(AttributeError):
+            getattr(mock_state, name)
+        original = mock_state.n_global if name == "N" else getattr(mock_state.local, name)
+        replacement = original if name == "N" else original.copy()
+        target = "state.n_global" if name == "N" else f"state.local.{name}"
+        with pytest.raises(AttributeError, match=re.escape(target)):
+            setattr(mock_state, name, replacement)
+        assert not hasattr(mock_state, name)
+        if name != "N":
+            assert getattr(mock_state.local, name) is original
+        assert mock_state.n_global == mock_state.local.n_owned == 3
+
+    def test_local_fields_follow_import_and_same_layout_replacement(self):
+        atoms = Atoms("CuAg", positions=[[0, 0, 0], [2.5, 0, 0]],
+                      cell=[10, 10, 16], pbc=[True, True, False])
+        state = State()
+        assert state.from_atoms(atoms) is state
+        assert state.n_global == state.local.n_owned == 2
+        assert state.box.shape == (3, 3)
+        assert tuple(state.pbc) == (True, True, False)
+
+        for name in ("r", "p", "m", "atomic_number"):
+            replacement = getattr(state.local, name).copy()
+            setattr(state.local, name, replacement)
+            assert getattr(state.local, name) is replacement
+            assert state.n_global == state.local.n_owned == 2
+
+        # Reusing the handle for a different structure must refresh the layout.
+        state.from_atoms(atoms.repeat((2, 1, 1)))
+        assert state.n_global == state.local.n_owned == 4
+        assert state.local.r.shape == (4, 3)
+        assert state.to_atoms().get_chemical_symbols() == ["Cu", "Ag", "Cu", "Ag"]
 
 
 class TestKineticEnergy:
@@ -663,12 +704,11 @@ class TestStateCopy:
 
         # Modify the copy's momentum
         # 修改副本的动量
-        array_module = cp
-        state_copy.p[0, 0] = 999.0
+        state_copy.local.p[0, 0] = 999.0
 
         # Original should be unchanged
         # 原始应该保持不变
-        original_val = float(mock_state_with_momentum.p[0, 0])
+        original_val = float(mock_state_with_momentum.local.p[0, 0])
         assert original_val != 999.0
 
     def test_copy_has_same_values(self, mock_state_with_momentum):
@@ -677,10 +717,11 @@ class TestStateCopy:
         """
         state_copy = mock_state_with_momentum.copy()
 
-        array_module = cp
-        assert array_module.allclose(state_copy.r, mock_state_with_momentum.r)
-        assert array_module.allclose(state_copy.p, mock_state_with_momentum.p)
-        assert array_module.allclose(state_copy.m, mock_state_with_momentum.m)
+        atoms = mock_state_with_momentum.local
+        assert cp.allclose(state_copy.local.r, atoms.r)
+        assert cp.allclose(state_copy.local.p, atoms.p)
+        assert cp.allclose(state_copy.local.m, atoms.m)
+        assert cp.array_equal(state_copy.local.atomic_number, atoms.atomic_number)
 
     def test_copy_preserves_extensions(self, mock_state):
         """Test that copying preserves registered extensions.
@@ -763,7 +804,7 @@ class TestThermostatExtension:
 
         energy = extension.get_thermostat_energy(mock_state, context)
 
-        expected = (3 * mock_state.N - 3) * Constants.kB * 300.0
+        expected = (3 * mock_state.n_global - 3) * Constants.kB * 300.0
         assert energy == pytest.approx(expected)
 
 
@@ -790,8 +831,8 @@ class TestConfigureSameAs:
         assert mock_state.configure_same_as(mock_state)
 
     def test_different_atom_counts_dont_match(self, mock_state):
-        """Test that states with different N don't match.
-        测试不同 N 的状态不匹配。
+        """Test that states with different atom counts don't match.
+        测试原子数不同的状态不匹配。
         """
         array_module = cp
         state2 = State(
@@ -810,13 +851,13 @@ class TestConfigureSameAs:
         """
         array_module = cp
         state_copy = mock_state.copy()
-        state_copy.r[0, 0] += 1.0
+        state_copy.local.r[0, 0] += 1.0
         assert not mock_state.configure_same_as(state_copy)
 
     def test_different_atomic_numbers_dont_match(self, mock_state):
         """Test that species changes invalidate the force configuration."""
         state_copy = mock_state.copy()
-        state_copy.atomic_number[0] = 29
+        state_copy.local.atomic_number[0] = 29
 
         assert not mock_state.configure_same_as(state_copy)
 

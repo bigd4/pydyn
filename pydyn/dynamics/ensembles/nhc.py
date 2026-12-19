@@ -64,7 +64,7 @@ class MTTKNPTBarostatOp(Operator):
         """Extend state with barostat variables.
         用气压调节器变量扩展状态。
         state: requires
-            - p: atomic momenta, (N,3)                         [amu*A/ps]
+            - local.p: atomic momenta, (n_owned,3)                         [amu*A/ps]
             - box: cell vectors, (3,3)                         [A]
             ------------------------------- extend:
             - xi: barostat chain positions, (pchain + 1,)      [unitless]
@@ -133,7 +133,7 @@ class MTTKNPTBarostatOp(Operator):
     def _piston_mass(self, state, reference_temp, component_taus):
         """Return the classical piston masses and their (non-ring) binding."""
         kT = Constants.kB * reference_temp
-        return (state.N + 1) * kT * component_taus**2, None
+        return (state.n_global + 1) * kT * component_taus**2, None
 
     @property
     def pressure_dof(self):
@@ -526,10 +526,10 @@ class NoseHooverChainThermostatOp(_NoseHooverChainKernel):
         return context.particle_dof(state)
 
     def _twice_kinetic_energy(self, state):
-        return cp.sum(state.p**2 / state.m[:, None]) * Constants.mv2_to_e
+        return cp.sum(state.local.p**2 / state.local.m[:, None]) * Constants.mv2_to_e
 
     def _scale_momenta(self, state, factor):
-        state.p *= factor
+        state.local.p *= factor
 
     def _make_extension(self, Q, eta, p_eta, context, dof):
         return NHThermostatExtension(
@@ -559,7 +559,7 @@ class TSPINNoseHooverChainThermostatOp(_NoseHooverChainKernel):
                 "TSPINNoseHooverChainThermostatOp requires "
                 "CanonicalSpinExtension"
             )
-        spin.validate_atom_count(state.N)
+        spin.validate_atom_count(state.local.n_owned)
         if spin.degrees_of_freedom <= 0:
             raise ValueError("TSPIN thermostat requires active spin sites")
 
@@ -577,15 +577,15 @@ class TSPINNoseHooverChainThermostatOp(_NoseHooverChainKernel):
             or spin.active_mask is None
         ):
             raise ValueError("Canonical spin phase space is not populated")
-        if spin.spins.shape != (state.N, 3):
+        if spin.spins.shape != (state.local.n_owned, 3):
             raise ValueError("spins must have shape (N, 3)")
-        if spin.momenta.shape != (state.N, 3):
+        if spin.momenta.shape != (state.local.n_owned, 3):
             raise ValueError("momenta must have shape (N, 3)")
-        if spin.inertias.shape != (state.N,):
+        if spin.inertias.shape != (state.local.n_owned,):
             raise ValueError("inertias must have shape (N,)")
         if spin.active_mask.dtype != cp.dtype(bool):
             raise TypeError("active_mask must have Boolean dtype")
-        if spin.active_mask.shape != (state.N,):
+        if spin.active_mask.shape != (state.local.n_owned,):
             raise ValueError("active_mask must have shape (N,)")
         if spin.degrees_of_freedom <= 0:
             raise ValueError("TSPIN thermostat requires active spin sites")

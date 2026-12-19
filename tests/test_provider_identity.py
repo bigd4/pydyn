@@ -53,11 +53,11 @@ class HarmonicModel(ForceModel):
 
     def evaluate(self, state, requested):
         if FORCES in requested:
-            self.results[FORCES] = -self.stiffness * state.r
+            self.results[FORCES] = -self.stiffness * state.local.r
         if POTENTIAL_ENERGY in requested:
-            self.results[POTENTIAL_ENERGY] = 0.5 * self.stiffness * cp.sum(state.r**2) + self.offset
+            self.results[POTENTIAL_ENERGY] = 0.5 * self.stiffness * cp.sum(state.local.r**2) + self.offset
         if VIRIAL in requested:
-            self.results[VIRIAL] = -self.stiffness * (state.r.T @ state.r)
+            self.results[VIRIAL] = -self.stiffness * (state.local.r.T @ state.local.r)
 
 
 def split_routes(model_type=HarmonicModel):
@@ -83,10 +83,10 @@ def test_explicit_and_default_routes(mock_state, mock_context, method):
         packet = getattr(evaluator, method)(
             mock_state, mock_context, [FORCES, POTENTIAL_ENERGY, VIRIAL]
         )
-        check_properties(packet, mock_state.r.get())
+        check_properties(packet, mock_state.local.r.get())
         assert default.calls == [(FORCES, VIRIAL)] * count
         assert shifted.calls == [(POTENTIAL_ENERGY,)] * count
-        mock_state.r[0, 0] += 0.25
+        mock_state.local.r[0, 0] += 0.25
 
     before = (default.invalidations, shifted.invalidations)
     evaluator.invalidate()
@@ -128,9 +128,9 @@ def test_planned_reads_across_position_updates(mock_state, mock_context, model_t
     evaluator, default, shifted = split_routes(model_type)
     first = Read(evaluator, FORCES, POTENTIAL_ENERGY)
     virial = Read(evaluator, VIRIAL)
-    mock_state.p.fill(16)
+    mock_state.local.p.fill(16)
     sim = simulation(mock_state, mock_context, prepared, first, virial, PositionOp(), first, virial)
-    initial = mock_state.r.get()
+    initial = mock_state.local.r.get()
     sim.run(1)
     for index, coordinates in enumerate((initial, initial + 16 * sim.dt)):
         check_properties({**first.values[index], **virial.values[index]}, coordinates)
@@ -169,7 +169,7 @@ class SpinLatticeModel(HarmonicModel):
 
     def delta_energy(self, state, proposal, context, property_name):
         patch, = proposal.patches
-        if patch.array is not state.r:
+        if patch.array is not state.local.r:
             return None
         if property_name == MAGNETIC_ENERGY:
             return 0.0
@@ -213,7 +213,7 @@ def test_mc_invalidation_and_local_delta_follow_owners(mock_state, mock_context)
     assert not default.results and not shifted.results
 
     proposal = PatchProposal(mock_state, [
-        ArrayPatch(mock_state.r, (0, 0), cp.asarray(0.0), cp.asarray(0.25))
+        ArrayPatch(mock_state.local.r, (0, 0), cp.asarray(0.0), cp.asarray(0.25))
     ])
     assert energy.delta_energy(mock_state, proposal, mock_context) is None
     evaluator.registry.register(POTENTIAL_ENERGY, default)

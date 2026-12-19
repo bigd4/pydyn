@@ -11,7 +11,7 @@ class Move(Operator):
     modifies = ("r",)
 
     def apply(self, state, context, dt):
-        state.r += dt
+        state.local.r += dt
 
 
 class Hook:
@@ -39,7 +39,8 @@ def simulation(hooks=(), operator=None):
     context = SimpleNamespace(resolve=lambda **kwargs: conditions)
     ensemble = Ensemble()
     ensemble.op_list = [(operator or Move(), 1.0)]
-    return Simulation(SimpleNamespace(r=0.0), context, 0.5, [], ensemble, hooks=list(hooks))
+    state = SimpleNamespace(local=SimpleNamespace(r=0.0))
+    return Simulation(state, context, 0.5, [], ensemble, hooks=list(hooks))
 
 
 def test_order_and_legacy_no_hook_path():
@@ -50,7 +51,7 @@ def test_order_and_legacy_no_hook_path():
                            ("begin", 1), ("geometry", frozenset({"r"})), ("end", 2)]
     legacy = simulation()
     legacy.run(2)
-    assert legacy.state.r == sim.state.r == 1.0
+    assert legacy.state.local.r == sim.state.local.r == 1.0
 
 
 def test_failure_does_not_commit_and_cannot_continue():
@@ -105,11 +106,11 @@ def test_three_argument_custom_ensemble_still_runs_without_hooks():
         op_list = []
 
         def step(self, state, context, dt):
-            state.r += dt
+            state.local.r += dt
     sim = simulation()
     sim.ensemble = Legacy()
     sim.run(2)
-    assert sim.state.r == 1.0
+    assert sim.state.local.r == 1.0
     sim = simulation([Hook()])
     sim.ensemble = Legacy()
     with pytest.raises(TypeError, match="does not support"):

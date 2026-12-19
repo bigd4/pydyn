@@ -83,7 +83,7 @@ def worker(a):
     state = State().from_atoms(atoms)
     velocities_ps = np.asarray(atoms.arrays['vel'], dtype=np.float64) * 1000.0
     assert velocities_ps.shape == (len(atoms), 3) and np.isfinite(velocities_ps).all()
-    state.p = cp.asarray(atoms.get_masses()[:, None] * velocities_ps)
+    state.local.p = cp.asarray(atoms.get_masses()[:, None] * velocities_ps)
     raw = json.loads(a.sampling_config.read_text())
     numbers = tuple(map(int, atoms.numbers))
     if 'atomic_numbers' in raw and tuple(raw['atomic_numbers']) != numbers:
@@ -271,7 +271,7 @@ def worker(a):
             result['dispatch_verified'] = candidates == result['evaluations'] and candidates > 0 and fallback == 0
             if not result['dispatch_verified']:
                 raise RuntimeError(f'Candidate CSR not active: candidates={candidates}, fallback={fallback}, evaluations={result["evaluations"]}')
-        np.savez(a.result.with_suffix('.state.npz'), r=cp.asnumpy(state.r), p=cp.asnumpy(state.p),
+        np.savez(a.result.with_suffix('.state.npz'), r=cp.asnumpy(state.local.r), p=cp.asnumpy(state.local.p),
                  box=cp.asnumpy(state.box), **{'bias_'+k:v.detach().cpu().numpy() for k,v in bias.runtime.current.items()})
     finally:
         sim.finalize()

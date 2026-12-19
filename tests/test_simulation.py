@@ -34,7 +34,7 @@ class MockForceModel(ForceModel):
         返回虚拟力（零）。
         """
         array_module = cp
-        self.results[FORCES] = array_module.zeros_like(state.r)
+        self.results[FORCES] = array_module.zeros_like(state.local.r)
         self.state = state.copy()
 
 
@@ -232,13 +232,13 @@ class TestSimulationInitialize:
 
         # Before initialize, momentum should be zero
         # 初始化前，动量应该为零
-        assert array_module.allclose(mock_state.p, array_module.zeros((3, 3)))
+        assert array_module.allclose(mock_state.local.p, array_module.zeros((3, 3)))
 
         sim.initialize()
 
         # After initialize, momentum should be set by initializer
         # 初始化后，初始化程序应该设置动量
-        assert not array_module.allclose(mock_state.p, array_module.zeros((3, 3)))
+        assert not array_module.allclose(mock_state.local.p, array_module.zeros((3, 3)))
 
     def test_initialize_passes_resolved_conditions_to_initializers(self, mock_state):
         seen = []
@@ -379,7 +379,7 @@ class TestSimulationInitialize:
         Simulation 初始化会报告缺失的力场 property。
         """
         state = mock_state.copy()
-        state.register_extension(SpinExtension(cp.ones_like(state.r)))
+        state.register_extension(SpinExtension(cp.ones_like(state.local.r)))
         ensemble = SpinLLG(force_evaluator(MockForceModel()))
         sim = Simulation(
             state=state,
@@ -477,13 +477,13 @@ class TestSimulationStep:
         )
 
         array_module = cp
-        assert array_module.allclose(mock_state.p, array_module.zeros((3, 3)))
+        assert array_module.allclose(mock_state.local.p, array_module.zeros((3, 3)))
 
         sim.step()
 
         # Should have initialized automatically
         # 应该自动初始化
-        assert not array_module.allclose(mock_state.p, array_module.zeros((3, 3)))
+        assert not array_module.allclose(mock_state.local.p, array_module.zeros((3, 3)))
 
     def test_step_calls_observers(self, mock_state, mock_context):
         """Test that step() calls all observers.

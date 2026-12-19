@@ -5,6 +5,7 @@ import torch
 
 from pydyn.bias.integrations.pydyn import PyGASForceModel
 from pydyn.forces.properties import FORCES, VIRIAL, POTENTIAL_ENERGY
+from ._frame import assert_frame_equal
 from .engine import make_sim, ENSEMBLES
 from .models import MODES, make_bundle
 
@@ -38,8 +39,7 @@ def test_md_queries_and_exact_restart(artifact, ensemble, tmp_path):
     assert next_bias.runtime.model_calls == 5  # Restore uses saved old-state force packet.
     assert resumed.step_count == next_bias.runtime.last_step == 10
     assert resumed.time == sim.time
-    for key in ("r", "p", "box"):
-        cp.testing.assert_array_equal(getattr(resumed.state, key), getattr(sim.state, key))
+    assert_frame_equal(resumed.state, sim.state)
     for key in bias.runtime.state:
         torch.testing.assert_close(next_bias.runtime.state[key], bias.runtime.state[key], rtol=0, atol=0)
     for name, ext in sim.state.iter_extensions():
@@ -61,7 +61,7 @@ def test_unsupported_geometry_and_external_mutation(artifact):
         sim.initialize()
     sim, bias, _ = make_sim(bundle.manifest, config)
     sim.initialize()
-    sim.state.r[0, 0] += 0.01
+    sim.state.local.r[0, 0] += 0.01
     with pytest.raises(ValueError, match="Geometry changed"):
         sim.step()
     assert bias.runtime.last_step == 0
@@ -92,9 +92,9 @@ def test_stationary_geometry_commits_and_nondefault_streams(artifact):
     bundle, config = artifact
     # CVOnly has stationary geometry; the other modes exercise the same streams.
     sim, bias, _ = make_sim(bundle.manifest, config)
-    sim.state.p.fill(0)
-    sim.state.r[1, 0] = sim.state.r[0, 0] + 1.1
-    initial = sim.state.r.copy()
+    sim.state.local.p.fill(0)
+    sim.state.local.r[1, 0] = sim.state.local.r[0, 0] + 1.1
+    initial = sim.state.local.r.copy()
     with cp.cuda.Stream(non_blocking=True), torch.cuda.stream(torch.cuda.Stream()):
         sim.run(4)
     torch.cuda.synchronize()
@@ -102,7 +102,7 @@ def test_stationary_geometry_commits_and_nondefault_streams(artifact):
     assert bias.runtime.model_calls == 5 and bias.runtime.last_step == 4
     assert torch.isfinite(bias.runtime.current["cv_now"]).all()
     if config.mode == "cvonly":
-        cp.testing.assert_array_equal(sim.state.r, initial)
+        cp.testing.assert_array_equal(sim.state.local.r, initial)
 
 
 def test_failed_step_keeps_previous_checkpoint(artifact, tmp_path):
@@ -157,8 +157,7 @@ def test_pointwise_compiler_sampling_and_cross_mode_restart(artifact, ensemble, 
     assert resumed._execution_plan is None
     reference.run(2); compiled.run(2); resumed.run(2)
     for other, bias in ((compiled, compiled_bias), (resumed, resumed_bias)):
-        for name in ('r', 'p', 'box'):
-            cp.testing.assert_allclose(getattr(other.state, name), getattr(reference.state, name), rtol=0, atol=1e-12)
+        assert_frame_equal(other.state, reference.state, atol=1e-12)
         for name in reference_bias.runtime.state:
             torch.testing.assert_close(bias.runtime.state[name], reference_bias.runtime.state[name], rtol=0, atol=1e-12)
         for name in ('cv_now', 'bias', 'forces', 'virial'):

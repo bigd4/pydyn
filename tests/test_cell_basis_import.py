@@ -31,8 +31,8 @@ def import_basis(atoms, **options):
     box = cp.asnumpy(state.box)
     np.testing.assert_allclose(box, transform @ source.cell, atol=1e-12)
     np.testing.assert_array_equal(state.pbc, source.pbc)
-    np.testing.assert_array_equal(cp.asnumpy(state.r), source.positions)
-    np.testing.assert_array_equal(cp.asnumpy(state.p), source.get_momenta() * (1000.0 * units.fs))
+    np.testing.assert_array_equal(cp.asnumpy(state.local.r), source.positions)
+    np.testing.assert_array_equal(cp.asnumpy(state.local.p), source.get_momenta() * (1000.0 * units.fs))
     np.testing.assert_array_equal(atoms.cell, source.cell)
     np.testing.assert_array_equal(atoms.pbc, source.pbc)
     for name in source.arrays:

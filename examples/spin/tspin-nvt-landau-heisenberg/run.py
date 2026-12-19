@@ -389,7 +389,7 @@ def run_ground_state_layer(args):
         args,
         args.seed,
     )
-    initial_positions = simulation.state.r.copy()
+    initial_positions = simulation.state.local.r.copy()
     reference_energy = float(
         simulation.ensemble.get_conserved_energy(
             simulation.state,
@@ -435,7 +435,7 @@ def run_ground_state_layer(args):
     )
     stable = (
         all(math.isfinite(value) for value in final.values())
-        and bool(cp.array_equal(simulation.state.r, initial_positions))
+        and bool(cp.array_equal(simulation.state.local.r, initial_positions))
         and simulation_arrays_finite(simulation)
         and extended_energy_drift_is_small(
             maximum_energy_error,
@@ -483,7 +483,7 @@ def run_critical_trajectory(size, reduced_temperature, args, seed):
         args,
         seed,
     )
-    initial_positions = simulation.state.r.copy()
+    initial_positions = simulation.state.local.r.copy()
     reference_energy = float(
         simulation.ensemble.get_conserved_energy(
             simulation.state,
@@ -560,7 +560,7 @@ def run_critical_trajectory(size, reduced_temperature, args, seed):
             ),
             "positions_fixed": bool(
                 np.array_equal(
-                    cp_asnumpy(simulation.state.r),
+                    cp_asnumpy(simulation.state.local.r),
                     cp_asnumpy(initial_positions),
                 )
             ),

@@ -9,14 +9,14 @@ def berendsen(state, parameters, dof, dt, tau):
     parameters[1] is the runtime kT uploaded by the native instruction loop.
     A safe denominator prevents invalid arithmetic in the inactive zero-T arm.
     """
-    kinetic = .5 * cp.sum(state.p**2 / state.m[:, None]) * Constants.mv2_to_e
+    kinetic = .5 * cp.sum(state.local.p**2 / state.local.m[:, None]) * Constants.mv2_to_e
     temperature = 2 * kinetic / (dof * Constants.kB) if dof > 0 else cp.asarray(0.)
     positive = temperature > 0
     denominator = cp.where(positive, temperature, 1.)
     target = parameters[1] / Constants.kB
     squared = 1 + dt / tau * (target / denominator - 1)
     scale = cp.where(positive, cp.sqrt(cp.clip(squared, .9**2, 1.1**2)), 1.)
-    state.p *= scale
+    state.local.p *= scale
     return kinetic, temperature, positive, denominator, target, squared, scale
 
 

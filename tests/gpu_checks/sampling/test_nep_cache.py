@@ -14,6 +14,7 @@ from pydyn.forces import ForceEvaluator, NEPForceModel
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
 from pydyn.neighbors import SharedNeighborList
 from pydyn.bias import SamplingConfig, PyGASForceModel, BiasedForceEvaluator
+from ._frame import assert_frame_equal
 from .models import PairMetaD
 
 
@@ -36,7 +37,7 @@ def test_nep_metad_npt_cache_and_restart(tmp_path, repeat):
 
     def make(cls=NEPForceModel):
         state = State().from_atoms(atoms)
-        state.p = cp.asarray(np.random.default_rng(123).normal(0, 3., (n, 3)))
+        state.local.p = cp.asarray(np.random.default_rng(123).normal(0, 3., (n, 3)))
         physical = cls(model, library=library, neighbor_backend="gpumd" if cls is UncachedNEP else "auto")
         bias_neighbors = CudaNeighborList(n, 64, 3.0)
         bias = PyGASForceModel(PairMetaD(), config, bias_neighbors)
@@ -66,10 +67,10 @@ def test_nep_metad_npt_cache_and_restart(tmp_path, repeat):
     assert float(cp.max(cp.abs(sim.state.box-cp.asarray(atoms.cell.array)))) > 1e-10
     # External-image and native-MIC paths round FP32 distances differently.
     # Compare momenta as velocities (A/ps), rather than a mass-dependent bound.
-    cp.testing.assert_allclose(sim.state.r, reference.state.r, rtol=0, atol=1e-7)
+    cp.testing.assert_allclose(sim.state.local.r, reference.state.local.r, rtol=0, atol=1e-7)
     cp.testing.assert_allclose(sim.state.box, reference.state.box, rtol=0, atol=1e-8)
-    cp.testing.assert_allclose(sim.state.p/sim.state.m[:,None],
-                               reference.state.p/reference.state.m[:,None], rtol=0, atol=5e-6)
+    cp.testing.assert_allclose(sim.state.local.p/sim.state.local.m[:,None],
+                               reference.state.local.p/reference.state.local.m[:,None], rtol=0, atol=5e-6)
     assert bias.runtime.state["saved_cv_nums"].item() == 2
     calls = physical.evaluation_count
     owned_force = physical.results["forces"].copy()
@@ -83,9 +84,7 @@ def test_nep_metad_npt_cache_and_restart(tmp_path, repeat):
     resumed, next_bias, _ = make()
     resumed.restore_checkpoint(path)
     resumed.run(2)
-    for field in ("r", "p", "box"):
-        cp.testing.assert_allclose(getattr(sim.state, field), getattr(resumed.state, field),
-                                   rtol=0, atol=1e-10)
+    assert_frame_equal(sim.state, resumed.state, atol=1e-10)
     for name in bias.runtime.state:
         torch.testing.assert_close(bias.runtime.state[name], next_bias.runtime.state[name],
                                    rtol=0, atol=1e-10)

@@ -11,33 +11,52 @@ import math
 from typing import Optional, Dict, Any, Literal, Union, overload
 import cupy as cp
 import numpy as np
+from ._state_fields import CORE_FIELDS, PERSISTENT_FIELDS
 from .constants import Constants
 from ase import Atoms, units
 
 
-class State:
-    """Complete simulation state for a molecular system.
-    分子系统的完整模拟状态。
+_RETIRED_FIELDS = {
+    field.name: f"state.{field.path}" for field in CORE_FIELDS if field.owner == "state.local"
+}
+_RETIRED_FIELDS["N"] = "state.local.n_owned for owned rows or state.n_global for the total"
 
-    Stores atomic positions, momenta, masses, cell parameters, and
-    extensible components (spins, thermostat variables, barostat variables).
-    All array data is stored on GPU using CuPy.
+
+class LocalAtoms:
+    """Owned atom rows for one State layout, excluding model input buffers.
+
+    Reacquire this view after driving, rebinding or restoring the State.
+    Replacing a field in the same layout does not resize the system.
+    """
+
+    __slots__ = ("r", "p", "m", "atomic_number", "_n_owned")
+
+    def __init__(self, *, r, p, m, atomic_number):
+        self._n_owned = len(r) if r is not None else 0
+        self.r: Optional[cp.ndarray] = r
+        self.p: Optional[cp.ndarray] = p
+        self.m: Optional[cp.ndarray] = m
+        self.atomic_number: Optional[cp.ndarray] = atomic_number
+
+    @property
+    def n_owned(self) -> int:
+        """Number of rows in this layout, fixed until the next binding."""
+        return self._n_owned
+
+
+class State:
+    """Physical state of one molecular system. / 单个体系的物理状态。
+
+    The handle owns a local atom view, the shared cell and periodicity,
+    and extensions such as spins and thermostat variables. Atom arrays
+    live on the GPU. Periodic flags may be host metadata.
+    通过 local 访问本地原子，晶胞、周期性和扩展保留在 State 上。
 
     Attributes:
-        N: Number of atoms. / 原子数。
-        r: Atomic positions in Angstroms, shape (N, 3).
-            / 原子位置（埃），形状 (N, 3)。
-        p: Atomic momenta in amu*Ang/ps, shape (N, 3).
-            / 原子动量（amu*Ang/ps），形状 (N, 3)。
-        m: Atomic masses in amu, shape (N,). / 原子质量（amu），形状 (N,)。
-        box: Simulation cell vectors in Angstroms, shape (3, 3).
-            / 模拟盒矢量（埃），形状 (3, 3)。
-        atomic_number: Atomic numbers for each atom, shape (N,).
-            / 每个原子的原子序数，形状 (N,)。
-        pbc: Periodic boundary conditions, shape (3,).
-            / 周期性边界条件，形状 (3,)。
-        _extensions: Internal registry for tracking registered extensions.
-            / 用于跟踪已注册扩展的内部注册表。
+        local: Owned positions, momenta, masses and atomic numbers.
+        n_global: Total number of atoms in the system.
+        box: Cell vectors in Angstroms, shape (3, 3).
+        pbc: Periodic flags, shape (3,).
     """
 
     def __init__(
@@ -63,17 +82,38 @@ class State:
             extensions: Optional list of Extension objects.
                 / 扩展对象的可选列表。
         """
-        self.N: int = len(r) if r is not None else 0
-        self.r: Optional[cp.ndarray] = r
-        self.p: Optional[cp.ndarray] = p
-        self.m: Optional[cp.ndarray] = m
-        self.box: Optional[cp.ndarray] = box
-        self.atomic_number: Optional[cp.ndarray] = atomic_number
-        self.pbc: Optional[cp.ndarray] = pbc
+        self._bind_core(r=r, p=p, m=m, atomic_number=atomic_number, box=box, pbc=pbc)
         self._extensions: Dict[str, Any] = {}
         if extensions is not None:
             for ext in extensions:
                 self.register_extension(ext)
+
+    def _bind_core(self, *, r, p, m, atomic_number, box, pbc) -> None:
+        """Install a complete layout without copying its arrays.
+
+        A checkpoint preflight may be working on a shallow State copy.
+        Never assign through its previous local owner.
+        """
+        self._local = LocalAtoms(r=r, p=p, m=m, atomic_number=atomic_number)
+        self.box = box
+        self.pbc = pbc
+
+    @property
+    def local(self) -> LocalAtoms:
+        """Borrow the atom fields for the current layout."""
+        return self._local
+
+    @property
+    def n_global(self) -> int:
+        """On one GPU all atoms belong to this layout."""
+        return self._local.n_owned
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # An assignment to a retired name would otherwise create a detached
+        # attribute and silently leave the live simulation arrays unchanged.
+        if name in _RETIRED_FIELDS:
+            raise AttributeError(f"State.{name} was removed. Use {_RETIRED_FIELDS[name]}.")
+        super().__setattr__(name, value)
 
     def register_extension(self, extension: Any, name: Optional[str] = None) -> None:
         """Register an extension with validation.
@@ -105,7 +145,8 @@ class State:
         if name.startswith("_"):
             raise ValueError("Extension name cannot use a reserved private name")
         if name not in self._extensions and (
-            name in vars(self)
+            name in _RETIRED_FIELDS
+            or name in vars(self)
             or any(name in cls.__dict__ for cls in type(self).__mro__)
         ):
             raise ValueError(f"Extension name '{name}' conflicts with a State attribute")
@@ -179,9 +220,10 @@ class State:
             Kinetic energy: sum(0.5 * p_i^2 / m_i) in eV.
             / 动能：sum(0.5 * p_i^2 / m_i) 以 eV 为单位。
         """
-        if self.p is None or self.m is None:
+        atoms = self.local
+        if atoms.p is None or atoms.m is None:
             return 0.0
-        return 0.5 * cp.sum(self.p**2 / self.m[:, None]) * Constants.mv2_to_e
+        return 0.5 * cp.sum(atoms.p**2 / atoms.m[:, None]) * Constants.mv2_to_e
 
     @property
     def kinetic_virial(self) -> cp.ndarray:
@@ -191,9 +233,10 @@ class State:
         Returns:
             3x3 kinetic virial tensor. / 3x3 动能维里张量。
         """
-        if self.p is None or self.m is None:
+        atoms = self.local
+        if atoms.p is None or atoms.m is None:
             return cp.zeros((3, 3))
-        return self.p.T @ (self.p / self.m[:, None]) * Constants.mv2_to_e
+        return atoms.p.T @ (atoms.p / atoms.m[:, None]) * Constants.mv2_to_e
 
     @property
     def volume(self) -> Union[float, cp.ndarray]:
@@ -261,13 +304,11 @@ class State:
         momenta = atoms.get_momenta()
         if momentum_units == "ase":
             momenta = momenta * (1000.0 * units.fs)
-        self.N = len(atoms)
-        self.r = cp.array(atoms.get_positions())
-        self.p = cp.array(momenta)
-        self.m = cp.array(atoms.get_masses())
-        self.box = cp.array(cell)
-        self.atomic_number = cp.array(atoms.get_atomic_numbers())
-        self.pbc = pbc
+        self._bind_core(
+            r=cp.array(atoms.get_positions()), p=cp.array(momenta),
+            m=cp.array(atoms.get_masses()), atomic_number=cp.array(atoms.get_atomic_numbers()),
+            box=cp.array(cell), pbc=pbc,
+        )
         for _, ext in self.iter_extensions():
             ext.from_atoms(atoms)
         return (self, transform) if return_transform else self
@@ -280,9 +321,9 @@ class State:
             ASE Atoms object. / ASE Atoms 对象。
         """
         atoms = Atoms(
-            numbers=cp.asnumpy(self.atomic_number),
-            positions=cp.asnumpy(self.r),
-            masses=cp.asnumpy(self.m),
+            numbers=cp.asnumpy(self.local.atomic_number),
+            positions=cp.asnumpy(self.local.r),
+            masses=cp.asnumpy(self.local.m),
             cell=cp.asnumpy(self.box),
             pbc=cp.asnumpy(self.pbc) if self.pbc is not None else None,
         )
@@ -306,13 +347,13 @@ class State:
         """
         if state2 is None:
             return False
-        if self.N != state2.N:
+        if self.n_global != state2.n_global:
             return False
-        if not self._array_equal(self.atomic_number, state2.atomic_number):
+        if not self._array_equal(self.local.atomic_number, state2.local.atomic_number):
             return False
         if not self._array_equal(self.pbc, state2.pbc):
             return False
-        if not cp.allclose(self.r, state2.r, atol=1e-7):
+        if not cp.allclose(self.local.r, state2.local.r, atol=1e-7):
             return False
         if not cp.allclose(self.box, state2.box, atol=1e-7):
             return False
@@ -334,24 +375,24 @@ class State:
         return bool(cp.array_equal(cp.asarray(left), cp.asarray(right)))
 
     def copy(self) -> "State":
-        """Create a deep copy of the state.
-        创建状态的深层副本。
+        """Copy the state, preserving shared extension slots within the copy.
+        深复制状态，并在副本内保留扩展注册名之间的共享关系。
 
         Returns:
             New State object with copied arrays. / 包含已复制数组的新 State 对象。
         """
-        new_state = self.__class__(
-            r=self.r.copy() if self.r is not None else None,
-            p=self.p.copy() if self.p is not None else None,
-            m=self.m.copy() if self.m is not None else None,
-            box=self.box.copy() if self.box is not None else None,
-            atomic_number=(
-                self.atomic_number.copy() if self.atomic_number is not None else None
-            ),
-            pbc=self.pbc.copy() if self.pbc is not None else None,
-        )
+        core = {}
+        for field in PERSISTENT_FIELDS:
+            value = field.read(self)
+            core[field.name] = None if value is None else value.copy()
+        new_state = self.__class__(**core)
+        # Register in slot order even when names for one owner are interleaved.
+        copies = {}
         for ext_name, ext in self.iter_extensions():
-            new_state.register_extension(ext.copy(), name=ext_name)
+            key = id(ext)
+            if key not in copies:
+                copies[key] = ext.copy()
+            new_state.register_extension(copies[key], name=ext_name)
         return new_state
 
 
@@ -1207,15 +1248,15 @@ class RingPolymerExtension(Extension):
     """Bead-resolved coordinates and momenta for path-integral MD.
     路径积分分子动力学的 bead 坐标与动量扩展。
 
-    The bead arrays are the primary storage; ``State.r`` and ``State.p`` hold
+    The bead arrays are the primary storage; ``State.local.r`` and ``State.local.p`` hold
     their arithmetic mean, i.e. the physical centroid.  Every operator that
     touches bead data must leave the state restored through
-    :meth:`sync_from_beads`, and every external write to ``State.r``/``State.p``
+    :meth:`sync_from_beads`, and every external write to ``State.local.r``/``State.local.p``
     must go through :meth:`broadcast_centroid`.
 
-    bead 数组是主存储；``State.r`` 与 ``State.p`` 保存它们的算术平均，也就是物理质心。
+    bead 数组是主存储；``State.local.r`` 与 ``State.local.p`` 保存它们的算术平均，也就是物理质心。
     凡是改动 bead 数据的算子，退出前都必须通过 :meth:`sync_from_beads` 恢复状态；凡是
-    外部对 ``State.r``/``State.p`` 的写入，都必经 :meth:`broadcast_centroid`。
+    外部对 ``State.local.r``/``State.local.p`` 的写入，都必经 :meth:`broadcast_centroid`。
 
     Attributes:
         bead_r: Bead coordinates, shape ``(P, N, 3)``, in Angstrom.
@@ -1419,8 +1460,8 @@ class RingPolymerExtension(Extension):
         return self.bead_p.mean(axis=0)
 
     def sync_from_beads(self, state: "State") -> None:
-        """Refresh ``State.r``/``State.p`` from the bead arrays.
-        用 bead 数组刷新 ``State.r``/``State.p``。
+        """Refresh ``State.local.r``/``State.local.p`` from the bead arrays.
+        用 bead 数组刷新 ``State.local.r``/``State.local.p``。
 
         Call this at the end of every operator that touches bead coordinates or
         momenta.  The centroid is the arithmetic mean, so the two
@@ -1434,18 +1475,18 @@ class RingPolymerExtension(Extension):
                 / 要刷新的状态。
         """
         self._check_state_layout(state)
-        state.r, state.p = self.centroid_r(), self.centroid_p()
+        state.local.r, state.local.p = self.centroid_r(), self.centroid_p()
 
     def _check_state_layout(self, state: "State") -> None:
         """Refuse to write bead arrays that do not fit the attached state.
         拒绝把与所附加状态不匹配的 bead 数组写回去。
 
-        ``sync_from_beads`` assigns into ``State.r``/``State.p``, so a bead array
+        ``sync_from_beads`` assigns into ``State.local.r``/``State.local.p``, so a bead array
         whose atom count or last axis disagrees with the state would silently
         rewrite the core layout of the simulation.  Checking here keeps the
         failure at the write boundary instead of the next force call.
 
-        ``sync_from_beads`` 会写入 ``State.r``/``State.p``，因此原子数或末轴与状态不一致的
+        ``sync_from_beads`` 会写入 ``State.local.r``/``State.local.p``，因此原子数或末轴与状态不一致的
         bead 数组会静默改写模拟的核心布局。在这里检查可以把失败留在写入边界，而不是拖到下一次
         力评估。
 
@@ -1460,9 +1501,7 @@ class RingPolymerExtension(Extension):
         if (not isinstance(self.P, (int, np.integer)) or isinstance(self.P, bool)
                 or self.P < 1):
             raise ValueError("P must be a positive integer")
-        state_n = getattr(state, "N", None)
-        if state_n is None:
-            state_n = len(state.r)
+        state_n = state.local.n_owned
         expected = (self.P, state_n, 3)
         for name in ("bead_r", "bead_p"):
             shape = getattr(getattr(self, name), "shape", None)
@@ -1470,12 +1509,12 @@ class RingPolymerExtension(Extension):
                 raise ValueError(f"{name} has shape {shape}, expected {expected} "
                                  f"for P={self.P} and bead atom count {state_n}")
         for name in ("r", "p"):
-            value = getattr(state, name)
+            value = getattr(state.local, name)
             if value is not None and value.shape != expected[1:]:
-                raise ValueError(f"state.{name} has shape {value.shape}, expected {expected[1:]}")
+                raise ValueError(f"state.local.{name} has shape {value.shape}, expected {expected[1:]}")
         # A staged centroid comparison can carry just positions and momenta.
-        if hasattr(state, "m") and getattr(state.m, "shape", None) != (state_n,):
-            raise ValueError(f"state.m has shape {getattr(state.m, 'shape', None)}, "
+        if hasattr(state.local, "m") and getattr(state.local.m, "shape", None) != (state_n,):
+            raise ValueError(f"state.local.m has shape {getattr(state.local.m, 'shape', None)}, "
                              f"expected ({state_n},)")
 
     def broadcast_centroid(
@@ -1490,12 +1529,12 @@ class RingPolymerExtension(Extension):
 
         Shifting every bead by the same vector leaves the internal modes
         untouched, which is exactly what a centroid move should do.  This is the
-        only supported way to move ``State.r``/``State.p`` while a ring polymer
+        only supported way to move ``State.local.r``/``State.local.p`` while a ring polymer
         is registered: assigning those attributes directly would desynchronise
         the two representations.
 
         把每个 bead 平移同一个矢量不会改变内部模，这正是质心移动应有的效果。这是注册了
-        环聚合物时移动 ``State.r``/``State.p`` 的唯一受支持方式：直接给这两个属性赋值会让
+        环聚合物时移动 ``State.local.r``/``State.local.p`` 的唯一受支持方式：直接给这两个属性赋值会让
         两种表示失同步。
 
         Args:
@@ -1522,10 +1561,10 @@ class RingPolymerExtension(Extension):
 
         if r is not None:
             self.bead_r = new_bead_r
-            state.r = self.centroid_r()
+            state.local.r = self.centroid_r()
         if p is not None:
             self.bead_p = new_bead_p
-            state.p = self.centroid_p()
+            state.local.p = self.centroid_p()
 
     def centroid_mismatch(self, state: "State") -> tuple:
         """Largest gap between the state and the bead means.
@@ -1541,13 +1580,13 @@ class RingPolymerExtension(Extension):
                 / 用于比较的状态。
 
         Returns:
-            ``(max|state.r - mean(bead_r)|, max|state.p - mean(bead_p)|)``.
+            ``(max|state.local.r - mean(bead_r)|, max|state.local.p - mean(bead_p)|)``.
         """
         self._check_state_layout(state)
         xp = self._xp()
         return (
-            float(xp.abs(state.r - self.centroid_r()).max()),
-            float(xp.abs(state.p - self.centroid_p()).max()),
+            float(xp.abs(state.local.r - self.centroid_r()).max()),
+            float(xp.abs(state.local.p - self.centroid_p()).max()),
         )
 
     # ------------------------------------------------------------------
@@ -1563,12 +1602,12 @@ class RingPolymerExtension(Extension):
         staged = copy(self)
         if staged.T_ref is None:
             staged.T_ref = payload.get("T_ref")
-        if staged.bead_r is None and state.r is not None:
-            xp = np if isinstance(state.r, np.ndarray) else cp
-            staged.bead_r = xp.broadcast_to(state.r, (staged.P, *state.r.shape))
-        if staged.bead_p is None and state.p is not None:
-            xp = np if isinstance(state.p, np.ndarray) else cp
-            staged.bead_p = xp.broadcast_to(state.p, (staged.P, *state.p.shape))
+        if staged.bead_r is None and state.local.r is not None:
+            xp = np if isinstance(state.local.r, np.ndarray) else cp
+            staged.bead_r = xp.broadcast_to(state.local.r, (staged.P, *state.local.r.shape))
+        if staged.bead_p is None and state.local.p is not None:
+            xp = np if isinstance(state.local.p, np.ndarray) else cp
+            staged.bead_p = xp.broadcast_to(state.local.p, (staged.P, *state.local.p.shape))
         _load_extension_state(staged, payload, ("P", "T_ref", "nm_factor", "coupling"))
         staged.validate_physical_parameters()
         vars(self).update(vars(staged))

@@ -37,7 +37,7 @@ def test_atomic_chain_preparation_matches_old(chain,loops,dt):
         stream.synchronize()
     with kinetic_path('separate'):
         for _ in range(5):op.apply(reference,context,dt)
-    cp.testing.assert_allclose(state.p,reference.p,rtol=2e-13,atol=2e-14)
+    cp.testing.assert_allclose(state.local.p,reference.local.p,rtol=2e-13,atol=2e-14)
     for name in ['eta','p_eta','Q']:
         cp.testing.assert_allclose(getattr(ext,name),
             getattr(reference.get_extension('nh_thermostat'),name),rtol=2e-13,atol=2e-14)
@@ -53,9 +53,9 @@ def test_unsupported_atomic_preparation_retains_reference(kind):
     op=cls(.2)
     context=SimulationContext(target_temp=300.,constraints=[]).resolve(step=0,time=0.)
     op.extend_state(state,context)
-    if kind=='float32':state.p=state.p.astype(cp.float32)
-    if kind=='strided':state.p=cp.ascontiguousarray(state.p.T).T
+    if kind=='float32':state.local.p=state.local.p.astype(cp.float32)
+    if kind=='strided':state.local.p=cp.ascontiguousarray(state.local.p.T).T
     if kind=='override':op._twice_kinetic_energy=lambda state:cp.asarray(1.,dtype=cp.float64)
     with patch.object(kernels,'_kinetic_terms',side_effect=AssertionError('unsafe fused terms')):
         op.apply(state,context,.001)
-    assert bool(cp.isfinite(state.p).all())
+    assert bool(cp.isfinite(state.local.p).all())

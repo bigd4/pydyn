@@ -5,10 +5,11 @@
 import cupy as cp
 import pytest
 
-from pydyn.minimize import AtomDOF, CompositeDOF, FIRE, Minimization
+from pydyn.minimize import AtomDOF, CellDOF, CompositeDOF, FIRE, Minimization, SpinDOF
 from pydyn.forces.base import ForceModel
 from pydyn.forces.evaluator import ForceEvaluator
-from pydyn.forces.properties import FORCES, SPIN_TORQUES
+from pydyn.forces.properties import FORCES, SPIN_TORQUES, VIRIAL
+from pydyn.state import SpinExtension
 
 
 class PositionForceModel(ForceModel):
@@ -140,3 +141,41 @@ def test_fire_update_is_independent_of_force_model(mock_state_with_momentum):
 
     assert x_next.shape == x.shape
     assert not bool(cp.allclose(x_next, x))
+
+
+def test_composite_dof_follows_replaced_atom_and_spin_inputs(mock_state):
+    """Prepare a joint relaxation, then replace the initial geometry and spins.
+    配置联合弛豫后，更换初始几何和自旋，验证读写顺序和力的投影。
+    """
+    state = mock_state
+    original = SpinExtension(cp.eye(3))
+    state.register_extension(original)
+    adapter = CompositeDOF(state, [AtomDOF(state), CellDOF(state), SpinDOF(state)])
+    history = adapter.get_x().copy()
+    state.local.r = state.local.r + 0.1
+    state.register_extension(SpinExtension(cp.roll(cp.eye(3), 1, axis=0)))
+
+    n = 3 * state.local.n_owned
+    assert adapter.n_dof() == 2 * n + 9
+    coords = adapter.get_x()
+    cp.testing.assert_array_equal(coords[:n], history[:n] + 0.1)
+    cp.testing.assert_array_equal(coords[n:n+9], state.box.ravel())
+    cp.testing.assert_array_equal(coords[n+9:], state.spin.vector.ravel())
+
+    projected = adapter.project_forces({
+        FORCES: cp.ones_like(state.local.r),
+        VIRIAL: state.box.T.copy(),
+        SPIN_TORQUES: cp.ones_like(state.spin.vector),
+    })
+    cp.testing.assert_allclose(projected[:n], 1.0)
+    cp.testing.assert_allclose(projected[n:n+9], cp.eye(3).ravel())
+    cp.testing.assert_allclose(projected[n+9:], (1.0 - state.spin.vector).ravel())
+
+    coords[:n] += 0.2
+    coords[n:n+9] *= 1.01
+    coords[n+9:] *= -2.0
+    adapter.set_x(coords)
+    cp.testing.assert_array_equal(state.local.r.ravel(), coords[:n])
+    cp.testing.assert_array_equal(state.box.ravel(), coords[n:n+9])
+    cp.testing.assert_array_equal(state.spin.vector.ravel(), coords[n+9:] / 2.0)
+    cp.testing.assert_array_equal(original.vector, cp.eye(3))

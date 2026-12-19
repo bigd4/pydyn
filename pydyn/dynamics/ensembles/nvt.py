@@ -32,7 +32,7 @@ class BerendsenTemperatureOp(Operator):
             scale = cp.sqrt(cp.clip(
                 cp.asarray(squared_scale), self._MIN_SCALE**2, self._MAX_SCALE**2
             ))
-            state.p *= scale
+            state.local.p *= scale
 
 
 class NVTBerendsen(Ensemble):

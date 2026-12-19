@@ -143,7 +143,7 @@ def test_changed_geometry_model_parameters_and_cross_stream_handoff():
         stream.synchronize()
     expected_z = float(provider.model.field[2]) - .1 * float(provider.model.radial)
     assert float(out[MAGNETIC_FORCES][0, 2]) == pytest.approx(expected_z, abs=1e-10)
-    state.r[1, 0] = 1.5
+    state.local.r[1, 0] = 1.5
     state.box[0, 0] = 9.
     with torch.no_grad():
         provider.model.field[2] *= 2
@@ -188,7 +188,7 @@ def test_larger_neighbor_packet_keeps_order_and_distinct_periodic_images():
     state = state_for()
     state.box[0, 0] = 3.5
     state.pbc[0] = True
-    state.r[2, 2] = 3.0
+    state.local.r[2, 2] = 3.0
     packet = SmallCellNeighborList(4.).find_neighbor(state)
     original = tuple(value.copy() for value in packet)
     exact = SmallCellNeighborList(3.).find_neighbor(state)
@@ -209,7 +209,7 @@ def test_larger_neighbor_packet_keeps_order_and_distinct_periodic_images():
 
 def integrate(model, *, alpha=0., dt=.001, steps=4):
     state, provider = state_for(), adapter(model)
-    nominal, geometry = state.spin.magnitude.copy(), state.r.copy()
+    nominal, geometry = state.spin.magnitude.copy(), state.local.r.copy()
     evaluator = ForceEvaluator.from_model(provider)
     compute, lengths = evaluator.compute, []
     def checked(current, context, properties=None):
@@ -223,7 +223,7 @@ def integrate(model, *, alpha=0., dt=.001, steps=4):
     assert provider.evaluation_count == 2 * steps
     cp.testing.assert_allclose(cp.linalg.norm(state.spin.vector[:2], axis=1), 1., atol=2e-15)
     cp.testing.assert_array_equal(state.spin.spins[2], cp.zeros(3))
-    cp.testing.assert_array_equal(state.r, geometry)
+    cp.testing.assert_array_equal(state.local.r, geometry)
     assert bool(cp.all(cp.isfinite(state.spin.vector)))
     return cp.asnumpy(state.spin.vector), lengths
 

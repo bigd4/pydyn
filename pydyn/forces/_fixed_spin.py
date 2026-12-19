@@ -2,6 +2,7 @@
 
 import cupy as cp
 
+from .._state_fields import model_atoms
 from ..state import SpinExtension
 
 
@@ -14,9 +15,10 @@ def fixed_spin_inputs(state, magnetic_mask=None):
     spin = state.get_extension("spin", required=True)
     if not isinstance(spin, SpinExtension):
         raise TypeError("This field provider requires fixed-moment SpinExtension")
-    device = state.r.device.id
-    for name, shape in (("vector", (state.N, 3)), ("magnitude", (state.N,)),
-                        ("inv_magnitude", (state.N,))):
+    atoms, n = model_atoms(state)
+    device = atoms.r.device.id
+    for name, shape in (("vector", (n, 3)), ("magnitude", (n,)),
+                        ("inv_magnitude", (n,))):
         value = getattr(spin, name)
         if (not isinstance(value, cp.ndarray) or value.shape != shape
                 or value.dtype.kind != "f" or value.device.id != device
@@ -32,7 +34,7 @@ def fixed_spin_inputs(state, magnetic_mask=None):
     if magnetic_mask is not None:
         if (not isinstance(magnetic_mask, cp.ndarray)
                 or magnetic_mask.dtype != cp.bool_
-                or magnetic_mask.shape != (state.N,)
+                or magnetic_mask.shape != (n,)
                 or magnetic_mask.device.id != device):
             raise ValueError("magnetic_mask must be a boolean (N,) array on the state device")
         if not bool(cp.array_equal(magnetic_mask, active)):
@@ -44,19 +46,19 @@ def fixed_spin_inputs(state, magnetic_mask=None):
 
 def validate_spin_geometry(state):
     """Check geometry before building model inputs or indexing explicit bonds."""
-    if not isinstance(state.r, cp.ndarray):
-        raise ValueError("state.r must be a CuPy array")
-    device = state.r.device.id
-    for name, shape in (("r", (state.N, 3)), ("box", (3, 3))):
-        value = getattr(state, name)
+    atoms, n = model_atoms(state)
+    if not isinstance(atoms.r, cp.ndarray):
+        raise ValueError("Positions must be a CuPy array")
+    device = atoms.r.device.id
+    for name, value, shape in (("r", atoms.r, (n, 3)), ("box", state.box, (3, 3))):
         if (not isinstance(value, cp.ndarray) or value.shape != shape
                 or value.dtype != cp.float64 or value.device.id != device
                 or not bool(cp.isfinite(value).all())):
-            raise ValueError(f"state.{name} must be a finite FP64 array of shape {shape} on the state device")
-    if (not isinstance(state.atomic_number, cp.ndarray)
-            or state.atomic_number.shape != (state.N,)
-            or state.atomic_number.dtype.kind not in "iu"
-            or state.atomic_number.device.id != device):
+            raise ValueError(f"{name} must be a finite FP64 array of shape {shape} on the state device")
+    if (not isinstance(atoms.atomic_number, cp.ndarray)
+            or atoms.atomic_number.shape != (n,)
+            or atoms.atomic_number.dtype.kind not in "iu"
+            or atoms.atomic_number.device.id != device):
         raise ValueError("atomic_number must be an integer (N,) array on the state device")
     if (not isinstance(state.pbc, cp.ndarray) or state.pbc.shape != (3,)
             or state.pbc.dtype != cp.bool_ or state.pbc.device.id != device):
@@ -67,10 +69,11 @@ def validate_spin_packet(packet, state):
     """Validate all owned output fields before publishing any of them."""
     from .properties import MAGNETIC_ENERGY, POTENTIAL_ENERGY
 
+    atoms, n = model_atoms(state)
     for name, value in packet.items():
-        shape = () if name in (MAGNETIC_ENERGY, POTENTIAL_ENERGY) else (state.N, 3)
+        shape = () if name in (MAGNETIC_ENERGY, POTENTIAL_ENERGY) else (n, 3)
         if (not isinstance(value, cp.ndarray) or value.shape != shape
                 or value.dtype != cp.float64
-                or value.device.id != state.r.device.id
+                or value.device.id != atoms.r.device.id
                 or not bool(cp.isfinite(value).all())):
             raise ValueError(f"Invalid {name}: expected finite FP64 {shape} on the state device")

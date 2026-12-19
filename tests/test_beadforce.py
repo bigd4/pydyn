@@ -22,14 +22,16 @@ import pytest
 
 from pydyn.dynamics.pimd.beadforce import BeadForceEvaluator, BeadView
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
-from pydyn.state import RingPolymerExtension
+from pydyn.state import RingPolymerExtension, State
+
+pytestmark = pytest.mark.usefixtures("numpy_state")
 
 N_ATOMS = 5
 P_BEADS = 4
 
 
 def _make_state(P: int = P_BEADS, seed: int = 2):
-    """State-like namespace with a populated ring-polymer extension."""
+    """NumPy-backed State with a populated ring-polymer extension."""
     rng = np.random.default_rng(seed)
     extension = RingPolymerExtension(
         bead_r=rng.standard_normal((P, N_ATOMS, 3)),
@@ -38,17 +40,15 @@ def _make_state(P: int = P_BEADS, seed: int = 2):
         T_ref=300.0,
         nm_factor=np.ones(P),
     )
-    state = SimpleNamespace(
+    state = State(
         r=extension.bead_r.mean(axis=0),
         p=extension.bead_p.mean(axis=0),
         m=np.linspace(1.0, 12.0, N_ATOMS),
         box=np.eye(3) * 20.0,
         atomic_number=np.arange(1, N_ATOMS + 1),
         pbc=np.array([True, True, True]),
-        volume=np.array(8000.0),
-        _extensions={RingPolymerExtension.descriptor: extension},
+        extensions=[extension],
     )
-    state.get_extension = lambda name, required=False: state._extensions.get(name)
     return state, extension
 
 
@@ -93,9 +93,9 @@ class FakeProvider:
         if missing:
             raise ValueError(f"provider cannot provide {missing}")
 
-    def compute_fresh(self, state, context, properties):
+    def compute_fresh(self, view, context, properties):
         self.calls += 1
-        self.views.append(state)
+        self.views.append(view)
         if self.raise_at is not None and self.calls == self.raise_at:
             raise RuntimeError("provider failure injected by the test")
         result = {}
@@ -103,18 +103,18 @@ class FakeProvider:
             if self.skip_property == prop:
                 continue
             if prop == FORCES:
-                shape = (state.N, 3)
+                shape = (view.N, 3)
                 # ``geometry_gain`` makes the force depend on the bead geometry,
                 # so a test can tell "old geometry" from "new geometry" in the
                 # returned values instead of only counting calls.
-                offset = self.geometry_gain * float(np.mean(state.r))
-                value = float(state.bead_index) + 0.5 + offset
+                offset = self.geometry_gain * float(np.mean(view.r))
+                value = float(view.bead_index) + 0.5 + offset
             elif prop == POTENTIAL_ENERGY:
                 shape = ()
-                value = float(state.bead_index) * 10.0
+                value = float(view.bead_index) * 10.0
             elif prop == VIRIAL:
                 shape = (3, 3)
-                value = float(state.bead_index) * 100.0
+                value = float(view.bead_index) * 100.0
             else:
                 raise ValueError(f"unexpected property {prop}")
 
@@ -142,9 +142,9 @@ class TestBeadView:
         assert view.N == N_ATOMS
         assert np.allclose(view.r, extension.bead_r[2])
         assert np.allclose(view.p, extension.bead_p[2])
-        assert np.allclose(view.m, state.m)
+        assert np.allclose(view.m, state.local.m)
         assert np.allclose(view.box, state.box)
-        assert np.array_equal(view.atomic_number, state.atomic_number)
+        assert np.array_equal(view.atomic_number, state.local.atomic_number)
         assert np.array_equal(view.pbc, state.pbc)
 
     def test_volume_supports_item(self):
@@ -275,7 +275,7 @@ class TestCaching:
         evaluator = BeadForceEvaluator(provider)
         evaluator.compute(state)
         if field == "atomic_number":
-            state.atomic_number = state.atomic_number + 1
+            state.local.atomic_number = state.local.atomic_number + 1
         else:
             state.pbc = np.array([True, True, False])
         evaluator.compute(state)
@@ -353,8 +353,8 @@ class TestProviderDependencies:
 
     def test_rejects_undeclared_provider(self):
         class Unknown:
-            def compute_fresh(self, state, context, properties):
-                return {FORCES: np.zeros((state.N, 3))}
+            def compute_fresh(self, view, context, properties):
+                return {FORCES: np.zeros((view.N, 3))}
 
         with pytest.raises(ValueError, match="does not declare"):
             BeadForceEvaluator(Unknown())
@@ -440,8 +440,8 @@ class TestContract:
 
     def test_wrong_force_shape_raises(self):
         class BadShape(FakeProvider):
-            def compute_fresh(self, state, context, properties):
-                return {FORCES: np.zeros((state.N, 2))}
+            def compute_fresh(self, view, context, properties):
+                return {FORCES: np.zeros((view.N, 2))}
 
         state, _ = _make_state()
         with pytest.raises(ValueError, match="has shape"):
@@ -500,15 +500,15 @@ class TestRealEvaluatorRouting:
             cache_state_fields = frozenset({"r"})
             cache_context_fields = frozenset({"scale"})
 
-            def compute(self, state, context, properties=None):
+            def compute(self, view, context, properties=None):
                 properties, should_compute = self.begin_compute(
-                    state, context, properties
+                    view, context, properties
                 )
                 if not should_compute:
                     return
                 if FORCES in properties:
                     self.results[FORCES] = (
-                        np.ones((state.N, 3)) * getattr(context, "scale", 1.0)
+                        np.ones((view.N, 3)) * getattr(context, "scale", 1.0)
                     )
 
         evaluator = ForceEvaluator.from_model(ScaledModel())
@@ -526,14 +526,14 @@ class TestRealEvaluatorRouting:
             cache_state_fields = frozenset({"r", "box", "atomic_number", "pbc"})
             cache_context_fields = frozenset()
 
-            def compute(self, state, context, properties=None):
+            def compute(self, view, context, properties=None):
                 properties, should_compute = self.begin_compute(
-                    state, context, properties
+                    view, context, properties
                 )
                 if not should_compute:
                     return
                 if FORCES in properties:
-                    self.results[FORCES] = np.zeros((state.N, 3))
+                    self.results[FORCES] = np.zeros((view.N, 3))
 
         BeadForceEvaluator(ForceEvaluator.from_model(PlainModel()))
 
@@ -622,7 +622,7 @@ def test_adapter_cannot_reuse_child_forces_across_its_own_input_changes(route, d
     state, extension = _make_state()
     cold = SimpleNamespace(target_temp=300.0)
     if dependency == "unknown-state":
-        state.p[0, 0] = extension.bead_p[:, 0, 0] = 1.0
+        state.local.p[0, 0] = extension.bead_p[:, 0, 0] = 1.0
 
     # An adapter with dependencies outside the geometry cache may be refused
     # explicitly or evaluated through a route that accounts for those inputs.
@@ -635,7 +635,7 @@ def test_adapter_cannot_reuse_child_forces_across_its_own_input_changes(route, d
     np.testing.assert_array_equal(first.forces, 1.0)
 
     if dependency == "unknown-state":
-        state.p[0, 0] = extension.bead_p[:, 0, 0] = 2.0
+        state.local.p[0, 0] = extension.bead_p[:, 0, 0] = 2.0
         changed = cold
     else:
         changed = SimpleNamespace(target_temp=600.0)

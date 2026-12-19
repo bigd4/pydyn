@@ -3,6 +3,7 @@ import cupy as cp
 import numpy as np
 import pytest
 from pydyn.constants import Constants
+from pydyn.state import State
 from pydyn.dynamics import _native_execution, _native_chains
 from pydyn.dynamics.ensembles import nhc, _chain_kernels
 
@@ -29,15 +30,15 @@ def clone(obj):
 def test_atomic_exact_substeps(native,length,loops,dt):
     with cp.cuda.Stream(non_blocking=True) as stream:
         rng=np.random.default_rng(983)
-        state=SimpleNamespace(N=259,p=cp.asarray(rng.normal(0,10,(259,3))),m=cp.asarray(rng.uniform(1,20,259)))
-        old=clone(state);current=chain(length);reference=clone(current)
+        state=State(r=cp.zeros((259, 3)), p=cp.asarray(rng.normal(0,10,(259,3))),m=cp.asarray(rng.uniform(1,20,259)))
+        old=state.copy();current=chain(length);reference=clone(current)
         times=[c*dt/loops for _ in range(loops) for c in nhc.FOURTH_ORDER_COEFFS]
-        executor=native.ChainExecutor(state.N,length,times)
-        assert executor.thermostat(state,current,3*state.N,.026,Constants.mv2_to_e)
+        executor=native.ChainExecutor(state.local.n_owned,length,times)
+        assert executor.thermostat(state,current,3*state.n_global,.026,Constants.mv2_to_e)
         for d in times:
-            factor=_chain_kernels.atomic_chain_step(old,reference,length,3*state.N,.026,d,Constants.mv2_to_e)
-            old.p*=factor
-        cp.testing.assert_array_equal(state.p,old.p)
+            factor=_chain_kernels.atomic_chain_step(old,reference,length,3*state.n_global,.026,d,Constants.mv2_to_e)
+            old.local.p*=factor
+        cp.testing.assert_array_equal(state.local.p,old.local.p)
         for key in ('eta','p_eta','Q'):cp.testing.assert_array_equal(getattr(current,key),getattr(reference,key))
         assert executor.call_count==1
         stream.synchronize()
@@ -59,7 +60,7 @@ def test_barostat_whole_loop_exact(native,count,loops,dt):
 
 
 def test_layout_rejection_before_mutation(native):
-    state=SimpleNamespace(N=3,p=cp.asfortranarray(cp.ones((3,3))),m=cp.ones(3));c=chain(3);before=clone(c)
+    state=State(r=cp.zeros((3, 3)), p=cp.asfortranarray(cp.ones((3,3))),m=cp.ones(3));c=chain(3);before=clone(c)
     executor=native.ChainExecutor(3,3,[.001])
     assert not executor.thermostat(state,c,9,.026,Constants.mv2_to_e)
     assert executor.call_count==0
@@ -107,12 +108,12 @@ def test_invalid_temperature_still_rejected(native):
 def test_unsupported_chain_storage_is_untouched(native, kind):
     executor = native.ChainExecutor(3, 3, [.001])
     if kind == 'atomic':
-        state = SimpleNamespace(N=3, p=cp.ones((3, 3)), m=cp.ones(3))
+        state = State(r=cp.zeros((3, 3)), p=cp.ones((3, 3)), m=cp.ones(3))
         current = chain(3)
         current.Q = current.Q.astype(cp.float32)
         before = clone(current)
         assert not executor.thermostat(state, current, 9, .026, Constants.mv2_to_e)
-        cp.testing.assert_array_equal(state.p, cp.ones((3, 3)))
+        cp.testing.assert_array_equal(state.local.p, cp.ones((3, 3)))
     else:
         current = SimpleNamespace(xi=cp.zeros(4), p_xi=cp.ones(4), R=cp.ones(4),
                                   box_p=cp.ones(3), W=cp.ones(3, dtype=cp.float32),

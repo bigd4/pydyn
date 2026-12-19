@@ -27,7 +27,7 @@ class PIMDMTKBarostatOp(MTTKNPTBarostatOp):
     def _piston_mass(self, state, reference_temp, component_taus):
         ring = _extension_geometry(state)
         temperature = reference_temp if ring.T_ref is None else ring.T_ref
-        binding = (validate_bead_count(ring.P), state.N, float(temperature))
+        binding = (validate_bead_count(ring.P), state.n_global, float(temperature))
         return self._masses(binding, component_taus), binding
 
     @staticmethod
@@ -58,6 +58,6 @@ class PIMDMTKBarostatOp(MTTKNPTBarostatOp):
             return
         self._check_piston_metadata(piston)
         bound_beads, bound_atoms, bound_temperature = piston.ring_inertia
-        if (beads != bound_beads or state.N != bound_atoms
+        if (beads != bound_beads or state.n_global != bound_atoms
                 or (ring.T_ref is not None and ring.T_ref != bound_temperature)):
             raise ValueError("PIMD piston inertia differs from the ring; start with a fresh piston")

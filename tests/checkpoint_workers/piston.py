@@ -21,8 +21,8 @@ def configured(case, leg):
         # to drawing a new ring, with or without an explicit mass temperature.
         state = sim.state
         state.register_extension(RingPolymerExtension(
-            bead_r=cp.repeat(state.r[None], 4, axis=0),
-            bead_p=cp.repeat(state.p[None], 4, axis=0),
+            bead_r=cp.repeat(state.local.r[None], 4, axis=0),
+            bead_p=cp.repeat(state.local.p[None], 4, axis=0),
             T_ref=375.0 if reference == "explicit" else None,
         ))
         sim = Simulation(state, sim.context, DT, [], sim.ensemble)

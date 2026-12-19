@@ -16,15 +16,15 @@ def _canonical(edges):
 def test_legacy_neighbor_search_on_nondefault_stream():
     atoms = bulk("Cu", cubic=True) * (2, 2, 2)
     reference = State().from_atoms(atoms)
-    expected = _canonical(CudaNeighborList(reference.N, 64, 3.).find_neighbor(reference))
+    expected = _canonical(CudaNeighborList(reference.local.n_owned, 64, 3.).find_neighbor(reference))
     assert len(expected) == 384
 
     state = State().from_atoms(atoms)
     stream = cp.cuda.Stream(non_blocking=True)
     stream.wait_event(cp.cuda.get_current_stream().record())
     with stream:
-        state.r = state.r.copy()
-        actual = CudaNeighborList(state.N, 64, 3.).find_neighbor(state)
+        state.local.r = state.local.r.copy()
+        actual = CudaNeighborList(state.local.n_owned, 64, 3.).find_neighbor(state)
         # Consume immediately on the caller's stream, before any host sync.
         copied = tuple(part.copy() for part in actual)
     stream.synchronize()

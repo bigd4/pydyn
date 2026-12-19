@@ -42,14 +42,14 @@ class EagerOrdinary(MiaoForceModel):
 def oracle(model, state):
     i, j, shifts = neighbor_list('ijS', state.to_atoms(), float(model.cutoff))
     data = {
-        'atomic_number': cupy_to_torch(state.atomic_number, dtype=torch.int64),
-        'coordinate': cupy_to_torch(state.r, dtype=torch.float64),
+        'atomic_number': cupy_to_torch(state.local.atomic_number, dtype=torch.int64),
+        'coordinate': cupy_to_torch(state.local.r, dtype=torch.float64),
         'idx_i': torch.as_tensor(i, dtype=torch.int64, device='cuda'),
         'idx_j': torch.as_tensor(j, dtype=torch.int64, device='cuda'),
         'offset': torch.as_tensor(shifts @ cp.asnumpy(state.box), dtype=torch.float64, device='cuda'),
-        'n_atoms': torch.tensor([state.N], device='cuda'),
+        'n_atoms': torch.tensor([state.local.n_owned], device='cuda'),
         'n_edges': torch.tensor([len(i)], device='cuda'),
-        'batch': torch.zeros(state.N, dtype=torch.int64, device='cuda'),
+        'batch': torch.zeros(state.local.n_owned, dtype=torch.int64, device='cuda'),
         'scaling': torch.eye(3, dtype=torch.float64, device='cuda').view(1,3,3),
         'cell': cupy_to_torch(state.box).view(1,3,3),
         'volume': state.volume.item()*torch.ones(1, dtype=torch.float64, device='cuda'),
@@ -95,11 +95,12 @@ def main():
         p.error('Use <=256 atoms for this bounded validation')
     initial = State().from_atoms(atoms)
     rng = np.random.default_rng(20260918)
-    velocities = rng.normal(size=(initial.N,3))*np.sqrt(Constants.kB*300/(atoms.get_masses()[:,None]*Constants.mv2_to_e))
+    velocities = rng.normal(size=(initial.local.n_owned, 3)) * np.sqrt(
+        Constants.kB * 300 / (atoms.get_masses()[:, None] * Constants.mv2_to_e))
     velocities -= (velocities*atoms.get_masses()[:,None]).sum(axis=0)/atoms.get_masses().sum()
-    initial.p = cp.asarray(velocities*atoms.get_masses()[:,None])
+    initial.local.p = cp.asarray(velocities*atoms.get_masses()[:,None])
     def neighbor():
-        return VerletCudaNeighborList(initial.N, 64, float(model.cutoff), skin=0.5)
+        return VerletCudaNeighborList(initial.local.n_owned, 64, float(model.cutoff), skin=0.5)
     fast = OptimizedMiaoForceModel(neighbor(), copy.deepcopy(model), runtime_properties=PROPS)
     ordinary = (MiaoForceModel(neighbor(), model_file=str(args.torchscript))
                 if args.torchscript else EagerOrdinary(neighbor(), model))
@@ -108,7 +109,7 @@ def main():
         assert expected.keys()==actual.keys(), 'TorchScript state keys differ'
         assert all(torch.equal(value,actual[key]) for key,value in expected.items()), 'TorchScript weights differ'
     limits = {'energy_eV_atom': 1e-4, 'force_eV_A': 1e-3, 'virial_eV_atom': 1e-3}
-    report = {'atoms': initial.N, 'steps': args.steps, 'dt_fs': args.dt_fs,
+    report = {'atoms': initial.n_global, 'steps': args.steps, 'dt_fs': args.dt_fs,
               'limits': limits, 'static': [], 'trajectories': [], 'passed': False}
     def save():
         args.output.write_text(json.dumps(report, indent=2)+'\n')
@@ -122,7 +123,7 @@ def main():
     count = fast.evaluation_count
     cpu_results(fast,cached_state)
     assert fast.evaluation_count==count
-    cached_state.r[0,0] += 0.002
+    cached_state.local.r[0,0] += 0.002
     cpu_results(fast,cached_state)
     assert fast.evaluation_count==count+1
     fast.compute_fresh(cached_state,None,list(PROPS))
@@ -136,12 +137,12 @@ def main():
     report['cache_reuse_mutation_and_publish_checked'] = True
     for case in ('initial','reuse','skew','rebuild','wrapped','mixed_pbc'):
         state = initial.copy()
-        if case == 'reuse': state.r += cp.asarray(rng.normal(0,0.005,state.r.shape))
+        if case == 'reuse': state.local.r += cp.asarray(rng.normal(0,0.005,state.local.r.shape))
         if case == 'skew':
             transform = cp.asarray([[1.002,0.006,0.002],[0,0.998,0.003],[0,0,1.]])
-            state.r = state.r @ transform; state.box = state.box @ transform
-        if case == 'rebuild': state.r[:,0] += 0.6
-        if case == 'wrapped': state.r = (state.r @ cp.linalg.inv(state.box) % 1) @ state.box
+            state.local.r = state.local.r @ transform; state.box = state.box @ transform
+        if case == 'rebuild': state.local.r[:,0] += 0.6
+        if case == 'wrapped': state.local.r = (state.local.r @ cp.linalg.inv(state.box) % 1) @ state.box
         if case == 'mixed_pbc': state.pbc = np.array([True,True,False])
         actual = cpu_results(fast, state)
         normal = cpu_results(ordinary, state)
@@ -149,8 +150,8 @@ def main():
         i,j,_ = fast.neighbor_list.find_neighbor(state)
         got = set(zip(cp.asnumpy(i).tolist(),cp.asnumpy(j).tolist(),map(tuple,cp.asnumpy(fast.neighbor_list.last_image_shifts).tolist())))
         assert got == edges and len(got)==len(i), case
-        row = {'case': case, 'vs_ordinary': check_values(actual,normal,state.N),
-               'vs_fp64_ase': check_values(actual,ref,state.N), 'edges_equal': True}
+        row = {'case': case, 'vs_ordinary': check_values(actual,normal,state.n_global),
+               'vs_fp64_ase': check_values(actual,ref,state.n_global), 'edges_equal': True}
         report['static'].append(row); save(); print(row, flush=True)
         cp.cuda.Stream.null.synchronize(); time.sleep(args.pause)
     for kind in ('nve','nvt','npt'):
@@ -175,10 +176,11 @@ def main():
             if step:
                 sim_fast.run(1); sim_ref.run(1)
             a,b = sim_fast.state,sim_ref.state
-            row = {'step':step, 'r_A':float(cp.max(cp.abs(a.r-b.r))),
-                   'velocity_A_ps':float(cp.max(cp.abs((a.p-b.p)/a.m[:,None]))),
+            row = {'step':step, 'r_A':float(cp.max(cp.abs(a.local.r-b.local.r))),
+                   'velocity_A_ps':float(cp.max(cp.abs((a.local.p-b.local.p)/a.local.m[:,None]))),
                    'box_A':float(cp.max(cp.abs(a.box-b.box)))}
-            row.update(check_values(cpu_results(fast,a,sim_fast.conditions),cpu_results(ordinary,b,sim_ref.conditions),a.N))
+            row.update(check_values(cpu_results(fast, a, sim_fast.conditions),
+                                    cpu_results(ordinary, b, sim_ref.conditions), a.n_global))
             assert row['r_A']<1e-5 and row['velocity_A_ps']<0.005 and row['box_A']<1e-5, row
             row['temperature_K'] = abs(float(sim_fast.conditions.get_temperature(a))-float(sim_ref.conditions.get_temperature(b)))
             assert row['temperature_K']<0.01, row
@@ -192,7 +194,7 @@ def main():
             if step%5==0:
                 cp.cuda.Stream.null.synchronize(); time.sleep(args.pause)
         ref, _ = oracle(truth, sim_fast.state)
-        end_oracle = check_values(cpu_results(fast,sim_fast.state,sim_fast.conditions),ref,initial.N)
+        end_oracle = check_values(cpu_results(fast,sim_fast.state,sim_fast.conditions),ref,initial.n_global)
         entry = {'ensemble':kind, 'frames':rows, 'end_vs_fp64_ase':end_oracle,
                  'box_change_A':float(cp.max(cp.abs(sim_fast.state.box-initial.box))),
                  'max':{k:max(r[k] for r in rows) for k in rows[0] if k!='step'}}

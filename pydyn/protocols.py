@@ -17,8 +17,15 @@ if TYPE_CHECKING:
 class StateLike(Protocol):
     """Minimal state interface used by drivers and context helpers."""
 
-    N: int
-    kinetic_energy: float
+    @property
+    def n_global(self) -> int:
+        """Total atom count for global thermodynamic normalization."""
+        ...
+
+    @property
+    def kinetic_energy(self) -> float:
+        """Current kinetic energy in eV."""
+        ...
 
 
 class ConstraintLike(Protocol):

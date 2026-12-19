@@ -69,7 +69,7 @@ def test_same_weights_ase_fp64_and_raw_moment_finite_difference(eager_model):
 
 def test_wider_neighbor_search_matches_empty_model_graph(eager_model):
     state = state_for()
-    state.r[...] = cp.asarray([[0., 0., 0.], [3.3, 0., 0.], [0., 3.4, 0.]])
+    state.local.r[...] = cp.asarray([[0., 0., 0.], [3.3, 0., 0.], [0., 3.4, 0.]])
     state.spin.vector[:2] = cp.asarray([[.5, .3, .6], [-.1, .7, .2]])
     neighbors = SmallCellNeighborList(4.)
     assert neighbors.find_neighbor(state)[0].size == 4
@@ -109,7 +109,7 @@ def test_o3_permutation_geometry_aba_and_independent_instances(eager_model,refle
     q,_=np.linalg.qr(np.random.default_rng(17).normal(size=(3,3)))
     if (np.linalg.det(q)<0)!=reflection: q[:,0]*=-1
     changed=state.copy()
-    changed.r=state.r@cp.asarray(q.T)+cp.asarray([.2,-.7,.5])
+    changed.local.r=state.local.r@cp.asarray(q.T)+cp.asarray([.2,-.7,.5])
     changed.box=state.box@cp.asarray(q.T)
     changed.spin.vector=state.spin.vector@cp.asarray(np.linalg.det(q)*q.T)
     other=provider(eager_model)
@@ -118,13 +118,14 @@ def test_o3_permutation_geometry_aba_and_independent_instances(eager_model,refle
     for k in (MAGNETIC_FORCES,SPIN_TORQUES):
         cp.testing.assert_allclose(transformed[k],base[k]@cp.asarray(np.linalg.det(q)*q.T),atol=1e-7,rtol=2e-4)
     perm=np.asarray([2,0,1])
-    for name in ('r','p','m','atomic_number'): setattr(changed,name,getattr(changed,name)[perm].copy())
+    for name in ('r','p','m','atomic_number'):
+        setattr(changed.local, name, getattr(changed.local, name)[perm].copy())
     for name in ('vector','magnitude','inv_magnitude'): setattr(changed.spin,name,getattr(changed.spin,name)[perm].copy())
     permuted=evaluate(other,changed)
     cp.testing.assert_allclose(permuted[MAGNETIC_FORCES],transformed[MAGNETIC_FORCES][perm],atol=1e-8)
     # Evaluating another geometry and returning A must rebuild fresh features.
-    state.r[1,0]=2.5
+    state.local.r[1,0]=2.5
     evaluate(p,state)
-    state.r[1,0]=1.
+    state.local.r[1,0]=1.
     again=evaluate(p,state)
     cp.testing.assert_array_equal(again[MAGNETIC_FORCES],base[MAGNETIC_FORCES])

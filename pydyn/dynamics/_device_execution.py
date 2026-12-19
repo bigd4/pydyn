@@ -36,24 +36,25 @@ class ResidentThermostatGraph:
     def __init__(self, module, state, chain, length, times, *, parameters=None):
         self.device = cp.cuda.runtime.getDevice()
         self.state, self.chain = state, chain
-        self.parameters = cp.asarray([3.*state.N, .026, 1.], dtype=cp.float64) if parameters is None else parameters
-        self.native = module.ChainExecutor(state.N, length, times)
-        self.arrays = (state.p, state.m, chain.eta, chain.p_eta, chain.Q)
+        self.parameters = cp.asarray([3.*state.n_global, .026, 1.], dtype=cp.float64) if parameters is None else parameters
+        self.native = module.ChainExecutor(state.local.n_owned, length, times)
+        self.arrays = (state.local.p, state.local.m, chain.eta, chain.p_eta, chain.Q)
         self.call_count = 0
         self.pool = cp.cuda.MemoryPool()
         self.graph = module.DeviceGraph()
         stream = cp.cuda.ExternalStream(self.graph.stream_ptr)
         ready = cp.cuda.get_current_stream().record()
         # Warm every shape-dependent reduction on independent arrays.
-        dummy = SimpleNamespace(N=state.N, p=cp.ones_like(state.p), m=cp.ones_like(state.m))
+        dummy = SimpleNamespace(local=SimpleNamespace(
+            n_owned=state.local.n_owned, p=cp.ones_like(state.local.p), m=cp.ones_like(state.local.m)))
         dummy_chain = SimpleNamespace(eta=cp.zeros_like(chain.eta), p_eta=cp.zeros_like(chain.p_eta), Q=cp.ones_like(chain.Q))
         with stream, cp.cuda.using_allocator(self.pool.malloc):
             stream.wait_event(ready)
-            _PARAMETERS((1,), (1,), (self.parameters, np.float64(3*state.N), np.float64(.026), np.float64(1.)))
-            self.native.thermostat(dummy, dummy_chain, 3.*state.N, .026, 1., self.parameters)
+            _PARAMETERS((1,), (1,), (self.parameters, np.float64(3*state.n_global), np.float64(.026), np.float64(1.)))
+            self.native.thermostat(dummy, dummy_chain, 3.*state.n_global, .026, 1., self.parameters)
             stream.synchronize()
             with capture_guard(self.graph):
-                self.native.thermostat(state, chain, 3.*state.N, .026, 1., self.parameters)
+                self.native.thermostat(state, chain, 3.*state.n_global, .026, 1., self.parameters)
         self.buffer_bytes = self.pool.total_bytes() + self.parameters.nbytes
 
     def __del__(self):
@@ -68,7 +69,7 @@ class ResidentThermostatGraph:
                 pass
 
     def thermostat(self, state, chain, dof, kt, units):
-        live = (state.p, state.m, chain.eta, chain.p_eta, chain.Q)
+        live = (state.local.p, state.local.m, chain.eta, chain.p_eta, chain.Q)
         if (cp.cuda.runtime.getDevice() != self.device
                 or any(a is not b for a, b in zip(live, self.arrays))):
             raise RuntimeError('Resident storage rebound without a device boundary')

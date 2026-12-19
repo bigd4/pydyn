@@ -283,8 +283,15 @@ class MetropolisSampler:
         return self.schedule.default_attempts(state)
 
     def synchronize(self, state: Any, conditions: Any) -> None:
-        """Recompute current energy after an external state change."""
+        """Refresh move caches and energy after an external state change."""
         self._require_state(state)
+        for move in self.schedule.moves:
+            refresh = getattr(move, "synchronize_state", None)
+            if callable(refresh):
+                refresh(state, conditions)
+        self._synchronize_energy(state, conditions)
+
+    def _synchronize_energy(self, state: Any, conditions: Any) -> None:
         synchronize = getattr(self.energy, "synchronize_energy", None)
         if callable(synchronize):
             value = synchronize(state, conditions)
@@ -313,7 +320,8 @@ class MetropolisSampler:
                 "state and conditions must be provided together"
             )
         if state is not None:
-            self.synchronize(state, conditions)
+            self._require_state(state)
+            self._synchronize_energy(state, conditions)
         return {
             "version": self._VERSION,
             "random_stream": self.random_stream.state_dict(),

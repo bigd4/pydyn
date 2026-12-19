@@ -50,8 +50,8 @@ class HarmonicWell(ForceModel):
     def cache_parameter_key(self):
         return self.k
 
-    def compute(self, state, context, properties=None):
-        r = state.r
+    def compute(self, view, context, properties=None):
+        r = view.r
         forces = -self.k * r
         self.results = {FORCES: forces, POTENTIAL_ENERGY: 0.5 * self.k * self.xp.sum(r**2),
                         VIRIAL: r.T @ forces}
@@ -89,7 +89,7 @@ def _simulation(xp, root=None, *, ensemble_type=PIMDNVT, initial_rng=None,
 
 def _frame(sim):
     state, ring = sim.state, sim.state.ring_polymer
-    return tuple(array.copy() for array in (state.r, state.p, state.box, ring.bead_r, ring.bead_p))
+    return tuple(array.copy() for array in (state.local.r, state.local.p, state.box, ring.bead_r, ring.bead_p))
 
 
 def _assert_same_frame(xp, first, second):
@@ -152,9 +152,9 @@ def test_initial_coordinates_and_first_pile_noise_have_distinct_draws(xp, reuse_
     state, ring = sim.state, sim.state.ring_polymer
     matrix = build_mode_matrix(ring.P, xp=xp)
     omega = mode_frequencies(ring.P, TEMPERATURE, xp=xp)[1:, None, None]
-    mass = state.m[:, None]
+    mass = state.local.m[:, None]
     sigma_p = xp.sqrt(mass * Constants.kB * ring.P * TEMPERATURE * Constants.e_to_mv2)
-    q = bead_to_mode(ring.bead_r - state.r, matrix)[1:]
+    q = bead_to_mode(ring.bead_r - state.local.r, matrix)[1:]
     p_before = bead_to_mode(ring.bead_p, matrix)[1:]
 
     sim.step()

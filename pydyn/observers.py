@@ -298,7 +298,7 @@ def _resolve_path(obj, path):
 class StateValidator(Observer):
     """Raise when selected state arrays contain NaN or Inf values."""
 
-    def __init__(self, fields=("r", "p", "box"), interval=1):
+    def __init__(self, fields=("local.r", "local.p", "box"), interval=1):
         super().__init__(interval)
         self.fields = tuple(fields)
 

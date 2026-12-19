@@ -29,16 +29,18 @@ def test_pydyn_neighbors_match_native(repeat, candidate_api):
     for stage in range(4):
         if stage == 1:
             deformation = cp.asarray([[1.,.07,0.],[.02,1.,.03],[0.,0.,.97]])
-            state.r = state.r @ deformation; state.box = state.box @ deformation
+            state.local.r = state.local.r @ deformation; state.box = state.box @ deformation
         elif stage == 2:
-            state.r[0] += 3*state.box[0]
+            state.local.r[0] += 3*state.box[0]
         elif stage == 3:
             state.pbc[2] = False
         external.compute(state)
         reference.compute(state)
-        assert abs(float(external.results['potential_energy']-reference.results['potential_energy'])) / state.N < 2e-5
+        energy_error = abs(float(external.results['potential_energy'] - reference.results['potential_energy']))
+        assert energy_error / state.n_global < 2e-5
         cp.testing.assert_allclose(external.results['forces'], reference.results['forces'], rtol=0, atol=3e-4)
-        cp.testing.assert_allclose(external.results['virial']/state.N, reference.results['virial']/state.N, rtol=0, atol=3e-5)
+        cp.testing.assert_allclose(external.results['virial'] / state.n_global,
+                                   reference.results['virial'] / state.n_global, rtol=0, atol=3e-5)
     assert external.type_mapping_count == 1
     assert external.configuration_count == 1
 
@@ -68,7 +70,7 @@ def test_external_variants_and_species_updates(variant, tmp_path):
     state = State().from_atoms(atoms)
     for stage in range(2):
         if stage:
-            state.atomic_number[:] = state.atomic_number[::-1].copy()
+            state.local.atomic_number[:] = state.local.atomic_number[::-1].copy()
         external.compute(state); reference.compute(state)
         for name in ("potential_energy", "forces", "virial"):
             cp.testing.assert_allclose(external.results[name], reference.results[name], rtol=2e-5, atol=5e-4)
@@ -113,7 +115,7 @@ def test_candidates_match_filtered_path_through_cutoff_crossings(shared):
                                     cell=[30,30,30], pbc=True))
     for distance in (fast.cutoff+.02, fast.cutoff-1e-6, fast.cutoff,
                      fast.cutoff+.001, fast.cutoff-.02):
-        state.r[1,0] = distance
+        state.local.r[1,0] = distance
         for provider in (fast, filtered, native): provider.compute(state)
         for name in ('potential_energy', 'forces', 'virial'):
             cp.testing.assert_array_equal(fast.results[name], filtered.results[name])
@@ -132,9 +134,9 @@ def test_candidate_image_arithmetic_matches_filtered_with_changing_cell():
     state = State().from_atoms(bulk('GaN', 'zincblende', a=4.5, cubic=True))
     strain = cp.asarray([[1., .002, .001], [.001, .999, -.001], [0., .001, 1.001]])
     for step in range(8):
-        state.r = state.r @ strain; state.box = state.box @ strain
-        state.r[-1, 0] += .001
-        if step == 3: state.r[0] += 3*state.box[1]
+        state.local.r = state.local.r @ strain; state.box = state.box @ strain
+        state.local.r[-1, 0] += .001
+        if step == 3: state.local.r[0] += 3*state.box[1]
         if step == 5: state.pbc[2] = False
         fast.compute(state); filtered.compute(state)
         for name in ('potential_energy', 'forces', 'virial'):

@@ -1,6 +1,7 @@
 """Ordinary atomic lists use the same native program as NPT."""
 import cupy as cp
 import pytest
+from ._frame import assert_frame_equal
 from .test_resident_execution import factory, compare
 
 
@@ -27,8 +28,7 @@ def test_atomic_native_trajectory(factory, kind, sampling, ramp):
     report = b[0].prepare(backend='device')
     assert report['execution_type'] == 'resident', report
     assert b[0].state.get_extension('mttk_barostat') is None
-    for key in ('r', 'p', 'box'):
-        cp.testing.assert_array_equal(getattr(before, key), getattr(b[0].state, key))
+    assert_frame_equal(before, b[0].state)
     def forbidden():
         raise AssertionError('Native atomic execution entered Python step')
     b[0].step = forbidden
@@ -36,8 +36,7 @@ def test_atomic_native_trajectory(factory, kind, sampling, ramp):
     if sampling:
         compare(a, b)
     else:
-        for key in ('r', 'p', 'box'):
-            cp.testing.assert_allclose(getattr(a[0].state, key), getattr(b[0].state, key), rtol=0, atol=1e-10)
+        assert_frame_equal(a[0].state, b[0].state, atol=1e-10)
     assert b[2].evaluation_count > 0
 
 
@@ -52,8 +51,8 @@ def test_atomic_checkpoint_and_rebinding(factory,tmp_path,kind):
     assert c[0]._execution_plan is None
     c[0].prepare(backend='device')
     for current in (a,b,c):
-        current[0].state.p = current[0].state.p.copy()*.99
-        current[0].state.m[0] *= 1.01
+        current[0].state.local.p = current[0].state.local.p.copy()*.99
+        current[0].state.local.m[0] *= 1.01
         current[0].run(2)
     compare(a,b);compare(b,c)
     b[0].prepare(False);a[0].run(1);b[0].run(1);compare(a,b)
@@ -63,7 +62,7 @@ def test_berendsen_zero_temperature_and_clipped_cooling(factory):
     for cold in (True,False):
         a,b = [ordinary(factory(),'berendsen') for _ in range(2)]
         for current in (a,b):
-            if cold:current[0].state.p[:] = 0
+            if cold:current[0].state.local.p[:] = 0
             current[0].ensemble.op_list[0][0].t_tau = 1e-5
         b[0].prepare(backend='device')
         a[0].run(2);b[0].run(2);compare(a,b)

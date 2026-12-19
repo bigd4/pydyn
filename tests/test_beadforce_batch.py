@@ -91,9 +91,9 @@ class HarmonicModel(ForceModel):
             VIRIAL: r.swapaxes(-2, -1) @ forces,
         }
 
-    def compute(self, state, context, properties=None):
+    def compute(self, view, context, properties=None):
         self.serial_calls.append(tuple(properties))
-        values = self._values(state.r)
+        values = self._values(view.r)
         self.results = {prop: values[prop] for prop in properties}
         if POTENTIAL_ENERGY in self.results:
             self.results[POTENTIAL_ENERGY] = self.results[POTENTIAL_ENERGY].item()
@@ -333,7 +333,7 @@ def test_batch_rejects_results_on_another_device(system, monkeypatch):
     count = cp.cuda.runtime.getDeviceCount()
     if count < 2:
         pytest.skip("Two CUDA devices are needed to check device mismatch")
-    with cp.cuda.Device((state.r.device.id + 1) % count):
+    with cp.cuda.Device((state.local.r.device.id + 1) % count):
         energy = cp.zeros(P)
     model = BatchHarmonicModel(cp)
     monkeypatch.setattr(model, "compute_batch",

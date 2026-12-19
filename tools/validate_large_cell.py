@@ -58,8 +58,8 @@ def _frame(sim, model):
     view = model.neighbor_list
     i, j, _ = view.find_neighbor(sim.state)
     return dict(
-        r=cp.asnumpy(sim.state.r), p=cp.asnumpy(sim.state.p), box=cp.asnumpy(sim.state.box),
-        m=cp.asnumpy(sim.state.m), z=cp.asnumpy(sim.state.atomic_number),
+        r=cp.asnumpy(sim.state.local.r), p=cp.asnumpy(sim.state.local.p), box=cp.asnumpy(sim.state.box),
+        m=cp.asnumpy(sim.state.local.m), z=cp.asnumpy(sim.state.local.atomic_number),
         energy=float(values["potential_energy"]), forces=cp.asnumpy(values["forces"]),
         virial=cp.asnumpy(values["virial"]), cutoff=view.cutoff, edges=len(i),
         images=image_digest(cp.asnumpy(i), cp.asnumpy(j), cp.asnumpy(view.last_image_shifts)),
@@ -103,7 +103,7 @@ def _short(args, sim, model):
             elif event == "return":
                 inside_kick = False
                 if len(operators) == 1 and sim.step_count + 1 in sampled:
-                    half = cp.asnumpy(sim.state.p)
+                    half = cp.asnumpy(sim.state.local.p)
         elif frame.f_code is PositionOp.apply.__code__ and event == "call":
             operators.append("drift")
         elif run_model and frame.f_code is run_model.__code__ and event == "call":
@@ -163,16 +163,16 @@ def _refine(args, sim):
         sim.run(scale * args.steps)
         result = {}
     else:
-        samples = [[0., _energy(sim) / sim.state.N]]
+        samples = [[0., _energy(sim) / sim.state.n_global]]
 
         def sample(s):
-            samples.append([s.time, _energy(s) / s.state.N])
+            samples.append([s.time, _energy(s) / s.state.n_global])
 
         sim.attach(sample, interval=scale * args.drift_every)
         sim.run(scale * args.steps)
         result = {"time_ps_energy_eV_atom": samples}
     np.savez(args.output / f"{args.worker}.npz",
-             r=cp.asnumpy(sim.state.r), p=cp.asnumpy(sim.state.p))
+             r=cp.asnumpy(sim.state.local.r), p=cp.asnumpy(sim.state.local.p))
     if scale != 4:
         sim.run(scale * (args.drift_steps - args.steps))
     sim.finalize()

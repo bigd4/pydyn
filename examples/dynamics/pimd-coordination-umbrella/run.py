@@ -50,7 +50,7 @@ def main():
     physical = BeadForceEvaluator(
         ForceEvaluator.from_model(EMTForceModel()), (FORCES, POTENTIAL_ENERGY, VIRIAL),
     )
-    cv = MolecularCount(state.N, LessThanCubic(args.d0, args.dmax))
+    cv = MolecularCount(state.local.r.shape[0], LessThanCubic(args.d0, args.dmax))
     if args.kappa is None:
         restraint = CoordinationRestraint.from_sigma(cv, args.target, args.sigma, args.temperature)
     else:

@@ -167,7 +167,7 @@ def _stress_virials(state: Any, extension: Any, xp: Any, packet: Any) -> tuple[A
     centroid_virial_tensor = _centroid_virial_tensor(extension, packet.forces, xp)
     bead_virial_sum = xp.sum(packet.virial, axis=0)
     kinetic_tensor = extension.centroid_p().T @ (
-        extension.centroid_p() / state.m[:, None]
+        extension.centroid_p() / state.local.m[:, None]
     ) * Constants.mv2_to_e
     return kinetic_tensor, centroid_virial_tensor, bead_virial_sum
 
@@ -213,14 +213,14 @@ def _estimate_observables(
     modes_q = bead_to_mode(
         extension.bead_r, build_mode_matrix(P, xp=xp)
     )
-    springs = spring_energy(modes_q, P, temperature, state.m, xp=xp)
+    springs = spring_energy(modes_q, P, temperature, state.local.m, xp=xp)
 
     centroid_virial = float(xp.trace(centroid_virial_tensor))
     # The unwrapped ring is stored in a common image for each atom. Differences
     # from bead zero survive a lattice translation of that atom's whole ring.
     bead_displacement = extension.bead_r - extension.bead_r[0]
     bead_virial = float(xp.einsum("bna,bna->", bead_displacement, forces))
-    n_atoms = int(state.m.shape[0])
+    n_atoms = state.n_global
     volume = state.volume
 
     stress_gpa, conversion = _stress_in_gpa(

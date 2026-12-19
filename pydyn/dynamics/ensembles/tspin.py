@@ -62,7 +62,7 @@ class TSPINNVE(Ensemble):
         spin = state.get_extension("spin", required=True)
         if not isinstance(spin, CanonicalSpinExtension):
             raise TypeError("TSPINNVE requires CanonicalSpinExtension")
-        spin.validate_atom_count(state.N)
+        spin.validate_atom_count(state.local.n_owned)
 
     def get_conserved_energy(self, state, context):
         """Return the canonical spin kinetic plus magnetic potential energy."""
@@ -100,7 +100,7 @@ class TSPINNVT(Ensemble):
         spin = state.get_extension("spin", required=True)
         if not isinstance(spin, CanonicalSpinExtension):
             raise TypeError("TSPINNVT requires CanonicalSpinExtension")
-        spin.validate_atom_count(state.N)
+        spin.validate_atom_count(state.local.n_owned)
         if spin.degrees_of_freedom <= 0:
             raise ValueError("TSPINNVT requires active spin sites")
         super().validate_state(state)

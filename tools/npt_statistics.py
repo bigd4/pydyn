@@ -93,6 +93,17 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def _initial_hash(state):
+    """Retain the P06 byte order using the arrays bound by preparation."""
+    import cupy as cp
+
+    fingerprint = hashlib.sha256()
+    local = state.local
+    for field in (local.r, local.p, local.m, state.box, local.atomic_number, state.pbc):
+        fingerprint.update(cp.asnumpy(field).tobytes())
+    return fingerprint.hexdigest()
+
+
 def observe_nep(model, library, seed, steps, *, reference=None):
     """Use one resident trajectory. Pressure is positive in compression."""
     import cupy as cp
@@ -127,14 +138,12 @@ def observe_nep(model, library, seed, steps, *, reference=None):
     try:
         if report["execution_type"] != "resident":
             raise RuntimeError(f"Resident NPT required, got {report}")
-        fingerprint = hashlib.sha256()
-        for field in ("r", "p", "m", "box", "atomic_number", "pbc"):
-            fingerprint.update(cp.asnumpy(getattr(state, field)).tobytes())
+        state_hash = _initial_hash(state)
         # Check the repeated prefix before spending the rest of the long run.
         sim.run(REPEAT_STEPS)
         if reference is not None:
             prefix, initial_hash = reference
-            if initial_hash != fingerprint.hexdigest():
+            if initial_hash != state_hash:
                 raise RuntimeError("Inconsistent initial state for the same seed")
             np.testing.assert_allclose(rows, prefix, atol=1e-10, rtol=0, equal_nan=False)
         if steps > REPEAT_STEPS:
@@ -143,7 +152,7 @@ def observe_nep(model, library, seed, steps, *, reference=None):
             raise RuntimeError("Incomplete NPT trajectory")
     finally:
         sim.finalize()
-    return np.asarray(rows), fingerprint.hexdigest()
+    return np.asarray(rows), state_hash
 
 
 def main():

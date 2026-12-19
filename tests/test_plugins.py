@@ -41,7 +41,7 @@ class SimpleForcePlugin(ForcePlugin):
         if not should_compute:
             return
         if FORCES in properties:
-            self.results[FORCES] = cp.zeros_like(state.r) + self.value
+            self.results[FORCES] = cp.zeros_like(state.local.r) + self.value
 
 
 class SimpleEnsemblePlugin(EnsemblePlugin):
@@ -495,7 +495,7 @@ class TestPluginWorkflow:
         )
 
         assert isinstance(model, ForcePlugin)
-        assert bool(cp.allclose(results[FORCES], cp.zeros_like(mock_state.r) + 0.25))
+        assert bool(cp.allclose(results[FORCES], cp.zeros_like(mock_state.local.r) + 0.25))
 
     def test_create_force_model_keeps_positional_args_separate_from_plugin_type(self):
         """Test positional constructor args do not collide with plugin_type."""
@@ -523,7 +523,7 @@ class TestPluginWorkflow:
             modifies = ("r",)
 
             def apply(self, state, context, dt):
-                state.r += dt
+                state.local.r += dt
 
         class SplitEnsemblePlugin(EnsemblePlugin):
             name = "split_ensemble"
@@ -531,11 +531,11 @@ class TestPluginWorkflow:
 
         register_plugin(SplitEnsemblePlugin, plugin_type="ensemble")
         ensemble = create_ensemble("split_ensemble")
-        r0 = mock_state.r.copy()
+        r0 = mock_state.local.r.copy()
 
         ensemble.step(mock_state, SimulationContext(), dt=0.2)
 
-        assert bool(cp.allclose(mock_state.r, r0 + 0.2))
+        assert bool(cp.allclose(mock_state.local.r, r0 + 0.2))
 
     def test_create_ensemble_rejects_noop_default(self):
         """Test empty op_list with inherited step is rejected at factory time."""

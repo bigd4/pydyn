@@ -1,4 +1,5 @@
 """Conserved-energy observations on real NEP trajectories with shared neighbors."""
+from operator import attrgetter
 import gc
 import os
 
@@ -32,7 +33,7 @@ def make_sim():
             pytest.skip("This fixture requires a Si or Ga/N NEP model")
         atoms.positions += np.random.default_rng(11).normal(0., .01, atoms.positions.shape)
         state = State().from_atoms(atoms)
-        state.p = cp.asarray(np.random.default_rng(123).normal(0., 3., state.r.shape))
+        state.local.p = cp.asarray(np.random.default_rng(123).normal(0., 3., state.local.r.shape))
         SharedNeighborList.bind({"nep": physical}, skin=.3)
         evaluator = ForceEvaluator.from_model(physical)
         context = SimulationContext(target_temp=300., constraints=[])
@@ -58,8 +59,8 @@ def _thermodynamics(state, potential):
         q = cp.asnumpy(positions)
         return kinetic(momentum, mass) + 300. * Constants.kB * (dof * q[0] + q[1:].sum())
 
-    dof = 3 * state.N
-    ke = kinetic(state.p, state.m[:, None]) * Constants.mv2_to_e
+    dof = 3 * state.n_global
+    ke = kinetic(state.local.p, state.local.m[:, None]) * Constants.mv2_to_e
     nh = state.nh_thermostat
     energy = float(potential) + ke + chain(dof, nh.eta, nh.p_eta, nh.Q)
     if state.has_extension("mttk_barostat"):
@@ -70,8 +71,8 @@ def _thermodynamics(state, potential):
 
 def _compare_trajectory(sim, reference):
     assert (sim.step_count, sim.time) == (reference.step_count, reference.time)
-    for name in ("r", "p", "box"):
-        cp.testing.assert_allclose(getattr(sim.state, name), getattr(reference.state, name),
+    for name in ("local.r", "local.p", "box"):
+        cp.testing.assert_allclose(attrgetter(name)(sim.state), attrgetter(name)(reference.state),
                                    rtol=0, atol=1e-10)
     for name, extension in reference.state.iter_extensions():
         current = sim.state.get_extension(name, required=True)
@@ -159,5 +160,5 @@ def test_read_between_runs_preserves_checks(make_sim, edit):
     with pytest.raises(RuntimeError, match="prepare"):
         sim.run(1)
     assert sim.step_count == 3 and seen == [2]
-    cp.testing.assert_array_equal(sim.state.r, before.r)
-    cp.testing.assert_array_equal(sim.state.p, before.p)
+    cp.testing.assert_array_equal(sim.state.local.r, before.local.r)
+    cp.testing.assert_array_equal(sim.state.local.p, before.local.p)

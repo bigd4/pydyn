@@ -7,6 +7,7 @@ import numpy as np
 from ase import Atoms
 
 from pydyn import FORCES, MAGNETIC_ENERGY, POTENTIAL_ENERGY, ForceEvaluator, SimulationContext, State
+from pydyn.checkpoint import read_checkpoint_frame
 from pydyn.dynamics import Simulation, VelocityVerlet
 from pydyn.forces import EMTForceModel, LinearCombinationForceModel
 from pydyn.forces.base import ForceModel
@@ -24,6 +25,7 @@ class InitialFrameRestraint(ForceModel):
         self.implemented_properties = (MAGNETIC_ENERGY,) if spin else (FORCES, POTENTIAL_ENERGY)
         self.reference = None
         self.exports = self.imports = 0
+        self.force_samples = None
 
     def checkpoint_identity(self):
         return {"spin": self.spin, "stiffness": 2.0}
@@ -37,7 +39,7 @@ class InitialFrameRestraint(ForceModel):
         self.reference = cp.asarray(payload["reference"])
 
     def compute(self, state, context, properties=None):
-        coordinates = state.spin.spins if self.spin else state.r
+        coordinates = state.spin.spins if self.spin else state.local.r
         if self.reference is None:
             self.reference = coordinates.copy()
         delta = coordinates - self.reference
@@ -46,6 +48,8 @@ class InitialFrameRestraint(ForceModel):
             self.results[MAGNETIC_ENERGY] = energy
         else:
             self.results[FORCES] = -2.0 * delta
+            if self.force_samples is not None:
+                self.force_samples.append(self.results[FORCES].copy())
             self.results[POTENTIAL_ENERGY] = energy
 
 
@@ -68,13 +72,17 @@ def create(kind):
         evaluator.registry.register(POTENTIAL_ENERGY, restraint)
     if kind == "fire":
         return Minimization(AtomDOF(state), FIRE(), evaluator, context), restraint
-    state.p = cp.asarray([[300., 0., 0.], [-150., 0., 0.]])
+    state.local.p = cp.asarray([[300., 0., 0.], [-150., 0., 0.]])
     return Simulation(state, context, 0.001, [], VelocityVerlet(evaluator)), restraint
 
 
 def main(kind, leg, directory):
     driver, model = create(kind)
     path = directory / "checkpoint.npz"
+    if kind == "verlet":
+        model.force_samples = []
+        output = directory / f"{leg}-frame.npz"
+        driver.checkpoint_every(5, output)
     if leg == "resume":
         driver.restore_checkpoint(path)
         assert driver.step_count == 4 and model.imports == 1
@@ -87,7 +95,16 @@ def main(kind, leg, directory):
         driver.save_checkpoint(path)
         assert model.exports == 1
     assert driver.step_count == (4 if leg == "prefix" else 5)
-    snapshot = {"positions": driver.state.r, "momenta": driver.state.p, "reference": model.reference}
+    snapshot = {"positions": driver.state.local.r, "momenta": driver.state.local.p, "reference": model.reference}
+    if kind == "verlet" and leg != "prefix":
+        # The uncacheable restraint evaluates at both kicks. Compare the first
+        # force actually consumed at step 5 without requesting another one.
+        assert len(model.force_samples) == 2 * steps
+        snapshot["first_kick"] = model.force_samples[-2]
+        frame = read_checkpoint_frame(output)
+        assert frame.step == driver.step_count == 5
+        np.testing.assert_array_equal(frame.positions, cp.asnumpy(driver.state.local.r))
+        np.testing.assert_array_equal(frame.momenta, cp.asnumpy(driver.state.local.p))
     if kind == "mc":
         snapshot["spins"] = driver.state.spin.spins
     np.savez(directory / f"{leg}.npz", **{key: cp.asnumpy(value) for key, value in snapshot.items()})

@@ -1,4 +1,5 @@
 """Cell momentum fusion preserves built-in component and coupling semantics."""
+from operator import attrgetter
 from unittest.mock import patch
 import cupy as cp
 import numpy as np
@@ -80,8 +81,8 @@ def test_drive_reference_trajectory_with_external_work_and_schedule(mode):
     with drive_path('components'):
         reference=make_copper_simulation(target_stress=stress,barostat=config)
         reference.run(40)
-    for name in ['r','p','box']:
-        cp.testing.assert_allclose(getattr(fast.state,name),getattr(reference.state,name),
+    for name in ["local.r","local.p","box"]:
+        cp.testing.assert_allclose(attrgetter(name)(fast.state),attrgetter(name)(reference.state),
                                    rtol=1e-11,atol=1e-11)
     for descriptor,fields in [('nh_thermostat',['eta','p_eta']),
                               ('mttk_barostat',['xi','p_xi','box_p'])]:

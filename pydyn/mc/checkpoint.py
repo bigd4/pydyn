@@ -86,7 +86,7 @@ def restore(driver, step, core, progress, model_states=()):
     # Standalone sweeps resolve the context at their pre-sweep index and time zero.
     conditions = driver.context.resolve(step=max(step - 1, 0), time=0.0)
     try:
-        vars(driver.state).update(core)
+        driver.state._bind_core(**core)
         for (ext, _), payload in zip(extensions, saved_extensions):
             ext.load_state_dict(payload, driver.state, conditions)
         for model, payload in model_states:

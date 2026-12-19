@@ -20,7 +20,7 @@ class MomentumAdjustment:
 
     def __call__(self, sim):
         self.calls += 1
-        sim.state.p[:, 0] *= 1.0 - 0.01 * self.calls
+        sim.state.local.p[:, 0] *= 1.0 - 0.01 * self.calls
 
     def state_dict(self, state, conditions):
         return {"calls": self.calls}
@@ -36,7 +36,7 @@ class MissingCheckpointState:
 
     def __call__(self, sim):
         self.calls += 1
-        sim.state.p[:, 0] *= 1.0 - 0.01 * self.calls
+        sim.state.local.p[:, 0] *= 1.0 - 0.01 * self.calls
 
 
 class ErrorLog:
@@ -161,8 +161,8 @@ def main():
         assert not list(directory.glob(".latest.npz.*"))
         assert samples(directory, "") == [3, 6]
         assert adjust.calls == 6
-        np.savez(directory / "eight.npz", r=cp.asnumpy(driver.state.r),
-                 p=cp.asnumpy(driver.state.p), callback_calls=adjust.calls)
+        np.savez(directory / "eight.npz", r=cp.asnumpy(driver.state.local.r),
+                 p=cp.asnumpy(driver.state.local.p), callback_calls=adjust.calls)
         check_missing_state(directory)
     else:
         original = [p.read_bytes() for p in (directory / "atoms.xyz", directory / "md.tsv")]
@@ -175,8 +175,8 @@ def main():
         assert [p.read_bytes() for p in (directory / "atoms.xyz", directory / "md.tsv")] == original
         with np.load(directory / "eight.npz", allow_pickle=False) as eight:
             assert adjust.calls == eight["callback_calls"]
-            assert cp.asnumpy(driver.state.r).tobytes() == eight["r"].tobytes()
-            assert cp.asnumpy(driver.state.p).tobytes() == eight["p"].tobytes()
+            assert cp.asnumpy(driver.state.local.r).tobytes() == eight["r"].tobytes()
+            assert cp.asnumpy(driver.state.local.p).tobytes() == eight["p"].tobytes()
     driver.finalize()
 
 

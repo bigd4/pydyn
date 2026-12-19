@@ -52,7 +52,7 @@ def main():
             active_mask=cp.asarray([True, False, True]),
         )
     )
-    initial_positions = state.r.copy()
+    initial_positions = state.local.r.copy()
     ensemble = TSPINNVT(
         args.t_tau,
         ForceEvaluator.from_model(
@@ -101,7 +101,7 @@ def main():
         "Inactive spin norm": float(cp.linalg.norm(state.spin.spins[1])),
         "Inactive momentum norm": float(cp.linalg.norm(state.spin.momenta[1])),
         "Maximum atomic-coordinate change": float(
-            cp.max(cp.abs(state.r - initial_positions))
+            cp.max(cp.abs(state.local.r - initial_positions))
         ),
     }
     for label, value in reports.items():

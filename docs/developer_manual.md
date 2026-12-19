@@ -60,9 +60,10 @@ internal-search adapter packs/wraps AoS coordinates into GPUMD's SoA layout on t
 CuPy views keep their engine owner alive across adapter resize/deletion.
 Virial planes `xx yy zz xy xz yz yx zx zy` map to the full Cartesian tensor.
 Ordinary calls cache the complete E/F/virial packet using exact snapshots of
-N, coordinates, cell, species and PBC, with no context dependencies. Momentum
-and bias-history changes do not invalidate the physical potential. Coordinate,
-cell and species edits (including in-place edits) must miss the cache.
+the model input row count, coordinates, cell, species and PBC, with no
+context dependencies. Momentum and bias-history changes do not invalidate
+the physical potential. Coordinate, cell and species edits (including
+in-place edits) must miss the cache.
 Fixed-cell fresh calls reuse metadata.
 `invalidate_results()` clears that binding as well as results, preserving native
 allocations. Independently checked metadata snapshots survive result invalidation:
@@ -467,7 +468,8 @@ Rules:
 - Do not return ad hoc property names such as `"energy"`; use
   `POTENTIAL_ENERGY` or `MAGNETIC_ENERGY`.
 
-Minimal force model:
+This minimal force model accepts a `State`. It reads `state.local.r` and
+declares the short cache dependency `"r"`.
 
 ```python
 import cupy as cp
@@ -493,9 +495,9 @@ class HarmonicForce(ForceModel):
             return
 
         if FORCES in properties:
-            self.results[FORCES] = -self.k * state.r
+            self.results[FORCES] = -self.k * state.local.r
         if POTENTIAL_ENERGY in properties:
-            self.results[POTENTIAL_ENERGY] = 0.5 * self.k * cp.sum(state.r**2)
+            self.results[POTENTIAL_ENERGY] = 0.5 * self.k * cp.sum(state.local.r**2)
         if VIRIAL in properties:
             self.results[VIRIAL] = cp.zeros((3, 3), dtype=float)
 ```
@@ -538,7 +540,8 @@ also reaches providers with no State dependencies. Failed evaluations
 through the evaluator discard the failing provider's partial results.
 
 Exact snapshots copy only declared inputs and compare values, shape, dtype,
-device, extension type, `N`, and parameter keys without numerical tolerance.
+device, extension type, model input row count and parameter keys without
+numerical tolerance.
 Extension inputs use paths such as `spin.spins`; context fields name context
 attributes. Legacy spin direction, magnitude, and full moments share one
 mutation domain, separate from `spin.momenta`. Parameter keys accept scalars,
@@ -548,9 +551,9 @@ weights. Kinetic energy, kinetic virial, and full conserved energy are still
 assembled from current momenta and extended state.
 
 Optimized Verlet owns an independent force buffer and checks provider identity,
-`N`, and parameter keys. It requires geometry-only forces without constraints
-or hooks. After external geometry writes, use `sim.invalidate_caches({"r"})`
-to notify both the integrator and providers.
+`state.local.n_owned` and parameter keys. It requires geometry-only forces
+without constraints or hooks. After external position edits, use
+`sim.invalidate_caches({"local.r"})` to notify both the integrator and providers.
 
 `OptimizedMiaoForceModel` and `DPA4CForceModel` accept the constructor option
 `publish_fresh_cache=False`. Enabling it publishes an exact snapshot after a
@@ -592,8 +595,8 @@ shifts, changing cells, and explicit invalidation. The default safety check may
 rebuild before an `every`/`delay` schedule would otherwise permit reuse.
 
 Offsets are FP64 CuPy arrays and satisfy
-`edge = state.r[j] - state.r[i] + offset`; `last_image_shifts` exposes the
-corresponding integer images. Consumers must choose full or half lists according
+`edge = state.local.r[j] - state.local.r[i] + offset`.
+`last_image_shifts` exposes the corresponding integer images. Consumers must choose full or half lists according
 to their own accumulation contract. Cached neighbor data is not checkpointed,
 so restart readers should call `invalidate("restart")`.
 
@@ -605,6 +608,13 @@ Operators declare metadata:
 - `required_properties`: force properties needed from `ForceEvaluator`.
 - `required_extensions`: state extensions required before stepping.
 - `modifies`: state fields or extensions modified by the operator.
+
+A position operator that writes through `state.local.r` can declare either
+`modifies = ("local.r",)` or `modifies = ("r",)`. Both spellings notify
+`geometry_changed` with `{"r"}` after the update and before the next operator
+in ordinary, prepared and hybrid execution. Unknown writes (`None`) notify
+both `r` and `box`. An empty tuple reports no writes. After editing positions
+between runs, call `sim.invalidate_caches({"local.r"})`.
 
 Minimal operator:
 
@@ -622,7 +632,7 @@ class MyMomentumOp(Operator):
 
     def apply(self, state, context, dt):
         results = self.force_evaluator.compute(state, context, properties=[FORCES])
-        state.p += dt * results[FORCES]
+        state.local.p += dt * results[FORCES]
 ```
 
 Minimal ensemble:
@@ -675,6 +685,78 @@ partial PBC. Fractional coordinate and periodic-image rows transform by
 right multiplication with `U⁻¹` from old to new and with `U` from new to old.
 Cartesian arrays retain their laboratory components and positions retain their
 input images.
+
+## Core State fields
+
+`pydyn._state_fields.CORE_FIELDS` holds descriptions only. Stable IDs and
+versions identify physical meaning. Resolve each `path` from the current
+`State`. Read and write atom fields through `state.local`. Accessing the
+removed top-level attributes raises `AttributeError`. These names remain
+reserved when registering extensions. See the
+[script migration table](user_manual.md#state) for replacements.
+
+| Field ID (version 1) | Access path | Axes in order | Unit |
+| --- | --- | --- | --- |
+| `atom.position` | `local.r` | atom, Cartesian | Å |
+| `atom.momentum` | `local.p` | atom, Cartesian | amu·Å/ps |
+| `atom.mass` | `local.m` | atom | amu |
+| `atom.atomic_number` | `local.atomic_number` | atom | 1 |
+| `system.cell` | `box` | cell vector, Cartesian | Å |
+| `system.periodicity` | `pbc` | cell vector | 1 |
+| `system.atom_count` | `n_global` | scalar | 1 |
+
+`State._bind_core` installs a fresh `LocalAtoms` container at construction,
+ASE import, MD restore preflight and publication in all three drivers.
+The shallow staging copy never writes through the previous container.
+Binding uses the supplied arrays without another copy. Same-layout field
+replacement preserves `state.local.n_owned`. On one GPU, `state.n_global`
+reads that count directly. Size local arrays by the owned count and
+normalize whole-system quantities by the global count. Use each model's
+own center and input counts, excluding any ghost rows from the owned count.
+
+`CACHE_FIELDS` and `CACHE_ALIASES` map dependency names and paths to the
+same fields. Operators and force providers can still declare short names
+such as `"r"` and `"p"`. For a dependency on the total atom count, declare
+`"n_global"`. The retired `"N"` has no such mapping. Unknown changes retain
+conservative invalidation. Flat model inputs such as `BeadView` keep their
+own arrays and `N` for the rows in that evaluation.
+
+Keep the original `State` constructor keywords. Driver NPZ v1 and v2 store
+each persistent field under its `name`. The six keys remain `r`, `p`, `m`,
+`atomic_number`, `box` and `pbc`.
+The count follows the single-GPU layout and has no separate NPZ entry.
+Momentum may be absent before initialization. Periodicity may be host
+metadata. The existing NPZ unit map omits dimensionless entries. Offline
+frame readers can import the descriptions without a GPU library.
+To roll back, use the previous code, matching script and checkpoint together.
+
+Keep the driver's `State` identity stable. Resolve `state.local` and use
+`field.read(state)` at the point of access. Reacquire the owner, arrays and
+slices at each callback and after every `run()`, `step()`, preparation,
+plan clearing, restoration, array replacement or rebinding, including
+`backend="auto"`. Old CuPy and DLPack views may point to reused storage.
+To retain history, call `.copy()` or `State.copy()` while the view is valid.
+
+Geometry dependencies are fixed at import from `r`, `box`, `atomic_number`
+and `pbc`. Ordinary force evaluations do not walk the table. At setup or
+checkpoint boundaries, `extension_owners(state)` groups the current slot
+names by object identity. Reacquire the groups after registration changes.
+Each extension still defines its own scientific fields and restart logic.
+
+`State.copy()` copies the arrays in `PERSISTENT_FIELDS` and calls each
+distinct extension's `copy()` once by object identity. Register the copies
+in the original slot order, including interleaved aliases. On restore,
+`match_on_restore` requires identical masses, atomic numbers and periodic
+flags. When saved momenta are present but the fresh driver has none,
+`layout_if_absent` supplies the position layout for validation and device
+placement. No initializer runs during restore.
+
+`RESIDENT_FIELDS` excludes periodic flags, which may be host metadata.
+Bind each extension's arrays once and retain all slot identities. If a
+same-layout ASE import replaces `state.local`, resolve the current owner
+before importing arrays or detaching them when the plan is cleared.
+Force snapshots use `CACHE_FIELDS` to read the current value for either
+spelling of a local field.
 
 ## State Extensions
 
@@ -743,7 +825,7 @@ Reference examples:
 - [atomic-fire](../examples/minimize/atomic-fire/README.md)
 - [spin-fire-vse2](../examples/minimize/spin-fire-vse2/README.md)
 
-`AtomDOF.set_x` and `CellDOF.set_x` may replace `state.r` / `state.box` with
+`AtomDOF.set_x` and `CellDOF.set_x` may replace `state.local.r` / `state.box` with
 views of the supplied coordinates. Old references and DLPack views do not track
 replacement. Providers must reacquire current arrays and rebuild views/captured
 execution when storage identity or layout changes; callers must not assume
@@ -799,6 +881,15 @@ provider already caches the trial state. A full-energy rejection reverts and
 invalidates the trial cache. `synchronize()` must be called after an external
 owner such as MD modifies the state.
 
+`MetropolisSampler.synchronize(state, conditions)` calls each move's optional
+`synchronize_state(state, conditions)` before refreshing energy. This hook
+refreshes derived data without drawing random numbers or advancing counters.
+Each magnetic move keeps its own device mask snapshot. At synchronization,
+it checks the mask against that snapshot and rebuilds the active indices if
+the binding or mask changed. The embedded updater synchronizes once per due
+batch. Within a batch, proposals check object identity and reuse the indices
+without scanning the mask.
+
 `MetropolisSampler.state_dict()` serializes the cached energy, and
 `load_state_dict` rejects a restored state whose energy disagrees with it.
 Between embedded MC updates the cache is intentionally stale, so an embedded
@@ -826,17 +917,17 @@ thermodynamic terms out of the move. A non-symmetric proposal reports only its
 proposal-density ratio. A new target adds chemical potential, pressure,
 Jacobian, or other ensemble terms independently in `log_weight_ratio`.
 
-An atomic displacement move can patch one row of `state.r` with the same
+An atomic displacement move can patch one row of `state.local.r` with the same
 transaction machinery. It must invalidate force and neighbor caches and leave
 species, momenta, and every extension unchanged. Species exchange needs an
 explicit policy for mass, charge, element-indexed parameters, momenta, and
-extension data; changing only `atomic_number` is not a valid implementation.
+extension data. Updating only `state.local.atomic_number` leaves these unresolved.
 
 Insertion/deletion and GCMC require a separate `StateTopologyEditor` design.
 That editor must resize every core array, ask each extension how it inserts and
 deletes entries, rebuild neighbor/force caches, support observers and
-checkpoints with changing `N`, and retain complete deleted-particle records for
-rollback. The target and proposal must also include chemical potential,
+checkpoints with a changing atom count, and retain complete records of
+deleted particles for rollback. The target and proposal must also include chemical potential,
 volume, particle-count factors, and proposal probabilities. Do not emulate
 GCMC with the fixed-row patch class.
 
@@ -866,7 +957,9 @@ Use built-ins when possible:
 - `TableLogger` for scalar text logs.
 - `ConsoleLogger` for terminal diagnostics.
 - `HistoryRecorder` for tests.
-- `StateValidator` for NaN/Inf checks.
+- `StateValidator` checks for NaN/Inf by resolving actual attribute paths
+  from `sim.state`. The defaults are `("local.r", "local.p", "box")`.
+  Short operator and cache names do not apply here.
 - `TrajectoryWriter` for ASE trajectory output.
 - `CheckpointWriter` for latest-state checkpoint output.
 
@@ -1077,12 +1170,14 @@ instantaneous target times the volume for scheduled ones. Add `sum(K_c[a,a] for 
 average the coupled drives. Each controlled shear uses the symmetric off-diagonal stress.
 At one bead the displacement term vanishes.
 
-Create each piston mass as `W_i = P * N * kB * T_ref * tau_i**2` (eV ps²) after bead
-initialization. Before creating or adopting the piston, validate both bead arrays against
-`(P, State.N, 3)`. A bead count alone is sufficient until the initializers have run. When
-resampling a ring with a bound piston, compare the resolved sampling temperature with the
-piston reference before drawing noise or writing the sampling result. Use the ring’s `T_ref` when set and the initial physical bath reference
-otherwise. The piston chain masses use the initial bath reference in both cases. Preserve
+After bead initialization, use `N = state.n_global` in each piston mass
+`W_i = P * N * kB * T_ref * tau_i**2` (eV ps²). Before creating or adopting
+the piston, check that both bead arrays have shape `(P, state.local.n_owned, 3)`.
+A bead count alone is sufficient until the initializers have run. When
+resampling a ring with a bound piston, compare the resolved sampling
+temperature with the piston reference before drawing noise or writing the
+sampling result. Use the ring’s `T_ref` when set and the initial physical
+bath reference otherwise. The piston chain masses use the initial bath reference in both cases. Preserve
 the reference inertia when the bath target changes. Include piston identity when copying a
 state and check it at the public driver entry before a velocity or bead initializer can
 write. Ordinary and spin classical NPT both need this check. Use the shared MTK
@@ -1528,7 +1623,7 @@ class ScaleMomentum(Operator):
     required_extensions = ()
 
     def apply(self, state, context, dt):
-        state.p *= 0.99
+        state.local.p *= 0.99
 
 register_pointwise(
     ScaleMomentum,
@@ -1550,7 +1645,7 @@ class CustomMomentumOp(Operator):
     modifies = ("p",)
 
     def apply(self, state, context, dt):
-        state.p = state.p.copy() * 0.99
+        state.local.p = state.local.p.copy() * 0.99
 ```
 
 Unregistered operations become local Python nodes in eligible hybrid lists; supported neighbors remain native. Do not falsify metadata to force compilation. If mutations are unknown, use `modifies = None`, not an empty tuple. Opaque nodes terminate property lookahead and fully invalidate provider results before/after invocation. The framework validates/rebinds allowed replacements before acknowledging the cursor, retaining position/cell notifications for unknown mutations. Providers without invalidation support cannot enter this local hybrid route.

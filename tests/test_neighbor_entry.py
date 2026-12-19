@@ -40,14 +40,14 @@ def test_nvt_checks_all_components_before_rescaling(
         sim.prepare(backend=setup)
 
     wide.neighbor_list = service.view("short")
-    r, p = sim.state.r.copy(), sim.state.p.copy()
+    r, p = sim.state.local.r.copy(), sim.state.local.p.copy()
     with pytest.raises(ValueError, match="cutoff"):
         if entry == "run":
             sim.run(1)
         else:
             getattr(sim, entry)()
-    cp.testing.assert_array_equal(sim.state.r, r)
-    cp.testing.assert_array_equal(sim.state.p, p)
+    cp.testing.assert_array_equal(sim.state.local.r, r)
+    cp.testing.assert_array_equal(sim.state.local.p, p)
     assert sim.step_count == sim.time == 0
     assert service.geometry_count == 0
 
@@ -89,11 +89,11 @@ def test_callback_rebinding_stops_before_next_thermostat(
     frames = []
 
     def switch_view(simulation):
-        frames.append(simulation.state.p.copy())
+        frames.append(simulation.state.local.p.copy())
         wide.neighbor_list = service.view("short")
 
     sim.attach(switch_view)
     with pytest.raises(ValueError, match="cutoff"):
         sim.run(2)
     assert sim.step_count == len(frames) == 1
-    cp.testing.assert_array_equal(sim.state.p, frames[0])
+    cp.testing.assert_array_equal(sim.state.local.p, frames[0])

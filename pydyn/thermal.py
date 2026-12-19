@@ -61,7 +61,7 @@ class Thermal:
 
     @property
     def centroid_kinetic_energy(self) -> float:
-        """Get the kinetic energy of the momenta in ``State.p`` in eV."""
+        """Get the kinetic energy of the momenta in ``state.local.p`` in eV."""
         return self.sim.state.kinetic_energy
 
     @property
@@ -74,7 +74,7 @@ class Thermal:
         """Get the current instantaneous temperature.
         获取当前的瞬时温度。
 
-        Computed from the momenta in ``State.p`` and degrees of freedom,
+        Computed from the momenta in ``state.local.p`` and degrees of freedom,
         taking into account any active constraints.
         / 从动能和自由度计算，考虑任何活跃的约束。
 

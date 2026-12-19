@@ -34,7 +34,7 @@ class HarmonicPair(ForceModel):
         properties, needed = self.begin_compute(state, context, properties)
         if not needed:
             return
-        delta = state.r[1] - state.r[0]
+        delta = state.local.r[1] - state.local.r[0]
         frac = delta @ cp.linalg.inv(state.box)
         delta = (frac - cp.rint(frac)) @ state.box
         distance = cp.linalg.norm(delta)
@@ -51,7 +51,7 @@ def make_sim(artifact, config, ensemble="nve", log_dir=None, observers=None, *, 
     state = State()
     state.from_atoms(read(STRUCTURE))
     # Direct PyDyn momentum units, not ASE's implicit time units.
-    state.p = cp.asarray([[0.3, 0.2, 0.1], [-0.3, -0.2, -0.1]], dtype=cp.float64)
+    state.local.p = cp.asarray([[0.3, 0.2, 0.1], [-0.3, -0.2, -0.1]], dtype=cp.float64)
     physical = HarmonicPair(r0)
     bias = PyGASForceModel(artifact, config, CudaNeighborList(2, 8, 3.0), log_dir=log_dir)
     evaluator = BiasedForceEvaluator(ForceEvaluator.from_model(physical), bias)

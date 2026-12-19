@@ -1,4 +1,5 @@
 """Real CuPy spin trajectories with explicit magnetic/RNG host boundaries."""
+from operator import attrgetter
 import cupy as cp
 import numpy as np
 import pytest
@@ -25,8 +26,8 @@ def native_extension():
 
 
 def compare(a,b):
-    for key in ('r','p','box'):
-        cp.testing.assert_allclose(getattr(a.state,key),getattr(b.state,key),atol=1e-10,rtol=0)
+    for key in ("local.r","local.p","box"):
+        cp.testing.assert_allclose(attrgetter(key)(a.state),attrgetter(key)(b.state),atol=1e-10,rtol=0)
     for (name,left),(_,right) in zip(a.state.iter_extensions(),b.state.iter_extensions()):
         for key,value in vars(left).items():
             if isinstance(value,cp.ndarray):
@@ -119,7 +120,7 @@ def test_sib_noise_and_predictor_order(monkeypatch):
     sim.prepare(backend='device')
     assert events==[]
     sim.run(1)
-    assert events==[('noise',(sim.state.N,3)),('force','state'),('force','predictor')]
+    assert events==[('noise',(sim.state.local.n_owned,3)),('force','state'),('force','predictor')]
 
 
 def test_hybrid_failure_stops_without_replay():

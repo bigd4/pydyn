@@ -63,12 +63,12 @@ def test_large_cell_uses_corner_rule_without_affine_solver(skew, monkeypatch):
     assert_edges(nl,state)
     def forbidden(*args): raise AssertionError('corner path called SVD/affine solver')
     monkeypatch.setattr(module,'smallest_stretch',forbidden)
-    initial_r=state.r.copy()
+    initial_r=state.local.r.copy()
     # The corner budget alone causes a rebuild: coordinates do not move.
     state.box[0,0] += .7
     assert_edges(nl,state)
     assert nl.rebuild_count==2 and nl.last_rebuild_reason=='deformation'
-    cp.testing.assert_array_equal(state.r,initial_r)
+    cp.testing.assert_array_equal(state.local.r,initial_r)
     # Small subsequent strain reuses the candidate graph.
     state.box[1,1] += .001
     assert_edges(nl,state)
@@ -80,18 +80,18 @@ def test_reference_winding_does_not_change_rebuild_decisions():
     wrapped=state_of([[.1,.2,.3],[19.7,.2,.3],[5.,6.,7.]],box)
     unwrapped=wrapped.copy()
     winding=cp.asarray([[17,-9,5],[-12,4,-3],[7,9,11]])
-    unwrapped.r += winding@unwrapped.box
+    unwrapped.local.r += winding@unwrapped.box
     lists=[VerletCudaNeighborList(3,1,2.,skin=.6) for _ in range(2)]
     for step in range(8):
         for nl,s in zip(lists,(wrapped,unwrapped)): assert_edges(nl,s)
         assert lists[0].rebuild_count==lists[1].rebuild_count
         wrapped.box *= .999
-        wrapped.r *= .999
-        wrapped.r[0,1] += .002
+        wrapped.local.r *= .999
+        wrapped.local.r[0,1] += .002
         unwrapped.box=wrapped.box.copy()
-        unwrapped.r=wrapped.r + winding@wrapped.box
+        unwrapped.local.r=wrapped.local.r + winding@wrapped.box
     # Whole-cell jumps are not reduced modulo the current box by the checker.
-    unwrapped.r[0] += unwrapped.box[0]
+    unwrapped.local.r[0] += unwrapped.box[0]
     assert_edges(lists[1],unwrapped)
     assert lists[1].rebuild_count > lists[0].rebuild_count
 
@@ -105,7 +105,7 @@ def test_small_and_mixed_cells_keep_affine_safety_bound(cell,pbc,monkeypatch):
     original=module.smallest_stretch
     def record(*args): calls.append(1); return original(*args)
     monkeypatch.setattr(module,'smallest_stretch',record)
-    state.box *= .999; state.r *= .999
+    state.box *= .999; state.local.r *= .999
     assert_edges(nl,state)
     assert len(calls)==1
 
@@ -115,12 +115,12 @@ def test_random_strain_motion_and_images_against_ase(seed):
     rng=np.random.default_rng(seed)
     box=np.array([[20.,0,0],[7.,18.,0],[3.,4.,19.]])
     state=state_of(rng.uniform(-2,3,(30,3))@box,box)
-    nl=VerletCudaNeighborList(state.N,1,3.,skin=.5)
+    nl=VerletCudaNeighborList(state.local.n_owned,1,3.,skin=.5)
     for step in range(16):
         assert_edges(nl,state)
         transform=np.eye(3)+rng.normal(0,.002,(3,3))
-        state.r=state.r@cp.asarray(transform)
+        state.local.r=state.local.r@cp.asarray(transform)
         state.box=state.box@cp.asarray(transform)
-        state.r += cp.asarray(rng.normal(0,.012,state.r.shape))
-        if step==8: state.r[0] += state.box[0]
+        state.local.r += cp.asarray(rng.normal(0,.012,state.local.r.shape))
+        if step==8: state.local.r[0] += state.box[0]
     assert nl.rebuild_count>1 and nl.reuse_count>0

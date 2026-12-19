@@ -75,7 +75,7 @@ class MockForceModel(ForceModel):
         array_module = cp
         # Small constant force for testing
         # 小的恒定力用于测试
-        self.results[FORCES] = array_module.ones_like(state.r) * 0.001
+        self.results[FORCES] = array_module.ones_like(state.local.r) * 0.001
         self.results[POTENTIAL_ENERGY] = array_module.asarray(0.0)
         self.results[VIRIAL] = array_module.zeros((3, 3), dtype=float)
         self.state = state.copy()
@@ -101,13 +101,13 @@ class GeometryOnlyHarmonicModel(ForceModel):
         if not should_compute:
             return
         self.evaluations += 1
-        self.results[FORCES] = -0.01 * state.r.copy()
+        self.results[FORCES] = -0.01 * state.local.r.copy()
 
     def compute_fresh(self, state, context, properties=None):
         self.fresh_evaluations += 1
         self.evaluations += 1
         self.state = None
-        self.results = {FORCES: -0.01 * state.r.copy()}
+        self.results = {FORCES: -0.01 * state.local.r.copy()}
 
     def begin_batch(self):
         self.batch_starts += 1
@@ -134,11 +134,11 @@ class CoupledSpinLatticeModel(ForceModel):
     implemented_properties = [FORCES, POTENTIAL_ENERGY, SPIN_TORQUES]
 
     def compute(self, state, context, properties=None):
-        self.results[FORCES] = cp.ones_like(state.r) * 0.001
+        self.results[FORCES] = cp.ones_like(state.local.r) * 0.001
         self.results[POTENTIAL_ENERGY] = cp.asarray(0.0)
         self.results[SPIN_TORQUES] = cp.tile(
             cp.asarray([0.0, 1.0, 0.0]),
-            (state.N, 1),
+            (state.local.n_owned, 1),
         )
         self.state = state.copy()
 
@@ -203,8 +203,8 @@ def test_optimized_verlet_matches_standard_geometry_only_route(
         reference.step(reference_state, mock_context, dt=0.001)
         optimized.step(optimized_state, mock_context, dt=0.001)
 
-    assert cp.allclose(optimized_state.r, reference_state.r, rtol=0.0, atol=1e-14)
-    assert cp.allclose(optimized_state.p, reference_state.p, rtol=0.0, atol=1e-14)
+    assert cp.allclose(optimized_state.local.r, reference_state.local.r, rtol=0.0, atol=1e-14)
+    assert cp.allclose(optimized_state.local.p, reference_state.local.p, rtol=0.0, atol=1e-14)
     assert optimized_model.evaluations == reference_model.evaluations == 9
     assert optimized_model.fresh_evaluations == 8
 
@@ -219,27 +219,27 @@ def test_optimized_verlet_can_invalidate_after_external_geometry_edit(mock_state
     model = GeometryOnlyHarmonicModel()
     optimized = OptimizedVelocityVerlet(force_evaluator(model))
     optimized.step(state, mock_context, 0.001)
-    state.r += 0.2
+    state.local.r += 0.2
     reference_state = state.copy()
     reference = VelocityVerlet(force_evaluator(GeometryOnlyHarmonicModel()))
     optimized.invalidate_forces()
     optimized.step(state, mock_context, 0.001)
     reference.step(reference_state, mock_context, 0.001)
-    assert cp.allclose(state.r, reference_state.r, rtol=0, atol=1e-14)
-    assert cp.allclose(state.p, reference_state.p, rtol=0, atol=1e-14)
+    assert cp.allclose(state.local.r, reference_state.local.r, rtol=0, atol=1e-14)
+    assert cp.allclose(state.local.p, reference_state.local.p, rtol=0, atol=1e-14)
 
 
 def test_optimized_verlet_does_not_reuse_force_for_another_state(mock_state_with_momentum, mock_context):
     optimized = OptimizedVelocityVerlet(force_evaluator(GeometryOnlyHarmonicModel()))
     optimized.step(mock_state_with_momentum, mock_context, 0.001)
     another = mock_state_with_momentum.copy()
-    another.r += 0.3
+    another.local.r += 0.3
     reference_state = another.copy()
     reference = VelocityVerlet(force_evaluator(GeometryOnlyHarmonicModel()))
     optimized.step(another, mock_context, 0.001)
     reference.step(reference_state, mock_context, 0.001)
-    assert cp.allclose(another.r, reference_state.r, rtol=0, atol=1e-14)
-    assert cp.allclose(another.p, reference_state.p, rtol=0, atol=1e-14)
+    assert cp.allclose(another.local.r, reference_state.local.r, rtol=0, atol=1e-14)
+    assert cp.allclose(another.local.p, reference_state.local.p, rtol=0, atol=1e-14)
 
 
 def test_fused_kick_drift_matches_separate_fp64_kernels():
@@ -366,9 +366,9 @@ def _strained_box(box, component, amount):
 
 
 def test_tspin_drift_updates_only_spins(mock_state, mock_context):
-    spins = cp.asarray([[1.0, 0.0, 0.0]] * mock_state.N)
-    momenta = cp.asarray([[0.2, -0.4, 0.6]] * mock_state.N)
-    inertia = cp.asarray([2.0] * mock_state.N)
+    spins = cp.asarray([[1.0, 0.0, 0.0]] * mock_state.local.n_owned)
+    momenta = cp.asarray([[0.2, -0.4, 0.6]] * mock_state.local.n_owned)
+    inertia = cp.asarray([2.0] * mock_state.local.n_owned)
     ext = CanonicalSpinExtension(spins, momenta, inertia)
     mock_state.register_extension(ext)
     initial_momenta = ext.momenta.copy()
@@ -383,8 +383,8 @@ def test_tspin_drift_updates_only_spins(mock_state, mock_context):
 def test_tspin_drift_accepts_integer_valued_python_lists(mock_state, mock_context):
     """Catch integer canonical storage that cannot accept a drift update."""
     ext = CanonicalSpinExtension(
-        [[1, 1, 0]] * mock_state.N,
-        [[1, 0, 0]] * mock_state.N,
+        [[1, 1, 0]] * mock_state.local.n_owned,
+        [[1, 0, 0]] * mock_state.local.n_owned,
         2,
     )
     mock_state.register_extension(ext)
@@ -394,7 +394,7 @@ def test_tspin_drift_accepts_integer_valued_python_lists(mock_state, mock_contex
     assert bool(
         cp.allclose(
             ext.spins,
-            cp.asarray([[1.25, 1.0, 0.0]] * mock_state.N),
+            cp.asarray([[1.25, 1.0, 0.0]] * mock_state.local.n_owned),
         )
     )
 
@@ -421,9 +421,9 @@ def test_tspin_drift_updates_only_active_spin_rows(mock_state, mock_context):
 
 
 def test_tspin_kick_updates_only_momenta_and_metadata(mock_state, mock_context):
-    spins = cp.asarray([[1.0, 0.0, 0.0]] * mock_state.N)
-    momenta = cp.asarray([[0.2, -0.4, 0.6]] * mock_state.N)
-    inertia = cp.asarray([2.0] * mock_state.N)
+    spins = cp.asarray([[1.0, 0.0, 0.0]] * mock_state.local.n_owned)
+    momenta = cp.asarray([[0.2, -0.4, 0.6]] * mock_state.local.n_owned)
+    inertia = cp.asarray([2.0] * mock_state.local.n_owned)
     ext = CanonicalSpinExtension(spins, momenta, inertia)
     mock_state.register_extension(ext)
     initial_spins = ext.spins.copy()
@@ -448,13 +448,13 @@ def test_tspin_kick_updates_only_momenta_and_metadata(mock_state, mock_context):
 def test_tspin_kick_accepts_integer_valued_python_lists(mock_state, mock_context):
     """Catch integer canonical storage that cannot accept a kick update."""
     ext = CanonicalSpinExtension(
-        [[1, 1, 0]] * mock_state.N,
-        [[1, 0, 0]] * mock_state.N,
+        [[1, 1, 0]] * mock_state.local.n_owned,
+        [[1, 0, 0]] * mock_state.local.n_owned,
         2,
     )
     mock_state.register_extension(ext)
     evaluator = ForceEvaluator.from_model(
-        PropertyForceModel([[0.5, 0.0, 0.0]] * mock_state.N)
+        PropertyForceModel([[0.5, 0.0, 0.0]] * mock_state.local.n_owned)
     )
 
     TSPINKickOp(evaluator).apply(mock_state, mock_context, 0.5)
@@ -462,7 +462,7 @@ def test_tspin_kick_accepts_integer_valued_python_lists(mock_state, mock_context
     assert bool(
         cp.allclose(
             ext.momenta,
-            cp.asarray([[1.25, 0.0, 0.0]] * mock_state.N),
+            cp.asarray([[1.25, 0.0, 0.0]] * mock_state.local.n_owned),
         )
     )
 
@@ -611,7 +611,7 @@ def test_tspin_nvt_conserved_energy_is_spin_extended_hamiltonian(mock_state):
         active_mask=cp.asarray([True, False, True]),
     )
     mock_state.register_extension(spin)
-    mock_state.p[:] = 99.0
+    mock_state.local.p[:] = 99.0
     conditions = resolved_conditions(temp=325.0)
     ensemble = TSPINNVT(
         0.2,
@@ -682,8 +682,8 @@ def test_tspin_nvt_is_time_reversible_with_physical_and_chain_reversal():
             spin.momenta,
             thermostat.eta,
             thermostat.p_eta,
-            simulation.state.r,
-            simulation.state.p,
+            simulation.state.local.r,
+            simulation.state.local.p,
         )
     )
 
@@ -701,8 +701,8 @@ def test_tspin_nvt_is_time_reversible_with_physical_and_chain_reversal():
         spin.momenta,
         thermostat.eta,
         thermostat.p_eta,
-        simulation.state.r,
-        simulation.state.p,
+        simulation.state.local.r,
+        simulation.state.local.p,
     )
     for before, after in zip(initial, final):
         assert bool(cp.allclose(after, before, rtol=0.0, atol=5e-12))
@@ -864,7 +864,7 @@ def test_tspin_nvt_samples_quartic_canonical_observables():
             active_mask=cp.asarray([True] * n_active + [False]),
         )
     )
-    initial_positions = state.r.copy()
+    initial_positions = state.local.r.copy()
     simulation = Simulation(
         state=state,
         context=SimulationContext(target_temp=temperature, constraints=[]),
@@ -913,14 +913,14 @@ def test_tspin_nvt_samples_quartic_canonical_observables():
     )
     assert bool(cp.array_equal(state.spin.spins[-1], cp.zeros(3)))
     assert bool(cp.array_equal(state.spin.momenta[-1], cp.zeros(3)))
-    assert bool(cp.array_equal(state.r, initial_positions))
+    assert bool(cp.array_equal(state.local.r, initial_positions))
 
 
 def test_tspin_nve_rejects_direction_only_spin_state(mock_state):
     """TSPIN NVE must not accept the legacy direction-only spin state."""
-    mock_state.register_extension(SpinExtension(cp.ones((mock_state.N, 3))))
+    mock_state.register_extension(SpinExtension(cp.ones((mock_state.local.n_owned, 3))))
     evaluator = ForceEvaluator.from_model(
-        PropertyForceModel(cp.zeros((mock_state.N, 3), dtype=float))
+        PropertyForceModel(cp.zeros((mock_state.local.n_owned, 3), dtype=float))
     )
 
     with pytest.raises(TypeError, match="CanonicalSpinExtension"):
@@ -931,13 +931,13 @@ def test_tspin_nve_rejects_canonical_spin_atom_count_mismatch(mock_state):
     """TSPIN NVE rejects canonical phase space for a different lattice size."""
     mock_state.register_extension(
         CanonicalSpinExtension(
-            cp.ones((mock_state.N - 1, 3)),
-            cp.zeros((mock_state.N - 1, 3)),
-            cp.ones(mock_state.N - 1),
+            cp.ones((mock_state.local.n_owned - 1, 3)),
+            cp.zeros((mock_state.local.n_owned - 1, 3)),
+            cp.ones(mock_state.local.n_owned - 1),
         )
     )
     evaluator = ForceEvaluator.from_model(
-        PropertyForceModel(cp.zeros((mock_state.N, 3), dtype=float))
+        PropertyForceModel(cp.zeros((mock_state.local.n_owned, 3), dtype=float))
     )
 
     with pytest.raises(ValueError, match="expected 3 atoms, got 2"):
@@ -948,7 +948,7 @@ def test_tspin_nve_rejects_empty_canonical_phase_space(mock_state):
     """Catch empty ASE placeholders being accepted for dynamics."""
     mock_state.register_extension(CanonicalSpinExtension())
     evaluator = ForceEvaluator.from_model(
-        PropertyForceModel(cp.zeros((mock_state.N, 3), dtype=float))
+        PropertyForceModel(cp.zeros((mock_state.local.n_owned, 3), dtype=float))
     )
 
     with pytest.raises(ValueError, match="phase space is not populated"):
@@ -958,14 +958,14 @@ def test_tspin_nve_rejects_empty_canonical_phase_space(mock_state):
 def test_tspin_nve_revalidates_replaced_momenta(mock_state):
     """Catch public momentum replacement with a dynamics-invalid shape."""
     spin = CanonicalSpinExtension(
-        cp.ones((mock_state.N, 3)),
-        cp.zeros((mock_state.N, 3)),
-        cp.ones(mock_state.N),
+        cp.ones((mock_state.local.n_owned, 3)),
+        cp.zeros((mock_state.local.n_owned, 3)),
+        cp.ones(mock_state.local.n_owned),
     )
-    spin.momenta = cp.zeros((mock_state.N, 2))
+    spin.momenta = cp.zeros((mock_state.local.n_owned, 2))
     mock_state.register_extension(spin)
     evaluator = ForceEvaluator.from_model(
-        PropertyForceModel(cp.zeros((mock_state.N, 3), dtype=float))
+        PropertyForceModel(cp.zeros((mock_state.local.n_owned, 3), dtype=float))
     )
 
     with pytest.raises(ValueError, match=r"momenta must have shape \(N, 3\)"):
@@ -975,14 +975,14 @@ def test_tspin_nve_revalidates_replaced_momenta(mock_state):
 def test_tspin_nve_revalidates_replaced_inertias(mock_state):
     """Catch public inertia replacement with a dynamics-invalid shape."""
     spin = CanonicalSpinExtension(
-        cp.ones((mock_state.N, 3)),
-        cp.zeros((mock_state.N, 3)),
-        cp.ones(mock_state.N),
+        cp.ones((mock_state.local.n_owned, 3)),
+        cp.zeros((mock_state.local.n_owned, 3)),
+        cp.ones(mock_state.local.n_owned),
     )
-    spin.inertias = cp.ones((mock_state.N, 1))
+    spin.inertias = cp.ones((mock_state.local.n_owned, 1))
     mock_state.register_extension(spin)
     evaluator = ForceEvaluator.from_model(
-        PropertyForceModel(cp.zeros((mock_state.N, 3), dtype=float))
+        PropertyForceModel(cp.zeros((mock_state.local.n_owned, 3), dtype=float))
     )
 
     with pytest.raises(ValueError, match=r"inertias must have shape \(N,\)"):
@@ -1468,7 +1468,7 @@ class TestThermostatAndBarostatDof:
 
         assert bool(
             cp.allclose(
-                state.p,
+                state.local.p,
                 cp.asarray(
                     [
                         [0.24814575730300079, -0.49629151460600157, 0.7444372719090024],
@@ -1613,8 +1613,8 @@ class TestThermostatAndBarostatDof:
                 )
                 expected_p_eta[j] += dt2 * driver
                 expected_p_eta[j] *= damping
-        initial_r = mock_state.r.copy()
-        initial_p = mock_state.p.copy()
+        initial_r = mock_state.local.r.copy()
+        initial_p = mock_state.local.p.copy()
 
         op.apply(mock_state, conditions, dt)
 
@@ -1622,8 +1622,8 @@ class TestThermostatAndBarostatDof:
         assert bool(cp.allclose(thermostat.eta, expected_eta, rtol=0.0, atol=1e-15))
         assert bool(cp.allclose(thermostat.p_eta, expected_p_eta, rtol=0.0, atol=1e-15))
         assert bool(cp.array_equal(spin.momenta[1], cp.zeros(3)))
-        assert bool(cp.array_equal(mock_state.r, initial_r))
-        assert bool(cp.array_equal(mock_state.p, initial_p))
+        assert bool(cp.array_equal(mock_state.local.r, initial_r))
+        assert bool(cp.array_equal(mock_state.local.p, initial_p))
         assert op.required_extensions == ("spin", "tspin_nh_thermostat")
         assert op.modifies == ("spin.momenta", "tspin_nh_thermostat")
 
@@ -1851,7 +1851,7 @@ class TestThermostatAndBarostatDof:
         assert extension.pressure_dof == 1
         assert cp.allclose(
             extension.W,
-            cp.full(2, (mock_state.N + 1) * kT * 4.0),
+            cp.full(2, (mock_state.n_global + 1) * kT * 4.0),
         )
         assert float(extension.R[0]) == pytest.approx(kT * 4.0)
 
@@ -1879,7 +1879,7 @@ class TestThermostatAndBarostatDof:
 
         extension = mock_state.get_extension("nh_thermostat", required=True)
         assert float(extension.Q[0]) == pytest.approx(
-            (3 * mock_state.N - 3)
+            (3 * mock_state.n_global - 3)
             * Constants.kB
             * 300.0
             * 0.1**2
@@ -1985,12 +1985,12 @@ class TestDirectionalNptOperators:
         config = BarostatConfig(("x", "y"), "none", p_tau=1.0)
         conditions = resolved_conditions(stress={"x": 0.0, "y": 0.0})
         extension = extend_barostat(mock_state, conditions, config)
-        mock_state.p[:] = 0.0
-        mock_state.p[0] = cp.asarray([1.0, 2.0, 3.0])
+        mock_state.local.p[:] = 0.0
+        mock_state.local.p[0] = cp.asarray([1.0, 2.0, 3.0])
         kinetic = mock_state.kinetic_virial.copy()
         correction = (
             kinetic[0, 0] + kinetic[1, 1]
-        ) / (2 * mock_state.N)
+        ) / (2 * mock_state.n_global)
         evaluator = force_evaluator(FixedVirialModel(cp.zeros((3, 3))))
 
         BoxMomentumOp(evaluator, config).apply(
@@ -2010,7 +2010,7 @@ class TestDirectionalNptOperators:
         config = BarostatConfig(("x", "y"), "none", p_tau=1.0)
         conditions = resolved_conditions(stress={"x": 1.0, "y": -0.5})
         extension = extend_barostat(mock_state, conditions, config)
-        mock_state.p[:] = 0.0
+        mock_state.local.p[:] = 0.0
         mock_state.box[0, 0] = 11.0
         evaluator = force_evaluator(FixedVirialModel(cp.zeros((3, 3))))
 
@@ -2185,13 +2185,13 @@ class TestEnsembleStep:
         ensemble = VelocityVerlet(force_evaluator(force_model))
 
         array_module = cp
-        r_before = mock_state.r.copy()
+        r_before = mock_state.local.r.copy()
 
         ensemble.step(mock_state, mock_context, dt=0.001)
 
         # Position should have changed (at least first position update)
         # 位置应该改变（至少第一次位置更新）
-        assert not array_module.allclose(mock_state.r, r_before, atol=1e-10)
+        assert not array_module.allclose(mock_state.local.r, r_before, atol=1e-10)
 
     def test_step_modifies_state(self, mock_state_with_momentum, mock_context):
         """Test that step modifies state.
@@ -2202,13 +2202,13 @@ class TestEnsembleStep:
         ensemble = VelocityVerlet(force_evaluator(force_model))
 
         array_module = cp
-        p_before = state.p.copy()
+        p_before = state.local.p.copy()
 
         ensemble.step(state, mock_context, dt=0.001)
 
         # Momentum should have changed due to forces
         # 动量应该因为力而改变
-        assert not array_module.allclose(state.p, p_before, atol=1e-10)
+        assert not array_module.allclose(state.local.p, p_before, atol=1e-10)
 
     def test_step_respects_constraints(self, mock_state, mock_context):
         """Test that constraints are applied after step.
@@ -2228,7 +2228,7 @@ class TestEnsembleStep:
         # Apply initial momentum
         # 应用初始动量
         array_module = cp
-        state.p[:] = array_module.array([
+        state.local.p[:] = array_module.array([
             [0.1, 0.0, 0.0],
             [0.0, 0.0, 0.0],
             [0.0, 0.0, 0.0]
@@ -2238,7 +2238,7 @@ class TestEnsembleStep:
 
         # After step with RemoveCOMMomentum constraint, total momentum should be zero
         # 应用 RemoveCOMMomentum 约束的步后，总动量应该为零
-        total_p = array_module.sum(state.p, axis=0)
+        total_p = array_module.sum(state.local.p, axis=0)
         assert array_module.allclose(total_p, array_module.zeros(3), atol=1e-10)
 
 
@@ -2297,7 +2297,7 @@ class TestNVTNoseHoover:
 
         energy = ensemble.get_conserved_energy(mock_state, context)
 
-        expected = (3 * mock_state.N - 3) * Constants.kB * 300.0
+        expected = (3 * mock_state.n_global - 3) * Constants.kB * 300.0
         assert energy == pytest.approx(expected)
 
 
@@ -2341,7 +2341,7 @@ class TestSpinNVTNoseHoover:
         module = importlib.import_module("pydyn.dynamics.ensembles.spin_nvt")
         state = mock_state_with_momentum
         state.register_extension(
-            SpinExtension(cp.tile(cp.asarray([1.0, 0.0, 0.0]), (state.N, 1)))
+            SpinExtension(cp.tile(cp.asarray([1.0, 0.0, 0.0]), (state.local.n_owned, 1)))
         )
         ensemble = module.SpinNVTNoseHoover(
             t_tau=0.1,
@@ -2355,15 +2355,15 @@ class TestSpinNVTNoseHoover:
             initializer=[],
             ensemble=ensemble,
         )
-        r_before = state.r.copy()
-        p_before = state.p.copy()
+        r_before = state.local.r.copy()
+        p_before = state.local.p.copy()
         spin_before = state.spin.vector.copy()
 
         sim.step()
 
         assert state.has_extension("nh_thermostat")
-        assert not cp.allclose(state.r, r_before)
-        assert not cp.allclose(state.p, p_before)
+        assert not cp.allclose(state.local.r, r_before)
+        assert not cp.allclose(state.local.p, p_before)
         assert not cp.allclose(state.spin.vector, spin_before)
         assert cp.allclose(cp.linalg.norm(state.spin.vector, axis=1), 1.0)
 
@@ -2467,7 +2467,7 @@ class TestMTTKNPT:
         )
 
     def test_get_stress_reports_full_tensor_in_requested_unit(self, mock_state):
-        mock_state.p[:] = 0.0
+        mock_state.local.p[:] = 0.0
         virial = cp.diag(cp.asarray([1.0, 2.0, 3.0]))
         ensemble = MTTKNPT(
             t_tau=0.1,
@@ -2493,7 +2493,7 @@ class TestSpinMTTKNPT:
         self,
         mock_state,
     ):
-        mock_state.p[:] = 0.0
+        mock_state.local.p[:] = 0.0
         virial = cp.diag(cp.asarray([3.0, 2.0, 1.0]))
         ensemble = SpinMTTKNPT(
             t_tau=0.1,
@@ -2527,9 +2527,9 @@ class TestPositionOperator:
         state = mock_state_with_momentum
         array_module = cp
 
-        r_before = state.r.copy()
-        p = state.p
-        m = state.m
+        r_before = state.local.r.copy()
+        p = state.local.p
+        m = state.local.m
 
         op = PositionOp()
         op.apply(state, None, dt=0.001)
@@ -2537,7 +2537,7 @@ class TestPositionOperator:
         # Check first position update: r' = r + dt * p / m
         # 检查第一个位置更新：r' = r + dt * p / m
         expected_r = r_before + 0.001 * p / m[:, None]
-        assert array_module.allclose(state.r, expected_r, atol=1e-10)
+        assert array_module.allclose(state.local.r, expected_r, atol=1e-10)
 
     def test_position_zero_momentum(self, mock_state):
         """Test that zero momentum gives no position change.
@@ -2546,14 +2546,14 @@ class TestPositionOperator:
         state = mock_state
         array_module = cp
 
-        r_before = state.r.copy()
+        r_before = state.local.r.copy()
 
         op = PositionOp()
         op.apply(state, None, dt=0.001)
 
         # Position should be unchanged
         # 位置应该不变
-        assert array_module.allclose(state.r, r_before)
+        assert array_module.allclose(state.local.r, r_before)
 
 
 class TestMomentumOperator:
@@ -2575,13 +2575,13 @@ class TestMomentumOperator:
 
         # Set specific initial momentum
         # 设置特定的初始动量
-        state.p[:] = array_module.array([
+        state.local.p[:] = array_module.array([
             [0.01, 0.0, 0.0],
             [0.0, 0.0, 0.0],
             [0.0, 0.0, 0.0]
         ], dtype=float)
 
-        p_before = state.p.copy()
+        p_before = state.local.p.copy()
 
         force_model = MockForceModel()
         op = MomentumOp(force_evaluator(force_model))
@@ -2595,7 +2595,7 @@ class TestMomentumOperator:
         expected_dp = dt * 0.001 * Constants.e_to_mv2
         expected_p = p_before + expected_dp
 
-        assert array_module.allclose(state.p, expected_p, atol=1e-10)
+        assert array_module.allclose(state.local.p, expected_p, atol=1e-10)
 
     def test_momentum_zero_force(self, mock_state):
         """Test that zero force gives no momentum change.
@@ -2604,19 +2604,19 @@ class TestMomentumOperator:
         class ZeroForceModel(ForceModel):
             def compute(self, state, context, properties=None):
                 array_module = cp
-                self.results[FORCES] = array_module.zeros_like(state.r)
+                self.results[FORCES] = array_module.zeros_like(state.local.r)
                 self.state = state.copy()
 
         state = mock_state
         array_module = cp
 
-        state.p[:] = array_module.array([
+        state.local.p[:] = array_module.array([
             [0.01, 0.0, 0.0],
             [0.0, 0.0, 0.0],
             [0.0, 0.0, 0.0]
         ], dtype=float)
 
-        p_before = state.p.copy()
+        p_before = state.local.p.copy()
 
         force_model = ZeroForceModel()
         op = MomentumOp(force_evaluator(force_model))
@@ -2624,7 +2624,7 @@ class TestMomentumOperator:
 
         # Momentum should be unchanged
         # 动量应该不变
-        assert array_module.allclose(state.p, p_before)
+        assert array_module.allclose(state.local.p, p_before)
 
 
 class TestEnsembleConservedEnergy:

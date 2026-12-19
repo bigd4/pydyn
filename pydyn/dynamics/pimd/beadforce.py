@@ -183,15 +183,15 @@ class BeadView:
                 f"bead_index {bead_index} is outside [0, {P})"
             )
 
-        xp = _array_module(extension.bead_r, state.r)
+        xp = _array_module(extension.bead_r, state.local.r)
         self.bead_index: int = int(bead_index)
         self.N: int = int(extension.bead_r.shape[1])
 
         self.r = self._own(xp, extension.bead_r[self.bead_index])
         self.p = self._own(xp, extension.bead_p[self.bead_index])
-        self.m = self._own(xp, state.m)
+        self.m = self._own(xp, state.local.m)
         self.box = None if state.box is None else self._own(xp, state.box)
-        self.atomic_number = self._own(xp, state.atomic_number)
+        self.atomic_number = self._own(xp, state.local.atomic_number)
         self.pbc = None if state.pbc is None else self._own(xp, state.pbc)
         self.volume = self._own(xp, xp.asarray(state.volume).reshape(()))
 
@@ -524,7 +524,7 @@ class BeadForceEvaluator:
         return tuple(identities), (
             properties, self.check_finite, tuple(configuration),
             xp.array(bead_r, copy=True), None if box is None else xp.array(box, copy=True),
-            xp.array(state.atomic_number, copy=True), None if pbc is None else xp.array(pbc, copy=True),
+            xp.array(state.local.atomic_number, copy=True), None if pbc is None else xp.array(pbc, copy=True),
             dynamic_keys,
         )
 
@@ -600,14 +600,14 @@ class BeadForceEvaluator:
         if not requested:
             P, N = bead_r.shape[:2]
             return BeadForcePacket(None, None, None, frozenset(), P, N)
-        xp = _array_module(bead_r, state.r)
+        xp = _array_module(bead_r, state.local.r)
         evaluator = self._evaluator
         registry, routes = self._provider_routes(requested)
         current = self._current_key(state, bead_r, xp, requested, routes)
         batch_method = None
         if registry is not None:
             models = tuple(route.model for route in routes)
-            if _supports_batch_storage(bead_r, state.r, xp) and all(
+            if _supports_batch_storage(bead_r, state.local.r, xp) and all(
                 member.role != "unresolved" for route in routes for member in route.members
             ):
                 batch_method = _batch_force_method(registry, requested, models, bead_r.shape[0])

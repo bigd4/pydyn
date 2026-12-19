@@ -265,7 +265,7 @@ def _stage_layout(sim, core, saved, conditions):
     stage = copy(sim)
     stage.state = copy(sim.state)
     stage.state._extensions = sim.state._extensions.copy()
-    vars(stage.state).update(core)
+    stage.state._bind_core(**core)
     extensions = {slot: payload
                   for descriptor, payload in zip(saved["layout"], saved["payloads"])
                   for kind, slot in descriptor["slots"] if kind == "extension"}
@@ -382,7 +382,7 @@ def restore(sim, step, core, progress, model_states=()):
     conditions, new_extensions, saved, evaluators = validate_progress(sim, step, core, progress)
     sim._check_commit_callbacks()
     try:
-        vars(sim.state).update(core)
+        sim.state._bind_core(**core)
         for name, ext in new_extensions.items():
             sim.state.register_extension(ext, name=name)
         sim.step_count, sim.time = step, progress["time"]

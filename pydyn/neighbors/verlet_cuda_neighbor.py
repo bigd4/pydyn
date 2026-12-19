@@ -8,6 +8,7 @@ import numbers
 import cupy as cp
 import numpy as np
 
+from .._state_fields import model_atoms
 from ._cell_list import build_candidates, smallest_stretch
 from ._candidate_sort import sort_candidate_rows
 from ._image_kernels import image_geometry
@@ -100,32 +101,33 @@ class VerletCudaNeighborList:
         self._pending_reason = str(reason)
 
     def _validate_state(self, state):
-        if not isinstance(state.N, numbers.Integral) or state.N < 1 or state.N > np.iinfo(np.int32).max:
-            raise ValueError("state.N must be a positive int32-sized atom count")
-        for value, shape, name in ((state.r, (state.N, 3), "r"),
+        atoms, n_centers = model_atoms(state)
+        if not isinstance(n_centers, numbers.Integral) or not 1 <= n_centers <= np.iinfo(np.int32).max:
+            raise ValueError("Neighbor center count must be a positive int32-sized integer")
+        for value, shape, name in ((atoms.r, (n_centers, 3), "r"),
                                    (state.box, (3, 3), "box"),
-                                   (state.atomic_number, (state.N,), "atomic_number")):
+                                   (atoms.atomic_number, (n_centers,), "atomic_number")):
             if not isinstance(value, cp.ndarray) or value.shape != shape:
-                raise ValueError(f"state.{name} must be a CuPy array with shape {shape}")
+                raise ValueError(f"{name} must be a CuPy array with shape {shape}")
             if value.device.id != cp.cuda.runtime.getDevice():
                 raise ValueError("State arrays must share the current CUDA device")
-        if state.r.dtype.kind != "f" or state.box.dtype.kind != "f":
+        if atoms.r.dtype.kind != "f" or state.box.dtype.kind != "f":
             raise ValueError("Positions and cell must have floating dtype")
-        if state.atomic_number.dtype.kind not in "iu":
+        if atoms.atomic_number.dtype.kind not in "iu":
             raise ValueError("Atomic numbers must have integer dtype")
-        r = cp.ascontiguousarray(state.r, dtype=cp.float64)
+        r = cp.ascontiguousarray(atoms.r, dtype=cp.float64)
         h = cp.ascontiguousarray(state.box, dtype=cp.float64)
         have_cell = self._checked_box_gpu is not None and self._checked_box_gpu.device.id == r.device.id
-        have_ref = (self._reference_r is not None and self.N == state.N and self._device == r.device.id
-                    and self._reference_numbers.dtype == state.atomic_number.dtype)
+        have_ref = (self._reference_r is not None and self.N == n_centers and self._device == r.device.id
+                    and self._reference_numbers.dtype == atoms.atomic_number.dtype)
         guard = 64*np.finfo(float).eps*max(self.cutoff+self.skin,
                     np.abs(self._reference_box).max() if have_ref else 1., 1.)
         remaining = (self.cutoff + self.skin) - self.cutoff
         threshold2 = max(0., (remaining-guard)/2)**2
         flags = scan_state(r, h, self._checked_box_gpu if have_cell else h,
-                           self._reference_r if have_ref else r, state.atomic_number,
-                           self._reference_numbers if have_ref else state.atomic_number,
-                           have_cell, have_ref, threshold2, size=state.N)
+                           self._reference_r if have_ref else r, atoms.atomic_number,
+                           self._reference_numbers if have_ref else atoms.atomic_number,
+                           have_cell, have_ref, threshold2, size=n_centers)
         self._scan_flags = int(reduce_status(flags))
         self._scan_has_reference = have_ref
         if self._scan_flags & 1:
@@ -143,12 +145,12 @@ class VerletCudaNeighborList:
             box = self._checked_box
         return r, h, box, pbc
 
-    def _reason(self, state, r, h, box, pbc, step):
+    def _reason(self, r, h, box, pbc, step):
         if self._reference_r is None:
             return self._pending_reason
         if self._device != r.device.id:
             return "device"
-        if state.N != self.N:
+        if r.shape[0] != self.N:
             return "atom_count"
         if not np.array_equal(pbc, self._reference_pbc):
             return "pbc"
@@ -176,7 +178,7 @@ class VerletCudaNeighborList:
                 remaining = self.skin - (corner_motion(self._reference_box, box) if pbc.any() else 0.)
                 expired = remaining <= guard or bool(displacement_expired(
                     r, self._reference_r, self._reference_winding, h, self._reference_h,
-                    max(0., (remaining-guard)/2)**2, size=state.N).any())
+                    max(0., (remaining-guard)/2)**2, size=r.shape[0]).any())
                 if expired:
                     if not eligible:
                         self.safety_rebuild_count += 1
@@ -213,7 +215,7 @@ class VerletCudaNeighborList:
         i, j, images, maximum, winding = build_candidates(r, h, box, pbc, radius)
         # Canonical topology order is reused until the next rebuild. Consumers
         # can form CSR without sorting the full edge list on every MD step.
-        i, j, images, rows = sort_candidate_rows(i, j, images, state.N, maximum)
+        i, j, images, rows = sort_candidate_rows(i, j, images, r.shape[0], maximum)
         self._idx_i, self._idx_j, self._images = i, j, images
         self._candidate_rows = rows
         self._reference_r = r.copy()
@@ -222,8 +224,9 @@ class VerletCudaNeighborList:
         self._roundoff_scale = scale
         self._reference_single_image = single_image_cell(box, pbc, radius)
         self._reference_box, self._reference_pbc = box.copy(), pbc.copy()
-        self._reference_numbers = state.atomic_number.copy()
-        self._device, self.N = r.device.id, int(state.N)
+        atoms, _ = model_atoms(state)
+        self._reference_numbers = atoms.atomic_number.copy()
+        self._device, self.N = r.device.id, int(r.shape[0])
         self._capacity = max(self._capacity, int(maximum))
         self._build_step = step
         self.candidate_edge_count = int(i.size)
@@ -259,7 +262,7 @@ class VerletCudaNeighborList:
         r, h, box, pbc = self._validate_state(state)
         # Metadata of this refresh, distinct from the older rebuild reference.
         self.validated_box, self.validated_pbc = box, pbc
-        reason = self._reason(state, r, h, box, pbc, step)
+        reason = self._reason(r, h, box, pbc, step)
         if reason is not None:
             self._rebuild(state, r, h, box, pbc, step, reason)
         else:

@@ -7,6 +7,7 @@ from pydyn.forces import ForceEvaluator, LinearCombinationForceModel
 from pydyn.forces.properties import POTENTIAL_ENERGY, FORCES, VIRIAL
 from pydyn.bias import PyGASForceModel, SamplingConfig
 from pydyn.neighbors.cuda_neighbor import CudaNeighborList
+from ._frame import assert_frame_equal
 from .engine import make_sim, HarmonicPair, ENSEMBLES
 from .models import PairCV, PairUmbrella, PairMetaD, PairOPES, fixture_config, MODES
 
@@ -36,15 +37,13 @@ def test_canonical_composition_matches_legacy_and_exact_restart(mode, ensemble, 
     sim.run(3)
     path = sim.save_checkpoint(tmp_path / 'restart.npz')
     sim.run(3)
-    for name in ('r', 'p', 'box'):
-        cp.testing.assert_array_equal(getattr(sim.state, name), getattr(reference.state, name))
+    assert_frame_equal(sim.state, reference.state)
     resumed, next_bias, next_physical = make_sim(model, config, ensemble)
     replace_evaluator(resumed, ForceEvaluator.from_model(LinearCombinationForceModel(
         {'physical': next_physical, 'bias': next_bias})))
     resumed.restore_checkpoint(path)
     resumed.run(3)
-    for name in ('r', 'p', 'box'):
-        cp.testing.assert_array_equal(getattr(resumed.state, name), getattr(sim.state, name))
+    assert_frame_equal(resumed.state, sim.state)
     assert bias.runtime.model_calls == 7 and next_bias.runtime.model_calls == 3
     for name in bias.runtime.state:
         torch.testing.assert_close(next_bias.runtime.state[name], bias.runtime.state[name], rtol=0, atol=0)
@@ -157,8 +156,7 @@ def test_multiple_bias_histories_survive_driver_checkpoint(tmp_path):
     resumed, next_first, next_second = make()
     resumed.restore_checkpoint(path)
     resumed.run(4)
-    for name in ('r', 'p', 'box'):
-        cp.testing.assert_array_equal(getattr(sim.state, name), getattr(resumed.state, name))
+    assert_frame_equal(sim.state, resumed.state)
     for old, new in ((first, next_first), (second, next_second)):
         assert new.runtime.model_calls == 4
         for name in old.runtime.state:
@@ -172,11 +170,11 @@ def test_multiple_bias_histories_survive_driver_checkpoint(tmp_path):
 
     # A rebuilt script may reverse hook registration while retaining force order.
     wrong, a, b = make(reverse_hooks=True)
-    initial = wrong.state.r.copy()
+    initial = wrong.state.local.r.copy()
     with pytest.raises(ValueError, match=r'mismatch.*sampling\.mode'):
         wrong.restore_checkpoint(path)
     assert wrong.step_count == 0 and not wrong.state.has_extension('mttk_barostat')
-    cp.testing.assert_array_equal(wrong.state.r, initial)
+    cp.testing.assert_array_equal(wrong.state.local.r, initial)
     assert a.runtime.last_step == b.runtime.last_step == -1
     assert a.runtime.model_calls == b.runtime.model_calls == 0
 

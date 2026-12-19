@@ -28,7 +28,7 @@ def trajectory(case):
     atoms = bulk("Cu", "fcc", a=3.70, cubic=True)
     atoms.positions[0, 0] += .04
     state = State().from_atoms(atoms)
-    state.p = cp.asarray(np.random.default_rng(1907).normal(0, 80, state.r.shape))
+    state.local.p = cp.asarray(np.random.default_rng(1907).normal(0, 80, state.local.r.shape))
     load = {"x": .3 if case == "units" else 1., "y": -.5}
     if case == "coupled":
         load = {"x": 1., "y": 1., "z": -.5}
@@ -61,7 +61,7 @@ def frame(sim):
         state, sim.conditions, [POTENTIAL_ENERGY, FORCES, VIRIAL]))
     fields["extended_energy"] = sim.ensemble.get_conserved_energy(state, sim.conditions)
     for obj, names in (
-        (state, ("r", "p", "m", "box")),
+        (state.local, ("r", "p", "m")), (state, ("box",)),
         (piston, ("W", "box_p", "R", "xi", "p_xi", "reference_box", "reference_volume",
                   "reference_target_stress", "reference_deviatoric_sigma")),
         (state.nh_thermostat, ("eta", "Q", "p_eta")),

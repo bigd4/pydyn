@@ -244,7 +244,7 @@ def run_mc(args, seed=None, quiet=False):
 
     seed = args.seed if seed is None else seed
     state = build_state(args.size, args.mode, seed)
-    initial_positions = state.r.copy()
+    initial_positions = state.local.r.copy()
     initial_norms = cp.linalg.norm(
         state.spin.spins[state.spin.active_mask], axis=1
     )
@@ -280,7 +280,7 @@ def run_mc(args, seed=None, quiet=False):
     )
     length_error = float(cp.max(cp.abs(current_norms - initial_norms)))
     inactive_norm = float(cp.linalg.norm(state.spin.spins[~state.spin.active_mask]))
-    atomic_change = float(cp.max(cp.abs(state.r - initial_positions)))
+    atomic_change = float(cp.max(cp.abs(state.local.r - initial_positions)))
     fixed_invariant = args.mode != "fixed" or length_error < 2e-12
     result = {
         "summary": summary,
@@ -305,7 +305,7 @@ def run_tspin(args, seed, quiet=True):
     from pydyn.forces.properties import MAGNETIC_ENERGY
 
     state = build_state(args.size, "soft", seed)
-    initial_positions = state.r.copy()
+    initial_positions = state.local.r.copy()
     model = build_model(args.size, "soft")
     evaluator = ForceEvaluator.from_model(model)
     cp.random.seed(seed)
@@ -332,7 +332,7 @@ def run_tspin(args, seed, quiet=True):
             samples.append(instantaneous_observables(state, energy))
     summary, blocks = summarize_samples(samples)
     inactive_norm = float(cp.linalg.norm(state.spin.spins[~state.spin.active_mask]))
-    atomic_change = float(cp.max(cp.abs(state.r - initial_positions)))
+    atomic_change = float(cp.max(cp.abs(state.local.r - initial_positions)))
     thermostat = state.tspin_nh_thermostat
     finite = all(
         bool(cp.all(cp.isfinite(array)))

@@ -46,8 +46,8 @@ def generate_source(programs):
 
 def supported(state, force=None):
     """Preflight every bound array and reject aliasing before the first write."""
-    n = state.N
-    arrays = [(state.r, (n, 3)), (state.p, (n, 3)), (state.m, (n,))]
+    n = state.local.n_owned
+    arrays = [(state.local.r, (n, 3)), (state.local.p, (n, 3)), (state.local.m, (n,))]
     if force is not None: arrays.append((force, (n, 3)))
     device = cp.cuda.runtime.getDevice()
     if n < 1 or any(type(a) is not cp.ndarray or a.dtype != cp.float64
@@ -78,13 +78,15 @@ class CompiledRegion:
         if self.needs_force and force is None:
             raise ValueError('The region requires a force packet')
         scalars = tuple(v for dt in times for v in (np.float64(dt), np.float64(dt * Constants.e_to_mv2)))
-        self.kernel(((state.N*3 + 127)//128,), (128,),
-                    (state.r, state.p, state.m, state.r if force is None else force, np.int64(state.N), *scalars))
+        atoms = state.local
+        self.kernel(((atoms.n_owned*3 + 127)//128,), (128,),
+                    (atoms.r, atoms.p, atoms.m, atoms.r if force is None else force,
+                     np.int64(atoms.n_owned), *scalars))
         self.launch_count += 1
 
     def warmup(self):
-        from types import SimpleNamespace
-        dummy = SimpleNamespace(N=2, r=cp.ones((2,3)), p=cp.ones((2,3)), m=cp.ones(2))
+        from ...state import State
+        dummy = State(r=cp.ones((2,3)), p=cp.ones((2,3)), m=cp.ones(2))
         self.launch(dummy, [0.001] * len(self.programs), cp.ones((2,3)) if self.needs_force else None)
         cp.cuda.get_current_stream().synchronize()
         self.launch_count = 0

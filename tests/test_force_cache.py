@@ -29,9 +29,9 @@ class CountingForceModel(ForceModel):
             return
         self.calls.append(frozenset(props))
         values = {
-            FORCES: -self.stiffness * state.r.copy(),
-            POTENTIAL_ENERGY: 0.5 * self.stiffness * cp.sum(state.r ** 2),
-            VIRIAL: -self.stiffness * (state.r.T @ state.r),
+            FORCES: -self.stiffness * state.local.r.copy(),
+            POTENTIAL_ENERGY: 0.5 * self.stiffness * cp.sum(state.local.r ** 2),
+            VIRIAL: -self.stiffness * (state.local.r.T @ state.local.r),
         }
         self.results.update({p: values[p] for p in props})
 
@@ -40,7 +40,8 @@ class CountingForceModel(ForceModel):
 def test_tiny_geometry_changes_recompute(mock_state, field):
     model = CountingForceModel()
     model.compute(mock_state, None, [FORCES])
-    getattr(mock_state, field).flat[0] += 1e-12
+    array = mock_state.local.r if field == "r" else mock_state.box
+    array.flat[0] += 1e-12
     model.compute(mock_state, None, [FORCES])
     assert len(model.calls) == 2
 
@@ -52,7 +53,7 @@ def test_parameters_and_context_are_cache_inputs(mock_state):
     model.compute(mock_state, context, [FORCES])
     model.stiffness = 2.0
     model.compute(mock_state, context, [FORCES])
-    cp.testing.assert_array_equal(model.results[FORCES], -2 * mock_state.r)
+    cp.testing.assert_array_equal(model.results[FORCES], -2 * mock_state.local.r)
     context.target_temp = 301.0
     model.compute(mock_state, context, [FORCES])
     assert len(model.calls) == 3
@@ -61,7 +62,7 @@ def test_parameters_and_context_are_cache_inputs(mock_state):
 def test_unrelated_momenta_and_partial_properties(mock_state):
     model = CountingForceModel()
     model.compute(mock_state, None, [FORCES])
-    mock_state.p += 1
+    mock_state.local.p += 1
     model.compute(mock_state, None, [FORCES])
     assert len(model.calls) == 1
     model.compute(mock_state, None, [POTENTIAL_ENERGY])
@@ -119,7 +120,7 @@ def test_species_and_periodicity_changes_recompute(mock_state, field):
     if field == 'pbc':
         mock_state.pbc[0] = ~mock_state.pbc[0]
     else:
-        mock_state.atomic_number[0] += 1
+        mock_state.local.atomic_number[0] += 1
     model.compute(mock_state, None, [FORCES])
     assert len(model.calls) == 2
 
@@ -127,7 +128,7 @@ def test_species_and_periodicity_changes_recompute(mock_state, field):
 def test_extension_type_is_part_of_exact_key(mock_state):
     class A:
         descriptor = 'spin'
-        spins = cp.ones((mock_state.N, 3))
+        spins = cp.ones((mock_state.local.n_owned, 3))
     class B(A):
         pass
     model = CountingForceModel()
@@ -153,7 +154,7 @@ def test_emt_exact_invalidation_reaches_ase_cache(monkeypatch):
         return calculate(*args, **kwargs)
     monkeypatch.setattr(model.calculator, 'calculate', recording)
     model.compute(state, None, [FORCES])
-    state.r[0, 1] += 1e-16  # below ASE's default state-comparison tolerance
+    state.local.r[0, 1] += 1e-16  # below ASE's default state-comparison tolerance
     model.compute(state, None, [FORCES])
     assert len(calls) == 2
     model.compute(state, None, [POTENTIAL_ENERGY])

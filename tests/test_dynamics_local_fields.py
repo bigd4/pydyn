@@ -1,0 +1,101 @@
+"""Public local-coordinate operators and geometry hooks across MD execution paths."""
+
+from importlib.util import find_spec
+
+import cupy as cp
+import pytest
+from ase import Atoms
+
+from pydyn import ForceEvaluator, SimulationContext, State
+from pydyn.dynamics import Ensemble, MomentumOp, Operator, Simulation, SimulationHook
+from pydyn.forces import EMTForceModel
+
+
+def _copper():
+    system = Atoms("Cu2", positions=[[3, 3, 5], [5.6, 3, 5]],
+                   cell=[12, 12, 14], pbc=[True, True, False])
+    state = State().from_atoms(system)
+    state.local.p = cp.asarray([[50., 12., 0.], [-50., -12., 0.]])
+    return state
+
+
+def _trajectory(backend, declaration):
+    events, drifts, notifications = [], [], []
+
+    class Drift(Operator):
+        modifies = (declaration,)
+
+        def apply(self, state, context, dt):
+            atoms = state.local
+            atoms.r += dt * atoms.p / atoms.m[:, None]
+            drifts.append((atoms.r.copy(), atoms.p.copy()))
+            events.append("drift")
+
+    class Trace(SimulationHook):
+        def geometry_changed(self, state, context, fields):
+            atoms = state.local
+            notifications.append((fields, atoms.r.copy(), atoms.p.copy()))
+            events.append("geometry")
+
+        def after_step(self, sim, candidate):
+            events.append("commit")
+            # The second half kick changes momenta, leaving the drift position intact.
+            r, p = drifts[-1]
+            cp.testing.assert_array_equal(sim.state.local.r, r)
+            assert not cp.array_equal(sim.state.local.p, p)
+
+    forces = ForceEvaluator.from_model(EMTForceModel())
+    ensemble = Ensemble()
+    ensemble.op_list = [(MomentumOp(forces), .5), (Drift(), 1.), (MomentumOp(forces), .5)]
+    state = _copper()
+    sim = Simulation(state, SimulationContext(), .0005, [], ensemble, hooks=[Trace()])
+    if backend is not None:
+        report = sim.prepare(backend=backend)
+        assert report["backend"] == backend
+        assert report["execution_type"] == ("hybrid" if backend == "device" else "fallback"), report
+    sim.run(3)
+    if backend is None:
+        assert sim._execution_plan is None
+    assert sim.state is state and sim.step_count == 3
+    assert events == ["drift", "geometry", "commit"] * 3
+    for (fields, r, p), (drift_r, drift_p) in zip(notifications, drifts):
+        assert fields == {"r"}
+        cp.testing.assert_array_equal(r, drift_r)
+        cp.testing.assert_array_equal(p, drift_p)
+    return [r for _, r, _ in notifications] + [state.local.r.copy(), state.local.p.copy()]
+
+
+@pytest.mark.parametrize("backend", [None, "auto", "device"], ids=["ordinary", "auto", "device"])
+def test_local_position_notification_matches_short_name(backend):
+    if backend == "device" and find_spec("pydyn.dynamics._native_npt") is None:
+        pytest.skip("Hybrid execution requires the optional native NPT extension")
+    control = _trajectory(backend, "r")
+    actual = _trajectory(backend, "local.r")
+    for result, expected in zip(actual, control):
+        cp.testing.assert_array_equal(result, expected)
+
+
+def test_read_only_and_unknown_operator_writes_are_distinct():
+    events = []
+
+    class Observe(Operator):
+        modifies = ()
+
+        def apply(self, state, context, dt):
+            events.append("observe")
+
+    class Translate(Operator):
+        modifies = None
+
+        def apply(self, state, context, dt):
+            state.local.r[:, 0] += 0.01
+            events.append("translate")
+
+    class Trace(SimulationHook):
+        def geometry_changed(self, state, context, fields):
+            events.append(fields)
+
+    ensemble = Ensemble()
+    ensemble.op_list = [(Observe(), 1.), (Translate(), 1.)]
+    Simulation(_copper(), SimulationContext(), .0005, [], ensemble, hooks=[Trace()]).step()
+    assert events == ["observe", "translate", {"r", "box"}]

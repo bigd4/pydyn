@@ -101,12 +101,22 @@ def test_history_recorder_keeps_rows_in_memory():
     assert math.isnan(recorder.records[1]["MaybeEnergy"])
 
 
+def test_default_state_validator_follows_live_atom_fields():
+    driver = DummyDriver()
+    validator = StateValidator()
+    validator(driver)
+    driver.state.local.p = driver.state.local.p.copy()
+    driver.step_count += 1
+    validator(driver)
+    assert validator.fields == ("local.r", "local.p", "box")
+
+
 def test_state_validator_raises_on_nonfinite_state_value():
     driver = DummyDriver()
-    driver.state.r[0, 0] = cp.nan
-    validator = StateValidator(fields=("r",))
+    driver.state.local.r[0, 0] = cp.nan
+    validator = StateValidator(fields=("local.r",))
 
-    with pytest.raises(FloatingPointError, match="state.r"):
+    with pytest.raises(FloatingPointError, match=r"state\.local\.r"):
         validator(driver)
 
 
@@ -116,7 +126,7 @@ def test_trajectory_writer_writes_frames(tmp_path):
 
     writer(driver)
     driver.step_count = 1
-    driver.state.r[0, 0] = 0.25
+    driver.state.local.r[0, 0] = 0.25
     writer(driver)
 
     frames = read(tmp_path / "trajectory.xyz", ":")
@@ -130,7 +140,7 @@ def test_checkpoint_writer_overwrites_single_frame(tmp_path):
 
     writer(driver)
     driver.step_count = 1
-    driver.state.r[0, 0] = 0.5
+    driver.state.local.r[0, 0] = 0.5
     writer(driver)
 
     frames = read(tmp_path / "checkpoint.xyz", ":")

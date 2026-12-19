@@ -22,10 +22,10 @@ def compile_nodes(sim, module):
                 or not 1<=loops<=1024 or not 1<=length<=1024):
             continue
         times=[coeff*(sim.dt*scale)/loops for _ in range(loops) for coeff in nhc.FOURTH_ORDER_COEFFS]
-        executor=module.ChainExecutor(sim.state.N,length,times)
+        executor=module.ChainExecutor(sim.state.local.n_owned,length,times)
         warm=module.ChainExecutor(2,length,times)
         if thermostat:
-            dummy=SimpleNamespace(N=2,p=cp.ones((2,3)),m=cp.ones(2))
+            dummy = SimpleNamespace(local=SimpleNamespace(n_owned=2, p=cp.ones((2,3)), m=cp.ones(2)))
             chain=SimpleNamespace(eta=cp.zeros(length+1),p_eta=cp.zeros(length+1),Q=cp.ones(length+1))
             warm.thermostat(dummy,chain,6.,Constants.kB*300,Constants.mv2_to_e)
             apply=_thermostat(op,executor,times)

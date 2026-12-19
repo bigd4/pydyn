@@ -58,7 +58,7 @@ def lower_program(sim):
     if not entries or len(entries) > 128:
         return None, 'Native operator plan supports 1..128 declared operators'
     import cupy as cp
-    arrays = [sim.state.r,sim.state.p,sim.state.m,sim.state.box]
+    arrays = [sim.state.local.r,sim.state.local.p,sim.state.local.m,sim.state.box]
     if chain is not None:
         arrays.extend(getattr(chain,k) for k in ('xi','p_xi','R','box_p','W'))
     thermal = sim.state.get_extension('nh_thermostat')
@@ -184,7 +184,7 @@ def prepare(plan, sim):
     plan.resident_state = ResidentState(sim.state)
     plan.device_executors = []
     # All supported thermal nodes use the same runtime dof/temperature/units.
-    parameters = cp.asarray([3.*sim.state.N, .026, 1.], dtype=cp.float64)
+    parameters = cp.asarray([3.*sim.state.n_global, .026, 1.], dtype=cp.float64)
     try:
         for node in instructions:
             if node.kind != THERMOSTAT:

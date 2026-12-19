@@ -5,6 +5,7 @@ from typing import List, Optional
 import cupy as cp
 import numpy as np
 
+from .._state_fields import model_atoms
 from .base import ForceModel
 from ._validation import validate_neighbor_coverage
 from .checkpoint import neighbor_identity
@@ -66,7 +67,8 @@ class LandauHeisenbergForceModel(ForceModel):
             raise TypeError(
                 "LandauHeisenbergForceModel requires CanonicalSpinExtension"
             )
-        spin.validate_atom_count(state.N)
+        _, n = model_atoms(state)
+        spin.validate_atom_count(n)
 
         properties, should_compute = self.begin_compute(state, context, properties)
         if not should_compute:
@@ -113,9 +115,10 @@ class LandauHeisenbergForceModel(ForceModel):
         spin = state.get_extension("spin", required=True)
         if not isinstance(spin, CanonicalSpinExtension):
             return None
-        if spin.spins is None or spin.spins.shape != (state.N, 3):
+        _, n = model_atoms(state)
+        if spin.spins is None or spin.spins.shape != (n, 3):
             raise ValueError(
-                "canonical spin coordinates must have shape (state.N, 3)"
+                "canonical spin coordinates must have shape (N, 3)"
             )
 
         try:
@@ -127,7 +130,7 @@ class LandauHeisenbergForceModel(ForceModel):
                 "canonical_spin proposal metadata requires site, old_spin, "
                 "and new_spin"
             ) from exc
-        if site < 0 or site >= state.N:
+        if site < 0 or site >= n:
             raise ValueError("canonical_spin proposal site is out of range")
         if old_spin.shape != (3,) or new_spin.shape != (3,):
             raise ValueError("old_spin and new_spin must have shape (3,)")
@@ -174,10 +177,11 @@ class LandauHeisenbergForceModel(ForceModel):
         if cache is not None and self._topology_matches(state, cache):
             return cache[7], cache[8]
 
+        atoms, n = model_atoms(state)
         if self.neighbor_list is not None:
             self.validate_neighbor_binding()
             raw_i, raw_j, offsets = self.neighbor_list.find_neighbor(state)
-            displacements = state.r[raw_j] - state.r[raw_i] + offsets
+            displacements = atoms.r[raw_j] - atoms.r[raw_i] + offsets
             mask = cp.linalg.norm(displacements, axis=1) < self.cutoff
             idx_i, idx_j = HeisenbergForceModel._unique_undirected_pairs(
                 raw_i[mask], raw_j[mask], offsets[mask]
@@ -191,9 +195,9 @@ class LandauHeisenbergForceModel(ForceModel):
             )
 
         self._topology_cache = (
-            state.N,
+            n,
             None if state.pbc is None else cp.asarray(state.pbc).copy(),
-            None if state.r is None else cp.asarray(state.r).copy(),
+            None if atoms.r is None else cp.asarray(atoms.r).copy(),
             None if state.box is None else cp.asarray(state.box).copy(),
             self.cutoff,
             self._neighbor_list_cutoff(self.neighbor_list),
@@ -211,11 +215,12 @@ class LandauHeisenbergForceModel(ForceModel):
         return getattr(neighbor_list, "cutoff", getattr(neighbor_list, "rc", None))
 
     def _topology_matches(self, state, cache):
-        n, pbc, r, box, cutoff, nl_cutoff, neighbor_list, _, _ = cache
+        atoms, n = model_atoms(state)
+        count, pbc, r, box, cutoff, nl_cutoff, neighbor_list, _, _ = cache
         return (
-            state.N == n
+            count == n
             and self._optional_array_equal(state.pbc, pbc)
-            and self._optional_array_equal(state.r, r)
+            and self._optional_array_equal(atoms.r, r)
             and self._optional_array_equal(state.box, box)
             and self.cutoff == cutoff
             and self._neighbor_list_cutoff(self.neighbor_list) == nl_cutoff
@@ -231,8 +236,9 @@ class LandauHeisenbergForceModel(ForceModel):
         idx_i, idx_j = self._neighbor_pairs(state)
         if self._adjacency_cache is not None:
             return self._adjacency_cache
-        neighbors = [[] for _ in range(state.N)]
-        self_counts = np.zeros(state.N, dtype=np.int64)
+        _, n = model_atoms(state)
+        neighbors = [[] for _ in range(n)]
+        self_counts = np.zeros(n, dtype=np.int64)
         for first, second in zip(cp.asnumpy(idx_i), cp.asnumpy(idx_j)):
             if first == second:
                 self_counts[first] += 1

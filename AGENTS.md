@@ -170,7 +170,14 @@
 - The entire `benchmarks/` tree and GPUMD's `neighbor.out` diagnostics are ignored; keep reusable validation code under `tests/` or `tools/`.
 - Use the [architecture specification](docs/architecture.md) for cross-module refactoring contracts. Cite affected section IDs in the tracking issue and PR. Keep the [Chinese specification](docs/architecture_zh.md) aligned when contracts change.
 - For P07 and distributed work, use `state.local` for owned atom fields and `state.local.n_owned` on one or more GPUs. Keep `state.n_global` and `state.box` global. Exclude model ghost slots from owned counts and avoid top-level atom aliases. Bind scope before initialization or restore. Preserve it through fallback and plan clearing. Keep single-GPU execution independent of communication setup.
-- In P07a1–P07a5, register core fields and cache dependency names before migrating callers. Limit temporary forwarding to the State integration branch and the same backing storage. Remove it before the aggregate PR lands. Keep the driver's State handle stable. Reacquire fields and slices in each callback and after driving, preparation, clearing, restore or rebinding. Track atoms by ID across migration even at equal row counts.
+- Keep retired top-level State field names unavailable for assignment and extension registration. Resolve observer paths on the live owner. Short operator and force dependency keys and NPZ field names do not imply State attributes. Keep the driver's State handle stable. Reacquire fields and slices in each callback and after driving, preparation, clearing, restore or rebinding. Track atoms by ID across migration even at equal row counts.
+- Resolve operator writes through the shared field mapping before notifying
+  geometry hooks in ordinary, prepared and hybrid execution. Notify position
+  and cell changes at the original operator boundary. Unknown writes cover
+  both fields, while an explicit empty set triggers no notification.
+- Bind a new LocalAtoms container for each complete State layout, including checkpoint staging on a shallow copy and publication in MD, MC and FIRE. Never update atom fields via vars(state) or mutate the live local owner during preflight. Field replacement within a layout keeps its owned count. Keep box and pbc on State.
+- Keep the core State descriptions in `pydyn._state_fields` free of GPU imports and live values. Resolve fields on the current owner. Keep stable IDs distinct from access paths, derive NPZ field names and geometry dependencies from the declarations, and preserve the dimensionless-field omission in the current NPZ unit map. Group extension slots by object identity at boundaries only.
+- Derive core copies, restore checks and device placement, resident bindings and force dependencies from those descriptions. Copy each distinct extension once by identity, register its aliases in the original slot order and isolate mutable storage from the source. Bind each extension's arrays once. After a same-layout ASE import, reacquire the current local owner before device import or detach. Preserve flat model inputs and conservative unknown dependencies.
 - Enable distributed execution explicitly at launch or through job configuration. Partition a single structure before GPU placement or read prepartitioned input directly. Preserve global IDs across both routes. For same-layout restart read assigned shards from the published manifest. Never stage the full distributed system on one GPU.
 - For R01–R06, preserve one ordered physical program and one trajectory commit policy across execution paths. Separate model definitions, trajectory bindings and individual results. Keep observable reads, control changes and output distinct. Use declared field ownership and logical event identity for migration and recovery. Check production paths against independent numerical references.
 - Under S04, ordinary evaluation preserves committed scientific history. Commit or discard candidate history at its declared event. Keep logging, warmup and rejected trials from replacing needed packets. Leave stateless models free of history copies.
@@ -346,7 +353,8 @@
   stream; each unseeded PILE-L operator seeds its checkpointable generator
   from that stream. Explicit NumPy PILE generators draw on the host.
 - In PIMD MTK NPT and NPH, bind each piston inertia to `P*N*kB*T_ref*tau_i**2`
-  after validating the populated bead layout against P and State.N. Preserve
+  using the global atom count for N. Validate the populated bead layout
+  against P and `state.local.n_owned`. Preserve
   that binding on in-memory copies and bath target changes. On restart, use
   the saved ring reference for an implicit initializer and validate an explicit
   reference against it. During initialization check the resolved
@@ -414,6 +422,10 @@
   structural protocols shared. Preserve lightweight package and plugin imports.
 - Keep dynamics, Monte Carlo, and minimization driver semantics distinct;
   compose embedded MC updates through the updater protocol.
+- Refresh magnetic MC site indices on external sampler synchronization,
+  including in-place active-mask changes. Reuse validated indices between
+  synchronizations without scanning the mask on each proposal. Checkpoint
+  energy refresh must preserve the random stream and attempt counters.
 
 - Classical `MTTKNPT` and `MTTKNPH` count each coupled normal group, independent
   active normal and active shear as one piston thermostat degree of freedom.

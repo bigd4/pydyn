@@ -42,8 +42,8 @@ def supported(config, state, barostat, forces=None):
     if (type(config) is not BarostatConfig or getattr(method, '__func__', method) is not _COMPILER_METHODS['rate_tensor']
             or not config.components or config.components != tuple(c for c in ('x','y','z') if c in config.components)):
         return False
-    n=state.N;count=len(config.components)
-    specs=[(state.r,(n,3)),(state.p,(n,3)),(state.m,(n,)),(state.box,(3,3)),
+    n=state.local.n_owned;count=len(config.components)
+    specs=[(state.local.r,(n,3)),(state.local.p,(n,3)),(state.local.m,(n,)),(state.box,(3,3)),
            (barostat.box_p,(count,)),(barostat.W,(count,))]
     if forces is not None:specs.append((forces,(n,3)))
     device=cp.cuda.runtime.getDevice()
@@ -56,8 +56,8 @@ def flow(config,state,barostat,forces,dtp,dtr):
     axes=[config.components.index(a) if a in config.components else -1 for a in ('x','y','z')]
     coefficients=cp.empty(12,dtype=cp.float64)
     _COEFFICIENTS((1,),(32,),(barostat.box_p,barostat.W,*(np.int32(a) for a in axes),
-        np.int32(len(config.components)),np.int64(state.N),np.float64(dtp),np.float64(dtr),coefficients))
-    return _FLOW(state.p,state.r,forces,state.m,coefficients,dtp,dtr,Constants.e_to_mv2)
+        np.int32(len(config.components)),np.int64(state.n_global),np.float64(dtp),np.float64(dtr),coefficients))
+    return _FLOW(state.local.p,state.local.r,forces,state.local.m,coefficients,dtp,dtr,Constants.e_to_mv2)
 
 
 _TYPES=(nhc.MTTKNPTBarostatOp,nhc.NoseHooverChainThermostatOp,npt.BoxMomentumOp,
@@ -86,7 +86,8 @@ def compile_fragment(sim, *, resident=False):
     # Compile/launch on unrelated small arrays. Never evaluate a real force,
     # mutate real state, or commit any sampling history during preparation.
     from types import SimpleNamespace
-    dummy=SimpleNamespace(N=2,r=cp.zeros((2,3)),p=cp.zeros((2,3)),m=cp.ones(2),box=cp.eye(3))
+    from ..state import State
+    dummy=State(r=cp.zeros((2,3)),p=cp.zeros((2,3)),m=cp.ones(2),box=cp.eye(3))
     chain=SimpleNamespace(box_p=cp.zeros_like(barostat.box_p),W=cp.ones_like(barostat.W))
     flow(config,dummy,chain,cp.zeros((2,3)),.001,.002)
     cp.cuda.get_current_stream().synchronize()
@@ -102,10 +103,12 @@ def compile_fragment(sim, *, resident=False):
     position_dt=sim.dt
     axes=tuple(np.int32(config.components.index(a) if a in config.components else -1)
                for a in ('x','y','z'))
-    count=np.int32(len(config.components)); n=np.int64(sim.state.N)
+    count=np.int32(len(config.components))
+    n_global = np.int64(sim.state.n_global)
+    n_owned = sim.state.local.n_owned
     half_dt=np.float64(sim.dt*.5); full_dt=np.float64(sim.dt)
-    shapes=((sim.state.N,3),(sim.state.N,3),(sim.state.N,), (3,3),
-            (len(config.components),),(len(config.components),),(sim.state.N,3))
+    shapes=((n_owned,3),(n_owned,3),(n_owned,), (3,3),
+            (len(config.components),),(len(config.components),),(n_owned,3))
     def apply(state,context,dtp):
         chain=state.get_extension('mttk_barostat',required=True)
         result=momentum.force_evaluator.compute(state,context,properties=[FORCES])
@@ -113,22 +116,22 @@ def compile_fragment(sim, *, resident=False):
         if native is not None:
             output=native.flow(state,chain,forces)
             if output is not None:
-                state.p,state.r=output
+                state.local.p,state.local.r=output
                 return
             def reference():
                 momentum._apply_forces(state,context,dtp,forces)
                 position.apply(state,context,position_dt)
             if resident:
                 from ._native_execution import retain_storage
-                retain_storage(state, ('p', 'r'), reference)
+                retain_storage(state.local, ('p', 'r'), reference)
             else:
                 reference()
             return
         # One complete current-storage check, including the returned force.
         # Static axis/count/time argument construction belongs to preparation.
-        arrays=(state.r,state.p,state.m,state.box,chain.box_p,chain.W,forces)
+        arrays=(state.local.r,state.local.p,state.local.m,state.box,chain.box_p,chain.W,forces)
         device=cp.cuda.runtime.getDevice()
-        compatible=state.N == n
+        compatible = state.local.n_owned == n_owned and state.n_global == n_global
         for array, shape in zip(arrays, shapes):
             if (type(array) is not cp.ndarray or array.dtype != cp.float64
                     or array.shape != shape or not array.flags.c_contiguous
@@ -140,9 +143,9 @@ def compile_fragment(sim, *, resident=False):
             position.apply(state,context,position_dt)
             return
         coefficients=cp.empty(12,dtype=cp.float64)
-        _COEFFICIENTS((1,),(32,),(chain.box_p,chain.W,*axes,count,n,
+        _COEFFICIENTS((1,),(32,),(chain.box_p,chain.W,*axes,count,n_global,
                                       half_dt,full_dt,coefficients))
-        state.p,state.r=_FLOW(state.p,state.r,forces,state.m,coefficients,
+        state.local.p,state.local.r=_FLOW(state.local.p,state.local.r,forces,state.local.m,coefficients,
                              dtp,position_dt,Constants.e_to_mv2)
     apply.native_executor=native
     apply.first_index=next(index for index, (op, _) in enumerate(ops) if op is momentum)

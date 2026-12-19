@@ -102,7 +102,7 @@ class _MTKCentroidCellOp(Operator):
         ring = _extension(state)
         rate = self.config.rate_tensor(piston.box_p / piston.W)
         centroid = ring.centroid_r()
-        moved = _affine_flow(self.config, rate, centroid, dt, ring.centroid_p() / state.m[:, None])
+        moved = _affine_flow(self.config, rate, centroid, dt, ring.centroid_p() / state.local.m[:, None])
         state.box = _affine_flow(self.config, rate, state.box, dt)
         # A common translation changes only mode zero.
         ring.bead_r = ring.bead_r + (moved - centroid)[None, :, :]
@@ -127,7 +127,7 @@ class _MTKBeadKickOp(Operator):
         normals = self.config.active_normal_components
         if normals:
             correction = sum(rates[self.config.components.index(name)] for name in normals)
-            correction /= len(normals) * state.N
+            correction /= len(normals) * state.n_global
             for name in normals:
                 rate[COMPONENT_INDICES[name]] += correction
 
@@ -171,7 +171,7 @@ class _MTKBoxMomentumOp(Operator):
         normals = self.config.active_normal_components
         if normals:
             correction = sum(kinetic[COMPONENT_INDICES[name]] for name in normals)
-            correction /= len(normals) * state.N
+            correction /= len(normals) * state.n_global
             for name in normals:
                 drives[name] += correction
         coupled = self.config.coupled_values(drives)

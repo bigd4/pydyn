@@ -71,8 +71,8 @@ class RemoveCOMMomentum(Constraint):
                 / 动量将被重新缩放。
             context: Simulation context. / 模拟环境。
         """
-        v_com = cp.sum(state.p, axis=0) / cp.sum(state.m)
-        state.p -= state.m[:, None] * v_com
+        v_com = cp.sum(state.local.p, axis=0) / cp.sum(state.local.m)
+        state.local.p -= state.local.m[:, None] * v_com
 
 
 # Original implementations eligible for native execution.

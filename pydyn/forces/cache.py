@@ -1,10 +1,10 @@
 """Exact, provider-local input snapshots and state modification domains."""
 from typing import FrozenSet, Optional
 
+from .._state_fields import CACHE_ALIASES, CACHE_FIELDS, CACHE_ROOTS, GEOMETRY_FIELDS, model_atoms
+
 ChangedFields = Optional[FrozenSet[str]]
-GEOMETRY_FIELDS = frozenset(('r', 'box', 'atomic_number', 'pbc'))
-_STATE_ROOTS = GEOMETRY_FIELDS | {'N', 'p', 'm', 'spin', 'mttk_barostat',
-                                 'nh_thermostat', 'tspin_nh_thermostat'}
+_STATE_ROOTS = CACHE_ROOTS | {'spin', 'mttk_barostat', 'nh_thermostat', 'tspin_nh_thermostat'}
 _SPIN_INPUTS = {'spin.vector', 'spin.spins', 'spin.magnitude', 'spin.inv_magnitude'}
 
 
@@ -16,9 +16,15 @@ def normalize_fields(fields):
         fields = frozenset(fields)
     except TypeError:
         return None
-    if any(not isinstance(f, str) or f.split('.')[0] not in _STATE_ROOTS for f in fields):
-        return None
-    return frozenset('spin.configuration' if f in _SPIN_INPUTS else f for f in fields)
+    normalized = set()
+    for path in fields:
+        if not isinstance(path, str):
+            return None
+        name = CACHE_ALIASES.get(path, path)
+        if name.split('.', 1)[0] not in _STATE_ROOTS:
+            return None
+        normalized.add('spin.configuration' if name in _SPIN_INPUTS else name)
+    return frozenset(normalized)
 
 
 def fields_intersect(changed, dependencies):
@@ -68,8 +74,15 @@ def exact_equal(left, right):
 
 
 def _state_values(state, fields):
-    values = {'N': state.N}
+    # Flat model inputs (e.g. a single bead) still supply their own rows.
+    # On State, resolve only requested fields on the current layout.
+    atoms, count = model_atoms(state)
+    values = {'N': count}
     for path in sorted(fields):
+        field = CACHE_FIELDS.get(path)
+        if field is not None and atoms is not state:
+            values[path] = field.read(state)
+            continue
         root, *parts = path.split('.')
         if getattr(state, 'has_extension', lambda name: False)(root):
             value = state.get_extension(root, required=True)

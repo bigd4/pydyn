@@ -20,16 +20,16 @@ def pair():
 
 def test_force_energy_derivative(pair):
     model, state = pair
-    state.r[0,0] += 0.08
+    state.local.r[0,0] += 0.08
     model.compute(state)
     force = float(model.results["forces"][0,0])
     # Native NEP uses FP32 descriptors/site energies: a 5-point stencil
     # permits a larger displacement without leading O(h^2) truncation error.
     eps = 0.01
-    origin = float(state.r[0,0])
+    origin = float(state.local.r[0,0])
     energy = {}
     for k in (-2,-1,1,2):
-        state.r[0,0] = origin+k*eps
+        state.local.r[0,0] = origin+k*eps
         model.compute(state, properties=["potential_energy"])
         energy[k] = float(model.results["potential_energy"])
     derivative = (energy[-2]-8*energy[-1]+8*energy[1]-energy[2])/(12*eps)
@@ -40,10 +40,10 @@ def test_updates_cell_and_species(pair):
     model, state = pair
     model.compute(state)
     old = float(model.results["potential_energy"])
-    state.box *= 1.02; state.r *= 1.02
+    state.box *= 1.02; state.local.r *= 1.02
     model.compute(state)
     assert abs(float(model.results["potential_energy"])-old) > 0.01
-    state.atomic_number[0] = 1
+    state.local.atomic_number[0] = 1
     with pytest.raises(ValueError, match="elements"):
         model.compute(state)
 
@@ -66,7 +66,7 @@ def test_reject_stream_dtype_property(pair):
             model.compute(state)
     with pytest.raises(ValueError, match="property"):
         model.compute(state, properties=["spin_torques"])
-    state.r = state.r.astype(cp.float32)
+    state.local.r = state.local.r.astype(cp.float32)
     with pytest.raises(ValueError, match="FP64"):
         model.compute(state)
 
@@ -74,7 +74,7 @@ def test_reject_stream_dtype_property(pair):
 def test_fresh_and_regular_agree(pair):
     model, state = pair
     model.compute(state)
-    state.r[1,2] += 0.01
+    state.local.r[1,2] += 0.01
     model.compute_fresh(state)
     fresh = {k: v.copy() for k,v in model.results.items()}
     model.compute(state)
@@ -92,14 +92,14 @@ def test_property_reads_reuse_one_native_packet(pair):
         cp.testing.assert_array_equal(model.results[prop], original[prop])
     assert model.evaluation_count == 1 and model.type_mapping_count == 1
     # Momentum updates do not affect a geometry-only potential.
-    state.p += 0.01
+    state.local.p += 0.01
     model.compute(state)
     assert model.evaluation_count == 1
     for field in ("r", "box", "pbc", "atomic_number"):
-        if field == "r": state.r[0, 0] += 0.02
+        if field == "r": state.local.r[0, 0] += 0.02
         elif field == "box": state.box[0, 0] *= 1.001
         elif field == "pbc": state.pbc[2] = False
-        else: state.atomic_number[0] = 7 if int(state.atomic_number[0]) == 31 else 31
+        else: state.local.atomic_number[0] = 7 if int(state.local.atomic_number[0]) == 31 else 31
         before = model.evaluation_count
         model.compute(state)
         assert model.evaluation_count == before + 1, field
@@ -116,13 +116,13 @@ def test_property_reads_reuse_one_native_packet(pair):
 def test_fresh_cannot_leave_a_stale_exact_cache(pair):
     model, state = pair
     model.compute(state)
-    state.r[0, 0] += 0.01
+    state.local.r[0, 0] += 0.01
     model.compute_fresh(state, properties=["forces"])
     assert model.state is None
     model.compute(state)
     assert model.evaluation_count == 3
     model.publish_fresh_cache = True
-    state.r[0, 0] += 0.01
+    state.local.r[0, 0] += 0.01
     model.compute_fresh(state, properties=["forces"])
     model.compute(state, properties=["virial"])
     assert model.evaluation_count == 4
@@ -155,13 +155,13 @@ def test_device_box_parity_and_no_box_download(pair, repeat, monkeypatch):
         if stage == 1:
             strain = cp.asarray([[1., .04, .02], [0., .99, .01], [0., 0., 1.01]])
             state.box = state.box @ strain
-            state.r = state.r @ strain
+            state.local.r = state.local.r @ strain
         elif stage == 2:
             # Repeat=4 crosses the native large/small box route boundary.
-            state.box *= .8; state.r *= .8
+            state.box *= .8; state.local.r *= .8
         elif stage == 3:
-            state.box *= 1.3; state.r *= 1.3
-            state.r[0] += 2*state.box[0]
+            state.box *= 1.3; state.local.r *= 1.3
+            state.local.r[0] += 2*state.box[0]
         elif stage == 4:
             state.pbc[2] = False
         with monkeypatch.context() as patch:
@@ -194,7 +194,7 @@ def test_standard_and_optimized_integrators(pair):
     from pydyn.forces import ForceEvaluator
     from pydyn.dynamics import VelocityVerlet, OptimizedVelocityVerlet
     model, state = pair
-    state.r[0,0] += 0.04
+    state.local.r[0,0] += 0.04
     other = state.copy()
     second = NEPForceModel(os.environ["PYDYN_NEP_MODEL"], neighbor_backend="gpumd")
     normal = VelocityVerlet(ForceEvaluator.from_model(second))
@@ -203,5 +203,5 @@ def test_standard_and_optimized_integrators(pair):
     for _ in range(20):
         normal.step(other, context, 0.001)
         fast.step(state, context, 0.001)
-    cp.testing.assert_allclose(state.r, other.r, atol=2e-7, rtol=0)
-    cp.testing.assert_allclose(state.p, other.p, atol=2e-4, rtol=0)
+    cp.testing.assert_allclose(state.local.r, other.local.r, atol=2e-7, rtol=0)
+    cp.testing.assert_allclose(state.local.p, other.local.p, atol=2e-4, rtol=0)

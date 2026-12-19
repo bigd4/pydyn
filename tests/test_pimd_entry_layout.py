@@ -1,4 +1,5 @@
 """Ring-polymer layout and mass checks at live state boundaries."""
+from operator import attrgetter
 from types import SimpleNamespace
 
 import cupy as cp
@@ -27,21 +28,21 @@ from tests.test_pimd_thermal_observables import DT_PS, _pimd_driver
 def test_invalid_bead_shape_does_not_rewrite_centroids(write, name, layout):
     state, ext = _make_system(4)
     setattr(ext, name, np.zeros(layout))
-    original = (state.r, state.p, ext.bead_r, ext.bead_p)
+    original = (state.local.r, state.local.p, ext.bead_r, ext.bead_p)
     with pytest.raises(ValueError, match=name):
         if write == "sync_from_beads":
             ext.sync_from_beads(state)
         else:
-            ext.broadcast_centroid(state, p=state.p)
-    assert all(a is b for a, b in zip(original, (state.r, state.p, ext.bead_r, ext.bead_p)))
+            ext.broadcast_centroid(state, p=state.local.p)
+    assert all(a is b for a, b in zip(original, (state.local.r, state.local.p, ext.bead_r, ext.bead_p)))
 
 
 def test_wrong_second_broadcast_target_leaves_both_bead_fields_intact():
     state, ext = _make_system(4)
-    original = (state.r, state.p, ext.bead_r, ext.bead_p)
+    original = (state.local.r, state.local.p, ext.bead_r, ext.bead_p)
     with pytest.raises(ValueError, match="centroid p"):
-        ext.broadcast_centroid(state, r=state.r + 3, p=state.p[:1])
-    assert all(a is b for a, b in zip(original, (state.r, state.p, ext.bead_r, ext.bead_p)))
+        ext.broadcast_centroid(state, r=state.local.r + 3, p=state.local.p[:1])
+    assert all(a is b for a, b in zip(original, (state.local.r, state.local.p, ext.bead_r, ext.bead_p)))
 
 
 @pytest.mark.parametrize("edit,error", [
@@ -54,7 +55,7 @@ def test_step_refuses_invalid_live_ring_before_force_or_noise(edit, error, entry
     sim.initialize()
     ensemble, beads = sim.ensemble, sim.state.ring_polymer
     provider = ensemble.force_evaluator._evaluator
-    original = (sim.state.r, sim.state.p, sim.state.box)
+    original = (sim.state.local.r, sim.state.local.p, sim.state.box)
     hook_calls = []
 
     def mutate():
@@ -89,7 +90,7 @@ def test_step_refuses_invalid_live_ring_before_force_or_noise(edit, error, entry
             sim.step()
     assert hook_calls == ([True] if "hook_edit" in entry else [])
     assert (ensemble.thermostat.draws, provider.calls, sim.step_count) == (0, 0, 0)
-    assert all(a is b for a, b in zip(original, (sim.state.r, sim.state.p, sim.state.box)))
+    assert all(a is b for a, b in zip(original, (sim.state.local.r, sim.state.local.p, sim.state.box)))
 
 
 @pytest.mark.parametrize("prepared", [False, True])
@@ -106,15 +107,15 @@ def test_driver_projects_only_the_centroid_on_initialization_and_step(prepared, 
     else:
         sim.initialize()
     beads = sim.state.ring_polymer
-    np.testing.assert_allclose(sim.state.p.sum(axis=0), 0, atol=2e-14)
+    np.testing.assert_allclose(sim.state.local.p.sum(axis=0), 0, atol=2e-14)
     np.testing.assert_allclose(
-        beads.bead_p - sim.state.p,
-        control.state.ring_polymer.bead_p - control.state.p,
+        beads.bead_p - sim.state.local.p,
+        control.state.ring_polymer.bead_p - control.state.local.p,
         atol=1e-13,
     )
     box = sim.state.box.copy()
     sim.run(2)
-    np.testing.assert_allclose(sim.state.p.sum(axis=0), 0, atol=2e-14)
+    np.testing.assert_allclose(sim.state.local.p.sum(axis=0), 0, atol=2e-14)
     assert beads.centroid_mismatch(sim.state) == (0, 0)
     np.testing.assert_array_equal(sim.state.box, box)
 
@@ -163,19 +164,19 @@ def test_mtk_initializes_p_only_ring_before_binding_piston(ensemble_type, root):
             assert not state.has_extension("mttk_barostat")
             assert ring.bead_r is ring.bead_p is None
             assert sim.step_count == 0 and sim.time == 0
-            for name in ("r", "p", "box"):
-                cp.testing.assert_array_equal(getattr(state, name), getattr(before, name))
+            for name in ("local.r", "local.p", "box"):
+                cp.testing.assert_array_equal(attrgetter(name)(state), attrgetter(name)(before))
             sim.initializer.append(RingPolymerInitializer())
 
         sim.initialize()
-        assert ring.bead_r.shape == ring.bead_p.shape == (4, state.N, 3)
+        assert ring.bead_r.shape == ring.bead_p.shape == (4, state.local.n_owned, 3)
         assert state.has_extension("mttk_barostat")
         frames = []
         for step in range(3):
             if step:
                 sim.run(1)
             assert sim.step_count == step and sim.time == step * sim.dt
-            frames.extend(a.copy() for a in (state.r, state.p, state.box, ring.bead_r, ring.bead_p))
+            frames.extend(a.copy() for a in (state.local.r, state.local.p, state.box, ring.bead_r, ring.bead_p))
         if ensemble_type is PIMDMTKNPT and root is not None:
             assert sim.ensemble.thermostat.draws == 4
         return frames, cp.random.standard_normal(8)
@@ -208,7 +209,7 @@ def test_mtk_log_open_failure_after_bead_initialization_locks_trajectory(tmp_pat
 @pytest.mark.skipif(not cp.is_available(), reason="requires a CUDA device")
 def test_mtk_refuses_prefilled_beads_for_a_different_atom_count():
     state = gas_state()
-    assert state.N == 4
+    assert state.local.n_owned == 4
     state.register_extension(RingPolymerExtension(
         bead_r=cp.zeros((4, 1, 3)), bead_p=cp.zeros((4, 1, 3)),
     ))
