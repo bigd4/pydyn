@@ -23,6 +23,9 @@ class StateField:
     version: int = 1
     owner: str = "state"
     aliases: tuple[str, ...] = ()
+    host_metadata: bool = False
+    match_on_restore: bool = False
+    layout_if_absent: "StateField | None" = None
 
     @property
     def atom_axis(self) -> int | None:
@@ -32,33 +35,48 @@ class StateField:
     def path(self) -> str:
         return f"local.{self.name}" if self.owner == "state.local" else self.name
 
+    def resolve_owner(self, state):
+        """Resolve again after a layout change, even for the same State handle."""
+        return state.local if self.owner == "state.local" else state
+
     def read(self, state):
         """Borrow the current value, including None before initialization."""
-        owner = state.local if self.owner == "state.local" else state
-        return getattr(owner, self.name)
+        return getattr(self.resolve_owner(state), self.name)
+
+    def restore_layout(self, state):
+        """Find the array supplying the expected shape, dtype and device."""
+        value = self.read(state)
+        if value is None and self.layout_if_absent is not None:
+            return self.layout_if_absent.read(state)
+        return value
 
 
 # Keep the driver NPZ field order. Only the integration branch retains
 # top-level aliases. The single-GPU count is reconstructed from the layout.
+_POSITION = StateField("atom.position", "r", "angstrom", ("atom", "cartesian"),
+                       geometry=True, owner="state.local", aliases=("r",))
 CORE_FIELDS = (
-    StateField("atom.position", "r", "angstrom", ("atom", "cartesian"), geometry=True,
-               owner="state.local", aliases=("r",)),
+    _POSITION,
     StateField("atom.momentum", "p", "amu*angstrom/ps", ("atom", "cartesian"),
-               owner="state.local", aliases=("p",)),
+               owner="state.local", aliases=("p",), layout_if_absent=_POSITION),
     StateField("atom.mass", "m", "amu", ("atom",),
-               owner="state.local", aliases=("m",)),
+               owner="state.local", aliases=("m",), match_on_restore=True),
     StateField("atom.atomic_number", "atomic_number", "1", ("atom",), geometry=True,
-               owner="state.local", aliases=("atomic_number",)),
+               owner="state.local", aliases=("atomic_number",), match_on_restore=True),
     StateField("system.cell", "box", "angstrom", ("cell_vector", "cartesian"), geometry=True),
-    StateField("system.periodicity", "pbc", "1", ("cell_vector",), geometry=True),
+    StateField("system.periodicity", "pbc", "1", ("cell_vector",), geometry=True,
+               host_metadata=True, match_on_restore=True),
     StateField("system.atom_count", "n_global", "1", (), persistent=False, aliases=("N",)),
 )
 PERSISTENT_FIELDS = tuple(field for field in CORE_FIELDS if field.persistent)
+RESIDENT_FIELDS = tuple(field for field in PERSISTENT_FIELDS if not field.host_metadata)
 GEOMETRY_FIELDS = frozenset(field.name for field in CORE_FIELDS if field.geometry)
 # Existing operators and providers use short dependency names until P07a4.
 # Map only the declared spellings so that unknown paths stay conservative.
-CACHE_ALIASES = {field.path: field.aliases[0] for field in CORE_FIELDS if field.aliases}
-CACHE_ROOTS = frozenset(CACHE_ALIASES.get(field.path, field.name) for field in CORE_FIELDS)
+CACHE_FIELDS = {key: field for field in CORE_FIELDS for key in (field.path, *field.aliases)}
+CACHE_ALIASES = {key: field.aliases[0] if field.aliases else field.name
+                 for key, field in CACHE_FIELDS.items()}
+CACHE_ROOTS = frozenset(CACHE_ALIASES.values())
 
 
 def extension_owners(state):

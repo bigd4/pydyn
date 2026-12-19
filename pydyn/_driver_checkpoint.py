@@ -89,49 +89,50 @@ def extension_slots(state):
 
 
 def core_payload(state):
-    fields = {field.name: copy_payload(field.read(state)) for field in PERSISTENT_FIELDS}
-    if fields["pbc"] is not None:
-        fields["pbc"] = np.asarray(fields["pbc"])
+    fields = {}
+    for field in PERSISTENT_FIELDS:
+        value = copy_payload(field.read(state))
+        if field.host_metadata and value is not None:
+            value = np.asarray(value)
+        fields[field.name] = value
     return fields
 
 
 def validate_core(state, saved):
-    """Check species, mass, boundary conditions, shapes and dtype before writes."""
+    """Validate the entire layout before staging and return target devices."""
     import cupy as cp
 
     if set(saved) != set(_CORE_FIELDS):
         raise ValueError("Checkpoint core State fields differ")
-    for name in _CORE_FIELDS:
-        expected = getattr(state, name)
+    devices = {}
+    for field in PERSISTENT_FIELDS:
+        name = field.name
         data = saved[name]
-        if expected is None and data is None:
+        if data is None and field.read(state) is None:
             continue
-        # Initializers may populate atomic momenta on first startup.
-        if name == "p" and expected is None and data is not None:
-            expected = state.r
-        if name == "pbc" and expected is not None and not isinstance(expected, cp.ndarray):
+        expected = field.restore_layout(state)
+        if isinstance(expected, cp.ndarray):
+            devices[name] = expected.device
+        elif field.host_metadata and expected is not None:
             expected = np.asarray(expected)
         if (not isinstance(data, np.ndarray) or expected is None
                 or expected.shape != data.shape or expected.dtype != data.dtype):
             raise ValueError(f"Checkpoint State.{name} layout differs")
-        if name in ("m", "atomic_number", "pbc"):
+        if field.match_on_restore:
             require_match(data, copy_payload(expected), f"State.{name}")
         if not np.isfinite(data).all():
             raise ValueError(f"Nonfinite checkpoint State.{name}")
+    return devices
 
 
 def stage_core(state, saved):
     import cupy as cp
 
-    validate_core(state, saved)
+    devices = validate_core(state, saved)
     result = dict(saved)
-    for name, data in saved.items():
-        expected = getattr(state, name)
-        if name == "p" and expected is None:
-            expected = state.r
-        if data is not None and isinstance(expected, cp.ndarray):
-            with expected.device:
-                result[name] = cp.asarray(data)
+    for name, device in devices.items():
+        with device:
+            result[name] = cp.asarray(saved[name])
     return result
 
 

@@ -4,12 +4,14 @@ import json
 
 import cupy as cp
 import numpy as np
+import pytest
 
 from pydyn._state_fields import CORE_FIELDS, extension_owners
 from pydyn.forces.cache import GEOMETRY_FIELDS, fields_intersect, normalize_fields
 from pydyn.forces.properties import FORCES
 from pydyn.state import SpinExtension
 from tests.checkpoint_workers.dynamics import make
+from tests.test_cache_mutations import make_sim
 from tests.test_checkpoint_frame import make_emt_driver
 from tests.test_force_cache import CountingForceModel
 from tests.test_native_chains import native, simulation
@@ -180,6 +182,41 @@ def test_geometry_dependencies_follow_coordinate_replacement(mock_state):
     model.compute(mock_state, None, [FORCES])
     assert len(model.calls) == 2
     cp.testing.assert_array_equal(model.results[FORCES], -mock_state.r)
+
+
+@pytest.mark.parametrize("position", ["r", "local.r"])
+def test_cache_reuse_and_refresh_after_external_edits(mock_state, position):
+    """The provider and optimized Verlet must see the same edits across runs.
+    分段运行间的编辑须同时通知提供者和优化 Verlet。
+    """
+    sim, model = make_sim(mock_state, True, [])
+    model.cache_state_fields = frozenset({position, "box", "atomic_number", "pbc"})
+    control, _ = make_sim(mock_state.copy(), False, [])
+    sim.run(1)
+    control.run(1)
+    assert len(model.calls) == 2
+
+    # The last force is still valid when only the momenta change.
+    sim.state.local.p = sim.state.local.p * 0.95
+    sim.invalidate_caches({"local.p"})
+    control.state.local.p *= 0.95
+    sim.run(1)
+    control.run(1)
+    assert len(model.calls) == 3
+    _compare(sim.state, control.state)
+
+    # Notify with the opposite spelling, then with an unrecognized name.
+    for name in ("r" if position == "local.r" else "local.r", "local.positions"):
+        sim.state.local.r = sim.state.local.r.copy()
+        sim.state.local.r[1, 0] += 0.01
+        sim.invalidate_caches({name})
+        control.state.local.r[1, 0] += 0.01
+        control.invalidate_caches()
+        count = len(model.calls)
+        sim.run(1)
+        control.run(1)
+        assert len(model.calls) == count + 2
+        _compare(sim.state, control.state)
 
 
 def test_extension_slots_follow_public_registration_changes(mock_state):
