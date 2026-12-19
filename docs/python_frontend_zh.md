@@ -112,6 +112,7 @@ observer 是完成步边界，不是任意半步插入点。改变积分算法�
 |---|---|
 | `sim.run(nsteps)`，未准备 | 通用 Python 路径 |
 | `sim.prepare()` | `backend="auto"`，准备可用分派与局部优化 |
+| `sim.prepare(backend="checked")` | 调试时按顺序调用原始算子，跳过请求前瞻和执行优化 |
 | `sim.prepare(backend="device")` | 请求可用的常驻设备／原生路径，以报告为准 |
 | `sim.step()` | 完成一步及其 updater、提交和 observer |
 | `sim.prepare(optimize=False)` | 在未锁定的模拟上清除计划，保留当前轨迹状态 |

@@ -48,6 +48,15 @@ being tightened.
 
 After constructing a `Simulation`, call `sim.prepare()` to enable instance-local operator dispatch and supported NPT/thermostat CUDA fragments. `sim.prepare(backend="device")` requests the experimental resident operator loop; the returned report distinguishes complete `resident` execution, `hybrid` execution with checked Python boundaries, and `fallback`. The default `auto` backend retains the prepared Python/CuPy path. `sim.prepare(optimize=False)` clears a plan. Preparation uses independent warmup arrays and does not advance an initialized trajectory.
 
+For a debugging reference, call `sim.prepare(backend="checked")` before
+`sim.run(nsteps)`. The driver calls the original operators in order without
+property lookahead, generated dispatch, fusion or graph capture. A custom
+whole-step method runs once and controls its own internals. Models keep
+their selected force backend and exact cache checks. Clearing the plan
+with `sim.prepare(False)` restores ordinary execution, which can combine
+property requests. After restoring a checkpoint, select `checked` again
+if needed.
+
 The device route requires the optional native extension, a compatible CUDA/Torch build, supported built-in operators and providers, and FP64 device storage. Plain NEP runs do not load the sampling package. Unsupported custom operations keep explicit checked Python execution. Check the report and compare full steps against the ordinary path before interpreting speed measurements; native graph submissions are not kernel counts. Plans and graph pointers are not checkpoints, so prepare again after restoring a simulation.
 
 Operators may own different force evaluators without an ensemble-level evaluator. Hybrid device execution preserves these routes. Full resident execution currently requires one distinct operator evaluator; zero or multiple evaluators produce an explicit resident fallback reason, while a supported hybrid/Python route can still run.
@@ -825,8 +834,9 @@ it. A missing target raises `ValueError` before the next step changes state.
 A new constant target uses the cell at the start of that step as its reference.
 Particle and piston momenta and thermostat chains continue from their current values. A change
 confined to the uncontrolled z target leaves the pressure stage intact.
-When a prepared plan is released at a pressure change, integration continues
-with ordinary stepping. Calling `sim.prepare(backend="device")` immediately
+If a pressure change releases an `auto` or `device` plan, integration continues
+with ordinary stepping. An explicit `checked` plan is rebuilt for the new
+pressure stage. Calling `sim.prepare(backend="device")` immediately
 after setting the target binds the new load to the current cell before
 preparing device execution. The simulation clock stays at the step boundary.
 

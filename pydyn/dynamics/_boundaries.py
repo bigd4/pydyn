@@ -31,11 +31,15 @@ class Reduction(NamedTuple):
     substeps: int = 1
 
 
-def operator_reductions(ensemble, context):
+def operator_reductions(ensemble, context, *, program=None):
     """Repeat all listed inputs at every substep, even for a reused operator."""
     if getattr_static(ensemble, "step", None) is not base._ORIGINAL_STEP:
         return
-    for i, (op, _) in enumerate(ensemble.op_list):
+    if program is None:
+        source = ((i, op) for i, (op, _) in enumerate(ensemble.op_list))
+    else:
+        source = ((item.source_index, item.operator) for item in program)
+    for i, op in source:
         cls = type(op)
         if cls is nph._NPHBarostatOp:
             parent = nhc.MTTKNPTBarostatOp

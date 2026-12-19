@@ -1,16 +1,24 @@
 """Base classes for molecular dynamics integration schemes.
 分子动力学积分方案的基础类。
 """
-from typing import Optional, Any
+from collections.abc import Mapping
 from contextlib import ExitStack
+from contextvars import ContextVar
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Optional, Any
 
-from ...forces.planning import compile_force_plan, plan_signature
+from ...forces.planning import OperatorEffects, compile_force_plan, operator_effects, plan_signature
 from ..._state_fields import effect_ids, effect_names
 from ...constants import Constants
 from ...forces.properties import FORCES
 
 
 _HOOK_GEOMETRY = frozenset(("r", "box"))
+_NO_REQUESTS = MappingProxyType({})
+# An opaque step (including PIMD) may explicitly delegate to Ensemble.step.
+# Scope the policy to that invocation, leaving its arguments untouched.
+_CHECKED_OVERRIDE = ContextVar("pydyn_checked_override", default=None)
 
 
 def geometry_changes(modifies):
@@ -19,6 +27,38 @@ def geometry_changes(modifies):
     if names is None:
         return _HOOK_GEOMETRY
     return _HOOK_GEOMETRY.intersection(names)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _Operation:
+    """One occurrence. The operator consumes its own request during apply()."""
+
+    source_index: int
+    operator: object
+    scale: float
+    effects: OperatorEffects
+    geometry: frozenset[str]
+    requests: Mapping
+
+
+def _operator_program(op_list, *, lookahead):
+    """Bind the declared order and effects without resolving any live values."""
+    source = tuple(op_list)
+    effects = tuple(operator_effects(op) for op, _ in source)
+    planned = compile_force_plan(source, effects=effects) if lookahead else None
+    return tuple(
+        _Operation(i, op, scale, effects[i], geometry_changes(effects[i].writes),
+                   planned[i].requests if planned is not None else _NO_REQUESTS)
+        for i, (op, scale) in enumerate(source)
+    )
+
+
+def _apply_constraints(state, context, validate=None):
+    """The final operation uses this substep's resolved constraints."""
+    for constraint in context.constraints:
+        constraint.apply(state, context)
+        if validate is not None:
+            validate()
 
 
 class Ensemble:
@@ -84,24 +124,27 @@ class Ensemble:
             context: Simulation context. / 模拟环境。
             dt: Timestep in picoseconds. / 时间步（皮秒）。
         """
+        lookahead = _CHECKED_OVERRIDE.get() is not self
         signature = plan_signature(self.op_list)
-        if getattr(self, "_force_plan_signature", None) != signature:
-            self._force_plan = compile_force_plan(self.op_list)
-            self._force_plan_signature = signature
-        for (op, ts), planned in zip(self.op_list, self._force_plan):
-            with ExitStack() as scopes:
-                for evaluator, requests in planned.requests.items():
-                    scopes.enter_context(evaluator.planned_requests(state, requests))
-                op.apply(state, context, dt * ts)
-            if hooks:
-                geometry = geometry_changes(getattr(op, "modifies", None))
-                if geometry:
-                    for hook in hooks:
-                        callback = getattr(hook, "geometry_changed", None)
-                        if callback is not None:
-                            callback(state, context, geometry)
-        for constraint in context.constraints:
-            constraint.apply(state, context)
+        if (getattr(self, "_program_signature", None) != signature
+                or self._program_lookahead != lookahead):
+            self._program = _operator_program(self.op_list, lookahead=lookahead)
+            self._program_signature = signature
+            self._program_lookahead = lookahead
+        for item in self._program:
+            if item.requests:
+                with ExitStack() as scopes:
+                    for evaluator, requests in item.requests.items():
+                        scopes.enter_context(evaluator.planned_requests(state, requests))
+                    item.operator.apply(state, context, dt * item.scale)
+            else:
+                item.operator.apply(state, context, dt * item.scale)
+            if hooks and item.geometry:
+                for hook in hooks:
+                    callback = getattr(hook, "geometry_changed", None)
+                    if callback is not None:
+                        callback(state, context, item.geometry)
+        _apply_constraints(state, context)
 
     def get_conserved_energy(self, state: Any, context: Any) -> Optional[float]:
         """Compute conserved energy quantity for this ensemble (optional).
