@@ -9,6 +9,7 @@ from ...constants import Constants
 from ...forces.properties import POTENTIAL_ENERGY
 from .barostat import active_stress_is_static
 from .barostat_work import external_work_energy, validate_pressure_binding
+from .base import _CONTRACT
 from .nhc import MTTKNPTBarostatOp
 from .npt import (
     BoxMomentumOp,
@@ -50,6 +51,13 @@ class _NPHBarostatOp(MTTKNPTBarostatOp):
     def apply(self, state, context, dt):
         self.check_entry(state, context)
         super().apply(state, context, dt)
+
+
+# Inspect the NPH chain without registering it for native NPT lowering.
+_NPH_BOUNDARY_ORIGINALS = {
+    name: getattr(_NPHBarostatOp, name)
+    for name in (*_CONTRACT, "check_entry", "_integrate_step", "_integrate_p_xi_j")
+}
 
 
 class MTTKNPH(_MTTKPressureEnsemble):

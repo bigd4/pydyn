@@ -413,6 +413,24 @@ python examples/spin/llg-vse2/run.py 300 --steps 20
 
 ## Core Concepts
 
+### Execution scope
+
+`Simulation`, `MonteCarlo` and `Minimization` take the keyword-only argument
+`execution_scope="single_gpu"`. This is the default and the only supported
+value. Existing single-GPU scripts need no changes. The constructor rejects
+`"partitioned"` and unknown scopes before changing the trajectory. Making
+more GPUs visible does not join independent runs or set up communication.
+
+The read-only `driver.execution_scope` stays fixed across direct steps, runs
+and restore. In MD, `sim.prepare()["execution_scope"]` reports the same scope
+for either backend, including fallback. Clearing the plan with
+`sim.prepare(optimize=False)` also reports and preserves it.
+
+Custom components must also work with the full system on one GPU.
+They need no separate scope declaration. If you change observer registrations
+or force provider routes after preparing MD, call `sim.prepare()` again
+before continuing.
+
 ### State
 
 Read and write the atoms owned by this GPU through `state.local`. The cell
@@ -709,6 +727,7 @@ sim = Simulation(
     dt=0.001,
     initializer=[MaxwellBoltzmannDistribution(300.0)],
     ensemble=ensemble,
+    execution_scope="single_gpu",
 )
 sim.run(10000)
 sim.finalize()
@@ -1673,6 +1692,10 @@ A supported driver saves its completed state to one `.npz` file. The move to
 `state.local` keeps the core field names and units in driver NPZ v1 and v2.
 The driver uses v2 when saving physical model history and v1 otherwise.
 Offline frame names such as `frame.positions` and `frame.momenta` are unchanged.
+
+Driver checkpoints record `execution_scope`. Older v1 and v2 files without
+this field imply `"single_gpu"`. Restore rejects a scope mismatch before
+applying saved state.
 
 To roll back, use the previous PyDyn version with its matching script and
 last trusted checkpoint. Keep that file separate when trying the new version.

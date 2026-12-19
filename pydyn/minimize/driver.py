@@ -5,7 +5,7 @@
 from typing import List, Optional, Any
 import cupy as cp
 
-from .._driver_checkpoint import CheckpointDriver
+from .._driver_checkpoint import SINGLE_GPU, CheckpointDriver
 from ..observers import finalize_observers, initialize_observers, notify_observers
 from ..protocols import DOFAdapterLike, ForceEvaluatorLike, ObserverCallable, OptimizerLike
 
@@ -67,6 +67,8 @@ class Minimization(CheckpointDriver):
         force_evaluator: ForceEvaluatorLike,
         context: Any,
         observers: Optional[List[ObserverCallable]] = None,
+        *,
+        execution_scope: str = SINGLE_GPU,
     ) -> None:
         """
         Args:
@@ -79,7 +81,10 @@ class Minimization(CheckpointDriver):
             observers: Optional list of observer objects (compatible with
                 pydyn.observers.Observer) invoked after each step.
                 / 每步之后调用的观察者对象列表（兼容 pydyn.observers.Observer）。
+            execution_scope: Trajectory layout, currently only ``"single_gpu"``.
+                / 轨迹执行范围，当前仅支持单 GPU。
         """
+        super().__init__(execution_scope=execution_scope)
         self.adapter = adapter
         self.optimizer = optimizer
         self.force_evaluator = force_evaluator

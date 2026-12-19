@@ -16,6 +16,8 @@ from .checkpoint import (
     _decode, _encode, _read_driver_metadata, copy_payload,
 )
 
+SINGLE_GPU = "single_gpu"
+
 
 def typename(obj):
     return type(obj).__module__ + "." + type(obj).__qualname__
@@ -142,6 +144,7 @@ def _write(path, payload, validate):
     schema = _MODEL_STATE_SCHEMA if "force_models" in payload else _DRIVER_SCHEMA
     meta = {"schema": schema, "units": _DRIVER_UNITS,
             "driver": payload.pop("driver"), "step": payload.pop("step"),
+            "execution_scope": payload.pop("execution_scope"),
             "data": _encode(copy_payload(payload), arrays)}
     arrays["metadata"] = np.frombuffer(json.dumps(meta, allow_nan=False).encode("utf8"), np.uint8)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -178,6 +181,17 @@ class CheckpointDriver:
     _pending_checkpoints = None
     _checkpoint_interval = None
     _output_segments = None
+
+    def __init__(self, *, execution_scope=SINGLE_GPU):
+        # Every supported component operates on a complete system on one GPU.
+        if not isinstance(execution_scope, str) or execution_scope != SINGLE_GPU:
+            raise ValueError(f"Unsupported execution_scope {execution_scope!r}. Only {SINGLE_GPU!r} is available")
+        self._execution_scope = SINGLE_GPU
+
+    @property
+    def execution_scope(self) -> str:
+        """The execution scope bound at construction, also used on restore."""
+        return self._execution_scope
 
     def _mark_failed(self, error):
         """Lock first, then give each registered hook one error notification."""
@@ -273,7 +287,7 @@ class CheckpointDriver:
         with capture_models() as models:
             configuration = adapter.configuration(self)
         payload = {"driver": typename(self), "step": self.step_count,
-                   "configuration": configuration,
+                   "execution_scope": self.execution_scope, "configuration": configuration,
                    "state": core_payload(self.state), "progress": adapter.collect(self),
                    "callbacks": layout, "callback_state": callback_state}
         model_records = collect_model_state(
@@ -299,6 +313,9 @@ class CheckpointDriver:
         with np.load(path, allow_pickle=False) as arrays:
             meta = _read_driver_metadata(arrays)
             require_match(meta["driver"], typename(self), "driver")
+            # Earlier driver files described complete systems on one GPU.
+            require_match(meta.get("execution_scope", SINGLE_GPU), self.execution_scope,
+                          "execution_scope")
             step = meta["step"]
             payload = _decode(meta["data"], arrays)
         adapter = self._checkpoint_adapter()

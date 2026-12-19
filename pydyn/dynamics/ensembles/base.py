@@ -253,6 +253,7 @@ class MomentumOp(Operator):
 
 # Snapshot the original, immutable declarations alongside the implementation.
 # Only the exact built-ins listed by their defining modules are eligible.
+_ORIGINAL_STEP = Ensemble.step
 _CONTRACT = ("apply", "reads", "modifies", "required_properties", "required_extensions", "planning_mode")
 _ORIGINAL_OPERATORS = {}
 

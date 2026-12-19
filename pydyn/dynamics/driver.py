@@ -12,7 +12,7 @@ from operator import index
 import time
 
 from .hooks import StepCandidate
-from .._driver_checkpoint import CheckpointDriver
+from .._driver_checkpoint import SINGLE_GPU, CheckpointDriver
 from ..forces._validation import validate_provider_neighbors
 from ..forces.cache import normalize_fields
 from ..forces.planning import operator_effects
@@ -68,6 +68,7 @@ class Simulation(CheckpointDriver):
         hooks: Optional[List[Any]] = None,
         *,
         trajectory_seed: Optional[int] = None,
+        execution_scope: str = SINGLE_GPU,
     ) -> None:
         """Initialize a molecular dynamics simulation.
         初始化分子动力学模拟。
@@ -90,7 +91,10 @@ class Simulation(CheckpointDriver):
             trajectory_seed: Nonnegative integer for independent PIMD startup and
                 PILE noise streams. Explicit component RNGs and seeds take precedence.
                 / PIMD 初始化和 PILE 噪声的非负整数根种子，组件显式设置优先。
+            execution_scope: Trajectory layout, currently only ``"single_gpu"``.
+                / 轨迹执行范围，当前仅支持单 GPU。
         """
+        super().__init__(execution_scope=execution_scope)
         if trajectory_seed is not None:
             if isinstance(trajectory_seed, bool) or not isinstance(trajectory_seed, Integral):
                 raise TypeError("trajectory_seed must be a nonnegative integer")
@@ -400,6 +404,7 @@ class Simulation(CheckpointDriver):
                 "optimized": [],
                 "fallbacks": [],
                 "backend": "generic",
+                "execution_scope": self.execution_scope,
                 "captured": [],
                 "operator_compilation": [],
                 "execution_type": "fallback",
@@ -443,6 +448,7 @@ class Simulation(CheckpointDriver):
             "optimized": list(plan.optimized),
             "fallbacks": list(plan.fallbacks),
             "backend": plan.backend,
+            "execution_scope": self.execution_scope,
             "execution_type": getattr(plan, "execution_type", "fallback"),
             "native_fragments": native_fragments,
             "python_boundaries": python_boundaries,
@@ -525,6 +531,7 @@ class Simulation(CheckpointDriver):
         self._observe()
 
     def _commit(self, candidate):
+        """Invalidate after each update, then commit history before publishing either clock."""
         for updater in self.updaters:
             try:
                 changed = updater.update(self.state, candidate)

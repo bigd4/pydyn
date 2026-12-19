@@ -397,6 +397,20 @@ observers, and structural protocols. `Simulation` advances physical time by
 Embedded MC composes through the updater protocol without requiring a common
 driver inheritance hierarchy.
 
+**Execution scope.** Each driver binds the keyword-only
+`execution_scope="single_gpu"` at construction. Reject `"partitioned"`
+and other unsupported values before trajectory writes. Keep
+`driver.execution_scope` read-only and independent of backend selection,
+fallback and plan clearing. Single-GPU execution needs no communication
+setup. Attribute reads never initiate collective operations.
+
+Every component must support the full system on one GPU. This includes
+wrapped components, observers added later, dynamically resolved constraints,
+temperature and pressure schedules, and replacement force providers.
+Only the driver selects the scope. Components have no scope declaration.
+Keep each interface's input and device checks. Call `prepare()` again
+after structural changes to a prepared MD plan.
+
 `MTTKBarostatExtension.static_external_work()` retains a function-local import
 of the dynamics external-work data type. State extensions remain in `state.py`,
 so this cross-subsystem type dependency remains explicit.
@@ -414,6 +428,19 @@ so this cross-subsystem type dependency remains explicit.
 7. Apply constraints.
 8. Initialize optional updaters.
 9. Invoke `on_initialize(sim)` and initialize observers.
+
+**Reductions and events.** Maxwell initialization rescales momenta using
+whole-system kinetic energy before constraint projection. Each removal of
+center-of-mass motion requires total momentum and mass. Preserve every
+occurrence of a repeated operator in `op_list`. Standard `MTTKNPT` applies
+the atomic thermostat twice per step. Each application has
+`tloop * len(FOURTH_ORDER_COEFFS)` substeps. Recompute kinetic energy from
+the current rounded momenta at each substep. Each of the two cell momentum
+updates uses the current configurational and kinetic virials. For each of
+the `ploop * len(FOURTH_ORDER_COEFFS)` substeps of a piston chain application,
+compute piston kinetic energy before and after scaling. Notify hooks
+of geometry changes before the next read. Treat a custom step override as
+one opaque call.
 
 At step `k`, `Simulation.step()` resolves the propagation conditions at `(k, t)`.
 After `before_step` and propagation, a frozen `pydyn.dynamics.StepCandidate`
@@ -1954,6 +1981,11 @@ driver-specific progress. Deserialize with `allow_pickle=False`. Paths to model
 weights and executable classes are resolved only by the caller's configured
 objects. Output configuration and requested run length are independent of the
 scientific signature.
+
+Store `execution_scope` in the driver NPZ metadata. Only a missing field
+in a supported v1 or v2 file defaults to `"single_gpu"`. Compare the saved
+scope with the bound scope before applying state or loading component history.
+Keep prepared plans out of the checkpoint.
 
 At a save boundary, close the temporary NPZ after flushing and syncing it.
 Read it through the restore decoder and validate the configuration, finite core

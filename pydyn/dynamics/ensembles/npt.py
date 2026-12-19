@@ -121,6 +121,8 @@ class BoxMomentumOp(Operator):
     气压调节器的晶胞动量更新算子。
     """
     planning_mode = "read_then_write"
+    # The provider supplies the whole virial at this occurrence.
+    _substep_reductions = (VIRIAL, "kinetic_virial")
     required_properties = (VIRIAL,)
     required_extensions = ("mttk_barostat",)
     reads = ("atom.momentum", "atom.mass", "system.cell", "mttk_barostat", "system.atom_count")

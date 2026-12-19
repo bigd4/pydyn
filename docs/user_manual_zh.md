@@ -405,6 +405,20 @@ python examples/spin/llg-vse2/run.py 300 --steps 20
 
 ## 核心概念
 
+### 执行范围
+
+`Simulation`、`MonteCarlo` 和 `Minimization` 都接受仅限关键字的参数
+`execution_scope="single_gpu"`。这是默认值，也是目前唯一支持的值。
+已有单卡脚本无需修改。若传入 `"partitioned"` 或未知范围，构造器会在修改轨迹前
+拒绝该配置。让多张 GPU 可见不会合并独立任务，也不会建立通信。
+
+直接步进、连续运行和恢复检查点时，只读属性 `driver.execution_scope` 均保持不变。
+在 MD 中，无论选择哪种后端或是否发生回退，`sim.prepare()["execution_scope"]`
+都报告相同的范围。用 `sim.prepare(optimize=False)` 清除计划时也会保留并报告该值。
+
+自定义组件也必须支持单卡上的完整体系，无需单独声明执行范围。
+准备 MD 计划后如更改观察器注册或力模型路由，请先重新调用 `sim.prepare()` 再继续运行。
+
 ### 状态
 
 通过 `state.local` 读写当前 GPU 拥有的原子数据。晶胞 `state.box`（Å）、
@@ -640,6 +654,7 @@ sim = Simulation(
     dt=0.001,
     initializer=[MaxwellBoltzmannDistribution(300.0)],
     ensemble=ensemble,
+    execution_scope="single_gpu",
 )
 sim.run(10000)
 sim.finalize()
@@ -1446,6 +1461,9 @@ checkpoint 不实例化任意类，也不保存 prepared plan。
 受支持的驱动器将已完成步的状态保存到一个 `.npz` 文件。迁移到 `state.local` 后，
 驱动器 NPZ v1 和 v2 的核心字段名和单位保持不变。存储物理模型历史时使用 v2，
 其余情况使用 v1。离线帧的 `frame.positions` 和 `frame.momenta` 等属性名也保持不变。
+
+驱动器检查点现在记录 `execution_scope`。旧版 v1 和 v2 文件若无此字段，视为
+`"single_gpu"`。若执行范围不匹配，恢复操作会在写入所存状态前报错。
 
 如需回退，请使用原 PyDyn 版本、配套脚本和该版本最后一份可信存档。
 试用新版本时请单独保留这份存档。
