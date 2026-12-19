@@ -5,7 +5,7 @@ Reference: https://www.lammps.org/workshops/Aug17/pdf/tranchida.pdf
 """
 
 import cupy as cp
-from .base import Ensemble, Operator
+from .base import Ensemble, Operator, _compiler_originals
 from ...constants import Constants
 from ...forces.properties import SPIN_TORQUES
 
@@ -46,6 +46,7 @@ class SIBSpinOp(Operator):
     """
     required_properties = (SPIN_TORQUES,)
     required_extensions = ("spin",)
+    reads = ("spin.vector", "spin.inv_magnitude")
     modifies = ("spin.vector",)
 
     def __init__(
@@ -148,10 +149,7 @@ class SpinLLG(Ensemble):
         ]
 
 
-_COMPILER_ORIGINALS = {
-    cls: (cls.apply, cls.modifies, cls.required_properties, cls.required_extensions, cls.planning_mode)
-    for cls in (SIBSpinOp,)
-}
+_compiler_originals(SIBSpinOp)
 
 _COMPILER_SIB_OMEGA = SIBSpinOp.calc_omega
 _COMPILER_SIB_TRANSFORM = sib_transform

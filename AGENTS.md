@@ -171,10 +171,21 @@
 - Use the [architecture specification](docs/architecture.md) for cross-module refactoring contracts. Cite affected section IDs in the tracking issue and PR. Keep the [Chinese specification](docs/architecture_zh.md) aligned when contracts change.
 - For P07 and distributed work, use `state.local` for owned atom fields and `state.local.n_owned` on one or more GPUs. Keep `state.n_global` and `state.box` global. Exclude model ghost slots from owned counts and avoid top-level atom aliases. Bind scope before initialization or restore. Preserve it through fallback and plan clearing. Keep single-GPU execution independent of communication setup.
 - Keep retired top-level State field names unavailable for assignment and extension registration. Resolve observer paths on the live owner. Short operator and force dependency keys and NPZ field names do not imply State attributes. Keep the driver's State handle stable. Reacquire fields and slices in each callback and after driving, preparation, clearing, restore or rebinding. Track atoms by ID across migration even at equal row counts.
+- Declare direct State reads and writes with the physical IDs in
+  `pydyn._state_fields`. Resolve compatible spellings through the same table.
+  Aggregate `reads` and `modifies` separately in first-use order. A single
+  unknown member makes that aggregate unknown and stops force lookahead.
+  Keep actual operator requests separate from evaluator ownership. Verify
+  original effect metadata as well as methods before native lowering.
 - Resolve operator writes through the shared field mapping before notifying
   geometry hooks in ordinary, prepared and hybrid execution. Notify position
   and cell changes at the original operator boundary. Unknown writes cover
   both fields, while an explicit empty set triggers no notification.
+- For single-GPU `ModelInput`, keep owned rows, centers, slots, active edges,
+  signed images and derivative rows distinct. Resolve repeated derivative
+  destinations by accumulation. Publish only independent owned forces and
+  global energy and virial after validation. Rebuild the view from current
+  inputs on each evaluation. Native providers keep their specialized paths.
 - Bind a new LocalAtoms container for each complete State layout, including checkpoint staging on a shallow copy and publication in MD, MC and FIRE. Never update atom fields via vars(state) or mutate the live local owner during preflight. Field replacement within a layout keeps its owned count. Keep box and pbc on State.
 - Keep the core State descriptions in `pydyn._state_fields` free of GPU imports and live values. Resolve fields on the current owner. Keep stable IDs distinct from access paths, derive NPZ field names and geometry dependencies from the declarations, and preserve the dimensionless-field omission in the current NPZ unit map. Group extension slots by object identity at boundaries only.
 - Derive core copies, restore checks and device placement, resident bindings and force dependencies from those descriptions. Copy each distinct extension once by identity, register its aliases in the original slot order and isolate mutable storage from the source. Bind each extension's arrays once. After a same-layout ASE import, reacquire the current local owner before device import or detach. Preserve flat model inputs and conservative unknown dependencies.

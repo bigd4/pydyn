@@ -2,6 +2,7 @@
 
 from importlib import import_module
 
+from ..forces.planning import operator_effects
 from .ensembles import __all__ as _ensemble_exports
 
 _LAZY_EXPORTS = {name: ".ensembles" for name in _ensemble_exports}
@@ -26,7 +27,7 @@ _LAZY_EXPORTS.update({
     "ESTIMATOR_KEYS": ".pimd",
 })
 
-__all__ = list(_LAZY_EXPORTS)
+__all__ = [*_LAZY_EXPORTS, "operator_effects"]
 
 
 def __getattr__(name):

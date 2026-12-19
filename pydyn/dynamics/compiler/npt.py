@@ -12,7 +12,6 @@ BAROSTAT, THERMOSTAT, DRIVE, MOMENTUM, POSITION, BOX, FORCE, GEOMETRY, POINTWISE
 _TYPES = {nhc.MTTKNPTBarostatOp: BAROSTAT, nhc.NoseHooverChainThermostatOp: THERMOSTAT,
           npt.BoxMomentumOp: DRIVE, npt.MomentumOp: MOMENTUM,
           npt.PositionOp: POSITION, npt.BoxOp: BOX}
-_ORIGINALS = {**npt._COMPILER_ORIGINALS, **nhc._COMPILER_ORIGINALS}
 _MOMENTUM_FORCES = npt._COMPILER_MOMENTUM_FORCES
 _NAMES = ('pressure_chain', 'thermostat', 'pressure_drive', 'momentum', 'position',
           'box', 'force_request', 'geometry_changed', 'pointwise',
@@ -88,8 +87,8 @@ def lower_program(sim):
             lowered.append(Instruction(kind, (i,), sim.dt*scale))
             continue
         if cls is nvt.BerendsenTemperatureOp:
-            if (function(op.apply), op.modifies, op.required_properties, op.required_extensions,
-                    op.planning_mode, op._MIN_SCALE, op._MAX_SCALE) != nvt._COMPILER_BERENDSEN:
+            if (not base.original_effects(op)
+                    or (op._MIN_SCALE, op._MAX_SCALE) != nvt._COMPILER_BERENDSEN):
                 return None, f'Operator {i}: overridden Berendsen implementation'
             from ..._validation import _validate_positive_real
             _validate_positive_real(op.t_tau, 't_tau')
@@ -98,8 +97,7 @@ def lower_program(sim):
             continue
         if cls not in _TYPES:
             return None, f'Operator {i}: no native NPT lowering for {cls.__name__}'
-        if (function(op.apply), op.modifies, op.required_properties,
-                op.required_extensions, op.planning_mode) != _ORIGINALS[cls]:
+        if not base.original_effects(op):
             return None, f'Operator {i}: overridden implementation or effect metadata'
         if hasattr(op, 'config') and op.config is not config:
             return None, f'Operator {i}: different barostat configuration'

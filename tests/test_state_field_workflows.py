@@ -159,6 +159,7 @@ def test_core_contract_matches_atomic_and_global_values(mock_state):
         assert field.path == ("local." + field.name if local else field.name)
         assert field.aliases == ()
         assert field.resolve_owner(mock_state) is (mock_state.local if local else mock_state)
+        assert normalize_fields({field.field_id}) == {field.name}
         assert normalize_fields({field.name}) == {field.name}
         assert normalize_fields({field.path}) == {field.name}
         assert fields_intersect({field.path}, {field.name})

@@ -80,8 +80,11 @@ def _state_values(state, fields):
     values = {'N': count}
     for path in sorted(fields):
         field = CACHE_FIELDS.get(path)
-        if field is not None and atoms is not state:
-            values[path] = field.read(state)
+        if field is not None:
+            # Flat providers have no LocalAtoms owner. Use their own row layout
+            # even when the dependency was declared using a physical field ID.
+            values[path] = (field.read(state) if atoms is not state
+                            else getattr(atoms, field.name))
             continue
         root, *parts = path.split('.')
         if getattr(state, 'has_extension', lambda name: False)(root):

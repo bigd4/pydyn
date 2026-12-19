@@ -3,7 +3,7 @@
 Canonical spin kick and drift operators for composing TSPIN integrators.
 """
 
-from .base import Ensemble, Operator
+from .base import Ensemble, Operator, _compiler_originals
 from .nhc import TSPINNoseHooverChainThermostatOp
 from ..._validation import _validate_positive_real
 from ...forces.properties import MAGNETIC_ENERGY, MAGNETIC_FORCES
@@ -15,6 +15,7 @@ class TSPINDriftOp(Operator):
     planning_mode = "read_then_write"
 
     required_extensions = ("spin",)
+    reads = ("spin.spins", "spin.momenta", "spin.inertias", "spin.active_mask")
     modifies = ("spin.spins",)
 
     def apply(self, state, context, dt):
@@ -31,6 +32,7 @@ class TSPINKickOp(Operator):
 
     required_properties = (MAGNETIC_FORCES,)
     required_extensions = ("spin",)
+    reads = ("spin.momenta", "spin.active_mask")
     modifies = ("spin.momenta",)
 
     def __init__(self, force_evaluator):
@@ -136,7 +138,4 @@ class TSPINNVT(Ensemble):
         )
 
 
-_COMPILER_ORIGINALS = {
-    cls: (cls.apply, cls.modifies, cls.required_properties, cls.required_extensions, cls.planning_mode)
-    for cls in (TSPINDriftOp, TSPINKickOp)
-}
+_compiler_originals(TSPINDriftOp, TSPINKickOp)

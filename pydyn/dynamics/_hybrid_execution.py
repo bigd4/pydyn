@@ -75,29 +75,24 @@ def native_reason(sim, op, coefficient, i):
     from .compiler.planner import lower
     from .compiler.registry import registration
     from ..state import SpinExtension, CanonicalSpinExtension
-    originals = {**npt._COMPILER_ORIGINALS, **nhc._COMPILER_ORIGINALS,
-                 **spin._COMPILER_ORIGINALS, **tspin._COMPILER_ORIGINALS}
     if type(coefficient) not in (int,float) or not math.isfinite(sim.dt*coefficient):
         return f'Operator {i}: unsupported time coefficient'
     cls = type(op)
     if cls in (base.PositionOp, base.MomentumOp, PointwiseOp) or registration(op) is not None:
         # Momentum's unknown provider is deliberately a checked boundary.
         if cls is base.MomentumOp:
-            from .compiler.planner import _MOMENTUM_APPLY, _MOMENTUM_FORCES
-            if (function(op.apply),function(op._apply_forces),op.modifies,op.required_properties,
-                op.required_extensions,op.planning_mode) != (_MOMENTUM_APPLY,_MOMENTUM_FORCES,('p',),(FORCES,),(),'read_then_write'):
+            from .compiler.planner import _MOMENTUM_FORCES
+            if not base.original_effects(op) or function(op._apply_forces) is not _MOMENTUM_FORCES:
                 return f'Operator {i}: overridden atomic momentum'
         elif lower(op)[0] is None:
             return f'Operator {i}: overridden pointwise semantics'
         return None
+    if not base.original_effects(op):
+        return f'Operator {i}: unknown or overridden numerical implementation'
     if cls is nvt.BerendsenTemperatureOp:
-        if (function(op.apply),op.modifies,op.required_properties,op.required_extensions,
-                op.planning_mode,op._MIN_SCALE,op._MAX_SCALE) != nvt._COMPILER_BERENDSEN:
+        if (op._MIN_SCALE, op._MAX_SCALE) != nvt._COMPILER_BERENDSEN:
             return f'Operator {i}: overridden Berendsen semantics'
         return None
-    if cls not in originals or (function(op.apply),op.modifies,op.required_properties,
-            op.required_extensions,op.planning_mode) != originals[cls]:
-        return f'Operator {i}: unknown or overridden numerical implementation'
     if cls is npt.MomentumOp and function(op._apply_forces) is not npt._COMPILER_MOMENTUM_FORCES:
         return f"Operator {i}: overridden NPT force application"
     if cls in nhc._NATIVE_CHAIN_ORIGINALS:

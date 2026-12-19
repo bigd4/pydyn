@@ -366,9 +366,24 @@ class TestProviderDependencies:
         with pytest.raises(ValueError, match="context fields"):
             BeadForceEvaluator(Contextual())
 
-    def test_rejects_non_geometry_state_field(self):
+    def test_physical_geometry_ids_preserve_bead_cache_lifetime(self):
+        class Geometric(FakeProvider):
+            cache_state_fields = frozenset({"atom.position", "system.cell",
+                                            "atom.atomic_number", "system.periodicity"})
+
+        state, extension = _make_state()
+        provider = Geometric()
+        evaluator = BeadForceEvaluator(provider)
+        first = evaluator.compute(state)
+        assert evaluator.compute(state) is first
+        extension.bead_r[0, 0, 0] += 0.01
+        assert evaluator.compute(state) is not first
+        assert provider.calls == 2 * P_BEADS
+
+    @pytest.mark.parametrize("momentum", ["p", "atom.momentum"])
+    def test_rejects_non_geometry_state_field(self, momentum):
         class MomentumDependent(FakeProvider):
-            cache_state_fields = frozenset({"r", "p"})
+            cache_state_fields = frozenset({"r", momentum})
 
         with pytest.raises(ValueError, match="cannot cover"):
             BeadForceEvaluator(MomentumDependent())

@@ -439,6 +439,51 @@ DPA4C 是限定版本的适配器，要求 Torch 2.11.0 / CUDA 12.8。升级时�
 以及 fresh/cache 等价性。元数据测试须可独立于该环境运行；未经真实模型执行验证
 不可放宽版本锁。
 
+### 单卡模型输入与结果范围
+
+Python 提供者可在每次调用 `compute()` 时构建只读的 `ModelInput`，
+按原有协议发布 `results`，无需修改积分器或原生循环。
+[周期弹簧提供者](../tests/test_model_view.py) 用四个归属原子、两个计能中心、
+六个依赖槽和十行力贡献表示五条有向边。其 `topology` 在当前设备上提供
+以下整数 CuPy 数组，索引从零开始。
+
+| 输入 | 含义 |
+| --- | --- |
+| `slot_owners` | 每个槽对应的归属原子行。多个槽可指向同一个原子。 |
+| `center_slots` | 每个计能中心对应的槽。归属原子不能重复。 |
+| `derivative_slots` | 每行力贡献对应的槽，按模型输出顺序排列。 |
+| `edge_centers`、`edge_slots` | 每条有效边的中心序号和邻居槽。 |
+| `images` | 形状为 `(n_edges, 3)` 的有符号整数像偏移，非周期方向为零。 |
+
+索引数组均为一维。同一原子对的不同周期像须保留，同一对归属原子在同一方向、
+同一周期像上最多出现一次。排除零像自环。坐标和晶胞使用 FP64 CuPy 数组，原子序数使用整数
+CuPy 数组。三个布尔周期性标志也可放在主机上。槽内坐标不含像偏移，
+`view.displacements` 给出以 Å 为单位的 `r_j + image @ box - r_i`。
+
+在下面的 `compute()` 片段中，提供者自行提供 `topology` 和求值函数
+`evaluate`。`raw_results` 只包含本次请求的键。
+
+```python
+from pydyn.forces import ModelInput, ResultScope
+
+view = ModelInput(state, **topology)
+raw_results = evaluate(view, properties)
+scope = ResultScope(forces="derivative", potential_energy="center", virial="center")
+self.results = view.resolve(raw_results, scope)
+```
+
+三项范围均须声明。结果使用同一设备上的 FP64 CuPy 数组。
+
+| 键 | 分项贡献 | 已归约结果 |
+| --- | --- | --- |
+| `FORCES`（eV/Å） | `"derivative"` 物理力 `(n_derivatives, 3)` | `"owned"` 归属原子力 `(n_owned, 3)` |
+| `POTENTIAL_ENERGY`（eV） | `"center"` 各中心能量 `(n_centers,)` | `"global"` 标量 `()` |
+| `VIRIAL`（eV） | `"center"` 各中心完整张量 `(n_centers, 3, 3)` | `"global"` 张量 `(3, 3)` |
+
+`resolve()` 在发布前按 `slot_owners[derivative_slots]` 累加带符号的力，
+并对各中心的贡献求和。返回的结果独立于模型原始缓冲区。求值后丢弃视图。
+评估器输出仍按借用处理，观察器保存历史时须复制数组。
+
 ### 可选加速力计算生命周期
 
 `ForceEvaluator.compute_fresh()` 优先使用 provider 的 fresh 方法，否则要求
@@ -466,9 +511,11 @@ DPA4C 开启时立即验证输出，不将尚未完成有限值检查的 batch �
 
 ### 算子需求规划与修改通知
 
-具体 op 类显式声明 `planning_mode = "read_then_write"` 才参与规划，保证
-`required_properties` 的所有读取先于 `modifies` 的所有写入，且只访问当前结构。
-规划器按 evaluator 和 provider 的实例组合逆向扫描，在输入不变区间合并请求。
+只有具体算子类显式声明 `planning_mode = "read_then_write"` 且
+`reads` 和 `modifies` 均已知，才允许属性预取。算子须在写入状态之前，
+对当前构型请求全部 `required_properties`。读取或写入范围未知时停止预取。
+规划器按求力评估器与提供者的实例组合逆向扫描，仅在提供者的输入仍有效且缓存
+支持精确复用时合并相容的请求。
 实际计算仍在原 op 的读取处发生，顺序和时间系数不变。普通执行遇到路由或声明
 变化会重新规划。准备执行后，即使将提供器替换为比较相等的实例，也需重新
 调用 `prepare()`。
@@ -495,39 +542,54 @@ offset 是 FP64 CuPy 数组，满足
 
 ## 系综与算子协议
 
-一个 `Ensemble` 通常是 `(operator, timestep_fraction)` 的有序列表。
-算子声明以下元数据：
+`Ensemble` 按 `op_list` 中的顺序执行各个 `(operator, timestep_fraction)`。
+用 `reads` 声明 `apply()` 直接读取的状态字段，用 `modifies` 声明可能写入的字段。
+原地更新的字段须同时列入两项。核心字段使用[物理标识](#state-核心字段)，
+扩展沿用 `spin.spins` 等名称。用 `required_extensions` 列出所需的扩展槽位。
+调用 `self.force_evaluator` 的算子另用 `required_properties` 声明求力请求。
+提供者自行声明其输入。
 
-- `required_properties`：`ForceEvaluator` 所需的力属性。
-- `required_extensions`：步进前所需的状态扩展。
-- `modifies`：算子修改的状态字段或扩展。
+读写声明各自独立。缺省或 `None` 表示未知，`()` 表示空集。
+`Ensemble.reads` 和 `Ensemble.modifies` 分别按首次出现的顺序返回去重后的字段元组。
+只要一个算子的某项声明未知，即使其他算子声明了字段，该项汇总结果仍为 `None`。
 
-只更新坐标的算子通过 `state.local.r` 写入时，可以声明
-`modifies = ("local.r",)` 或 `modifies = ("r",)`。在普通、预备和混合执行中，
-两种写法都会在更新后、下一个算子执行前，向 `geometry_changed` 传递 `{"r"}`。
-写入范围未知（`None`）时，同时通知 `r` 和 `box`。空元组表示没有写入。
-若在两次运行之间从外部修改坐标，请在修改后调用 `sim.invalidate_caches({"local.r"})`。
+迁移坐标更新算子时，仍通过 `state.local.r` 访问坐标，改用
+`modifies = ("atom.position",)` 声明写入。旧声明 `("local.r",)` 和 `("r",)`
+都解析为同一标识。普通、预备和混合执行在仅写入坐标后、下一个算子执行前，
+均以 `{"r"}` 调用一次 `geometry_changed`。写入 `system.cell` 时通知 `box`。
+写入范围未知时同时通知 `r` 和 `box`。只读算子须声明 `modifies = ()`，以免触发写入通知。
+在两次运行之间从外部修改坐标后，调用 `sim.invalidate_caches({"local.r"})`。
 
-最小算子：
+下面的算子直接读取动量，通过评估器取得力并更新动量。
 
 ```python
-from pydyn.dynamics import Operator
+from pydyn.constants import Constants
+from pydyn.dynamics import Operator, operator_effects
 from pydyn.forces.properties import FORCES
 
 
 class MyMomentumOp(Operator):
+    planning_mode = "read_then_write"
+    reads = ("atom.momentum",)
+    modifies = ("atom.momentum",)
     required_properties = (FORCES,)
-    modifies = ("p",)
 
     def __init__(self, force_evaluator):
         self.force_evaluator = force_evaluator
 
     def apply(self, state, context, dt):
         results = self.force_evaluator.compute(state, context, properties=[FORCES])
-        state.local.p += dt * results[FORCES]
+        state.local.p += dt * results[FORCES] * Constants.e_to_mv2
+
+
+effects = operator_effects(MyMomentumOp(force_evaluator))
+assert effects.reads == effects.writes == ("atom.momentum",)
+assert effects.force_evaluator is force_evaluator
+assert effects.required_properties == (FORCES,)
 ```
 
-最小系综：
+`operator_effects(op)` 返回规范化后的声明和算子使用的评估器实例，不触发求力。
+`force_evaluators()` 只声明归属。多个算子可以使用同一个评估器。
 
 ```python
 from pydyn.dynamics import Ensemble, PositionOp
@@ -541,10 +603,14 @@ class MyEnsemble(Ensemble):
             (PositionOp(), 1.0),
             (MyMomentumOp(force_evaluator), 0.5),
         ]
+
+
+ensemble = MyEnsemble(force_evaluator)
+assert ensemble.reads == ("atom.momentum", "atom.position", "atom.mass")
+assert ensemble.modifies == ("atom.momentum", "atom.position")
 ```
 
-`Simulation.initialize()` 会验证 `ensemble.required_properties` 和
-`ensemble.required_extensions`，因此元数据并非仅用于文档说明。
+`Simulation.initialize()` 检查所需扩展，并在各算子自己的求力路径上验证其请求的属性。
 
 ## 从 ASE 导入原子动量
 
@@ -582,9 +648,9 @@ amu·Å/ps。`CheckpointFrame.to_atoms()` 导出时除以同一因子。
 `state.n_global` 直接读取该计数。本地数组按归属原子数分配，全体系归一化使用原子总数。
 模型使用各自的中心数和输入槽数，边界副本不计入归属原子数。
 
-`CACHE_FIELDS` 和 `CACHE_ALIASES` 将依赖名和路径映射到同一字段。
-算子和力提供者仍可用 `"r"`、`"p"` 等短名称声明依赖。依赖原子总数时声明
-`"n_global"`，已移除的 `"N"` 不再参与映射。遇到未知修改仍保守失效。
+`CACHE_FIELDS` 和 `CACHE_ALIASES` 将物理标识、依赖名和路径映射到同一字段。
+仍可用 `"r"`、`"p"` 等短名称声明依赖。依赖原子总数时使用 `"system.atom_count"`。
+依赖名 `"n_global"` 仍然有效，已移除的 `"N"` 不再参与映射。遇到未知修改仍保守失效。
 `BeadView` 等扁平的模型输入保留自己的数组和表示本次求值行数的 `N`。
 
 保留 `State` 原有的构造器关键字。驱动器 NPZ v1 和 v2 按各持久化字段的 `name`
@@ -1176,7 +1242,7 @@ PyDyn 全量套件通过子进程调用前者。先初始化 workspace，再运�
 
 重试负结果须说明发生了什么变化（如状态搬运被取消、瓶颈占比、输入规模、模型或工具链），先冻结参考，再做同卡交替配对完整步测试。分项探针、时间线和端到端计时分别运行；五组均改善且中位数差超过双方组间标准差较大者才确认吞吐提升。原始报告及冻结实验产物留在忽略的 `benchmarks/`，不为已否决路线新增生产开关。
 
-显式 PointwiseOp 使用操作码8：准备时通过现有有界生成器编译独立内核，在独立状态上预热，再捕获对常驻数组的提交。原生C++只重放图，不逐步调用Python apply/launch。片段持有生成内核和图池的生命周期；资源槽位与求力归约槽位分别记录，不能按“最后一张图”推断。算子metadata和modifies属性的原始实现均须匹配，覆盖后回退或使现有计划失效。坐标写入保留显式几何节点，归约和历史边界不跨越。
+显式 `PointwiseOp` 使用操作码 8。准备时通过有界生成器编译独立内核，在独立状态上预热，再捕获对常驻数组的提交。C++ 重放图，无需逐步调用 Python。每个片段持有生成的内核和图内存池。资源槽位与求力归约槽位分别记录。`reads` 和 `modifies` 的原始描述符从程序中取得物理标识。覆盖任一描述符或其他读写元数据会导致回退或使现有计划失效。坐标写入保留显式几何指令。归约和历史更新仍各自保留边界。
 
 ### 普通原子指令（设备 ABI 4）
 
@@ -1308,12 +1374,13 @@ drift = PointwiseOp(
 需要保留自己的类和通用实现时，注册与其等价的静态程序：
 
 ```python
-from pydyn.dynamics.ensembles.base import Operator
+from pydyn.dynamics import Operator
 from pydyn.dynamics.compiler import register_pointwise
 
 class ScaleMomentum(Operator):
     planning_mode = "read_then_write"
-    modifies = ("p",)
+    reads = ("atom.momentum",)
+    modifies = ("atom.momentum",)
     required_properties = ()
     required_extensions = ()
 
@@ -1328,21 +1395,26 @@ sim.ensemble.op_list.insert(1, (ScaleMomentum(), 1.0))
 sim.prepare(backend="device")
 ```
 
-注册者必须保证 `apply()` 与 IR 对所有实例具有相同数值和副作用语义。框架检查类型、元数据和方法身份，不自动证明数学等价。`modifies` 必须与写集合一致，属性和扩展请求必须为空。只匹配注册的精确类；子类不会继承注册。覆盖实现／元数据会回退或使已准备计划失效，重新注册后也须重新准备。
+注册者须保证 `apply()` 与 IR 对所有实例的运算和副作用等价。
+`reads` 和 `modifies` 使用物理标识，IR 保留短名称 `r`、`p` 和 `m`。
+注册时检查两项声明均与程序一致，且属性和扩展请求为空。旧类省略 `reads` 时，
+仅编译时从 IR 获取读取字段，公开的读取范围仍为未知。
+显式声明 `reads = None` 会导致注册失败。注册只匹配精确类，子类不继承。
+覆盖实现或元数据会回退或使已准备计划失效，重新注册后也须重新准备。
 
 注册程序是类级静态定义，不会读取 `self.factor` 等实例参数。如果不同实例需要不同常量，分别构造 `PointwiseOp`；改变参数时创建新的不可变程序并重新准备。需要每步动态参数但现有 IR 无法表达时，先保留 Python 算子，不要把准备时数值冒充运行时输入。添加注册无需修改 C++ 指令循环。
 
 ### 5. 暂时无法编译的算子
 
-普通算子仍可直接实现 `apply(state, context, dt)`。如未注册且不能由内置适配器识别，在符合混合后端条件的列表中会形成局部 Python 节点。不要为了让它进入编译路径伪造 `planning_mode`、`modifies` 或请求元数据。
+普通算子仍可直接实现 `apply(state, context, dt)`。如未注册且不能由内置适配器识别，在符合混合后端条件的列表中会形成局部 Python 节点。不要为了让它进入编译路径伪造 `planning_mode`、`reads`、`modifies` 或请求元数据。
 
 ```python
 class CustomMomentumOp(Operator):
     planning_mode = "opaque"
-    modifies = ("p",)
+    reads = ("atom.momentum",)
+    modifies = ("atom.momentum",)
 
     def apply(self, state, context, dt):
-        # 保留无法由当前 IR 表达的自定义逻辑。
         state.local.p = state.local.p.copy() * 0.99
 ```
 

@@ -130,7 +130,7 @@ def trusted_hook(hook):
 def trusted_operator(op):
     from .ensembles import npt, nhc, base
     cls = type(op)
-    if 'apply' in vars(op):
+    if not base.original_effects(op):
         return False
     if cls in (nhc.MTTKNPTBarostatOp, nhc.NoseHooverChainThermostatOp):
         return all(function(getattr(op, name, None)) is original

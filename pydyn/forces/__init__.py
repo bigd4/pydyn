@@ -15,6 +15,7 @@ from importlib import import_module
 
 from .base import ForceModel
 from .evaluator import ForceEvaluator, ForceRegistry
+from .model_view import ModelInput, ResultScope
 from .properties import (
     FORCES,
     VIRIAL,
@@ -61,6 +62,8 @@ __all__ = [
     "ForceModel",
     "ForceEvaluator",
     "ForceRegistry",
+    "ModelInput",
+    "ResultScope",
     "TorchMLForceModel",
     "DPA4CForceModel",
     "EMTForceModel",

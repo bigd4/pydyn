@@ -22,6 +22,8 @@ __all__ = ["MTTKNPH"]
 
 
 class _NPHBarostatOp(MTTKNPTBarostatOp):
+    reads = ("system.periodicity", "system.cell", "mttk_barostat")
+
     def check_entry(self, state, context, *, allow_new_piston=False, previous=None):
         self.config.validate_specification(context, defer_custom=True)
         self.config.validate_coupled_targets(context.target_stress)

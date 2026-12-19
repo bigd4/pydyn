@@ -92,7 +92,8 @@ def _affine_flow(config, rate, values, dt, source=None):
 
 class _MTKCentroidCellOp(Operator):
     required_extensions = ("ring_polymer", "mttk_barostat")
-    modifies = ("r", "box", "ring_polymer")
+    reads = ("ring_polymer", "mttk_barostat", "atom.mass", "system.cell")
+    modifies = ("atom.position", "system.cell", "ring_polymer")
 
     def __init__(self, config):
         self.config = config
@@ -112,7 +113,8 @@ class _MTKCentroidCellOp(Operator):
 class _MTKBeadKickOp(Operator):
     required_properties = (FORCES,)
     required_extensions = ("ring_polymer", "mttk_barostat")
-    modifies = ("p", "ring_polymer")
+    reads = ("ring_polymer", "mttk_barostat", "system.atom_count")
+    modifies = ("atom.momentum", "ring_polymer")
 
     def __init__(self, force_evaluator, config):
         self.force_evaluator = force_evaluator
@@ -144,6 +146,7 @@ class _MTKBeadKickOp(Operator):
 class _MTKBoxMomentumOp(Operator):
     required_properties = (FORCES, VIRIAL)
     required_extensions = ("ring_polymer", "mttk_barostat")
+    reads = ("ring_polymer", "atom.mass", "mttk_barostat", "system.cell", "system.atom_count")
     modifies = ("mttk_barostat.box_p",)
 
     def __init__(self, force_evaluator, config):

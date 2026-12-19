@@ -6,7 +6,7 @@ Implements:
 - MTTK NPT barostat for simultaneous T and P control
 """
 
-from .base import Ensemble, Operator
+from .base import Ensemble, Operator, _compiler_originals
 from numbers import Integral
 
 import cupy as cp
@@ -52,6 +52,7 @@ class MTTKNPTBarostatOp(Operator):
     """
     planning_mode = "read_then_write"
     required_extensions = ("mttk_barostat",)
+    reads = ("mttk_barostat",)
     modifies = ("mttk_barostat",)
     ring_piston = False
 
@@ -520,7 +521,8 @@ class NoseHooverChainThermostatOp(_NoseHooverChainKernel):
 
     thermostat_descriptor = "nh_thermostat"
     required_extensions = ("nh_thermostat",)
-    modifies = ("p", "nh_thermostat")
+    reads = ("atom.momentum", "atom.mass", "system.atom_count", "nh_thermostat")
+    modifies = ("atom.momentum", "nh_thermostat")
 
     def _degrees_of_freedom(self, state, context):
         return context.particle_dof(state)
@@ -550,6 +552,7 @@ class TSPINNoseHooverChainThermostatOp(_NoseHooverChainKernel):
 
     thermostat_descriptor = "tspin_nh_thermostat"
     required_extensions = ("spin", "tspin_nh_thermostat")
+    reads = ("spin", "tspin_nh_thermostat")
     modifies = ("spin.momenta", "tspin_nh_thermostat")
 
     def _validate_domain(self, state):
@@ -630,7 +633,4 @@ _NATIVE_CHAIN_ORIGINALS = {
 }
 
 
-_COMPILER_ORIGINALS = {
-    cls: (cls.apply, cls.modifies, cls.required_properties, cls.required_extensions, cls.planning_mode)
-    for cls in (MTTKNPTBarostatOp, NoseHooverChainThermostatOp, TSPINNoseHooverChainThermostatOp)
-}
+_compiler_originals(MTTKNPTBarostatOp, NoseHooverChainThermostatOp, TSPINNoseHooverChainThermostatOp)

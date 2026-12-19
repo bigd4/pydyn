@@ -5,8 +5,34 @@ Actual input equality remains the provider's responsibility.
 """
 from dataclasses import dataclass
 
+from .._state_fields import effect_ids
 from ._identity import IdentityMap
 from .cache import fields_intersect
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class OperatorEffects:
+    """Direct State access and the actual indirect force request of one op."""
+
+    reads: tuple[str, ...] | None
+    writes: tuple[str, ...] | None
+    force_evaluator: object | None
+    required_properties: tuple[str, ...]
+
+
+def operator_effects(op) -> OperatorEffects:
+    """Inspect one operator without evaluating forces or accessing live arrays.
+
+    Direct reads do not include the inputs of a selected provider. Its own
+    dependencies govern reuse. A missing route is never inferred from another
+    operator, an ownership declaration or the last evaluator called.
+    """
+    return OperatorEffects(
+        effect_ids(getattr(op, "reads", None)),
+        effect_ids(getattr(op, "modifies", None)),
+        getattr(op, "force_evaluator", None),
+        tuple(getattr(op, "required_properties", ())),
+    )
 
 
 @dataclass(frozen=True)
@@ -20,11 +46,13 @@ def _declared(op):
             and 'apply' not in getattr(op, '__dict__', {}))
 
 
-def _routed(op):
-    properties = tuple(getattr(op, 'required_properties', ()))
+def _routed(op, effects):
+    if not _declared(op) or effects.reads is None or effects.writes is None:
+        return None
+    properties = effects.required_properties
     if not properties:
         return ()
-    evaluator = getattr(op, 'force_evaluator', None)
+    evaluator = effects.force_evaluator
     if not callable(getattr(evaluator, 'planned_requests', None)):
         return None
     return tuple((evaluator, model, tuple(props))
@@ -39,10 +67,10 @@ def plan_signature(op_list):
     """Cheap Python-only signature; edits to routes or declarations rebuild plans."""
     signature = []
     for op, scale in op_list:
-        routes = _routed(op) if _declared(op) else None
-        signature.append((id(op), scale, _declared(op),
-                          _fields(getattr(op, 'modifies', None)),
-                          tuple(getattr(op, 'required_properties', ())),
+        effects = operator_effects(op)
+        routes = _routed(op, effects)
+        signature.append((id(op), scale, effects.reads, effects.writes,
+                          id(effects.force_evaluator), effects.required_properties,
                           None if routes is None else tuple(
                               (id(e), id(p), props,
                                _fields(getattr(p, 'cache_state_fields', None)),
@@ -57,13 +85,14 @@ def compile_force_plan(op_list):
     steps = [{} for _ in op_list]
     for index in reversed(range(len(op_list))):
         op, _ = op_list[index]
-        routes = _routed(op) if _declared(op) else None
+        effects = operator_effects(op)
+        routes = _routed(op, effects)
         if routes is None:
             pending.clear()
             continue
         # All reads of a declared atomic op precede all its writes.
         for key, (provider, _) in list(pending.items()):
-            if fields_intersect(getattr(op, 'modifies', None),
+            if fields_intersect(effects.writes,
                                 getattr(provider, 'cache_state_fields', None)):
                 del pending[key]
         for evaluator, provider, props in routes:

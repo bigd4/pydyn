@@ -1,5 +1,6 @@
 """A composable operator whose standalone and fused kernels share one IR."""
-from ..ensembles.base import Operator
+from ..._state_fields import effect_ids
+from ..ensembles.base import Operator, _compiler_originals
 from .ir import PointwiseProgram
 
 
@@ -17,8 +18,12 @@ class PointwiseOp(Operator):
         self._compiled_key = None
 
     @property
+    def reads(self):
+        return effect_ids(self.program.ordered_reads)
+
+    @property
     def modifies(self):
-        return self.program.writes
+        return effect_ids(self.program.writes)
 
     def apply(self, state, context, dt):
         import cupy as cp
@@ -30,6 +35,4 @@ class PointwiseOp(Operator):
         self._compiled.launch(state, [dt])
 
 
-_ORIGINAL_APPLY = PointwiseOp.apply
-
-_ORIGINAL_MODIFIES = PointwiseOp.modifies
+_compiler_originals(PointwiseOp)

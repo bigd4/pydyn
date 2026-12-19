@@ -4,6 +4,7 @@ Only descriptions live here. Resolve values at a public boundary, never retain
 the arrays or a State instance in the table. This module has no GPU imports.
 """
 from dataclasses import dataclass
+from functools import lru_cache
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,11 +71,49 @@ CORE_FIELDS = (
 PERSISTENT_FIELDS = tuple(field for field in CORE_FIELDS if field.persistent)
 RESIDENT_FIELDS = tuple(field for field in PERSISTENT_FIELDS if not field.host_metadata)
 GEOMETRY_FIELDS = frozenset(field.name for field in CORE_FIELDS if field.geometry)
-# Operators and providers can declare a short dependency key or a live path.
-# Resolve both on the declared owner, independently of State attribute aliases.
-CACHE_FIELDS = {key: field for field in CORE_FIELDS for key in (field.name, field.path)}
+# Cache declarations and operator effects share the same physical identity.
+# Keep the short hook/cache keys independent of the current storage layout.
+CACHE_FIELDS = {key: field for field in CORE_FIELDS
+                for key in (field.field_id, field.name, field.path)}
 CACHE_ALIASES = {key: field.name for key, field in CACHE_FIELDS.items()}
 CACHE_ROOTS = frozenset(CACHE_ALIASES.values())
+
+
+@lru_cache(maxsize=256)
+def _canonical_effects(fields):
+    # Cache only immutable names. Never retain an operator, owner or array.
+    ordered = {}
+    for name in fields:
+        field = CACHE_FIELDS.get(name)
+        if field is None:
+            if not name or name.startswith(("atom.", "system.", "local.")):
+                return None
+            ordered[name] = name  # Extension slot or an extension subfield.
+        else:
+            ordered[field.field_id] = field.name
+    return tuple(ordered), tuple(ordered.values())
+
+
+def _effects(fields):
+    # One-shot iterators would turn an unknown effect into an empty declaration
+    # on the next inspection. Accept only reusable collections of names.
+    if not isinstance(fields, (tuple, list, set, frozenset)):
+        return None
+    if not all(isinstance(name, str) for name in fields):
+        return None
+    return _canonical_effects(tuple(fields))
+
+
+def effect_ids(fields):
+    """Ordered physical IDs for direct State reads or writes, or None if unknown."""
+    pair = _effects(fields)
+    return None if pair is None else pair[0]
+
+
+def effect_names(fields):
+    """Translate a declaration to existing hook and pointwise names."""
+    pair = _effects(fields)
+    return None if pair is None else pair[1]
 
 
 def model_atoms(source):

@@ -15,6 +15,7 @@ from .hooks import StepCandidate
 from .._driver_checkpoint import CheckpointDriver
 from ..forces._validation import validate_provider_neighbors
 from ..forces.cache import normalize_fields
+from ..forces.planning import operator_effects
 from ..forces.ownership import component_evaluators, distinct_evaluators
 
 from ..observers import (
@@ -217,8 +218,9 @@ class Simulation(CheckpointDriver):
                 yield evaluator, getattr(self.ensemble, "required_properties", ())
             return
         for op, _ in operators:
-            properties = getattr(op, "required_properties", ())
-            evaluator = getattr(op, "force_evaluator", None)
+            effects = operator_effects(op)
+            properties = effects.required_properties
+            evaluator = effects.force_evaluator
             if evaluator is None:
                 evaluator = getattr(self.ensemble, "force_evaluator", None)
             if properties and evaluator is not None:
