@@ -1,7 +1,7 @@
 """Exact, provider-local input snapshots and state modification domains."""
 from typing import FrozenSet, Optional
 
-from .._state_fields import CACHE_ALIASES, CACHE_FIELDS, CACHE_ROOTS, GEOMETRY_FIELDS
+from .._state_fields import CACHE_ALIASES, CACHE_FIELDS, CACHE_ROOTS, GEOMETRY_FIELDS, model_atoms
 
 ChangedFields = Optional[FrozenSet[str]]
 _STATE_ROOTS = CACHE_ROOTS | {'spin', 'mttk_barostat', 'nh_thermostat', 'tspin_nh_thermostat'}
@@ -76,11 +76,11 @@ def exact_equal(left, right):
 def _state_values(state, fields):
     # Flat model inputs (e.g. a single bead) still supply their own rows.
     # On State, resolve only requested fields on the current layout.
-    local = getattr(state, 'local', None)
-    values = {'N': state.N if local is None else local.n_owned}
+    atoms, count = model_atoms(state)
+    values = {'N': count}
     for path in sorted(fields):
         field = CACHE_FIELDS.get(path)
-        if field is not None and local is not None:
+        if field is not None and atoms is not state:
             values[path] = field.read(state)
             continue
         root, *parts = path.split('.')

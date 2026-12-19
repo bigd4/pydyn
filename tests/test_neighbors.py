@@ -35,7 +35,7 @@ def test_cuda_neighbor_searches_adjacent_nonperiodic_cells():
     state = State().from_atoms(atoms)
 
     idx_i, idx_j, _ = cuda_neighbor.CudaNeighborList(
-        state.N,
+        state.local.n_owned,
         10,
         3.0,
     ).find_neighbor(state)
@@ -69,7 +69,7 @@ def test_cuda_neighbor_rejects_small_periodic_cell():
     )
 
     with pytest.raises(ValueError, match="SmallCellNeighborList"):
-        cuda_neighbor.CudaNeighborList(state.N, 8, 1.5).find_neighbor(state)
+        cuda_neighbor.CudaNeighborList(state.local.n_owned, 8, 1.5).find_neighbor(state)
 
 
 def test_cuda_neighbor_allows_short_nonperiodic_cell():
@@ -84,7 +84,7 @@ def test_cuda_neighbor_allows_short_nonperiodic_cell():
         )
     )
 
-    cuda_neighbor.CudaNeighborList(state.N, 8, 1.5).find_neighbor(state)
+    cuda_neighbor.CudaNeighborList(state.local.n_owned, 8, 1.5).find_neighbor(state)
 
 
 def test_cuda_neighbor_rejects_state_size_mismatch():
@@ -114,7 +114,7 @@ def test_cuda_neighbor_grows_capacity_instead_of_truncating():
             pbc=True,
         )
     )
-    neighbors = cuda_neighbor.CudaNeighborList(state.N, 1, 1.1)
+    neighbors = cuda_neighbor.CudaNeighborList(state.local.n_owned, 1, 1.1)
 
     idx_i, idx_j, _ = neighbors.find_neighbor(state)
 
@@ -143,7 +143,7 @@ def test_cuda_neighbor_two_periodic_bins_do_not_duplicate_pairs():
     )
 
     idx_i, idx_j, _ = cuda_neighbor.CudaNeighborList(
-        state.N, 8, 1.1
+        state.local.n_owned, 8, 1.1
     ).find_neighbor(state)
 
     pairs = list(zip(cp.asnumpy(idx_i).tolist(), cp.asnumpy(idx_j).tolist()))
@@ -172,7 +172,7 @@ def test_cuda_neighbor_rejects_left_handed_cell():
     )
 
     with pytest.raises(ValueError, match="right-handed"):
-        cuda_neighbor.CudaNeighborList(state.N, 8, 1.0)._validate_state(state)
+        cuda_neighbor.CudaNeighborList(state.local.n_owned, 8, 1.0)._validate_state(state)
 
 
 def test_cuda_neighbor_rejects_cell_that_collapses_in_float32():
@@ -192,7 +192,7 @@ def test_cuda_neighbor_rejects_cell_that_collapses_in_float32():
     )
 
     with pytest.raises(ValueError, match="float32"):
-        cuda_neighbor.CudaNeighborList(state.N, 8, 1.0)._validate_state(state)
+        cuda_neighbor.CudaNeighborList(state.local.n_owned, 8, 1.0)._validate_state(state)
 
 
 def test_cuda_neighbor_rejects_float32_determinant_cancellation():
@@ -212,7 +212,7 @@ def test_cuda_neighbor_rejects_float32_determinant_cancellation():
     )
 
     with pytest.raises(ValueError, match="float32"):
-        cuda_neighbor.CudaNeighborList(state.N, 8, 1.0)._validate_state(state)
+        cuda_neighbor.CudaNeighborList(state.local.n_owned, 8, 1.0)._validate_state(state)
 
 
 def _edge_set(indices_i, indices_j, offsets):
@@ -238,13 +238,13 @@ def test_verlet_cuda_neighbor_reuses_candidates_but_keeps_exact_cutoff():
             pbc=True,
         )
     )
-    exact = cuda_neighbor.CudaNeighborList(state.N, 16, 3.0)
+    exact = cuda_neighbor.CudaNeighborList(state.local.n_owned, 16, 3.0)
     cached = verlet_neighbor.VerletCudaNeighborList(
-        state.N, 16, 3.0, skin=1.0
+        state.local.n_owned, 16, 3.0, skin=1.0
     )
 
     for displacement, expected_rebuilds in ((0.0, 1), (0.1, 1), (0.6, 2)):
-        state.r[1, 0] += displacement
+        state.local.r[1, 0] += displacement
         direct_edges = exact.find_neighbor(state)
         cached_edges = cached.find_neighbor(state)
         assert _edge_set(*cached_edges) == _edge_set(*direct_edges)
@@ -264,10 +264,10 @@ def test_verlet_exact_pairs_on_random_moving_frames(pbc):
     state = State().from_atoms(Atoms(
         "C32", positions=rng.uniform(0, 10, (32, 3)), cell=[12, 13, 14], pbc=pbc,
     ))
-    exact = CudaNeighborList(state.N, 8, 2.0)
-    cached = VerletCudaNeighborList(state.N, 8, 2.0, skin=0.6)
+    exact = CudaNeighborList(state.local.n_owned, 8, 2.0)
+    cached = VerletCudaNeighborList(state.local.n_owned, 8, 2.0, skin=0.6)
     for _ in range(12):
-        state.r += cp.asarray(rng.normal(0, 0.07, (32, 3)))
+        state.local.r += cp.asarray(rng.normal(0, 0.07, (32, 3)))
         found = cached.find_neighbor(state)
         expected = exact.find_neighbor(state)
         actual_pairs = list(zip(cp.asnumpy(found[0]), cp.asnumpy(found[1])))
@@ -290,7 +290,7 @@ def test_verlet_empty_edges_and_static_changes():
     from pydyn.neighbors.verlet_cuda_neighbor import VerletCudaNeighborList
 
     state = State().from_atoms(Atoms("CC", positions=[[1, 1, 1], [6, 6, 6]], cell=[20, 20, 20], pbc=True))
-    cached = VerletCudaNeighborList(state.N, 8, 2.0, skin=0.5, cell_policy="rebuild")
+    cached = VerletCudaNeighborList(state.local.n_owned, 8, 2.0, skin=0.5, cell_policy="rebuild")
     for expected in range(1, 5):
         i, j, offset = cached.find_neighbor(state)
         assert i.shape == j.shape == (0,)
@@ -299,7 +299,7 @@ def test_verlet_empty_edges_and_static_changes():
         if expected == 1:
             state.box[0, 0] += 0.1
         elif expected == 2:
-            state.atomic_number[0] = 7
+            state.local.atomic_number[0] = 7
         else:
             state.pbc[0] = ~state.pbc[0]
 
@@ -349,7 +349,7 @@ def test_small_cell_periodic_box_must_be_nonsingular():
 
 
 def test_small_cell_neighbor_wraps_unwrapped_positions():
-    """Unwrapped atoms must yield identical neighbor displacements without mutating state.r."""
+    """Unwrapped atoms must yield identical neighbor displacements without mutating state.local.r."""
     _require_cuda_device()
     from pydyn.neighbors.small_cell_neighbor import SmallCellNeighborList
 
@@ -360,7 +360,7 @@ def test_small_cell_neighbor_wraps_unwrapped_positions():
     )
     nb = SmallCellNeighborList(cutoff=2.2)
     i_ref, j_ref, off_ref = nb.find_neighbor(state_ref)
-    dr_ref = cp.asnumpy(state_ref.r[j_ref] - state_ref.r[i_ref] + off_ref)
+    dr_ref = cp.asnumpy(state_ref.local.r[j_ref] - state_ref.local.r[i_ref] + off_ref)
     edges_ref = sorted(
         (int(ii), int(jj), tuple(np.round(vec, 10)))
         for ii, jj, vec in zip(cp.asnumpy(i_ref), cp.asnumpy(j_ref), dr_ref)
@@ -370,10 +370,10 @@ def test_small_cell_neighbor_wraps_unwrapped_positions():
     state_unwrapped = State().from_atoms(
         Atoms("CC", positions=unwrapped_pos, cell=cell, pbc=[True, True, False])
     )
-    before_r = state_unwrapped.r.copy()
+    before_r = state_unwrapped.local.r.copy()
     i_got, j_got, off_got = nb.find_neighbor(state_unwrapped)
-    cp.testing.assert_array_equal(state_unwrapped.r, before_r)
-    dr_got = cp.asnumpy(state_unwrapped.r[j_got] - state_unwrapped.r[i_got] + off_got)
+    cp.testing.assert_array_equal(state_unwrapped.local.r, before_r)
+    dr_got = cp.asnumpy(state_unwrapped.local.r[j_got] - state_unwrapped.local.r[i_got] + off_got)
     edges_got = sorted(
         (int(ii), int(jj), tuple(np.round(vec, 10)))
         for ii, jj, vec in zip(cp.asnumpy(i_got), cp.asnumpy(j_got), dr_got)
@@ -389,7 +389,7 @@ def test_small_cell_neighbor_wraps_unwrapped_positions():
         for ii, jj, vec in zip(
             cp.asnumpy(si_ref),
             cp.asnumpy(sj_ref),
-            cp.asnumpy(state_ref.r[sj_ref] - state_ref.r[si_ref] + soff_ref),
+            cp.asnumpy(state_ref.local.r[sj_ref] - state_ref.local.r[si_ref] + soff_ref),
         )
         if ii == jj
     )
@@ -398,7 +398,7 @@ def test_small_cell_neighbor_wraps_unwrapped_positions():
         for ii, jj, vec in zip(
             cp.asnumpy(si_got),
             cp.asnumpy(sj_got),
-            cp.asnumpy(state_unwrapped.r[sj_got] - state_unwrapped.r[si_got] + soff_got),
+            cp.asnumpy(state_unwrapped.local.r[sj_got] - state_unwrapped.local.r[si_got] + soff_got),
         )
         if ii == jj
     )

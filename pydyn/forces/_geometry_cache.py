@@ -1,15 +1,13 @@
 """Fused exact geometry equality; unsupported storage retains generic matching."""
 import cupy as cp
 
-from pydyn._geometry_equal import contiguous_geometry_equal
+from .._geometry_equal import contiguous_geometry_equal
+from .._state_fields import model_atoms
 
 
 def geometry_equal(old, state):
     """Return bool, or None to request the general exact comparator."""
-    atoms = getattr(state, 'local', None)
-    count = state.N if atoms is None else atoms.n_owned
-    if atoms is None:
-        atoms = state
+    atoms, count = model_atoms(state)
     if count < 1 or set(old) != {'N', 'r', 'box', 'atomic_number', 'pbc'}:
         return None
     if type(old['N']) is not type(count) or old['N'] != count:

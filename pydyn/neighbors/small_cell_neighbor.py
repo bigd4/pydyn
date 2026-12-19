@@ -17,6 +17,8 @@ The algorithm:
 import cupy as cp
 import math
 
+from .._state_fields import model_atoms
+
 
 def _pairs_within_cutoff(r, cutoff_squared, shift=None, *, exclude_self=True):
     displacement = r[None, :, :] - r[:, None, :]
@@ -50,8 +52,8 @@ class SmallCellNeighborList:
         在截断半径内查找所有有向近邻对。
 
         Args:
-            state: Simulation state with r, box, pbc attributes.
-                / 具有 r, box, pbc 属性的模拟状态。
+            state: State or flat model input with positions, cell and periodicity.
+                / 提供位置、晶胞和周期性的 State 或扁平模型输入。
 
         Returns:
             (idx_i, idx_j, offsets):
@@ -63,15 +65,15 @@ class SmallCellNeighborList:
         """
         import numpy as np
 
-        r = cp.asarray(state.r, dtype=cp.float64)
+        atoms, n_centers = model_atoms(state)
+        r = cp.asarray(atoms.r, dtype=cp.float64)
         pbc_np = cp.asnumpy(cp.asarray(state.pbc, dtype=cp.bool_))
         if pbc_np.shape != (3,):
             raise ValueError("state.pbc must have shape (3,)")
-        N = int(state.N)
         rc = self.cutoff
         rc_sq = rc * rc
 
-        if N == 0:
+        if n_centers == 0:
             empty = cp.array([], dtype=cp.int32)
             return empty, empty, cp.zeros((0, 3), dtype=cp.float64)
 
@@ -91,7 +93,7 @@ class SmallCellNeighborList:
         if not math.isfinite(volume) or volume == 0.0:
             raise ValueError("state.box must be nonsingular for periodic neighbor search")
 
-        # Wrap periodic coordinates into [0, 1) without mutating state.r.
+        # Wrap periodic coordinates into [0, 1) without mutating the input.
         # Image-stencil bounds assume atoms lie within one primary cell; track integer
         # windings so returned offsets remain exact for unwrapped coordinates.
         pbc_mask = cp.asarray(pbc_np, dtype=cp.bool_)

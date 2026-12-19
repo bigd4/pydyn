@@ -79,6 +79,18 @@ CACHE_ALIASES = {key: field.aliases[0] if field.aliases else field.name
 CACHE_ROOTS = frozenset(CACHE_ALIASES.values())
 
 
+def model_atoms(source):
+    """Borrow the current atom fields and input row count for one evaluation.
+
+    On a single GPU all owned rows participate. Flat model inputs such as
+    BeadView supply their own rows. Neither count includes edge capacity.
+    """
+    local = getattr(source, "local", None)
+    if local is None:
+        return source, source.N
+    return local, local.n_owned
+
+
 def extension_owners(state):
     """Group current extension slots by object identity in registration order."""
     records = {}

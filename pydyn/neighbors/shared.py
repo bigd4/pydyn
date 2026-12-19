@@ -6,7 +6,8 @@ import numbers
 import cupy as cp
 import numpy as np
 
-from pydyn.forces.cache import GEOMETRY_FIELDS, InputSnapshot
+from .._state_fields import model_atoms
+from ..forces.cache import GEOMETRY_FIELDS, InputSnapshot
 from .verlet_cuda_neighbor import VerletCudaNeighborList
 
 
@@ -145,7 +146,8 @@ class SharedNeighborList:
             self._csr.clear()
             self._pairs.clear()
             if self._master is None:
-                self._master = VerletCudaNeighborList(state.N, self.initial_capacity,
+                _, n_centers = model_atoms(state)
+                self._master = VerletCudaNeighborList(n_centers, self.initial_capacity,
                     self.cutoff, skin=self.skin, list_type="full", cell_policy=self.cell_policy)
             self._master.prepare_candidates(state)
             self._snapshot = InputSnapshot(state, None, GEOMETRY_FIELDS, (), ())
@@ -217,7 +219,8 @@ class NeighborView:
             # Ordered centers permit direct row boundaries without histogram,
             # scan, or per-step scalar download. Filtered rows cannot exceed
             # the maximum already counted when the master graph was rebuilt.
-            rows = cp.searchsorted(i, cp.arange(state.N+1, dtype=cp.int32)).astype(cp.int64, copy=False)
+            n_centers = self.service._master.N
+            rows = cp.searchsorted(i, cp.arange(n_centers + 1, dtype=cp.int32)).astype(cp.int64, copy=False)
             capacity = max(1, self.service._master.candidate_max_neighbors)
             self.service._csr[key] = (j, rows, cp.ascontiguousarray(offsets), capacity)
         return self.service._csr[key]
@@ -250,7 +253,8 @@ class NeighborView:
         request = self._request
         if request.image_mode != 'minimum':
             raise ValueError('Declare a minimum-image request before execution')
-        if state.r.dtype != cp.float64 or state.box.dtype != cp.float64:
+        atoms, _ = model_atoms(state)
+        if atoms.r.dtype != cp.float64 or state.box.dtype != cp.float64:
             raise ValueError('Minimum-image pairs require FP64 geometry')
         self.service._prepare(state)
         key = (request, "masked_pairs_v1") if masked else request

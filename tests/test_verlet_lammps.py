@@ -41,18 +41,18 @@ def test_independent_random_images_moving_and_deforming(box, pbc):
     rng = np.random.default_rng(20260910)
     box = np.asarray(box)
     state = state_of(rng.uniform(-3., 4., (17, 3)) @ box, box, pbc)
-    nl = VerletCudaNeighborList(state.N, 1, 2.3, skin=.7)
+    nl = VerletCudaNeighborList(state.local.n_owned, 1, 2.3, skin=.7)
     for k in range(10):
         assert_oracle(nl, state)
-        state.r += cp.asarray(rng.normal(0., .015, state.r.shape))
+        state.local.r += cp.asarray(rng.normal(0., .015, state.local.r.shape))
         if k == 2:
             f = cp.asarray([[.995, .005, 0.], [0., 1.003, .002], [0., 0., .999]])
-            state.r = state.r @ f
+            state.local.r = state.local.r @ f
             state.box = state.box @ f
         if k == 4:
-            state.r[0, 0] += .8
+            state.local.r[0, 0] += .8
         if k == 6:
-            state.r = (state.r @ cp.linalg.inv(state.box) % 1.) @ state.box
+            state.local.r = (state.local.r @ cp.linalg.inv(state.box) % 1.) @ state.box
     assert nl.rebuild_count > 1
     assert nl.reuse_count > 0
 
@@ -61,7 +61,7 @@ def test_multiple_box_crossings_and_nonintegral_bin_counts():
     state = state_of([[.1, 1, 1], [1.2, 1, 1]], cell=(10.3, 10.3, 10.3))
     nl = VerletCudaNeighborList(2, 1, 1.5, skin=.3)
     for image in (0, 1, 17, -51, 1234):
-        state.r[0, 0] = .1 + image * 10.3
+        state.local.r[0, 0] = .1 + image * 10.3
         assert_oracle(nl, state)
         assert nl.last_edge_count == 2
 
@@ -76,16 +76,16 @@ def test_unchanged_box_is_not_downloaded_and_bad_geometry_cannot_reuse(monkeypat
         downloads.append(array)
         return asnumpy(array, *args, **kwargs)
     monkeypatch.setattr(cp, 'asnumpy', record)
-    state.r[1, 0] += .01
+    state.local.r[1, 0] += .01
     nl.prepare_candidates(state)
     assert downloads == []
     state.box[0,0] += .001
     nl.prepare_candidates(state)
     assert len(downloads) == 1 and downloads[0] is state.box
-    valid = state.r.copy()
-    state.r[-1, -1] = cp.nan
+    valid = state.local.r.copy()
+    state.local.r[-1, -1] = cp.nan
     with pytest.raises(ValueError, match='finite'): nl.prepare_candidates(state)
-    state.r = valid
+    state.local.r = valid
     nl.prepare_candidates(state)
     state.box[-1, -1] = cp.inf
     with pytest.raises(ValueError, match='finite'): nl.prepare_candidates(state)
@@ -125,14 +125,14 @@ def test_two_atoms_closing_at_half_skin_and_strict_fp64_boundary():
     state = state_of([[0., 0., 0.], [3.5, 0., 0.]], pbc=False)
     nl = VerletCudaNeighborList(2, 1, 3., skin=.5)
     assert_oracle(nl, state)
-    state.r[0, 0] = .25
-    state.r[1, 0] = 3.25
+    state.local.r[0, 0] = .25
+    state.local.r[1, 0] = 3.25
     assert_oracle(nl, state)
     assert nl.rebuild_count == 2
     assert nl.last_edge_count == 0
-    state.r[0, 0] = 0.
+    state.local.r[0, 0] = 0.
     for d, count in [(np.nextafter(3., 0.), 2), (3., 0), (np.nextafter(3., np.inf), 0)]:
-        state.r[1, 0] = d
+        state.local.r[1, 0] = d
         assert_oracle(nl, state)
         assert nl.last_edge_count == count
 
@@ -141,8 +141,8 @@ def test_candidate_boundary_can_enter_cutoff_before_rebuild():
     state = state_of([[0., 0., 0.], [3.49, 0., 0.]], pbc=False)
     nl = VerletCudaNeighborList(2, 1, 3., skin=.5)
     assert_oracle(nl, state)
-    state.r[0, 0] += .249
-    state.r[1, 0] -= .249
+    state.local.r[0, 0] += .249
+    state.local.r[1, 0] -= .249
     assert_oracle(nl, state)
     assert nl.rebuild_count == 1 and nl.last_edge_count == 2
 
@@ -155,7 +155,7 @@ def test_safe_affine_cell_reuse_updates_offsets(f):
     nl = VerletCudaNeighborList(2, 1, 2., skin=.6, cell_policy="deformation")
     old = assert_oracle(nl, state)
     old_copy = [cp.asnumpy(a).copy() for a in old]
-    state.r = state.r @ cp.asarray(f)
+    state.local.r = state.local.r @ cp.asarray(f)
     state.box = state.box @ cp.asarray(f)
     assert_oracle(nl, state)
     assert nl.rebuild_count == 1
@@ -167,11 +167,11 @@ def test_cell_collapse_and_nonaffine_motion_rebuild_before_missing_pair():
     state = state_of([[0., 0., 0.], [3.6, 0., 0.]], pbc=False)
     nl = VerletCudaNeighborList(2, 1, 3., skin=.5)
     assert_oracle(nl, state)
-    state.r *= .8
+    state.local.r *= .8
     state.box *= .8
     assert_oracle(nl, state)
     assert nl.last_rebuild_reason == "deformation" and nl.last_edge_count == 2
-    state.r[1, 0] += .4
+    state.local.r[1, 0] += .4
     assert_oracle(nl, state)
     assert nl.last_rebuild_reason == "displacement"
 
@@ -184,7 +184,7 @@ def test_schedule_delay_check_and_safety_override():
     assert nl.rebuild_count == 1
     assert_oracle(nl, state, step=6)
     assert nl.last_rebuild_reason == "scheduled"
-    state.r[1, 0] = 2.9
+    state.local.r[1, 0] = 2.9
     assert_oracle(nl, state, step=7)
     assert nl.safety_rebuild_count == 1
     assert nl.last_edge_count == 2
@@ -211,7 +211,7 @@ def test_static_changes_growth_and_invalid_inputs():
     state.box[0, 0] += .001
     assert_oracle(nl, state)
     assert nl.last_rebuild_reason == "cell"
-    state.atomic_number[0] = 6
+    state.local.atomic_number[0] = 6
     assert_oracle(nl, state)
     assert nl.last_rebuild_reason == "species"
     state.pbc[1] = False
@@ -221,10 +221,10 @@ def test_static_changes_growth_and_invalid_inputs():
     assert_oracle(nl, state)
     assert nl.last_rebuild_reason == "atom_count"
     assert nl.N == 3
-    state.r[0, 0] = cp.nan
+    state.local.r[0, 0] = cp.nan
     with pytest.raises(ValueError, match="finite"):
         nl.find_neighbor(state)
-    state.r[0, 0] = 0.
+    state.local.r[0, 0] = 0.
     state.box[0, 0] = -12.
     with pytest.raises(ValueError, match="right-handed"):
         nl.find_neighbor(state)
@@ -236,7 +236,7 @@ def test_nondefault_stream_and_empty_graph():
         state = state_of([[0., 0., 0.], [5., 5., 5.]])
         nl = VerletCudaNeighborList(2, 1, .5, skin=.5)
         assert_oracle(nl, state)
-        state.r[1] = state.r[0] + .1
+        state.local.r[1] = state.local.r[0] + .1
         assert_oracle(nl, state)
     stream.synchronize()
     assert nl.last_edge_count == 2
@@ -245,7 +245,7 @@ def test_nondefault_stream_and_empty_graph():
 def efv(state, result):
     """Smooth pair potential; independent of any ML inference backend."""
     i, j, offset = map(cp.asnumpy, result)
-    r = cp.asnumpy(state.r)
+    r = cp.asnumpy(state.local.r)
     v = r[j] - r[i] + offset
     d = np.linalg.norm(v, axis=1)
     weight = (3. - d) ** 3
@@ -266,9 +266,9 @@ def test_energy_force_full_virial_against_independent_images():
         exact = (cp.asarray(a), cp.asarray(b), cp.asarray(shifts) @ state.box)
         for actual, expected in zip(efv(state, found), efv(state, exact)):
             np.testing.assert_allclose(actual, expected, rtol=2e-13, atol=2e-12)
-        state.r += cp.asarray(rng.normal(0, .015, state.r.shape))
+        state.local.r += cp.asarray(rng.normal(0, .015, state.local.r.shape))
         f = cp.asarray([[.999, .002, 0.], [0., 1.001, 0.], [0., 0., 1.]])
-        state.r = state.r @ f
+        state.local.r = state.local.r @ f
         state.box = state.box @ f
 
 

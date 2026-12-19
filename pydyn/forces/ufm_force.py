@@ -14,6 +14,7 @@ from typing import Mapping
 
 import cupy as cp
 
+from .._state_fields import model_atoms
 from ..constants import Constants
 from .._validation import _validate_positive_real
 from ..neighbors import NeighborRequest
@@ -111,10 +112,11 @@ class UFMForceModel(ForceModel):
         The species set is static across an ordinary trajectory, so the exact
         snapshot avoids re-scanning and downloading atomic numbers every step.
         """
-        numbers = getattr(state, "atomic_number", None)
-        if not isinstance(numbers, cp.ndarray) or numbers.shape != (state.N,):
-            raise ValueError("state.atomic_number must be a CuPy array with shape (N,)")
-        positions = state.r
+        atoms, n = model_atoms(state)
+        numbers = getattr(atoms, "atomic_number", None)
+        if not isinstance(numbers, cp.ndarray) or numbers.shape != (n,):
+            raise ValueError("atomic_number must be a CuPy array with shape (N,)")
+        positions = atoms.r
         if numbers.dtype.kind not in "iu" or numbers.device.id != positions.device.id:
             raise ValueError("Atomic numbers must be integer values on the state device")
         fields = ("atomic_number",)
@@ -170,15 +172,16 @@ class UFMForceModel(ForceModel):
             validate_external_half_images(idx_i, idx_j, offsets, state,
                                           consumer="UFM")
 
+        atoms, _ = model_atoms(state)
         need_energy = POTENTIAL_ENERGY in properties
         need_forces = FORCES in properties
         need_virial = VIRIAL in properties
         energy = cp.zeros((), dtype=cp.float64) if need_energy else None
-        forces = cp.zeros_like(state.r, dtype=cp.float64) if need_forces else None
+        forces = cp.zeros_like(atoms.r, dtype=cp.float64) if need_forces else None
         virial = cp.zeros((3, 3), dtype=cp.float64) if need_virial else None
 
         if idx_i.size:
-            displacement = state.r[idx_i] - (state.r[idx_j] + offsets)
+            displacement = atoms.r[idx_i] - (atoms.r[idx_j] + offsets)
             distance2 = cp.sum(displacement * displacement, axis=1)
 
             # The common single-parameter case avoids allocating three arrays
@@ -193,8 +196,8 @@ class UFMForceModel(ForceModel):
                 offset = (-epsilon * math.log(-math.expm1(
                     -parameter.cutoff**2 * sigma2_inv)) if parameter.shifted else 0.0)
             else:
-                zi = state.atomic_number[idx_i]
-                zj = state.atomic_number[idx_j]
+                zi = atoms.atomic_number[idx_i]
+                zj = atoms.atomic_number[idx_j]
                 pair_epsilon = cp.zeros(idx_i.size, dtype=cp.float64)
                 inverse_sigma2 = cp.zeros(idx_i.size, dtype=cp.float64)
                 pair_offset = (cp.zeros(idx_i.size, dtype=cp.float64)

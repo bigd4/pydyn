@@ -19,10 +19,10 @@ def test_shared_views_match_ase_and_refresh_once(repeat, pbc):
     service = SharedNeighborList({"large":5., "small":3., "half":NeighborRequest(4., "half"), "same":3.})
     for step in range(3):
         if step:
-            state.r *= 1.005; state.box *= 1.005
-            state.r[0] += state.box[0]  # wrapping change must rebuild safely
+            state.local.r *= 1.005; state.box *= 1.005
+            state.local.r[0] += state.box[0]  # wrapping change must rebuild safely
         current = atoms.copy()
-        current.set_cell(cp.asnumpy(state.box)); current.positions[:] = cp.asnumpy(state.r)
+        current.set_cell(cp.asnumpy(state.box)); current.positions[:] = cp.asnumpy(state.local.r)
         for name, cutoff in (("small",3.), ("large",5.), ("half",4.), ("same",3.)):
             view = service.view(name)
             i,j,_ = view.find_neighbor(state)
@@ -37,6 +37,35 @@ def test_shared_views_match_ase_and_refresh_once(repeat, pbc):
     service.invalidate("restart")
     service.view("small").find_neighbor(state)
     assert service.geometry_count == 4
+
+
+def test_small_cell_candidate_and_active_images_follow_reimported_layout():
+    """Reuse a search across ASE frames with different numbers of centers."""
+    from ase import Atoms
+
+    def edges(i, j, images):
+        assert len(i) == len(j) == len(images)
+        return sorted((a, b, *image) for a, b, image in zip(i, j, images))
+
+    state = State()
+    service = SharedNeighborList({"model": 3.8}, skin=1.1, initial_capacity=1)
+    view = service.view("model")
+    for count in (2, 3):
+        frame = Atoms("C" * count, positions=[[1.2 * i, 0, 0] for i in range(count)],
+                      cell=[3.6, 10, 10], pbc=True)
+        state.from_atoms(frame)
+        j, rows, images, capacity, _ = view.find_candidate_csr(state)
+        assert rows.shape == (count + 1,)
+        sizes = np.diff(cp.asnumpy(rows))
+        assert capacity >= sizes.max()
+        i = np.repeat(np.arange(count), sizes)
+        assert edges(i, cp.asnumpy(j), cp.asnumpy(images)) == edges(
+            *neighbor_list("ijS", frame, service.cutoff + service.skin))
+
+        i, j, _ = view.find_neighbor(state)
+        assert edges(cp.asnumpy(i), cp.asnumpy(j), cp.asnumpy(view.last_image_shifts)) == edges(
+            *neighbor_list("ijS", frame, view.cutoff))
+    assert service.rebuild_count == 2
 
 
 def test_invalid_requirements():
@@ -54,9 +83,9 @@ def test_equal_geometry_hit_does_not_borrow_mutated_old_arrays(replacement):
     current = first.copy()
     view = SharedNeighborList({'nep': 2.}, skin=.3).view('nep')
     view.find_candidate_csr(first)
-    old_r, old_h = first.r, first.box
+    old_r, old_h = first.local.r, first.box
     if replacement:
-        first.r, first.box = current.r, current.box
+        first.local.r, first.box = current.local.r, current.box
         current = first
     old_r[0, 0] += .25
     old_h *= 1.1
@@ -80,7 +109,7 @@ def test_candidate_csr_is_stable_and_filtered_views_are_lazy():
     assert service._all is None
     assert int(first[1][-1]) == 2  # the candidate crosses the physical cutoff later
     for distance in (3.1, 2.9, 3.05):
-        state.r[1,0] = distance
+        state.local.r[1,0] = distance
         current = view.find_candidate_csr(state)
         assert all(a is b for a, b in zip(first[:3], current[:3]))
         assert service._all is None
@@ -121,11 +150,11 @@ def test_csr_empty_rows_and_capacity_during_reuse():
     service = SharedNeighborList({'small':2.5, 'large':4.}, skin=1., initial_capacity=1)
     view = service.view('small')
     for distance in (2.9, 2.49, 2.51):
-        state.r[1,0] = distance
+        state.local.r[1,0] = distance
         i,j,offsets = view.find_neighbor(state)
         cj, rows, co, capacity = view.find_csr(state)
         # Independent CPU reference also handles empty inputs on older CuPy.
-        counts = cp.asarray(np.bincount(cp.asnumpy(i), minlength=state.N))
+        counts = cp.asarray(np.bincount(cp.asnumpy(i), minlength=state.local.n_owned))
         cp.testing.assert_array_equal(rows[1:]-rows[:-1], counts)
         assert int(rows[-1]) == i.size
         assert capacity >= max(1,int(counts.max()))
@@ -143,11 +172,11 @@ def test_checked_pairs_match_independent_images_and_invalidate():
     service = SharedNeighborList({'a': request, 'same': request, 'nep': 5.})
     view = service.view('a')
     for step in range(3):
-        state.r *= 1.002; state.box *= 1.002
-        state.r[0] += state.box[0]
+        state.local.r *= 1.002; state.box *= 1.002
+        state.local.r[0] += state.box[0]
         pairs = view.find_minimum_pairs(state)
         current = atoms.copy()
-        current.set_cell(cp.asnumpy(state.box)); current.positions[:] = cp.asnumpy(state.r)
+        current.set_cell(cp.asnumpy(state.box)); current.positions[:] = cp.asnumpy(state.local.r)
         i, j, images = neighbor_list('ijS', current, 3.)
         expected = np.stack((i, j), axis=1)
         expected = expected[np.lexsort((j, i))]
@@ -180,10 +209,10 @@ def test_checked_pairs_contract_changes(failure):
         with pytest.raises(ValueError, match='PBC'):
             view.find_minimum_pairs(state)
     elif failure == 'species':
-        state.atomic_number[0] = 7
+        state.local.atomic_number[0] = 7
         assert view.find_minimum_pairs(state) is not first
     else:
-        state.r *= 4
+        state.local.r *= 4
         assert view.find_minimum_pairs(state).shape == (0, 2)
 
 
@@ -217,8 +246,8 @@ def test_direct_pairs_are_lazy_and_match_frozen_reference(monkeypatch):
     direct, reference = SharedNeighborList(requests), SharedNeighborList(requests)
     for step in range(4):
         if step:
-            state.r *= 1.002; state.box *= 1.002
-            state.r[0, 0] += .01
+            state.local.r *= 1.002; state.box *= 1.002
+            state.local.r[0, 0] += .01
         for name in ('small', 'wide'):
             pairs = direct.view(name).find_minimum_pairs(state)
             cp.testing.assert_array_equal(pairs, filtered_minimum_pairs(reference.view(name), state))
@@ -230,7 +259,7 @@ def test_direct_pairs_are_lazy_and_match_frozen_reference(monkeypatch):
     def no_filter(*args, **kwargs):
         raise AssertionError('pairs materialized a filtered neighbor view')
     monkeypatch.setattr(direct._master, '_filter_candidates', no_filter)
-    state.r[0, 0] += .01
+    state.local.r[0, 0] += .01
     direct.view('small').find_minimum_pairs(state)
     assert direct._all is None
 
@@ -257,11 +286,11 @@ def test_direct_pairs_cutoff_crossing_without_rebuild_and_empty_graph():
     service = SharedNeighborList({'pairs': request}, skin=1.)
     view = service.view('pairs')
     for distance in (3.1, 2.9, 3.05):
-        state.r[1, 0] = distance
+        state.local.r[1, 0] = distance
         pairs = view.find_minimum_pairs(state)
         assert pairs.shape == (2 if distance < 3. else 0, 2)
     assert service.rebuild_count == 1
-    state.r[1, 0] = 8.
+    state.local.r[1, 0] = 8.
     assert view.find_minimum_pairs(state).shape == (0, 2)
     assert service._master.candidate_edge_count == 0
     assert service.rebuild_count == 2
@@ -291,13 +320,13 @@ def test_direct_pairs_invalid_geometry_then_repair(failure):
     service = SharedNeighborList({'pairs': request})
     expected = service.view('pairs').find_minimum_pairs(state).copy()
     if failure == 'left_handed': state.box[0,0] = -20.
-    elif failure == 'nan': state.r[0,0] = cp.nan
+    elif failure == 'nan': state.local.r[0,0] = cp.nan
     elif failure == 'mixed_pbc': state.pbc[0] = False
     else: state.box *= .25
     with pytest.raises(ValueError): service.view('pairs').find_minimum_pairs(state)
     assert request not in service._pairs
     state.box[:] = cp.eye(3) * 20.
-    state.r[0,0] = 0.
+    state.local.r[0,0] = 0.
     state.pbc[:] = True
     cp.testing.assert_array_equal(service.view('pairs').find_minimum_pairs(state), expected)
 
@@ -311,10 +340,10 @@ def test_active_capacity_crossing_fails_and_recovers_without_rebuild():
     view = service.view('pairs')
     expected = view.find_minimum_pairs(state).copy()
     assert service._master.candidate_max_neighbors > request.max_neighbors
-    state.r[2, 0] = -2.9
+    state.local.r[2, 0] = -2.9
     with pytest.raises(ValueError, match='capacity'):
         view.find_minimum_pairs(state)
     assert request not in service._pairs
-    state.r[2, 0] = -3.1
+    state.local.r[2, 0] = -3.1
     cp.testing.assert_array_equal(view.find_minimum_pairs(state), expected)
     assert service.rebuild_count == 1

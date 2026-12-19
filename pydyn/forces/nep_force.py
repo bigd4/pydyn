@@ -12,6 +12,7 @@ import cupy as cp
 import numpy as np
 from ase.data import atomic_numbers
 
+from .._state_fields import model_atoms
 from .base import ForceModel
 from ._validation import validate_neighbor_coverage
 from .checkpoint import neighbor_identity
@@ -176,19 +177,20 @@ class NEPForceModel(ForceModel):
                                        consumer="NEP", state=state)
 
     def _compute_external(self, state):
+        atoms, n = model_atoms(state)
         if self.neighbor_list is None:
             from pydyn.neighbors import VerletCudaNeighborList
-            self.neighbor_list = VerletCudaNeighborList(state.N, 128, self.neighbor_cutoff, skin=0.3)
+            self.neighbor_list = VerletCudaNeighborList(n, 128, self.neighbor_cutoff, skin=0.3)
             self._auto_neighbor_list = self.neighbor_list
-        if self._external_numbers is None or not exact_equal(self._external_numbers, state.atomic_number):
-            numbers = cp.asnumpy(state.atomic_number)
+        if self._external_numbers is None or not exact_equal(self._external_numbers, atoms.atomic_number):
+            numbers = cp.asnumpy(atoms.atomic_number)
             elements = np.asarray([atomic_numbers[s] for s in self.symbols])
-            if numbers.shape != (state.N,) or not np.isin(numbers, elements).all():
+            if numbers.shape != (n,) or not np.isin(numbers, elements).all():
                 raise ValueError("State contains elements absent from the NEP model")
             order = np.argsort(elements)
             types = np.ascontiguousarray(order[np.searchsorted(elements[order], numbers)], dtype=np.int32)
             self._check(self._lib.pydyn_nep_configure_types(self._engine.ptr, types.ctypes.data))
-            self._external_numbers = state.atomic_number.copy()
+            self._external_numbers = atoms.atomic_number.copy()
             self.type_mapping_count += 1
             self.configuration_count += 1
         from pydyn.neighbors.shared import NeighborView
@@ -199,7 +201,7 @@ class NEPForceModel(ForceModel):
             else:
                 _, cell = self.neighbor_list.prepare_candidates(state)
                 j, rows, images, capacity = self.neighbor_list.candidate_csr()
-            self._check(self._candidates(self._engine.ptr, state.r.data.ptr, j.data.ptr,
+            self._check(self._candidates(self._engine.ptr, atoms.r.data.ptr, j.data.ptr,
                                         rows.data.ptr, images.data.ptr, cell.data.ptr, capacity))
             return
         if type(self.neighbor_list) is NeighborView:
@@ -209,13 +211,14 @@ class NEPForceModel(ForceModel):
             j, rows, offsets, capacity = self.neighbor_list.find_csr(state)
         else:
             j, rows, offsets, capacity = self._external_csr(state)
-        self._check(self._external(self._engine.ptr, state.r.data.ptr, j.data.ptr,
+        self._check(self._external(self._engine.ptr, atoms.r.data.ptr, j.data.ptr,
                                    rows.data.ptr, offsets.data.ptr, capacity))
 
     def _external_csr(self, state):
         """Validate arbitrary neighbor providers before passing pointers to CUDA."""
         i, j, offsets = self.neighbor_list.find_neighbor(state)
-        if (any(not isinstance(a, cp.ndarray) or a.device.id != state.r.device.id
+        atoms, n = model_atoms(state)
+        if (any(not isinstance(a, cp.ndarray) or a.device.id != atoms.r.device.id
                 for a in (i, j, offsets)) or i.dtype != cp.int32 or j.dtype != cp.int32):
             raise ValueError("NEP requires int32 CuPy neighbor indices on the coordinate device")
         if i.shape != j.shape or i.ndim != 1 or offsets.shape != (i.size, 3):
@@ -227,13 +230,13 @@ class NEPForceModel(ForceModel):
         i = cp.ascontiguousarray(i, dtype=cp.int32)
         j = cp.ascontiguousarray(j, dtype=cp.int32)
         offsets = cp.ascontiguousarray(offsets, dtype=cp.float64)
-        if i.size and bool(cp.any((i<0)|(i>=state.N)|(j<0)|(j>=state.N))):
+        if i.size and bool(cp.any((i<0)|(i>=n)|(j<0)|(j>=n))):
             raise ValueError("External neighbor indices out of range")
         # CuPy bincount reduces its input even when minlength is specified.
         # An empty graph still has N+1 zero row offsets and legal capacity one.
         if not i.size:
-            return j, cp.zeros(state.N + 1, dtype=cp.int64), offsets, 1
-        counts = cp.bincount(i, minlength=state.N)
+            return j, cp.zeros(n + 1, dtype=cp.int64), offsets, 1
+        counts = cp.bincount(i, minlength=n)
         capacity = max(1, int(counts.max()))
         rows = cp.concatenate((cp.zeros(1, dtype=cp.int64), cp.cumsum(counts, dtype=cp.int64)))
         return j, rows, offsets, capacity
@@ -250,9 +253,10 @@ class NEPForceModel(ForceModel):
     def _configure(self, state):
         # Independent, exact metadata snapshots survive result invalidation.
         # Equality reduces on device; unchanged species never travel to CPU.
+        atoms, n = model_atoms(state)
         old = self._metadata
         same_types = (old is not None and old[3] == tuple(self.symbols)
-                      and exact_equal(old[0], state.atomic_number))
+                      and exact_equal(old[0], atoms.atomic_number))
         same_box = old is not None and exact_equal(old[1], state.box)
         same_pbc = old is not None and exact_equal(old[2], state.pbc)
         if same_types and same_box and same_pbc:
@@ -274,9 +278,9 @@ class NEPForceModel(ForceModel):
         if same_types:
             types = self._types_host
         else:
-            numbers = cp.asnumpy(state.atomic_number)
+            numbers = cp.asnumpy(atoms.atomic_number)
             elements = np.asarray([atomic_numbers[s] for s in self.symbols])
-            if numbers.shape != (state.N,) or not np.isin(numbers, elements).all():
+            if numbers.shape != (n,) or not np.isin(numbers, elements).all():
                 raise ValueError("State contains elements absent from the NEP model")
             order = np.argsort(elements)
             types = np.ascontiguousarray(order[np.searchsorted(elements[order], numbers)], dtype=np.int32)
@@ -288,7 +292,7 @@ class NEPForceModel(ForceModel):
         else:
             self._check(self._lib.pydyn_nep_configure(self._engine.ptr, cell.ctypes.data,
                                                     pbc.ctypes.data, types.ctypes.data))
-        self._metadata = (state.atomic_number.copy() if not same_types else old[0],
+        self._metadata = (atoms.atomic_number.copy() if not same_types else old[0],
                           state.box.copy(), state.pbc.copy(), tuple(self.symbols))
         self._types_host = types
         self._pbc_host = pbc
@@ -319,23 +323,24 @@ class NEPForceModel(ForceModel):
         self.validate_neighbor_binding(properties)
         if cp.cuda.get_current_stream().ptr != 0:
             raise ValueError("NEP requires CuPy's legacy default stream")
-        if (not isinstance(state.r, cp.ndarray) or state.r.shape != (state.N, 3)
-                or state.r.dtype != cp.float64 or not state.r.flags.c_contiguous or state.N < 1):
+        atoms, n = model_atoms(state)
+        if (not isinstance(atoms.r, cp.ndarray) or atoms.r.shape != (n, 3)
+                or atoms.r.dtype != cp.float64 or not atoms.r.flags.c_contiguous or n < 1):
             raise ValueError("NEP requires nonempty contiguous FP64 CuPy coordinates (N,3)")
-        device = state.r.device.id
+        device = atoms.r.device.id
         if cp.cuda.runtime.getDevice() != device:
-            raise ValueError("Current CUDA device must match state.r")
+            raise ValueError("Current CUDA device must match the coordinates")
         if (not fresh and self.cache_matches(state, None)
                 and all(prop in self.results for prop in properties)):
             return
         self.state, self.results = None, {}
-        key = (state.N, device)
+        key = (n, device)
         if self._engine is None or self._key != key:
-            self._engine = self._new_engine(state.N, device)
+            self._engine = self._new_engine(n, device)
             self._key = key
-            self._energy = self._engine.array(0, (state.N,))
-            self._forces = self._engine.array(1, (3, state.N)).T
-            self._virial = self._engine.array(2, (9, state.N))
+            self._energy = self._engine.array(0, (n,))
+            self._forces = self._engine.array(1, (3, n)).T
+            self._virial = self._engine.array(2, (9, n))
             self._bound_state = None
             self._metadata = None
             self._external_numbers = None
@@ -344,7 +349,7 @@ class NEPForceModel(ForceModel):
         else:
             if not (fresh and self.fixed_cell and self._bound_state is state):
                 self._configure(state)
-            self._check(self._lib.pydyn_nep_compute(self._engine.ptr, state.r.data.ptr))
+            self._check(self._lib.pydyn_nep_compute(self._engine.ptr, atoms.r.data.ptr))
         self.evaluation_count += 1
         publish = not fresh or self.publish_fresh_cache
         if publish:

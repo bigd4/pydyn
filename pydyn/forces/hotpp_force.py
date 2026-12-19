@@ -10,6 +10,7 @@ import cupy as cp
 import numpy as np
 import torch
 
+from .._state_fields import model_atoms
 from .ml import TorchMLForceModel
 from .checkpoint import eager_model_fingerprint, neighbor_identity
 from .cache import GEOMETRY_FIELDS, InputSnapshot, neighbor_parameter_key
@@ -57,7 +58,8 @@ def _hotpp_neighbors(provider, state):
     i, j, offsets = packet
     if not i.size:
         return packet
-    r = cp.asarray(state.r, dtype=cp.float64)
+    atoms, _ = model_atoms(state)
+    r = cp.asarray(atoms.r, dtype=cp.float64)
     displacement = r[j] - r[i] + offsets
     selected = cp.flatnonzero(cp.sum(displacement * displacement, axis=1) < cutoff * cutoff)
     return i[selected], j[selected], offsets[selected]
@@ -206,16 +208,17 @@ class MiaoForceModel(TorchMLForceModel):
         idx_i, idx_j, offset = _hotpp_neighbors(self, state)
         if self.bead_batch_max_edges is not None:
             self._check_bead_edge_count(idx_i.size, getattr(state, "bead_index", None))
+        atoms, n = model_atoms(state)
         data = {
-            "atomic_number": self.cupy_to_torch(state.atomic_number),
+            "atomic_number": self.cupy_to_torch(atoms.atomic_number),
             "idx_i": self.cupy_to_torch(idx_i),
             "idx_j": self.cupy_to_torch(idx_j),
-            "coordinate": self.cupy_to_model_tensor(state.r),
-            "n_atoms": torch.tensor([state.N], dtype=torch.long, device="cuda"),
+            "coordinate": self.cupy_to_model_tensor(atoms.r),
+            "n_atoms": torch.tensor([n], dtype=torch.long, device="cuda"),
             "offset": self.cupy_to_model_tensor(offset),
             "cell": self.cupy_to_model_tensor(state.box).view(1, 3, 3),
             "scaling": torch.eye(3, dtype=torch.float32, device="cuda").view(1, 3, 3),
-            "batch": torch.zeros(state.N, dtype=torch.long, device="cuda"),
+            "batch": torch.zeros(n, dtype=torch.long, device="cuda"),
             "volume": torch.tensor(
                 [state.volume.item()], dtype=torch.float32, device="cuda"
             ),
@@ -379,19 +382,20 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
                 **self._checkpoint_inference_options}
 
     def _validate_state(self, state):
-        if state.N < 1 or state.r.shape != (state.N, 3) or state.box.shape != (3, 3):
+        atoms, n = model_atoms(state)
+        if n < 1 or atoms.r.shape != (n, 3) or state.box.shape != (3, 3):
             raise ValueError("Expected nonempty (N,3) positions and row-vector (3,3) cell")
         current_device = torch.cuda.current_device()
-        for value in (state.r, state.box, state.atomic_number):
+        for value in (atoms.r, state.box, atoms.atomic_number):
             if not isinstance(value, cp.ndarray) or value.device.id != current_device:
                 raise ValueError("PyDyn state and HotPP model must share one CUDA device")
-        if state.atomic_number.shape != (state.N,):
+        if atoms.atomic_number.shape != (n,):
             raise ValueError("Atomic numbers must have shape (N,)")
-        if state.r.dtype != cp.float64 or state.box.dtype != cp.float64:
+        if atoms.r.dtype != cp.float64 or state.box.dtype != cp.float64:
             raise ValueError("Optimized HotPP requires PyDyn FP64 geometry storage")
-        if state.atomic_number.dtype.kind not in "iu":
+        if atoms.atomic_number.dtype.kind not in "iu":
             raise ValueError("Atomic numbers must have an integer dtype")
-        invalid = (~cp.isfinite(state.r).all()) | (~cp.isfinite(state.box).all())
+        invalid = (~cp.isfinite(atoms.r).all()) | (~cp.isfinite(state.box).all())
         if bool(invalid):
             raise ValueError("Geometry must be finite")
 
@@ -412,12 +416,13 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
             )
 
     def _build_static_inputs(self, state):
+        atoms, n = model_atoms(state)
         return {
             "atomic_number": self.cupy_to_torch(
-                state.atomic_number, dtype=torch.int64
+                atoms.atomic_number, dtype=torch.int64
             ),
-            "n_atoms": torch.tensor([state.N], dtype=torch.long, device="cuda"),
-            "batch": torch.zeros(state.N, dtype=torch.long, device="cuda"),
+            "n_atoms": torch.tensor([n], dtype=torch.long, device="cuda"),
+            "batch": torch.zeros(n, dtype=torch.long, device="cuda"),
             "scaling": torch.eye(
                 3, dtype=self.model_dtype, device="cuda"
             ).view(1, 3, 3),
@@ -425,13 +430,14 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
 
     def _build_input(self, state):
         idx_i, idx_j, offset = _hotpp_neighbors(self, state)
+        atoms, _ = model_atoms(state)
         types_changed = (
             self._static_numbers is None
-            or not bool(cp.array_equal(state.atomic_number, self._static_numbers))
+            or not bool(cp.array_equal(atoms.atomic_number, self._static_numbers))
         )
         if self._static_inputs is None or types_changed:
             self._static_inputs = self._build_static_inputs(state)
-            self._static_numbers = state.atomic_number.copy()
+            self._static_numbers = atoms.atomic_number.copy()
             if self.runtime.graph is not None:
                 self.runtime.graph = None
                 self.runtime.key = None
@@ -442,7 +448,7 @@ class OptimizedMiaoForceModel(TorchMLForceModel):
             # DLPack views avoid transient int64/float32 allocations here.
             "idx_i": self.cupy_to_torch(idx_i),
             "idx_j": self.cupy_to_torch(idx_j),
-            "coordinate": self.cupy_to_torch(state.r),
+            "coordinate": self.cupy_to_torch(atoms.r),
             "offset": self.cupy_to_torch(offset),
         }
 

@@ -71,10 +71,33 @@ def test_fresh_cache_reuses_energy_and_detects_tiny_change(provider, mock_state)
     provider.compute_fresh(mock_state, None, [FORCES, POTENTIAL_ENERGY])
     provider.compute(mock_state, None, [POTENTIAL_ENERGY])
     assert provider.evaluation_count == 1
-    mock_state.r[0, 0] += 1e-12
+    mock_state.local.r[0, 0] += 1e-12
     provider.compute(mock_state, None, [POTENTIAL_ENERGY])
     assert provider.evaluation_count == 2
-    cp.testing.assert_allclose(provider.results[POTENTIAL_ENERGY], 0.5 * cp.sum(mock_state.r**2))
+    cp.testing.assert_allclose(provider.results[POTENTIAL_ENERGY], 0.5 * cp.sum(mock_state.local.r**2))
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_reimported_frame_uses_current_coordinates(provider, mock_state, fresh):
+    """A frame reader can reuse a State while replacing its atom storage."""
+    frame = mock_state.to_atoms()
+    state = State().from_atoms(frame)
+    provider.publish_fresh_cache = False
+    props = [FORCES, POTENTIAL_ENERGY, VIRIAL]
+    provider.compute(state, None, props)
+    state.from_atoms(frame)
+    provider.compute(state, None, props)
+    assert provider.evaluation_count == 1
+
+    # Only coordinates change. A fresh call may reuse static species and cell.
+    state.local.r[1, 0] += .25
+    evaluate = provider.compute_fresh if fresh else provider.compute
+    evaluate(state, None, props)
+    assert provider.evaluation_count == 2
+    r = state.local.r
+    cp.testing.assert_array_equal(provider.results[FORCES], -r)
+    cp.testing.assert_allclose(provider.results[POTENTIAL_ENERGY], .5 * cp.sum(r**2))
+    cp.testing.assert_allclose(provider.results[VIRIAL], -r.T @ r)
 
 
 def test_fresh_cache_disabled_preserves_default(provider, mock_state):
@@ -85,10 +108,10 @@ def test_fresh_cache_disabled_preserves_default(provider, mock_state):
 
 
 def test_fresh_cache_trial_revert_and_invalidation(provider, mock_state):
-    original = mock_state.r.copy()
-    mock_state.r += 1
+    original = mock_state.local.r.copy()
+    mock_state.local.r += 1
     provider.compute_fresh(mock_state, None, [FORCES, POTENTIAL_ENERGY])
-    mock_state.r[:] = original
+    mock_state.local.r[:] = original
     provider.compute(mock_state, None, [FORCES])
     cp.testing.assert_array_equal(provider.results[FORCES], -original)
     provider.invalidate_results()
@@ -134,7 +157,7 @@ def test_nonfinite_fresh_is_not_published_even_in_batch(provider, mock_state):
 
 def test_cache_rejects_changed_geometry_dtype(provider, mock_state):
     provider.compute_fresh(mock_state, None, [FORCES])
-    mock_state.r = mock_state.r.astype(cp.float32)
+    mock_state.local.r = mock_state.local.r.astype(cp.float32)
     with pytest.raises(ValueError, match='FP64|float64'):
         provider.compute(mock_state, None, [FORCES])
     assert provider.state is None and not provider.results

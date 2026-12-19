@@ -6,6 +6,7 @@ from typing import Any, NamedTuple
 import cupy as cp
 import torch
 
+from .._state_fields import model_atoms
 from ..neighbors._rebuild_policy import check_independent_geometries
 from .hotpp_force import _hotpp_neighbors
 from .properties import FORCES, POTENTIAL_ENERGY, VIRIAL
@@ -35,13 +36,14 @@ class _Graph(NamedTuple):
 
 
 def _graph(state, provider, n, device):
-    if (state.N != n or state.r.shape != (n, 3) or state.atomic_number.shape != (n,)
+    atoms, count = model_atoms(state)
+    if (count != n or atoms.r.shape != (n, 3) or atoms.atomic_number.shape != (n,)
             or state.box is None or state.box.shape != (3, 3)):
         raise ValueError("HotPP bead states require matching atom counts, positions and 3x3 cells")
-    arrays = (state.r, state.atomic_number, state.box)
+    arrays = (atoms.r, atoms.atomic_number, state.box)
     if not all(isinstance(a, cp.ndarray) and a.device.id == device for a in arrays):
         raise ValueError("HotPP bead inputs must be CuPy arrays on the current CUDA device")
-    if state.atomic_number.dtype.kind not in "iu":
+    if atoms.atomic_number.dtype.kind not in "iu":
         raise ValueError("HotPP bead atomic numbers must be integers")
     centers, neighbors, offsets = _hotpp_neighbors(provider, state)
 
@@ -74,12 +76,13 @@ def _groups(provider, states, n, device):
 
 def _inputs(provider, group, n, device):
     size = len(group)
+    rows = [model_atoms(g.state)[0] for g in group]
     return {
         "idx_i": provider.cupy_to_torch(cp.concatenate([g.centers + i * n for i, g in enumerate(group)])),
         "idx_j": provider.cupy_to_torch(cp.concatenate([g.neighbors + i * n for i, g in enumerate(group)])),
         "offset": provider.cupy_to_model_tensor(cp.concatenate([g.offsets for g in group])),
-        "atomic_number": provider.cupy_to_torch(cp.concatenate([g.state.atomic_number for g in group])),
-        "coordinate": provider.cupy_to_model_tensor(cp.concatenate([g.state.r for g in group])),
+        "atomic_number": provider.cupy_to_torch(cp.concatenate([atoms.atomic_number for atoms in rows])),
+        "coordinate": provider.cupy_to_model_tensor(cp.concatenate([atoms.r for atoms in rows])),
         "cell": provider.cupy_to_model_tensor(cp.stack([g.state.box for g in group])),
         "volume": provider.cupy_to_torch(cp.stack([g.state.volume for g in group]), dtype=torch.float32),
         "n_atoms": torch.full((size,), n, dtype=torch.long, device=device),
@@ -124,7 +127,7 @@ def _fill_group(provider, group, n, device, model_properties, result, start):
 
 def evaluate_beads(provider, states, properties):
     provider.validate_neighbor_binding()
-    n = states[0].N
+    _, n = model_atoms(states[0])
     tails = {POTENTIAL_ENERGY: (), FORCES: (n, 3), VIRIAL: (3, 3)}
     props = tuple(dict.fromkeys(properties))
     if any(prop not in tails for prop in props):

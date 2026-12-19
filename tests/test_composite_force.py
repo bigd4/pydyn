@@ -43,7 +43,7 @@ class PacketModel(ForceModel):
         if POTENTIAL_ENERGY in properties:
             self.results[POTENTIAL_ENERGY] = cp.asarray(self.energy, dtype=cp.float64)
         if FORCES in properties:
-            self.results[FORCES] = cp.full_like(state.r, self.force_scale)
+            self.results[FORCES] = cp.full_like(state.local.r, self.force_scale)
         if VIRIAL in properties:
             self.results[VIRIAL] = cp.eye(3) * self.virial_scale
 
@@ -132,7 +132,7 @@ def test_component_packets_are_unscaled_and_combined_arrays_are_owned(mock_state
 
 
 def test_combination_consumes_borrowed_force_before_next_provider_reuses_it(mock_state):
-    shared = cp.zeros_like(mock_state.r)
+    shared = cp.zeros_like(mock_state.local.r)
 
     class BorrowingModel(PacketModel):
         def compute(self, state, context, properties=None):
@@ -158,7 +158,7 @@ def test_cache_hits_then_geometry_and_parameter_changes_recompute(mock_state):
     mixed.compute(mock_state, None, [FORCES])
     assert len(target.calls) == len(reference.calls) == 1
 
-    mock_state.r[0, 0] += 0.01
+    mock_state.local.r[0, 0] += 0.01
     mixed.compute(mock_state, None, [FORCES])
     assert len(target.calls) == len(reference.calls) == 2
 
@@ -229,9 +229,9 @@ def test_failure_clears_previous_wrapper_and_every_child_then_allows_retry(mock_
     "property_name, replacement",
     [
         (POTENTIAL_ENERGY, lambda state: cp.zeros(1, dtype=cp.float64)),
-        (FORCES, lambda state: cp.zeros((state.N, 2), dtype=cp.float64)),
+        (FORCES, lambda state: cp.zeros((state.local.n_owned, 2), dtype=cp.float64)),
         (VIRIAL, lambda state: cp.zeros((2, 3), dtype=cp.float64)),
-        (FORCES, lambda state: cp.zeros((state.N, 3), dtype=cp.float32)),
+        (FORCES, lambda state: cp.zeros((state.local.n_owned, 3), dtype=cp.float32)),
         (POTENTIAL_ENERGY, lambda state: cp.asarray(float("inf"), dtype=cp.float64)),
         (VIRIAL, lambda state: cp.full((3, 3), cp.nan, dtype=cp.float64)),
     ],
@@ -332,7 +332,7 @@ def test_weight_updates_refresh_optimized_verlet_saved_forces(mock_state, mock_c
     ensemble.step(mock_state, mock_context, dt)
     mixed.set_weights({"base": 3})
     ensemble.step(mock_state, mock_context, dt)
-    cp.testing.assert_allclose(mock_state.p, (2 + 6) * dt * Constants.e_to_mv2,
+    cp.testing.assert_allclose(mock_state.local.p, (2 + 6) * dt * Constants.e_to_mv2,
                                rtol=1e-14, atol=1e-14)
 
 
