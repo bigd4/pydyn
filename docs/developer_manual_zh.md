@@ -457,6 +457,40 @@ DPA4C 是限定版本的适配器，要求 Torch 2.11.0 / CUDA 12.8。升级时�
 以及 fresh/cache 等价性。元数据测试须可独立于该环境运行；未经真实模型执行验证
 不可放宽版本锁。
 
+### 轨迹绑定和短期读取
+
+单卡、无历史模型可通过内部模块 `pydyn.forces._binding` 复用同一定义。
+每条轨迹调用一次 `bind()`。工厂须在目标设备上分别创建所有可变资源，
+包括 NEP 引擎或 HotPP 模型，以及共享邻居服务。配置和模型文件须保持固定。
+能力、依赖与检查点身份仍由实际提供器声明。
+
+```python
+from pydyn.forces._binding import ForceDefinition, borrow_result
+
+definition = ForceDefinition(lambda: HarmonicForce(k=1.0))
+first = definition.bind()
+second = definition.bind()
+history = []
+
+def record(sim):
+    evaluator = sim.ensemble.force_evaluator
+    with borrow_result(evaluator, sim.state, sim.conditions, [FORCES]) as result:
+        history.append(result.retain()[FORCES])
+```
+
+分别将这两个普通求值器传给各自的 `VelocityVerlet`，在需要记录的轨迹上调用
+`sim.attach(record)`。显式属性路由可用
+`definition.bind({VIRIAL: definition, POTENTIAL_ENERGY: other})`。
+默认提供器只创建一次，能量交给另一个定义。
+
+每次只借用一个提供器的无历史结果。诊断读取按请求检查 FP64 CuPy 存储、
+设备及物理形状，力对应归属原子行，能量和维里为全局量。提供器依赖描述
+当前输入，不能据此判定结果可复用。所有读取都应在调用流上提交，
+NEP 仍仅支持默认流。原始数组只能读，退出代码块时借用到期。
+若此前输入发生变化、结果失效或提供器再次求值，则提前到期。
+仅 `retain()` 复制数据。动量更新仍直接读取力，编译区段不支持其布局时，
+回退路径只消费一次已取得的力。
+
 ### 单卡模型输入与结果范围
 
 Python 提供者可在每次调用 `compute()` 时构建只读的 `ModelInput`，
