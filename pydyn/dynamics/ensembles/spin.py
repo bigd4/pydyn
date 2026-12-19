@@ -153,4 +153,3 @@ _compiler_originals(SIBSpinOp)
 
 _COMPILER_SIB_OMEGA = SIBSpinOp.calc_omega
 _COMPILER_SIB_TRANSFORM = sib_transform
-_ORIGINAL_SIB_NOISE = SIBSpinOp.draw_noise

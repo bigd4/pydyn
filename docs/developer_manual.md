@@ -404,20 +404,12 @@ and other unsupported values before trajectory writes. Keep
 fallback and plan clearing. Single-GPU execution needs no communication
 setup. Attribute reads never initiate collective operations.
 
-Components may declare `supported_execution_scopes = ("single_gpu",)` or
-omit the attribute for the same default. Use a `tuple`, `list`, `frozenset`
-or `set` of names. A bare string raises `TypeError` and a collection missing
-the bound scope raises `ValueError`. Keep this declaration stable. The drivers
-check configured components, including children exposed by built-in wrappers,
-before startup writes or restore. MD also checks when preparing a plan
-and checks a new callback at `sim.attach()`.
-
-At public `run()` and direct `step()` entry, check additions to
-`driver.observers`, including writers added after restore, before opening
-output or advancing the trajectory. In MD, check newly resolved constraints
-before rebinding pressure or publishing conditions. Limit these checks to
-the affected components to avoid a recursive scan of all components each
-step. After a structural change, call `prepare()` again to rebuild the MD plan.
+Every component must support the full system on one GPU. This includes
+wrapped components, observers added later, dynamically resolved constraints,
+temperature and pressure schedules, and replacement force providers.
+Only the driver selects the scope. Components have no scope declaration.
+Keep each interface's input and device checks. Call `prepare()` again
+after structural changes to a prepared MD plan.
 
 `MTTKBarostatExtension.static_external_work()` retains a function-local import
 of the dynamics external-work data type. State extensions remain in `state.py`,
@@ -425,7 +417,7 @@ so this cross-subsystem type dependency remains explicit.
 
 ## Simulation Lifecycle
 
-After the scope check, `Simulation.initialize()` follows this order.
+`Simulation.initialize()` follows this order:
 
 1. Validate ensemble context if the ensemble provides `validate_context`.
 2. Resolve schedules into a `ResolvedSimulationContext` and validate hooks and commit signatures.
@@ -436,6 +428,19 @@ After the scope check, `Simulation.initialize()` follows this order.
 7. Apply constraints.
 8. Initialize optional updaters.
 9. Invoke `on_initialize(sim)` and initialize observers.
+
+**Reductions and events.** Maxwell initialization rescales momenta using
+whole-system kinetic energy before constraint projection. Each removal of
+center-of-mass motion requires total momentum and mass. Preserve every
+occurrence of a repeated operator in `op_list`. Standard `MTTKNPT` applies
+the atomic thermostat twice per step. Each application has
+`tloop * len(FOURTH_ORDER_COEFFS)` substeps. Recompute kinetic energy from
+the current rounded momenta at each substep. Each of the two cell momentum
+updates uses the current configurational and kinetic virials. For each of
+the `ploop * len(FOURTH_ORDER_COEFFS)` substeps of a piston chain application,
+compute piston kinetic energy before and after scaling. Notify hooks
+of geometry changes before the next read. Treat a custom step override as
+one opaque call.
 
 At step `k`, `Simulation.step()` resolves the propagation conditions at `(k, t)`.
 After `before_step` and propagation, a frozen `pydyn.dynamics.StepCandidate`
@@ -472,31 +477,6 @@ and check standalone MC temperature before calling the sampler. In MD, set
 `writes_started` before invoking an initializer or `extend_state`. A missing
 temperature reported inside `MaxwellBoltzmannDistribution()` therefore locks
 the simulation even when the initializer has drawn no momenta.
-
-**Inspecting MD boundaries.** Reading `sim.execution_boundaries` builds an
-immutable tuple of `ExecutionBoundary` named tuples on demand. These marks
-describe the configured physical order independently of the backend. Reading
-them neither runs the trajectory nor traces a particular execution.
-
-| Field | Meaning |
-| --- | --- |
-| `phase` | `"initialize"` for fresh startup, skipped on restore, or `"step"` for one successful step. |
-| `event`, `source_index` | Event name and zero-based position in `op_list` or the relevant component list. Driver-wide events use `None`. |
-| `reductions`, `repeats` | Ordered reductions and number of substeps. Recompute each reduction from the current inputs on each repetition. |
-| `properties`, `geometry` | Logical force properties requested and geometry hook fields such as `("r",)`. A request need not cause a fresh model evaluation. |
-| `interval` | Verified observer or periodic checkpoint cadence in total completed steps. An observer with `None` retains per-step dispatch. |
-
-For example, standard `MTTKNPT` has a `"thermostat"` at indices 1 and 8.
-Each has `reductions=("kinetic_energy",)` and `repeats=3` by default.
-Both `"pressure_drive"` entries use current configurational and kinetic
-virials. Keep geometry notifications at the writing operator.
-`"opaque_operator"` and `"opaque_step"` leave unrecognized internals
-unspecified. This includes the custom step methods of PIMD and
-`OptimizedVelocityVerlet`. A custom context resolver produces
-`"opaque_constraints"` so inspection never samples the schedule.
-After propagation each `update` has its own `invalidate`.
-Then come `after_step`, `publish_clock`, `on_output`, due observers and
-any scheduled checkpoint.
 
 ## Force Property Protocol
 
@@ -2005,7 +1985,7 @@ scientific signature.
 Store `execution_scope` in the driver NPZ metadata. Only a missing field
 in a supported v1 or v2 file defaults to `"single_gpu"`. Compare the saved
 scope with the bound scope before applying state or loading component history.
-Keep boundary descriptions and prepared plans out of the checkpoint.
+Keep prepared plans out of the checkpoint.
 
 At a save boundary, close the temporary NPZ after flushing and syncing it.
 Read it through the restore decoder and validate the configuration, finite core

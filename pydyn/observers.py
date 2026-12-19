@@ -88,9 +88,6 @@ class CallbackObserver(Observer):
             raise TypeError("callback must be callable")
         self.callback = callback
 
-    def _scope_components(self):
-        return (self.callback,)
-
     def observe(self, sim):
         self.callback(sim)
 

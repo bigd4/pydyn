@@ -327,23 +327,17 @@ checkpoint 格式不变。非连续或非 FP64 链数组仍走原 CuPy 递推；
 `driver.execution_scope` 为只读属性，选择后端、回退和清除计划均不改变它。
 单卡执行无需建立通信。读取属性不会触发集体通信。
 
-组件可声明 `supported_execution_scopes = ("single_gpu",)`，省略此属性时默认值相同。
-用 `tuple`、`list`、`frozenset` 或 `set` 保存范围名称。直接传入字符串会引发
-`TypeError`，声明中缺少已绑定的范围会引发 `ValueError`。请保持声明稳定。
-驱动器在启动写入或恢复前检查所配置的组件，包括内置包装器公开的子组件。
-MD 准备计划时也会检查，并在 `sim.attach()` 时检查新回调。
-
-在公开的 `run()` 和直接调用的 `step()` 入口，先检查 `driver.observers`
-中新增的观察器，包括恢复后添加的写入器，再打开输出文件或推进轨迹。
-MD 在重新绑定压力或发布条件前检查新解析出的约束。这些检查只涉及相应组件，
-避免每步递归遍历所有组件。结构变更后，仍须重新调用 `prepare()` 来重建 MD 计划。
+所有组件都必须支持单卡上的完整体系，包括包装器的子组件、后加的观察器、
+动态解析出的约束、温压日程和替换后的力提供器。只有驱动器选择执行范围，
+组件没有独立的范围声明。保留各接口的输入和设备检查。若更改已准备的 MD 计划所依赖的结构，
+请重新调用 `prepare()`。
 
 `MTTKBarostatExtension.static_external_work()` 保留对动力学外功数据类型的
 函数内导入；状态扩展仍位于 `state.py`，因此这里保留了跨子系统的类型依赖。
 
 ## 模拟生命周期
 
-通过执行范围检查后，`Simulation.initialize()` 依次执行以下操作。
+`Simulation.initialize()` 按以下顺序执行：
 
 1. 如果系综提供 `validate_context`，则验证系综的模拟上下文。
 2. 将调度解析为 `ResolvedSimulationContext`，验证钩子和提交方法签名。
@@ -354,6 +348,14 @@ MD 在重新绑定压力或发布条件前检查新解析出的约束。这些�
 7. 应用约束。
 8. 初始化可选 updater。
 9. 调用 `on_initialize(sim)` 并初始化观察器。
+
+**归约与事件边界。** Maxwell 初始化在约束投影前按全体系动能缩放动量。
+每次去除质心运动都要计算总动量和总质量。保留 `op_list` 中同一算子的每次调用。
+标准 `MTTKNPT` 每步调用两次原子热浴，每次包含 `tloop * len(FOURTH_ORDER_COEFFS)`
+个子步，每个子步都用当前已舍入的动量重算动能。两次晶胞动量更新各用当时的构型维里和
+动能维里。每次调用活塞链包含 `ploop * len(FOURTH_ORDER_COEFFS)` 个子步，
+每个子步在缩放前后分别计算活塞动能。几何变更后，在下一次读取前通知钩子。
+自定义整步重写按一次不透明调用处理。
 
 在完成步 `k`，`Simulation.step()` 按 `(k, t)` 解析本步传播条件。`before_step` 和
 传播结束后，冻结的 `pydyn.dynamics.StepCandidate` 保存 `step=k+1`、`time=t+dt`
@@ -381,27 +383,6 @@ PIMD MTK 在为 `trajectory_seed` 包装初始化器列表之前检查是否缺�
 独立 MC 在调用采样器之前检查温度。MD 在调用初始化器或 `extend_state` 之前
 设置 `writes_started`。因此，即使 `MaxwellBoltzmannDistribution()` 在抽取动量前
 就报告缺少温度，模拟仍会锁定。
-
-**查看 MD 边界。** 读取 `sim.execution_boundaries` 时，驱动器按需构建不可变元组，
-各项均为 `ExecutionBoundary` 命名元组。标记描述配置中的物理顺序，与执行后端无关。
-读取时不会推进轨迹，也不会跟踪某次实际执行。
-
-| 字段 | 含义 |
-| --- | --- |
-| `phase` | `"initialize"` 表示新轨迹的启动阶段，恢复时跳过。`"step"` 表示一个成功完成的步。 |
-| `event`、`source_index` | 事件名及其在 `op_list` 或相应组件列表中从零开始的索引。驱动器整体事件的索引为 `None`。 |
-| `reductions`、`repeats` | 有序的归约项和子步次数。每次重复都从当时的输入重新计算各项归约。 |
-| `properties`、`geometry` | 逻辑上请求的力属性和几何钩子字段，如 `("r",)`。一次请求未必触发新的模型求值。 |
-| `interval` | 已确认的观察器或定期检查点间隔，按累计完成步数计算。间隔为 `None` 的观察器仍逐步调度。 |
-
-例如，标准 `MTTKNPT` 在索引 1 和 8 各有一次 `"thermostat"`，默认均为
-`reductions=("kinetic_energy",)` 和 `repeats=3`。两次 `"pressure_drive"`
-均使用当时的构型维里和动能维里。几何通知保留在写入算子的边界。
-`"opaque_operator"` 和 `"opaque_step"` 不展开无法识别的内部操作，
-包括 PIMD 和 `OptimizedVelocityVerlet` 各自实现的步进方法。自定义上下文解析器
-对应 `"opaque_constraints"`，查看记录时不会对调度函数求值。
-传播后，每个 `update` 都有对应的 `invalidate`。随后依次执行 `after_step`、
-`publish_clock`、`on_output`、到期的观察器和定期检查点保存。
 
 ## 力属性协议
 
@@ -1631,7 +1612,7 @@ StatefulComponent 是成对方法的可选协议。`pydyn.checkpoint` 保存稳�
 
 在驱动器 NPZ 元数据中保存 `execution_scope`。仅当受支持的 v1 或 v2 文件缺少该字段时，
 默认取 `"single_gpu"`。写入状态或加载组件历史前，先核对存档与驱动器绑定的执行范围。
-边界描述和执行计划均不写入检查点。
+执行计划不写入检查点。
 
 在保存边界，刷新并同步临时 NPZ 后关闭文件。原子替换前，用恢复所用的解码器
 读取该文件，校验配置、核心数组的有限性、回调布局和驱动器进度。MD 校验时钟和

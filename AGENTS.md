@@ -170,16 +170,12 @@
 - The entire `benchmarks/` tree and GPUMD's `neighbor.out` diagnostics are ignored; keep reusable validation code under `tests/` or `tools/`.
 - Use the [architecture specification](docs/architecture.md) for cross-module refactoring contracts. Cite affected section IDs in the tracking issue and PR. Keep the [Chinese specification](docs/architecture_zh.md) aligned when contracts change.
 - For P07 and distributed work, use `state.local` for owned atom fields and `state.local.n_owned` on one or more GPUs. Keep `state.n_global` and `state.box` global. Exclude model ghost slots from owned counts and avoid top-level atom aliases. Bind scope before initialization or restore. Preserve it through fallback and plan clearing. Keep single-GPU execution independent of communication setup.
-- Bind `execution_scope="single_gpu"` on each driver, independent of the
-  optimization backend. Preflight declared `supported_execution_scopes` before
-  startup or restore writes, including children of built-in wrappers and
-  newly attached callbacks. At public entry check late observer registrations
-  before opening output or advancing. Check new MD constraints at resolution
-  before pressure rebinding or publication. Compare stable owners by identity
-  and keep full component traversal out of ordinary steps.
-  Save the scope label, never a plan or communicator.
-  Keep MD boundary inspection side-effect free. Preserve source occurrences,
-  substep reductions and event order. Leave unknown implementations opaque.
+- Drivers bind `execution_scope="single_gpu"` independently of the optimization
+  backend. All components, including wrapped or later additions, must work
+  on one complete system. Save and verify the scope in the driver NPZ.
+  Keep reduction marks internal, preserving repeated source occurrences and
+  substeps. Check events at the actual execution boundaries. Treat unknown
+  implementations as opaque.
 - Keep retired top-level State field names unavailable for assignment and extension registration. Resolve observer paths on the live owner. Short operator and force dependency keys and NPZ field names do not imply State attributes. Keep the driver's State handle stable. Reacquire fields and slices in each callback and after driving, preparation, clearing, restore or rebinding. Track atoms by ID across migration even at equal row counts.
 - Reserve the namespaces derived from dotted core field IDs and storage paths.
   Reject extension names with a reserved first segment before binding the slot

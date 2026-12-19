@@ -5,8 +5,7 @@
 from typing import List, Optional, Any
 import cupy as cp
 
-from .._driver_checkpoint import CheckpointDriver
-from .._execution_scope import SINGLE_GPU
+from .._driver_checkpoint import SINGLE_GPU, CheckpointDriver
 from ..observers import finalize_observers, initialize_observers, notify_observers
 from ..protocols import DOFAdapterLike, ForceEvaluatorLike, ObserverCallable, OptimizerLike
 
@@ -97,20 +96,6 @@ class Minimization(CheckpointDriver):
         self.current_forces = None
         self.converged: bool = False
 
-    def _scope_components(self):
-        yield from super()._scope_components()
-        yield self.adapter
-        yield self.optimizer
-        yield self.force_evaluator
-
-    def _check_entry(self):
-        self._require_active()
-        if not self._checkpoint_started:
-            self._check_scope()
-            self._checkpoint_started = True
-        else:
-            self._check_observer_scope()
-
     @staticmethod
     def _checkpoint_adapter():
         from . import checkpoint
@@ -138,7 +123,9 @@ class Minimization(CheckpointDriver):
         """Advance the optimization by one step and notify observers.
         将优化推进一步并通知观察者。
         """
-        self._check_entry()
+        if getattr(self, "_failed", False):
+            raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
+        self._checkpoint_started = True
         self._checkpoint_ready = False
         self._checkpoint_busy = True
         try:
@@ -189,7 +176,9 @@ class Minimization(CheckpointDriver):
             Total number of steps taken (including steps before this call).
             / 执行的步骤总数（包括此调用之前的步骤）。
         """
-        self._check_entry()
+        if getattr(self, "_failed", False):
+            raise RuntimeError("Failed trajectory requires a fresh checkpoint restore")
+        self._checkpoint_started = True
         try:
             return self._run(max_steps, fmax)
         except BaseException as error:

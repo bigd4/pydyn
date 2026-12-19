@@ -54,6 +54,8 @@ class MTTKNPTBarostatOp(Operator):
     required_extensions = ("mttk_barostat",)
     reads = ("mttk_barostat",)
     modifies = ("mttk_barostat",)
+    # A replicated piston contributes once on each side of the scaling.
+    _substep_reductions = ("piston_kinetic_before_scale", "piston_kinetic_after_scale")
     ring_piston = False
 
     def __init__(self, config, pchain=3, ploop=1):
@@ -519,6 +521,8 @@ class NoseHooverChainThermostatOp(_NoseHooverChainKernel):
     """Nosé-Hoover chain thermostat for atomic momenta."""
     planning_mode = "read_then_write"
 
+    # Reduce the rounded momenta anew at each fourth-order coefficient.
+    _substep_reductions = ("kinetic_energy",)
     thermostat_descriptor = "nh_thermostat"
     required_extensions = ("nh_thermostat",)
     reads = ("atom.momentum", "atom.mass", "system.atom_count", "nh_thermostat")
@@ -550,6 +554,7 @@ class TSPINNoseHooverChainThermostatOp(_NoseHooverChainKernel):
     """Nosé-Hoover chain thermostat for active canonical spin momenta."""
     planning_mode = "read_then_write"
 
+    _substep_reductions = ("spin_kinetic_energy",)
     thermostat_descriptor = "tspin_nh_thermostat"
     required_extensions = ("spin", "tspin_nh_thermostat")
     reads = ("spin", "tspin_nh_thermostat")

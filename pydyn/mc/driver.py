@@ -4,8 +4,7 @@ from typing import Any, Iterable, List, Optional
 
 import numpy as np
 
-from .._driver_checkpoint import CheckpointDriver
-from .._execution_scope import SINGLE_GPU
+from .._driver_checkpoint import SINGLE_GPU, CheckpointDriver
 from .._validation import _validate_positive_real
 from ..observers import finalize_observers, initialize_observers, notify_observers
 
@@ -59,10 +58,6 @@ class MonteCarlo(CheckpointDriver):
         self.step_count = 0
         self._initialized = False
 
-    def _scope_components(self):
-        yield from super()._scope_components()
-        yield self.sampler
-
     @staticmethod
     def _checkpoint_adapter():
         from . import checkpoint
@@ -70,8 +65,6 @@ class MonteCarlo(CheckpointDriver):
 
     def _check_entry(self):
         self._require_active()
-        if self._initialized:
-            self._check_observer_scope()
         self._checkpoint_started = True
 
     @property
@@ -98,7 +91,6 @@ class MonteCarlo(CheckpointDriver):
         self._check_entry()
         if self._initialized:
             return
-        self._check_scope()
         conditions = self._resolve_conditions()
         _validate_positive_real(conditions.target_temp, "target_temp")
         try:

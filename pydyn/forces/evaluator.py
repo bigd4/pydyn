@@ -235,9 +235,6 @@ class ForceEvaluator:
         invalidate()
         return model.compute
 
-    def _scope_components(self):
-        return self.providers()
-
     def providers(self):
         """Unique providers, including the default, in stable order."""
         seen = set()

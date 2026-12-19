@@ -16,6 +16,7 @@ class BerendsenTemperatureOp(Operator):
     planning_mode = "read_then_write"
     reads = ("atom.momentum", "atom.mass", "system.atom_count")
     modifies = ("atom.momentum",)
+    _substep_reductions = ("kinetic_energy_if_positive_dof",)
     _MIN_SCALE = 0.9
     _MAX_SCALE = 1.1
 

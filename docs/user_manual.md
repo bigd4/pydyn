@@ -426,12 +426,10 @@ and restore. In MD, `sim.prepare()["execution_scope"]` reports the same scope
 for either backend, including fallback. Clearing the plan with
 `sim.prepare(optimize=False)` also reports and preserves it.
 
-Components default to single-GPU support. If a component declares
-`supported_execution_scopes`, keep that declaration fixed.
-MD checks callbacks when you call `sim.attach()` and rejects incompatible
-constraints as soon as the context resolves them, before advancing that step.
-If you change observer registrations after preparing MD, repeat your
-`sim.prepare()` call before continuing.
+Custom components must also work with the full system on one GPU.
+They need no separate scope declaration. If you change observer registrations
+or force provider routes after preparing MD, call `sim.prepare()` again
+before continuing.
 
 ### State
 
@@ -716,8 +714,7 @@ An ensemble advances a `State` by one time step. Common choices:
 - `SpinLLG`: spin dynamics through LLG.
 
 The `Simulation` driver owns initialization, stepping, time, step count, and
-observer notification. To inspect the configured reductions before startup,
-read `sim.execution_boundaries` without preparing or advancing the simulation.
+observer notification:
 
 ```python
 from pydyn import SimulationContext
@@ -732,17 +729,9 @@ sim = Simulation(
     ensemble=ensemble,
     execution_scope="single_gpu",
 )
-for mark in sim.execution_boundaries:
-    if mark.event == "thermostat":
-        print(mark.source_index, mark.reductions, mark.repeats)
 sim.run(10000)
 sim.finalize()
 ```
-
-This example reports thermostat entries 0 and 4. Each recomputes kinetic
-energy at three substeps. The immutable [boundary records](developer_manual.md#simulation-lifecycle)
-describe the configured physical events. Reading them runs no callbacks
-or collective operations. Use the preparation report for backend coverage.
 
 `MaxwellBoltzmannDistribution` requires a finite, strictly positive temperature;
 only `target_temp=None` falls back to the context. Zero, negative, nonfinite,
@@ -1767,9 +1756,8 @@ Restored built-in text and trajectory outputs begin a new segment. For example,
 choose the next available part. Observer cadence continues from the restored
 global step. A new segment starts with the next scheduled output. You can add a
 table log or trajectory writer to `driver.observers` before or after
-`restore_checkpoint()`. If you add an observer between calls, including
-after restore, the next `step()` or `run()` checks its execution scope before
-opening output or advancing. The writer keeps the same segment across calls.
+`restore_checkpoint()`. The writer keeps the same segment across subsequent
+`step()` and `run()` calls.
 
 The [copper NVE example](../examples/dynamics/unified-checkpoint/run.py) uses ASE
 EMT with Maxwell–Boltzmann initialization, a table log and a trajectory writer.

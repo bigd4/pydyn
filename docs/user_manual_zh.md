@@ -416,10 +416,8 @@ python examples/spin/llg-vse2/run.py 300 --steps 20
 在 MD 中，无论选择哪种后端或是否发生回退，`sim.prepare()["execution_scope"]`
 都报告相同的范围。用 `sim.prepare(optimize=False)` 清除计划时也会保留并报告该值。
 
-组件默认支持单卡执行。若组件声明了 `supported_execution_scopes`，请保持该声明不变。
-MD 在调用 `sim.attach()` 时检查回调，在上下文解析出约束时就检查其兼容性。
-若约束不支持当前执行范围，该步不会推进。若在准备 MD 计划后更改了观察器注册，
-请在继续运行前按原配置重新调用 `sim.prepare()`。
+自定义组件也必须支持单卡上的完整体系，无需单独声明执行范围。
+准备 MD 计划后如更改观察器注册或力模型路由，请先重新调用 `sim.prepare()` 再继续运行。
 
 ### 状态
 
@@ -643,8 +641,7 @@ HotPP 模型文件必须来自可信来源：优化加载器通过
 - `MTTKNPH`：经典 MTK 控压，活塞由 Nosé–Hoover 链调温，粒子温度自由演化。
 - `SpinLLG`：通过 LLG 进行自旋动力学模拟。
 
-`Simulation` 驱动器负责初始化、步进、时间、步数和观察器通知。
-启动前可读取 `sim.execution_boundaries` 查看配置中的归约，无需准备计划或推进模拟。
+`Simulation` 驱动器负责初始化、步进、时间、步数和观察器通知：
 
 ```python
 from pydyn import SimulationContext
@@ -659,16 +656,9 @@ sim = Simulation(
     ensemble=ensemble,
     execution_scope="single_gpu",
 )
-for mark in sim.execution_boundaries:
-    if mark.event == "thermostat":
-        print(mark.source_index, mark.reductions, mark.repeats)
 sim.run(10000)
 sim.finalize()
 ```
-
-本例报告索引为 0 和 4 的两次恒温器操作，每次分三个子步，各子步都重新计算动能。
-不可变的[边界记录](developer_manual_zh.md#模拟生命周期)描述配置中的物理事件。
-读取记录不会触发回调或集体通信。后端实际覆盖范围请查看准备报告。
 
 `MaxwellBoltzmannDistribution` 要求有限且严格为正的温度；只有
 `target_temp=None` 才回退到上下文温度。零、负值、非有限值、布尔值和字符串会在
@@ -1522,9 +1512,7 @@ PIMD 调整浴温后续跑时，在新驱动器上配置当前浴温。默认环
 `trajectory.part001.xyz`。已有分段保留，后续恢复选取下一个可用分段编号。
 观察器继续使用恢复后的全局步数，新分段从下次满足输出间隔的步开始记录。
 可以在 `restore_checkpoint()` 之前或之后将表格日志或轨迹写入器加入
-`driver.observers`。若在两次调用之间或恢复后添加观察器，下次调用 `step()` 或
-`run()` 时，驱动器会先检查其执行范围，再打开输出文件或推进轨迹。
-后续多次调用时，同一写入器继续使用该分段。
+`driver.observers`。后续多次调用 `step()` 或 `run()` 时，同一写入器继续使用该分段。
 
 [铜 NVE 示例](../examples/dynamics/unified-checkpoint/run.py) 使用 ASE EMT、
 Maxwell–Boltzmann 初始化器、表格日志和轨迹写入器。请在仓库根目录运行以下命令。

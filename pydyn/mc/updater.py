@@ -31,9 +31,6 @@ class MonteCarloUpdater:
         self._state: Optional[Any] = None
         self._initialized = False
 
-    def _scope_components(self):
-        return (self.sampler,)
-
     def force_evaluators(self):
         """Declare the sampler's energy route without exposing it to drivers."""
         evaluator = getattr(getattr(self.sampler, 'energy', None), 'force_evaluator', None)

@@ -10,12 +10,13 @@ import tempfile
 
 import numpy as np
 
-from ._execution_scope import SINGLE_GPU, bind_scope, check_components, check_registrations
 from ._state_fields import PERSISTENT_FIELDS, extension_owners
 from .checkpoint import (
     _CORE_FIELDS, _DRIVER_SCHEMA, _DRIVER_UNITS, _MODEL_STATE_SCHEMA,
     _decode, _encode, _read_driver_metadata, copy_payload,
 )
+
+SINGLE_GPU = "single_gpu"
 
 
 def typename(obj):
@@ -182,38 +183,15 @@ class CheckpointDriver:
     _output_segments = None
 
     def __init__(self, *, execution_scope=SINGLE_GPU):
-        self._execution_scope = bind_scope(execution_scope)
-        self._checked_observers = ()
+        # Every supported component operates on a complete system on one GPU.
+        if not isinstance(execution_scope, str) or execution_scope != SINGLE_GPU:
+            raise ValueError(f"Unsupported execution_scope {execution_scope!r}. Only {SINGLE_GPU!r} is available")
+        self._execution_scope = SINGLE_GPU
 
     @property
     def execution_scope(self) -> str:
         """The execution scope bound at construction, also used on restore."""
         return self._execution_scope
-
-    def _scope_components(self):
-        yield self.context
-        yield from getattr(self.context, "constraints", ())
-        extensions = getattr(self.state, "iter_extensions", None)
-        if extensions is not None:
-            for _, owner in extensions():
-                yield owner
-        yield from self.observers
-
-    def _check_scope(self):
-        check_components(self.execution_scope, self._scope_components())
-        self._checked_observers = self._observer_bindings()
-
-    def _observer_bindings(self):
-        if not self.observers:
-            return ()
-        from .observers import CallbackObserver
-        # Track both the registration and the callable a wrapper will invoke.
-        return (*self.observers, *(o.callback for o in self.observers if isinstance(o, CallbackObserver)))
-
-    def _check_observer_scope(self):
-        self._checked_observers = check_registrations(
-            self.execution_scope, self._checked_observers, self._observer_bindings(),
-        )
 
     def _mark_failed(self, error):
         """Lock first, then give each registered hook one error notification."""
@@ -363,7 +341,6 @@ class CheckpointDriver:
         """Continue a matching, freshly constructed driver from a disk checkpoint."""
         if self._checkpoint_started or getattr(self, "_initialized", False) or self._failed:
             raise RuntimeError("Restore must precede initialize, prepare, step and run")
-        self._check_scope()
         step, core, progress, model_states, components, states = self._stage_checkpoint(path)
         self._checkpoint_adapter().restore(self, step, core, progress, model_states)
         try:

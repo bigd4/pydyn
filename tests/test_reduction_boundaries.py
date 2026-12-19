@@ -1,20 +1,21 @@
-"""Inspect normal MD configurations through the public Simulation property."""
-import cupy as cp
-
+"""Check physical inputs on real compositions and events on the running driver."""
 from pydyn.constraints import RemoveCOMMomentum
 from pydyn.context import SimulationContext, TargetStress
 from pydyn.dynamics import (
     BarostatConfig, Ensemble, MaxwellBoltzmannDistribution, MTTKNPH, MTTKNPT,
-    NoseHooverChainThermostatOp, NVTBerendsen, PositionOp, Simulation, SpinLLG, TSPINNVT,
-    VelocityVerlet,
+    NoseHooverChainThermostatOp, NVTBerendsen, PositionOp, Simulation, TSPINNVT,
 )
+from pydyn.dynamics._boundaries import component_reductions, operator_reductions
 from pydyn.forces.evaluator import ForceEvaluator
-from pydyn.forces.properties import FORCES, SPIN_TORQUES, VIRIAL
+from pydyn.forces.properties import VIRIAL
 from tests.test_force_cache import CountingForceModel
 
 
-def test_npt_substeps_and_completed_step_events(mock_state, tmp_path):
-    """A user inspects startup, chain splitting, pressure and output intervals."""
+PISTON = ("piston_kinetic_before_scale", "piston_kinetic_after_scale")
+PRESSURE = (VIRIAL, "kinetic_virial")
+
+
+def test_npt_substeps_and_completed_step_events(mock_state):
     events = []
 
     class Hook:
@@ -44,140 +45,70 @@ def test_npt_substeps_and_completed_step_events(mock_state, tmp_path):
     ensemble = MTTKNPT(.1, BarostatConfig.iso(1.), ForceEvaluator.from_model(model))
     sim = Simulation(mock_state, context, .0001, [MaxwellBoltzmannDistribution()],
                      ensemble, hooks=[Hook()], updaters=[Updater()])
-    sim.attach(lambda s: events.append(("observer", s.step_count)))
-    sim.attach(lambda s: events.append(("log", s.step_count)), interval=3)
-    sim.checkpoint_every(6, tmp_path / "periodic.npz")
+    sim.attach(lambda s: events.append(("observer", s.step_count)), interval=2)
 
-    marks = sim.execution_boundaries
-    assert not events and not model.calls and sim.conditions is None and sim.step_count == 0
-    assert not mock_state.has_extension("nh_thermostat")
-    assert [(m.event, m.reductions) for m in marks if m.phase == "initialize" and m.reductions] == [
-        ("maxwell", ("kinetic_energy",)), ("constraint", ("total_momentum", "total_mass")),
+    assert component_reductions(sim.initializer[0]) == ("kinetic_energy",)
+    assert list(operator_reductions(ensemble, context)) == [
+        (0, PISTON, 3), (1, ("kinetic_energy",), 3), (2, PRESSURE, 1),
+        (7, PRESSURE, 1), (8, ("kinetic_energy",), 3), (9, PISTON, 3),
     ]
-    step = [m for m in marks if m.phase == "step"]
-    assert [(m.source_index, m.repeats, m.reductions) for m in step if m.event == "thermostat"] == [
-        (1, 3, ("kinetic_energy",)), (8, 3, ("kinetic_energy",)),
-    ]
-    assert [(m.source_index, m.properties, m.reductions) for m in step if m.properties] == [
-        (2, (VIRIAL,), (VIRIAL, "kinetic_virial")), (3, (FORCES,), ()),
-        (6, (FORCES,), ()), (7, (VIRIAL,), (VIRIAL, "kinetic_virial")),
-    ]
-    assert [m.event for m in step] == [
-        "enter", "before_step", "pressure_chain", "thermostat", "pressure_drive", "force_request",
-        "operator", "geometry", "geometry_changed", "operator", "geometry", "geometry_changed",
-        "force_request", "pressure_drive", "thermostat", "pressure_chain", "constraint",
-        "update", "invalidate", "after_step", "publish_clock", "on_output", "observer", "observer",
-        "checkpoint",
-    ]
-    assert [m.geometry for m in step if m.event == "geometry_changed"] == [("r",), ("box",)]
-    assert [(m.source_index, m.interval) for m in step[-3:]] == [(0, 1), (1, 3), (None, 6)]
+    assert not events and not model.calls and sim.conditions is None
     sim.step()
-    assert events == [
-        "initialize_updater", "before_step", ("geometry_changed", ("r",)),
-        ("geometry_changed", ("box",)), "update", ("after_step", 0, 1),
-        ("on_output", 1), ("observer", 1),
-    ]
+    assert component_reductions(sim.conditions.constraints[0]) == ("total_momentum", "total_mass")
     sim.prepare()
-    assert sim.execution_boundaries == marks
+    sim.step()
     sim.prepare(False)
-    assert sim.execution_boundaries == marks
+    sim.step()
+    expected = ["initialize_updater"]
+    for k in range(3):
+        expected.extend(["before_step", ("geometry_changed", ("r",)),
+                         ("geometry_changed", ("box",)), "update",
+                         ("after_step", k, k + 1), ("on_output", k + 1)])
+        if k == 1:
+            expected.append(("observer", 2))
+    assert events == expected
 
 
-def test_reused_thermostat_and_custom_drift(mock_state, mock_context):
-    """Compose a two-loop thermostat and a user-defined position operator."""
-    class Drift(PositionOp):
-        modifies = ("local.r",)
-
+def test_reused_chain_and_custom_splitting(mock_context):
+    class SplitChain(NoseHooverChainThermostatOp):
         def apply(self, state, context, dt):
-            state.local.r += dt * state.local.p / state.local.m[:, None]
+            for _ in range(2):
+                super().apply(state, context, dt / 2)
 
-    chain = NoseHooverChainThermostatOp(.1, tchain=4, tloop=2)
-    ensemble = Ensemble()
-    ensemble.op_list = [(chain, .5), (Drift(), 1.), (chain, .5)]
-    sim = Simulation(mock_state, mock_context, .001, [], ensemble)
-    step = [m for m in sim.execution_boundaries if m.phase == "step"]
-    assert [(m.event, m.source_index, m.repeats) for m in step[1:-1]] == [
-        ("thermostat", 0, 6), ("opaque_operator", 1, 1), ("geometry", 1, 1),
-        ("thermostat", 2, 6),
-    ]
-    assert step[3].geometry == ("r",)
-
-
-def test_custom_step_hides_its_internal_schedule(mock_state, mock_context):
-    """An ensemble composes two half steps behind its own step method."""
-    class SplitVerlet(VelocityVerlet):
+    class SplitStep(Ensemble):
         def step(self, state, context, dt, *, hooks=()):
             for _ in range(2):
                 super().step(state, context, dt / 2, hooks=hooks)
 
-    ensemble = SplitVerlet(ForceEvaluator.from_model(CountingForceModel()))
-    sim = Simulation(mock_state, mock_context, .001, [], ensemble)
-    assert [m.event for m in sim.execution_boundaries] == ["enter", "opaque_step", "publish_clock"]
-
-
-def test_berendsen_with_pointwise_drift_and_late_registration(mock_state, mock_context):
-    from pydyn.dynamics.compiler import PointwiseOp, PointwiseProgram, Store, field, timestep
-
-    ensemble = NVTBerendsen(.1, ForceEvaluator.from_model(CountingForceModel()))
-    drift = Store("r", field("r") + timestep() * field("p") / field("m"))
-    ensemble.op_list[2] = (PointwiseOp(PointwiseProgram((drift,))), 1.)
-    sim = Simulation(mock_state, mock_context, .001, [], ensemble)
-    marks = sim.execution_boundaries
-    assert marks[1].event == "berendsen" and marks[1].reductions == ("kinetic_energy_if_positive_dof",)
-    assert [m.event for m in marks if m.source_index == 2] == ["operator", "geometry"]
-    sim.attach(lambda s: None, interval=10)
-    assert marks[-1].event == "publish_clock"
-    assert sim.execution_boundaries[-1].interval == 10
-
-
-def test_dynamic_constraints_are_not_resolved_by_inspection(mock_state):
-    from dataclasses import replace
-
-    calls = []
-
-    class ProjectCOM(SimulationContext):
-        def resolve(self, *, step, time):
-            calls.append(step)
-            return replace(super().resolve(step=step, time=time), constraints=(RemoveCOMMomentum(),))
-
-    ensemble = VelocityVerlet(ForceEvaluator.from_model(CountingForceModel()))
-    sim = Simulation(mock_state, ProjectCOM(), .001, [], ensemble)
-    assert [m.phase for m in sim.execution_boundaries if m.event == "opaque_constraints"] == [
-        "initialize", "step",
+    chain = NoseHooverChainThermostatOp(.1, tloop=2)
+    ensemble = Ensemble()
+    ensemble.op_list = [(chain, .5), (PositionOp(), 1.), (chain, .5)]
+    assert list(operator_reductions(ensemble, mock_context)) == [
+        (0, ("kinetic_energy",), 6), (2, ("kinetic_energy",), 6),
     ]
-    assert not calls
+    ensemble.op_list[2] = (SplitChain(.1, tloop=2), .5)
+    assert list(operator_reductions(ensemble, mock_context)) == [(0, ("kinetic_energy",), 6)]
+    split = SplitStep()
+    split.op_list = ensemble.op_list
+    assert not list(operator_reductions(split, mock_context))
 
 
-def test_nph_replicated_piston_reductions(mock_state):
+def test_nph_replicated_piston_reductions():
     context = SimulationContext(target_temp=300., target_stress=TargetStress.constant({"x": 1.}))
     ensemble = MTTKNPH(BarostatConfig(("x",)), ForceEvaluator.from_model(CountingForceModel()))
-    sim = Simulation(mock_state, context, .001, [], ensemble)
-    chains = [m for m in sim.execution_boundaries if m.event == "pressure_chain"]
-    assert [(m.source_index, m.repeats) for m in chains] == [(0, 3), (7, 3)]
-    assert all(m.reductions == ("piston_kinetic_before_scale", "piston_kinetic_after_scale")
-               for m in chains)
-
-
-def test_canonical_spin_chain(mock_state, mock_context):
-    from pydyn.forces.landau_heisenberg_force import LandauHeisenbergForceModel
-    from pydyn.state import CanonicalSpinExtension
-
-    mock_state.register_extension(CanonicalSpinExtension(cp.ones((3, 3)), cp.zeros((3, 3)), cp.ones(3)))
-    evaluator = ForceEvaluator.from_model(LandauHeisenbergForceModel(a=1., b=0., J=0.))
-    sim = Simulation(mock_state, mock_context, .001, [], TSPINNVT(.1, evaluator, tloop=2))
-    assert [(m.source_index, m.repeats, m.reductions) for m in sim.execution_boundaries
-            if m.event == "thermostat"] == [
-        (0, 6, ("spin_kinetic_energy",)), (4, 6, ("spin_kinetic_energy",)),
+    assert list(operator_reductions(ensemble, context)) == [
+        (0, PISTON, 3), (1, PRESSURE, 1), (6, PRESSURE, 1), (7, PISTON, 3),
     ]
 
 
-def test_spin_predictor_retains_two_requests(mock_state, mock_context):
-    from pydyn.forces.heisenberg_force import HeisenbergForceModel
-    from pydyn.state import SpinExtension
+def test_berendsen_and_canonical_spin_thermostats(mock_context):
+    from pydyn.forces.landau_heisenberg_force import LandauHeisenbergForceModel
 
-    mock_state.register_extension(SpinExtension(cp.ones_like(mock_state.local.r)))
-    ensemble = SpinLLG(ForceEvaluator.from_model(HeisenbergForceModel()))
-    sim = Simulation(mock_state, mock_context, .001, [], ensemble)
-    assert [(m.event, m.properties) for m in sim.execution_boundaries if m.source_index == 0] == [
-        ("noise_draw", ()), ("force_request", (SPIN_TORQUES,)), ("predictor_request", (SPIN_TORQUES,)),
+    ensemble = NVTBerendsen(.1, ForceEvaluator.from_model(CountingForceModel()))
+    assert list(operator_reductions(ensemble, mock_context)) == [
+        (0, ("kinetic_energy_if_positive_dof",), 1),
+    ]
+    evaluator = ForceEvaluator.from_model(LandauHeisenbergForceModel(a=1., b=0., J=0.))
+    assert list(operator_reductions(TSPINNVT(.1, evaluator, tloop=2), mock_context)) == [
+        (0, ("spin_kinetic_energy",), 6), (4, ("spin_kinetic_energy",), 6),
     ]

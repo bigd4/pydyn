@@ -31,7 +31,6 @@ if nccl is not None:
 else:
     sys.modules['cupy.cuda.nccl'] = None
 sim = Simulation(state, SimulationContext(), .001, [], VelocityVerlet(evaluator))
-assert sim.execution_boundaries[-1].event == 'publish_clock'
 assert sim.prepare()['execution_scope'] == 'single_gpu'
 assert sim.execution_scope == 'single_gpu'
 assert state.local.n_owned == state.n_global == 4
