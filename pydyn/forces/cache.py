@@ -1,4 +1,5 @@
 """Exact, provider-local input snapshots and state modification domains."""
+from functools import lru_cache
 from typing import FrozenSet, Optional
 
 from .._state_fields import CACHE_ALIASES, CACHE_FIELDS, CACHE_ROOTS, GEOMETRY_FIELDS, model_atoms
@@ -73,6 +74,12 @@ def exact_equal(left, right):
     return bool(left == right)
 
 
+@lru_cache(maxsize=256)
+def _snapshot_fields(fields):
+    """Resolve immutable core names once per declaration, keeping extension paths exact."""
+    return frozenset(CACHE_ALIASES.get(path, path) for path in fields)
+
+
 def _state_values(state, fields):
     # Flat model inputs (e.g. a single bead) still supply their own rows.
     # On State, resolve only requested fields on the current layout.
@@ -101,7 +108,7 @@ def _state_values(state, fields):
 class InputSnapshot:
     """Only declared inputs are copied, including metadata and parameters."""
     def __init__(self, state, context, state_fields, context_fields, parameters):
-        self.state_fields = frozenset(state_fields)
+        self.state_fields = _snapshot_fields(frozenset(state_fields))
         self.context_fields = frozenset(context_fields)
         self.values = copy_key(self._values(state, context, parameters))
 
@@ -110,7 +117,8 @@ class InputSnapshot:
                 {f: getattr(context, f) for f in sorted(self.context_fields)}, parameters)
 
     def matches(self, state, context, state_fields, context_fields, parameters):
-        if self.state_fields != frozenset(state_fields) or self.context_fields != frozenset(context_fields):
+        if (self.state_fields != _snapshot_fields(frozenset(state_fields))
+                or self.context_fields != frozenset(context_fields)):
             return False
         if self.state_fields == GEOMETRY_FIELDS and not self.context_fields:
             old, _, old_parameters = self.values

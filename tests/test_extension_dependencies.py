@@ -8,10 +8,13 @@ from ase import Atoms
 from pydyn import SimulationContext, State
 from pydyn.constants import Constants
 from pydyn.dynamics import Simulation, VelocityVerlet
-from pydyn.forces import FORCES, ForceEvaluator, ForceModel
+from pydyn.forces import (
+    EMTForceModel, FORCES, ForceEvaluator, ForceModel, LinearCombinationForceModel,
+)
+from pydyn.state import Extension
 
 
-class AnchorAtom:
+class AnchorAtom(Extension):
     descriptor = "atom"
 
     def __init__(self, position):
@@ -25,7 +28,7 @@ class AnchorAtom:
 
 
 class Spring(ForceModel):
-    """Tether one particle to a prescribed tip with stiffness 1 eV/Å²."""
+    """Tether each particle to a prescribed tip with stiffness 1 eV/Å²."""
 
     implemented_properties = [FORCES]
     cache_context_fields = frozenset()
@@ -41,6 +44,25 @@ class Spring(ForceModel):
             tip = state.get_extension("tip", required=True)
             self.results[FORCES] = tip.position - state.local.r
             self.evaluations.append(self.results[FORCES].copy())
+
+
+def test_combined_emt_and_spring_preserve_the_moving_tip_dependency():
+    atoms = Atoms("Cu2", positions=[[4., 4., 4.], [6.5, 4., 4.]], cell=[10.] * 3)
+    state = State().from_atoms(atoms)
+    tip = AnchorAtom([4.1, 4., 4.])
+    state.register_extension(tip, name="tip")
+    emt = EMTForceModel()
+    mixed = LinearCombinationForceModel({"emt": emt, "spring": Spring("atom.position")})
+    mixed.compute(state, None, [FORCES])
+    assert mixed.cache_matches(state, None)
+    tip.position[0] += 0.05
+    assert not mixed.cache_matches(state, None)
+    assert emt.cache_matches(state, None)
+    mixed.compute(state, None, [FORCES])
+    reference = EMTForceModel()
+    reference.compute(state, None, [FORCES])
+    expected = reference.results[FORCES] + (tip.position - state.local.r)
+    cp.testing.assert_array_equal(mixed.results[FORCES], expected)
 
 
 @pytest.mark.parametrize("backend", [None, "auto"], ids=["ordinary", "auto"])
