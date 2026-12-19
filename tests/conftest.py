@@ -131,7 +131,7 @@ def mock_state_with_momentum(mock_state):
 
     # Set specific momenta: p_i = [0.01, 0.01, 0.01] in amu*Ang/ps
     # 设置特定的动量：p_i = [0.01, 0.01, 0.01] 在 amu*Ang/ps 中
-    mock_state.p = array_module.array([
+    mock_state.local.p = array_module.array([
         [0.01, 0.01, 0.01],
         [0.01, 0.01, 0.01],
         [0.01, 0.01, 0.01]

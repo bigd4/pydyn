@@ -91,12 +91,12 @@ def keep_frame(simulation):
 sim.attach(keep_frame, interval=100)
 ```
 
-常驻模式下 `sim.state` 对象保持身份，其数组是实时视图。保存数组历史使用 `.copy()`，保存完整状态使用 `State.copy()`；直接把 `sim.state.r` 放入列表可能得到不断变化的视图。准备、清除或重新绑定后，旧裸数组引用不保证代表当前状态。
+同一驱动器的 `sim.state` 保持对象身份。每次进入回调以及运行、准备、清除、恢复或重新绑定后，都要通过 `sim.state.local` 重新获取数组和切片。保存历史坐标使用 `sim.state.local.r.copy()`，保存完整状态使用 `sim.state.copy()`。直接把数组放入列表可能保留一个不断变化或已经失效的视图。
 
 ```python
 def rescale_momenta(simulation):
-    simulation.state.p *= 0.999
-    simulation.invalidate_caches({"p"})
+    simulation.state.local.p *= 0.999
+    simulation.invalidate_caches({"local.p"})
 
 # 这是改变动力学的干预示例，不是默认的温控设置。
 # sim.attach(rescale_momenta, interval=100)

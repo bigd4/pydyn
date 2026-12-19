@@ -95,8 +95,8 @@ def test_numpy_and_cupy_match_ase_when_building_a_state(cp):
         cp.testing.assert_allclose(state.box, u @ source_box)
         np.testing.assert_array_equal(host_box, box.get())
         cp.testing.assert_array_equal(state.box, expected.box)
-        cp.testing.assert_array_equal(state.r, expected.r)
-        cp.testing.assert_array_equal(state.p, expected.p)
+        cp.testing.assert_array_equal(state.local.r, expected.local.r)
+        cp.testing.assert_array_equal(state.local.p, expected.local.p)
         box[:] = 0
         cp.testing.assert_array_equal(source_box, cp.asarray(SLAB))
 

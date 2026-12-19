@@ -100,7 +100,7 @@ from pydyn.dynamics import OptimizedVelocityVerlet
 
 torch.set_float32_matmul_precision("highest")
 model = torch.load("model.eager.pt", map_location="cuda", weights_only=False)
-neighbor = VerletCudaNeighborList(state.N, 64, float(model.cutoff), skin=0.5)
+neighbor = VerletCudaNeighborList(state.local.n_owned, 64, float(model.cutoff), skin=0.5)
 provider = OptimizedMiaoForceModel(
     neighbor, model, runtime_properties=("potential_energy", "forces", "virial")
 )
@@ -111,7 +111,7 @@ ensemble = OptimizedVelocityVerlet(evaluator)  # 仅固定盒子 NVE 快速积�
 这里的 `64` 是邻居初始容量提示，不是截断邻居数。`skin` 只影响候选邻居复用，
 物理 cutoff 必须与模型一致。必须使用完整有向邻居表；PyDyn 几何保留 FP64。
 Graph 的输出属性在构造时固定，NPT 必须提前包含 `virial`。
-外部修改位置、盒子或元素后调用 `simulation.invalidate_caches({"r", "box", "atomic_number"})`，
+外部修改位置、盒子或元素后调用 `simulation.invalidate_caches({"local.r", "box", "local.atomic_number"})`，
 只列出实际改动字段；不确定时用 `simulation.invalidate_caches()`。
 如果要留存历史输出，使用 `.copy()`；不要依赖 Graph 缓冲区在后续调用中保持不变。
 
@@ -322,11 +322,12 @@ from pydyn.dynamics import Simulation, VelocityVerlet, MaxwellBoltzmannDistribut
 本次持久修改的字段，如 `{"r"}` 或 `{"spin.spins"}`；没有修改时返回空集合，
 未声明则保守刷新。内置 MC updater 自动报告接受 move 的修改。
 
-如果在 Simulation 之外直接写数组，下一步前通知所有相关缓存：
+在模拟之外直接修改数组后，请在下一步前通知相关缓存。
+`{"local.r"}` 和短标签 `{"r"}` 都表示坐标发生了变化。
 
 ```python
-sim.state.r[0, 0] += 0.01
-sim.invalidate_caches({"r"})
+sim.state.local.r[0, 0] += 0.01
+sim.invalidate_caches({"local.r"})
 # 不确定修改范围或改变未纳入缓存键的模型参数时：
 sim.invalidate_caches()
 ```
@@ -406,18 +407,42 @@ python examples/spin/llg-vse2/run.py 300 --steps 20
 
 ### 状态
 
-`state.local` 提供当前 GPU 拥有的原子数据，包括位置 `r`（Å）、动量
-`p`（amu·Å/ps）、质量 `m`（amu）和原子序数 `atomic_number`。
-使用 `state.local.n_owned` 确定原子数组的行数，使用 `state.n_global`
-计算全体系归一化量。两个只读计数在单卡上相等。晶胞 `state.box`（Å）、
+通过 `state.local` 读写当前 GPU 拥有的原子数据。晶胞 `state.box`（Å）、
 周期标志 `state.pbc` 以及自旋和热浴等扩展仍属于 `State`。
 
-每次进入回调或完成 `run()`、`step()`、准备、清除、替换数组或恢复存档后，
-请重新读取 `state.local` 及其数组。保存历史请使用 `state.local.r.copy()`
-或 `state.copy()`。在两次运行之间编辑坐标后，调用
-`sim.invalidate_caches({"local.r"})`。集成分支上的 `state.r`、`state.p`、
-`state.m`、`state.atomic_number` 和 `state.N` 只用于过渡，新代码请使用上述接口。
-构造器的关键字参数和 NPZ 中的字段名称保持不变。
+**迁移脚本。** 读取已移除的顶层属性或向其赋值都会引发 `AttributeError`。
+请同时更新回调和自定义算子。
+
+| 已移除的 `State` 顶层属性 | 当前访问方式 | 含义 |
+| --- | --- | --- |
+| `r` | `state.local.r` | 位置，单位为 Å |
+| `p` | `state.local.p` | 动量，单位为 amu·Å/ps |
+| `m` | `state.local.m` | 质量，单位为 amu |
+| `atomic_number` | `state.local.atomic_number` | 原子序数 |
+| `N` | `state.local.n_owned` | 原子数组和邻居表的行数 |
+| `N` | `state.n_global` | 全体系归一化使用的原子总数 |
+
+两个计数均为只读，在单卡上相等。为模型分配缓冲区时，使用模型自身的中心数和输入槽数。
+构造器关键字保持不变，例如 `State(r=r, p=p, m=m, atomic_number=z)`。
+[驱动器检查点](#保存与续跑完整任务)也保留原字段名。
+
+**保存快照。** 同一驱动器中的 `sim.state` 对象保持不变。借用的 `state.local`、
+数组和切片仅在本次回调或本次公开访问期间有效。每次进入回调，以及每次
+`run()`、`step()`、`prepare()`、清除计划、恢复存档、替换数组或重新绑定后，
+都要重新获取这些视图。`backend="auto"` 也遵循此规则。存储变化后，旧的 CuPy
+或 DLPack 视图可能仍可读。以下回调在视图有效时复制第一个原子的位置。
+
+```python
+history = []
+
+def record_first_atom(sim):
+    history.append((sim.step_count, sim.state.local.r[0].copy()))
+
+sim.attach(record_first_atom, interval=100)
+```
+
+使用 `state.copy()` 获得状态及其扩展的独立副本。
+在两次运行之间编辑坐标后，调用 `sim.invalidate_caches({"local.r"})`。
 
 若将同一个自旋扩展同时注册为 `spin` 和 `moments`，执行
 `branch = state.copy()` 后，副本拥有独立的扩展。副本中接受的自旋更新
@@ -836,8 +861,8 @@ print(values["K_cv"], values["PE"])
 初始化器从 CuPy 全局流抽样，每个 PILE-L 算子从该流抽取自己生成器的种子，
 之后由该生成器抽样。使用相同种子时，轨迹可能与逐次使用全局流的旧版本不同。
 
-珠坐标和动量的形状均为 `(P, N, 3)`。同一原子的各珠应处于共同的展开周期像中。
-`state.r` 和 `state.p` 是珠坐标和动量的算术平均。初始化器根据给定温度抽取内部模和动量。
+珠坐标和动量的形状均为 `(P, state.local.n_owned, 3)`。同一原子的各珠应处于共同的展开周期像中。
+`state.local.r` 和 `state.local.p` 是珠坐标和动量的算术平均。初始化器根据给定温度抽取内部模和动量。
 `Thermal(sim).kinetic_energy` 给出物理动能估计量，`Thermal(sim).centroid_kinetic_energy`
 给出质心动量的瞬时动能。请针对所关心的观测量检查珠数和步长收敛。
 完整的估计量还包括 `K_prim`、`K_vir`、`V_spring`、`p_prim`、`p_cv` 和
@@ -1073,7 +1098,8 @@ simulation = Simulation(
 - `TableLogger`：以制表符分隔的标量日志文件。
 - `ConsoleLogger`：将标量日志输出到 stdout。
 - `HistoryRecorder`：在内存中记录标量历史，用于诊断和测试。
-- `StateValidator`：所选模拟状态字段中出现 NaN 或 Inf 时抛出异常。
+- `StateValidator` 检测到 NaN 或 Inf 时抛出异常。`fields` 是相对于 `sim.state`
+  的属性路径，默认为 `("local.r", "local.p", "box")`。显式选择字段时也要使用属性路径。
 - `TrajectoryWriter`：将原子构型追加到 ASE 支持的文件中。
 - `CheckpointWriter`：覆盖写入单帧检查点。
 
@@ -1083,7 +1109,7 @@ simulation = Simulation(
 from pydyn import TableLogger, TrajectoryWriter, StateValidator
 
 observers = [
-    StateValidator(fields=("r", "p", "box"), interval=1),
+    StateValidator(fields=("local.r", "local.p", "box"), interval=1),
     TableLogger(
         "outputs/log.txt",
         {
@@ -1301,7 +1327,7 @@ class ScaleMomentum(Operator):
     modifies = ("p",)
 
     def apply(self, state, context, dt):
-        state.p *= 0.99
+        state.local.p *= 0.99
 
 register_pointwise(
     ScaleMomentum,
@@ -1401,8 +1427,15 @@ checkpoint 不实例化任意类，也不保存 prepared plan。
 
 [English](user_manual.md#save-and-resume-a-complete-run)
 
-受支持的驱动器将已完成步的状态保存到一个 `.npz` 文件。用相同的科学配置
-新建驱动器，在初始化、prepare 或执行之前调用 `driver.restore_checkpoint(path)`。
+受支持的驱动器将已完成步的状态保存到一个 `.npz` 文件。迁移到 `state.local` 后，
+驱动器 NPZ v1 和 v2 的核心字段名和单位保持不变。存储物理模型历史时使用 v2，
+其余情况使用 v1。离线帧的 `frame.positions` 和 `frame.momenta` 等属性名也保持不变。
+
+如需回退，请使用原 PyDyn 版本、配套脚本和该版本最后一份可信存档。
+试用新版本时请单独保留这份存档。
+
+用相同的科学配置新建驱动器，在初始化、prepare 或执行之前调用
+`driver.restore_checkpoint(path)`。
 构造时可以保留原有 initializer。恢复直接使用已保存的状态，跳过启动初始化器。新任务省略恢复调用。
 
 ```python
