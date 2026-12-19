@@ -5,6 +5,10 @@ import numpy as np
 import pytest
 
 from pydyn.context import SimulationContext
+from pydyn.forces.evaluator import ForceEvaluator
+from pydyn.forces.landau_heisenberg_force import LandauHeisenbergForceModel
+from pydyn.forces.properties import MAGNETIC_ENERGY
+from pydyn.mc import CanonicalTarget, ForceEvaluatorEnergy, MetropolisSampler
 from pydyn.mc.moves import CartesianSpinMove, SpinRotationMove
 from pydyn.state import CanonicalSpinExtension, SpinExtension, State
 
@@ -226,3 +230,51 @@ def test_spin_move_uses_replacement_extension_and_its_active_sites(move):
     cp.testing.assert_array_equal(original.spins, before)
     proposal.revert()
     cp.testing.assert_array_equal(state.spin.spins, replacement)
+
+
+@pytest.mark.parametrize("move_type", [CartesianSpinMove, SpinRotationMove])
+def test_spin_sampler_rebinds_active_sites_on_ase_import(move_type):
+    """Reimport a frame with another magnetic site, keeping the extension.
+    重导入同样大小的帧并保留扩展对象，磁性位点随新帧更新。
+    """
+    conditions = context_300k()
+
+    def frame(sites):
+        state = canonical_spin_state()
+        mask = cp.zeros(state.local.n_owned, dtype=bool)
+        mask[sites] = True
+        state.register_extension(CanonicalSpinExtension(
+            spins=cp.where(mask[:, None], state.spin.spins, 0.0),
+            inertias=1.0, active_mask=mask,
+        ))
+        return state
+
+    def initialized(state):
+        model = LandauHeisenbergForceModel(a=0.2, b=0.1, J=0.0)
+        energy = ForceEvaluatorEnergy(
+            ForceEvaluator.from_model(model), [MAGNETIC_ENERGY]
+        )
+        sampler = MetropolisSampler(
+            [move_type(0.1)], energy, CanonicalTarget(), seed=71
+        )
+        sampler.initialize(state, conditions)
+        return sampler
+
+    state = frame([0])
+    extension = state.spin
+    sampler = initialized(state)
+    fresh = frame([1])
+    control = initialized(fresh)
+    before = fresh.spin.spins.copy()
+    state.from_atoms(fresh.to_atoms())
+    assert state.spin is extension
+    sampler.synchronize(state, conditions)
+    assert control.attempt(fresh, conditions)
+    assert sampler.attempt(state, conditions)
+    cp.testing.assert_array_equal(state.spin.spins, fresh.spin.spins)
+    assert not cp.array_equal(state.spin.spins[1], before[1])
+    assert sampler.current_energy == control.current_energy
+
+    state.from_atoms(frame([0, 2]).to_atoms())
+    sampler.synchronize(state, conditions)
+    assert sampler.default_attempts(state) == 2

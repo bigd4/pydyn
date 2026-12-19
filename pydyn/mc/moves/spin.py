@@ -25,6 +25,24 @@ def _active_indices(spin: CanonicalSpinExtension) -> np.ndarray:
     return indices
 
 
+class _ActiveSites:
+    """Host indices for one validated extension and its current mask."""
+
+    def __init__(self, state: Any) -> None:
+        self.state = state
+        self.spin = _canonical_spin(state)
+        self.mask = self.spin.active_mask
+        self.indices = _active_indices(self.spin)
+
+    def matches(self, state: Any) -> bool:
+        # ASE reimport can keep the extension but replace its active mask.
+        return (
+            self.state is state
+            and self.spin is state.get_extension("spin", required=True)
+            and self.mask is self.spin.active_mask
+        )
+
+
 class CartesianSpinMove:
     """Symmetric Gaussian displacement of one full Cartesian spin."""
 
@@ -33,36 +51,25 @@ class CartesianSpinMove:
         if not isinstance(name, str) or not name:
             raise ValueError("name must be a nonempty string")
         self.name = name
-        self._validated_state: Optional[Any] = None
-        self._spin: Optional[CanonicalSpinExtension] = None
-        self._active_sites: Optional[np.ndarray] = None
+        self._sites: Optional[_ActiveSites] = None
 
     def validate(self, state: Any, conditions: Any) -> None:
         """Validate canonical spin storage and cache active host indices."""
-        spin = _canonical_spin(state)
-        self._active_sites = _active_indices(spin)
-        self._spin = spin
-        self._validated_state = state
+        self._sites = _ActiveSites(state)
 
     def default_attempts(self, state: Any) -> int:
         """Use one attempted update per active spin as the natural sweep."""
-        if (self._validated_state is state and self._active_sites is not None
-                and self._spin is state.get_extension("spin", required=True)):
-            return int(self._active_sites.size)
-        return int(_active_indices(_canonical_spin(state)).size)
+        if self._sites is not None and self._sites.matches(state):
+            return int(self._sites.indices.size)
+        return int(_ActiveSites(state).indices.size)
 
     def propose(self, state: Any, conditions: Any, rng: Any) -> PatchProposal:
         """Create a pending single-site Cartesian spin displacement."""
-        if (
-            self._validated_state is not state
-            or self._active_sites is None
-            or self._spin is not state.get_extension("spin", required=True)
-        ):
+        if self._sites is None or not self._sites.matches(state):
             self.validate(state, conditions)
-        assert self._active_sites is not None
-        assert self._spin is not None
-        spin = self._spin
-        site = int(rng.choice(self._active_sites))
+        assert self._sites is not None
+        spin = self._sites.spin
+        site = int(rng.choice(self._sites.indices))
         old_spin = spin.spins[site].copy()
         displacement = cp.asarray(rng.normal(size=3), dtype=spin.spins.dtype)
         new_spin = old_spin + self.width * displacement
@@ -108,28 +115,23 @@ class SpinRotationMove:
         if not isinstance(name, str) or not name:
             raise ValueError("name must be a nonempty string")
         self.name = name
-        self._validated_state: Optional[Any] = None
-        self._spin: Optional[CanonicalSpinExtension] = None
-        self._active_sites: Optional[np.ndarray] = None
+        self._sites: Optional[_ActiveSites] = None
 
     def validate(self, state: Any, conditions: Any) -> None:
         """Validate active, nonzero canonical spins and cache their indices."""
-        spin = _canonical_spin(state)
-        active_sites = _active_indices(spin)
-        if bool(cp.any(cp.linalg.norm(spin.spins[active_sites], axis=1) == 0)):
+        sites = _ActiveSites(state)
+        active_spins = sites.spin.spins[sites.indices]
+        if bool(cp.any(cp.linalg.norm(active_spins, axis=1) == 0)):
             raise ValueError(
                 "SpinRotationMove cannot rotate an active zero-length spin"
             )
-        self._active_sites = active_sites
-        self._spin = spin
-        self._validated_state = state
+        self._sites = sites
 
     def default_attempts(self, state: Any) -> int:
         """Use one attempted rotation per active spin as the natural sweep."""
-        if (self._validated_state is state and self._active_sites is not None
-                and self._spin is state.get_extension("spin", required=True)):
-            return int(self._active_sites.size)
-        return int(_active_indices(_canonical_spin(state)).size)
+        if self._sites is not None and self._sites.matches(state):
+            return int(self._sites.indices.size)
+        return int(_ActiveSites(state).indices.size)
 
     @staticmethod
     def _orthogonal_basis(direction: np.ndarray):
@@ -145,16 +147,11 @@ class SpinRotationMove:
 
     def propose(self, state: Any, conditions: Any, rng: Any) -> PatchProposal:
         """Create a symmetric fixed-magnitude single-spin proposal."""
-        if (
-            self._validated_state is not state
-            or self._active_sites is None
-            or self._spin is not state.get_extension("spin", required=True)
-        ):
+        if self._sites is None or not self._sites.matches(state):
             self.validate(state, conditions)
-        assert self._active_sites is not None
-        assert self._spin is not None
-        spin = self._spin
-        site = int(rng.choice(self._active_sites))
+        assert self._sites is not None
+        spin = self._sites.spin
+        site = int(rng.choice(self._sites.indices))
         old_spin = spin.spins[site].copy()
         old_host = cp.asnumpy(old_spin).astype(float, copy=False)
         magnitude = float(np.linalg.norm(old_host))
