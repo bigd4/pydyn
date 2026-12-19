@@ -1474,6 +1474,15 @@ Spin timing fixtures are explicit: `benchmark_layered_spin --fixture bulk32` use
 
 ### Custom operator registration and local Python boundaries
 
+When upgrading a custom `Operator`, check its `modifies` declaration. The
+inherited default changed from `()` to `None`. Unknown writes trigger both
+`r` and `box` notifications, which can stop a pyGAS-biased NPT step if a
+recorder runs before the first force or virial read. For completed-step
+output, use `sim.attach(callback, interval=1)`. For a read-only substep
+operator, declare `modifies = ()` and list its State inputs in `reads`.
+Declare all actual writes in operators that change State. See the
+[migration examples](developer_manual.md#ensemble-and-operator-protocol).
+
 `pydyn.dynamics.compiler.register_pointwise(MyOperator, program)` registers an exact class with a static state-only `PointwiseProgram`. Declare `planning_mode="read_then_write"`, matching `reads` and `modifies`, and empty property and extension requests. Use [physical field IDs](developer_manual.md#core-state-fields) on the operator and short names in `field()` and `Store()`. The registrant guarantees equivalence to `apply()` for every instance. Use individual `PointwiseOp` programs for per-instance parameters. Subclasses do not inherit registration. Overridden implementations or effects fall back, and re-registration invalidates prepared plans. No user CUDA or Python source strings are compiled.
 
 An unknown operator in a device hybrid plan becomes a local Python node while supported neighbors remain native. The node blocks property lookahead, fully invalidates provider results before/after invocation, retains time coefficients and geometry notifications, and imports supported array replacements before resuming. A partial failure locks the trajectory and prevents clearing the plan. Custom whole-step methods, sampling configurations rejected by their adapter, and lists with no native nodes retain their original route. Local fallback is neither arbitrary Python compilation nor a speedup guarantee.

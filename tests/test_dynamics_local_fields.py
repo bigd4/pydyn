@@ -126,3 +126,33 @@ def test_read_only_and_unknown_operator_writes_are_distinct(backend):
         assert report["execution_type"] == ("hybrid" if backend == "device" else "fallback"), report
     sim.step()
     assert events == [3., "translate", {"r", "box"}]
+
+
+def test_reference_npt_notifies_each_geometry_write_at_its_own_boundary():
+    from pydyn import TargetStress
+    from pydyn.dynamics.ensembles.barostat import BarostatConfig
+    from tests.test_npt_emt import make_copper_simulation
+    from tools._prepared_runtime_reference import runtime_path
+
+    events = []
+
+    class Trace(SimulationHook):
+        def geometry_changed(self, state, context, fields):
+            events.append((fields, state.local.r.copy(), state.box.copy()))
+
+    sim = make_copper_simulation(
+        target_stress=TargetStress.constant(dict.fromkeys("xyz", 1.), unit="GPa"),
+        barostat=BarostatConfig.iso(p_tau=0.1),
+    )
+    sim.hooks.append(Trace())
+    with runtime_path("reference"):
+        sim.prepare()
+    r, box = sim.state.local.r.copy(), sim.state.box.copy()
+    sim.run(1)
+
+    assert [fields for fields, _, _ in events] == [{"r"}, {"box"}]
+    assert not cp.array_equal(events[0][1], r)
+    cp.testing.assert_array_equal(events[0][2], box)
+    cp.testing.assert_array_equal(events[1][1], events[0][1])
+    assert not cp.array_equal(events[1][2], box)
+    cp.testing.assert_array_equal(events[1][2], sim.state.box)

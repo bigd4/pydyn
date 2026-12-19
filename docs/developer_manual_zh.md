@@ -557,8 +557,40 @@ offset 是 FP64 CuPy 数组，满足
 `modifies = ("atom.position",)` 声明写入。旧声明 `("local.r",)` 和 `("r",)`
 都解析为同一标识。普通、预备和混合执行在仅写入坐标后、下一个算子执行前，
 均以 `{"r"}` 调用一次 `geometry_changed`。写入 `system.cell` 时通知 `box`。
-写入范围未知时同时通知 `r` 和 `box`。只读算子须声明 `modifies = ()`，以免触发写入通知。
 在两次运行之间从外部修改坐标后，调用 `sim.invalidate_caches({"local.r"})`。
+
+**迁移自定义算子。** `Operator.modifies` 的默认值已由 `()` 改为 `None`。
+写入范围未知时，驱动会保守地向几何钩子同时通知 `r` 和 `box`。在带 pyGAS 偏置的
+`MTTKNPT` 积分步中，如果在首次读取力或维里前插入沿用该默认值的记录算子，
+这次读取可能触发偏置在步初构型上提前求值。随后更新坐标时，pyGAS 已有待提交的
+求值结果，因而会停止该步。
+
+若只需在整步完成后读取并输出数据，可用 `sim.attach(callback, interval=1)` 注册观察器。
+若需要在特定子步只读状态，请显式声明 `modifies = ()` 并列出实际读取的状态字段。
+下面第一个算子只记录子步时长，第二个算子保存独立的晶胞快照。
+
+```python
+from pydyn.dynamics import Operator
+
+
+class RecordSubstep(Operator):
+    reads = ()
+    modifies = ()
+
+    def apply(self, state, context, dt):
+        self.last_dt = dt
+
+
+class RecordCell(Operator):
+    reads = ("system.cell",)
+    modifies = ()
+
+    def apply(self, state, context, dt):
+        self.last_box = state.box.copy()
+```
+
+修改状态的算子须声明所有可能写入的字段。写入范围未知时保留 `modifies = None`。
+这些声明描述 Python 扩展如何访问状态。原生编译还会独立检查算子实现和元数据。
 
 下面的算子直接读取动量，通过评估器取得力并更新动量。
 

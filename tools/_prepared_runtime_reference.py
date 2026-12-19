@@ -1,5 +1,6 @@
 """Frozen d050176 prepared interpreter, for tests/benchmarks only."""
 from contextlib import ExitStack
+from pydyn._state_fields import effect_names
 from pydyn.forces.planning import compile_force_plan, plan_signature
 from pydyn.dynamics.ensembles.base import Ensemble
 
@@ -122,7 +123,8 @@ class ExecutionPlan:
         index = 0
         while index < len(planned):
             op, scale = sim.ensemble.op_list[index]
-            changed = getattr(op, 'modifies', None)
+            # Translate current field IDs at entry. Keep the reference dispatch order.
+            changed = effect_names(getattr(op, 'modifies', None))
             geometry = frozenset({'r', 'box'} if changed is None else {'r', 'box'}.intersection(changed))
             count = 1
             apply = op.apply

@@ -670,10 +670,47 @@ When migrating a position update, keep accessing `state.local.r` and declare
 `modifies = ("atom.position",)`. Existing `("local.r",)` and `("r",)`
 declarations resolve to the same ID. Ordinary, prepared and hybrid execution
 call `geometry_changed` once with `{"r"}` after a position-only write and
-before the next operator. Writes to `system.cell` notify `box`. Unknown writes notify both
-`r` and `box`. A read-only operator must declare `modifies = ()` to avoid a
-write notification. After external position edits between runs, call
+before the next operator. Writes to `system.cell` notify `box`.
+After external position edits between runs, call
 `sim.invalidate_caches({"local.r"})`.
+
+**Migrating custom operators.** The inherited default for `Operator.modifies`
+changed from `()` to `None`. With unknown writes, the driver conservatively
+notifies geometry hooks of both `r` and `box`. In a pyGAS-biased `MTTKNPT` step,
+if a recorder inherits this default and runs before the first force or virial
+read, that read can trigger a bias evaluation at the initial geometry. The next position
+update then stops the step because pyGAS already has a pending evaluation.
+
+For read-only output after completed steps, register an observer with
+`sim.attach(callback, interval=1)`. For read-only diagnostics within a step,
+declare `modifies = ()` and list the State fields actually read. The first
+recorder below only saves the substep duration. The second keeps an
+independent snapshot of the cell.
+
+```python
+from pydyn.dynamics import Operator
+
+
+class RecordSubstep(Operator):
+    reads = ()
+    modifies = ()
+
+    def apply(self, state, context, dt):
+        self.last_dt = dt
+
+
+class RecordCell(Operator):
+    reads = ("system.cell",)
+    modifies = ()
+
+    def apply(self, state, context, dt):
+        self.last_box = state.box.copy()
+```
+
+For an operator that changes State, declare every possible write. Keep
+`modifies = None` if the set is unknown. These declarations describe State
+access for Python extensions. Native compilation separately checks the
+implementation and its metadata.
 
 This kick reads momentum directly and obtains forces through its evaluator.
 

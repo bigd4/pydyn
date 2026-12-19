@@ -1310,6 +1310,13 @@ sim.run(100)
 
 ### 注册自定义算子与局部 Python 交接
 
+升级自定义 `Operator` 时，请检查 `modifies` 声明。继承的默认值已由 `()` 改为
+`None`。写入范围未知时会同时通知 `r` 和 `box`。若记录算子位于首次读取力或维里之前，
+额外通知可能使带 pyGAS 偏置的 NPT 积分步中止。只需在整步完成后输出数据时，
+请用 `sim.attach(callback, interval=1)`。在子步中只读状态的算子应显式声明
+`modifies = ()` 并用 `reads` 列出读取的状态字段。修改状态的算子须声明全部写入字段。
+详见[迁移示例](developer_manual_zh.md#系综与算子协议)。
+
 `pydyn.dynamics.compiler.register_pointwise(MyOperator, program)` 将一个精确算子类注册为静态、仅访问状态的 `PointwiseProgram`。声明 `planning_mode="read_then_write"`，使 `reads` 和 `modifies` 与程序的读写集合一致，属性请求与扩展请求为空。算子使用[物理字段标识](developer_manual_zh.md#state-核心字段)，`field()` 和 `Store()` 仍用短名称。注册者保证原 `apply()` 对所有实例与 IR 等价。各实例参数不同时，可分别构造 `PointwiseOp`。子类不继承注册，覆盖方法或元数据会回退，重新注册使已有准备计划失效。注册不接受 CUDA 或 Python 源码字符串。
 
 设备混合计划中的未知算子现在保留为局部 Python 节点，其前后受支持节点继续原生执行。未知节点阻断属性预取，调用前后对提供者执行完整结果失效，保留原时间系数、几何通知和数组替换导入；校验成功后才继续下一条指令。中途异常锁定轨迹，禁止清除计划和重放。自定义整步方法、被采样适配器拒绝的配置以及全列表均不可编译时仍保留原路径。此功能不代表任意 Python 自动编译，也不保证混合执行更快。
