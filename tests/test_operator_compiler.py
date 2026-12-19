@@ -4,8 +4,10 @@ import numpy as np
 import pytest
 from pydyn import State, SimulationContext
 from pydyn.dynamics import Simulation
-from pydyn.dynamics.ensembles.base import Ensemble, PositionOp, MomentumOp
-from pydyn.dynamics.compiler import PointwiseOp, PointwiseProgram, Store, field, timestep, fma, exp
+from pydyn.dynamics.ensembles.base import Ensemble, Operator, PositionOp, MomentumOp
+from pydyn.dynamics.compiler import (
+    PointwiseOp, PointwiseProgram, Store, field, timestep, fma, exp, register_pointwise,
+)
 from pydyn.dynamics.compiler.ir import Expr
 from pydyn.dynamics.compiler.codegen import generate_source
 from pydyn.forces import ForceEvaluator
@@ -23,6 +25,43 @@ def make(ops, hooks=()):
 
 def damp(rate):
     return PointwiseOp(PointwiseProgram((Store('p', field('p') * exp(-rate * timestep())),)), label='Damping')
+
+
+def test_pointwise_fields_follow_program_order_and_use_physical_ids():
+    program = PointwiseProgram((
+        Store('r', field('r') + timestep() * field('p') / field('m')),
+        Store('p', field('p') * .99),
+    ))
+    operator = PointwiseOp(program)
+    assert operator.reads == ("atom.position", "atom.momentum", "atom.mass")
+    assert operator.modifies == ("atom.position", "atom.momentum")
+    assert program.reads == {"r", "p", "m"}
+    assert program.writes == ("r", "p")
+
+
+def test_custom_scale_registration_checks_declared_reads_and_writes():
+    class ScaleMomentum(Operator):
+        planning_mode = "read_then_write"
+        reads = modifies = ("atom.momentum",)
+
+        def apply(self, state, context, dt):
+            state.local.p *= .99
+
+    program = PointwiseProgram((Store('p', field('p') * .99),))
+    register_pointwise(ScaleMomentum, program)
+    sim = make([(ScaleMomentum(), 1.)])
+    before = sim.state.local.p.copy()
+    report = sim.prepare()
+    assert report["operator_compilation"][0]["kind"] == "standalone_kernel"
+    sim.run(1)
+    cp.testing.assert_array_equal(sim.state.local.p, before * .99)
+
+    for declaration in ((), None, ("atom.position",)):
+        class MissingMomentumRead(ScaleMomentum):
+            reads = declaration
+
+        with pytest.raises(ValueError, match="effects"):
+            register_pointwise(MissingMomentumRead, program)
 
 
 def test_negative_literal_negation_compiles_and_executes():

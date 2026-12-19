@@ -436,6 +436,16 @@ center and input slot counts when sizing model buffers. Keep the original
 constructor keywords, for example `State(r=r, p=p, m=m, atomic_number=z)`.
 [Driver checkpoints](#save-and-resume-a-complete-run) keep the same field names.
 
+**Renaming custom extensions.** `State.register_extension()` checks the
+first segment of the registered name (`name=` overrides `descriptor`).
+The namespaces `atom`, `system` and `local` are reserved, including dotted
+names such as `atom.anchor`. On conflict, registration leaves the state
+unchanged and raises `ValueError` asking you to rename the extension.
+If your anchor was named `atom`, register it as `tip` and update lookups,
+force dependencies, operator declarations and cache invalidation calls.
+Use `tip.position` for the anchor and `atom.position` for `state.local.r`.
+See the [spring example](developer_manual.md#state-extensions).
+
 **Keeping a snapshot.** A driver keeps the same `sim.state` object. Borrow
 `state.local`, arrays and slices only for the current callback or public
 access. Reacquire them on every callback and after each `run()`, `step()`,
@@ -1474,21 +1484,31 @@ Spin timing fixtures are explicit: `benchmark_layered_spin --fixture bulk32` use
 
 ### Custom operator registration and local Python boundaries
 
-`pydyn.dynamics.compiler.register_pointwise(MyOperator, program)` registers an exact class with a static state-only `PointwiseProgram`. Declare `planning_mode="read_then_write"`, matching `modifies`, and empty property/extension requests. The registrant guarantees equivalence to `apply()` for every instance. Mutable instance parameter lowering is not supported; construct individual `PointwiseOp` programs instead. Subclasses do not inherit registration. Overridden implementations/effects fall back, and re-registration invalidates prepared plans. No user CUDA/Python source strings are compiled.
+When upgrading a custom `Operator`, check its `modifies` declaration. The
+inherited default changed from `()` to `None`. Unknown writes trigger both
+`r` and `box` notifications, which can stop a pyGAS-biased NPT step if a
+recorder runs before the first force or virial read. For completed-step
+output, use `sim.attach(callback, interval=1)`. For a read-only substep
+operator, declare `modifies = ()` and list its State inputs in `reads`.
+Declare all actual writes in operators that change State. See the
+[migration examples](developer_manual.md#ensemble-and-operator-protocol).
+
+`pydyn.dynamics.compiler.register_pointwise(MyOperator, program)` registers an exact class with a static state-only `PointwiseProgram`. Declare `planning_mode="read_then_write"`, matching `reads` and `modifies`, and empty property and extension requests. Use [physical field IDs](developer_manual.md#core-state-fields) on the operator and short names in `field()` and `Store()`. The registrant guarantees equivalence to `apply()` for every instance. Use individual `PointwiseOp` programs for per-instance parameters. Subclasses do not inherit registration. Overridden implementations or effects fall back, and re-registration invalidates prepared plans. No user CUDA or Python source strings are compiled.
 
 An unknown operator in a device hybrid plan becomes a local Python node while supported neighbors remain native. The node blocks property lookahead, fully invalidates provider results before/after invocation, retains time coefficients and geometry notifications, and imports supported array replacements before resuming. A partial failure locks the trajectory and prevents clearing the plan. Custom whole-step methods, sampling configurations rejected by their adapter, and lists with no native nodes retain their original route. Local fallback is neither arbitrary Python compilation nor a speedup guarantee.
 
 Use `format_execution_plan(sim.prepare(backend="device"))` to inspect native/Python nodes, reasons, provider routes, half-open instruction ranges and graph submission counts. Graph counts are not CUDA kernel counts or timings. Continuous NEP and hybrid execution share the pointwise registry; complex reduction/spin adapters remain built-in. Previously rejected cross-node fusion is not restored.
 
 ```python
-from pydyn.dynamics.ensembles.base import Operator
+from pydyn.dynamics import Operator
 from pydyn.dynamics.compiler import (
     PointwiseProgram, Store, field, register_pointwise, format_execution_plan,
 )
 
 class ScaleMomentum(Operator):
     planning_mode = "read_then_write"
-    modifies = ("p",)
+    reads = ("atom.momentum",)
+    modifies = ("atom.momentum",)
 
     def apply(self, state, context, dt):
         state.local.p *= 0.99

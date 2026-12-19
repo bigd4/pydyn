@@ -1,7 +1,7 @@
 """NVT (isothermal) ensemble implementations.
 NVT（等温）系综实现。
 """
-from .base import Ensemble, MomentumOp, PositionOp, Operator
+from .base import Ensemble, MomentumOp, PositionOp, Operator, _compiler_originals
 import cupy as cp
 from .nhc import NoseHooverChainThermostatOp
 from ...constants import Constants
@@ -14,7 +14,8 @@ class BerendsenTemperatureOp(Operator):
     Berendsen速度缩放温控器。
     """
     planning_mode = "read_then_write"
-    modifies = ("p",)
+    reads = ("atom.momentum", "atom.mass", "system.atom_count")
+    modifies = ("atom.momentum",)
     _MIN_SCALE = 0.9
     _MAX_SCALE = 1.1
 
@@ -84,6 +85,5 @@ class NVTNoseHoover(Ensemble):
         return float(conserved_energy)
 
 
-_COMPILER_BERENDSEN = (BerendsenTemperatureOp.apply, BerendsenTemperatureOp.modifies,
-    BerendsenTemperatureOp.required_properties, BerendsenTemperatureOp.required_extensions,
-    BerendsenTemperatureOp.planning_mode, BerendsenTemperatureOp._MIN_SCALE, BerendsenTemperatureOp._MAX_SCALE)
+_compiler_originals(BerendsenTemperatureOp)
+_COMPILER_BERENDSEN = (BerendsenTemperatureOp._MIN_SCALE, BerendsenTemperatureOp._MAX_SCALE)

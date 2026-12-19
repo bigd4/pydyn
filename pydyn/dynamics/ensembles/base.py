@@ -5,7 +5,7 @@ from typing import Optional, Any
 from contextlib import ExitStack
 
 from ...forces.planning import compile_force_plan, plan_signature
-from ..._state_fields import CACHE_ALIASES
+from ..._state_fields import effect_ids, effect_names
 from ...constants import Constants
 from ...forces.properties import FORCES
 
@@ -15,9 +15,10 @@ _HOOK_GEOMETRY = frozenset(("r", "box"))
 
 def geometry_changes(modifies):
     """Translate operator writes to the position/cell names used by hooks."""
-    if modifies is None:
+    names = effect_names(modifies)
+    if names is None:
         return _HOOK_GEOMETRY
-    return _HOOK_GEOMETRY.intersection(CACHE_ALIASES.get(name, name) for name in modifies)
+    return _HOOK_GEOMETRY.intersection(names)
 
 
 class Ensemble:
@@ -33,13 +34,15 @@ class Ensemble:
     @staticmethod
     def _ordered_union(op_list, attribute):
         """Return a tuple of unique metadata entries in operator order."""
-        entries = []
-        seen = set()
+        entries = {}
         for op, _ in op_list:
-            for entry in getattr(op, attribute, ()):
-                if entry not in seen:
-                    entries.append(entry)
-                    seen.add(entry)
+            if attribute in ("reads", "modifies"):
+                fields = effect_ids(getattr(op, attribute, None))
+                if fields is None:
+                    return None
+            else:
+                fields = getattr(op, attribute, ())
+            entries.update(dict.fromkeys(fields))
         return tuple(entries)
 
     @property
@@ -53,8 +56,13 @@ class Ensemble:
         return self._ordered_union(self.op_list, "required_extensions")
 
     @property
+    def reads(self):
+        """Direct State inputs in first-use order, or None if any are unknown."""
+        return self._ordered_union(self.op_list, "reads")
+
+    @property
     def modifies(self):
-        """State fields modified by this ensemble's operators."""
+        """Possible State writes in first-use order, or None if any are unknown."""
         return self._ordered_union(self.op_list, "modifies")
 
     def validate_state(self, state):
@@ -143,11 +151,16 @@ class Operator:
     a single type of update (position, momentum, thermostat, barostat, etc.).
     / 算子是积分方案的构建块，每个都执行单一类型的更新
     （位置、动量、恒温器、恒压器等）。
+
+    Declare direct State reads and writes with physical field IDs. Force
+    inputs belong to the provider selected for each required property.
+    None means unknown for either declaration. Use () for no effects.
     """
     planning_mode = "opaque"
     required_properties = ()
     required_extensions = ()
-    modifies = ()
+    reads = None
+    modifies = None
 
     def apply(self, state, context, dt):
         """Apply operation to system state for timestep dt.
@@ -174,7 +187,8 @@ class PositionOp(Operator):
     / 使用速度 Verlet 积分根据当前动量更新原子位置。
     """
     planning_mode = "read_then_write"
-    modifies = ("r",)
+    reads = ("atom.position", "atom.momentum", "atom.mass")
+    modifies = ("atom.position",)
 
     def apply(self, state, context, dt):
         """Update positions by dt.
@@ -203,7 +217,8 @@ class MomentumOp(Operator):
     """
     planning_mode = "read_then_write"
     required_properties = (FORCES,)
-    modifies = ("p",)
+    reads = ("atom.momentum",)
+    modifies = ("atom.momentum",)
 
     def __init__(self, force_evaluator):
         """Initialize with a force evaluator.
@@ -236,5 +251,27 @@ class MomentumOp(Operator):
         else:
             state.local.p += dt * forces * Constants.e_to_mv2
 
-# Stable identities for optional preparation-time lowering; overrides stay opaque.
+# Snapshot the original, immutable declarations alongside the implementation.
+# Only the exact built-ins listed by their defining modules are eligible.
+_CONTRACT = ("apply", "reads", "modifies", "required_properties", "required_extensions", "planning_mode")
+_ORIGINAL_OPERATORS = {}
+
+
+def _compiler_originals(*classes):
+    originals = {cls: tuple(getattr(cls, name) for name in _CONTRACT) for cls in classes}
+    _ORIGINAL_OPERATORS.update(originals)
+    return originals
+
+
+def original_effects(op):
+    """Reject inherited, instance-specific and replaced built-in contracts."""
+    cls = type(op)
+    original = _ORIGINAL_OPERATORS.get(cls)
+    return original is not None and all(
+        name not in vars(op) and getattr(cls, name, None) is expected
+        for name, expected in zip(_CONTRACT, original)
+    )
+
+
+_compiler_originals(PositionOp, MomentumOp)
 _POINTWISE_ORIGINALS = (PositionOp.apply, MomentumOp.apply, MomentumOp._apply_forces)

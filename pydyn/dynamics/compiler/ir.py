@@ -111,13 +111,18 @@ class PointwiseProgram:
 
     @property
     def reads(self):
-        result = set()
+        return frozenset(self.ordered_reads)
+
+    @property
+    def ordered_reads(self):
+        """IR field names in first-use order across the stores."""
+        result = {}
         def visit(expr):
-            if expr.kind == 'field': result.add(expr.args[0])
+            if expr.kind == 'field': result[expr.args[0]] = None
             elif expr.kind not in ('constant', 'parameter'):
                 for child in expr.args: visit(child)
         for statement in self.statements: visit(statement.value)
-        return frozenset(result)
+        return tuple(result)
 
     @property
     def operation_count(self):

@@ -39,6 +39,7 @@ import cupy as cp
 import numpy as np
 from ase import Atoms
 
+from ..._state_fields import CACHE_FIELDS
 from ...forces._validation import validate_provider_neighbors
 from ...forces.cache import copy_key, exact_equal
 from ...forces.checkpoint import evaluator_identity
@@ -57,7 +58,7 @@ __all__ = ["BeadView", "BeadForcePacket", "BeadForceEvaluator"]
 #: geometry the cache is keyed on and must be rejected rather than guessed at.
 #: provider 允许依赖的状态字段。其余字段不在缓存键覆盖的几何之内，必须拒绝而不是猜测。
 GEOMETRY_STATE_FIELDS: FrozenSet[str] = frozenset(
-    {"r", "box", "atomic_number", "pbc"}
+    key for key, field in CACHE_FIELDS.items() if field.geometry
 )
 
 

@@ -11,6 +11,9 @@ Every operator that touches bead data restores ``State.local.r``/``State.local.p
 the centroid momentum, so the two representations would otherwise diverge after
 the first step.
 
+Effects name physical changes. Republishing an unchanged centroid from the
+same bead data does not introduce an extra geometry event.
+
 每个改动 bead 数据的算子在返回前都通过 ``sync_from_beads`` 恢复 ``State.local.r``/``State.local.p``。
 力踢与恒温器都会改变质心动量，否则两种表示在第一步之后就会分叉。
 """
@@ -83,7 +86,8 @@ class CentroidDriftOp(Operator):
 
     planning_mode = "opaque"
     required_extensions = ("ring_polymer",)
-    modifies = ("r", "ring_polymer")
+    reads = ("atom.position", "atom.momentum", "atom.mass", "ring_polymer")
+    modifies = ("atom.position", "ring_polymer")
 
     def apply(self, state: Any, context: Any, dt: float) -> None:
         """Drift the centroid and every bead by the same displacement.
@@ -125,7 +129,8 @@ class BeadKickOp(Operator):
     planning_mode = "opaque"
     required_properties = (FORCES,)
     required_extensions = ("ring_polymer",)
-    modifies = ("p", "ring_polymer")
+    reads = ("ring_polymer",)
+    modifies = ("atom.momentum", "ring_polymer")
 
     def __init__(self, force_evaluator: BeadForceEvaluator) -> None:
         """Initialize with a bead force evaluator.
@@ -174,7 +179,8 @@ class ModePropagationOp(Operator):
 
     planning_mode = "opaque"
     required_extensions = ("ring_polymer",)
-    modifies = ("r", "p", "ring_polymer")
+    reads = ("ring_polymer", "atom.mass")
+    modifies = ("atom.position", "atom.momentum", "ring_polymer")
 
     #: Supported propagator families.  Supported: exact, cayley.
     SUPPORTED_KINDS = ("exact", "cayley")
@@ -327,7 +333,8 @@ class PILELangevinOp(Operator):
 
     planning_mode = "opaque"
     required_extensions = ("ring_polymer",)
-    modifies = ("p", "ring_polymer")
+    reads = ("ring_polymer", "atom.mass")
+    modifies = ("atom.momentum", "ring_polymer")
 
     def __init__(
         self,

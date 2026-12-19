@@ -616,6 +616,34 @@ class TestExtensionRegistry:
         with pytest.raises(ValueError):
             mock_state.register_extension(extension, name="")
 
+    @pytest.mark.parametrize("name", [
+        "atom", "system", "atom.position", "system.cell", "local.r", "atom.anchor",
+    ])
+    def test_reserved_namespace_rejected_before_binding(self, mock_state, name):
+        spin = SpinExtension()
+        mock_state.register_extension(spin)
+        with pytest.raises(ValueError, match="reserved.*[Rr]ename") as error:
+            mock_state.register_extension(spin, name=name)
+        assert name in str(error.value)
+        assert list(mock_state.iter_extensions()) == [("spin", spin)]
+        assert mock_state.spin is spin
+        assert not hasattr(mock_state, name)
+
+    @pytest.mark.parametrize("name", ["atom", "system"])
+    def test_reserved_descriptor_rejected_by_constructor(self, name):
+        class Plugin:
+            descriptor = name
+
+        with pytest.raises(ValueError, match="reserved.*[Rr]ename"):
+            State(extensions=[Plugin()])
+
+    @pytest.mark.parametrize("name", ["atom_group", "system_bath", "local_moments"])
+    def test_similar_extension_names_remain_available(self, name):
+        state = State()
+        spin = SpinExtension()
+        state.register_extension(spin, name=name)
+        assert state.get_extension(name) is spin
+
     def test_extension_none_raises(self, mock_state):
         """Test that registering None extension raises ValueError.
         测试注册 None 扩展会引发 ValueError。

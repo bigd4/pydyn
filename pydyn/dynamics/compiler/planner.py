@@ -1,9 +1,9 @@
 """Partition op_list by effects, never by an ensemble name or fixed sequence."""
-from ..ensembles.base import PositionOp, MomentumOp, _POINTWISE_ORIGINALS
-from .operators import PointwiseOp, _ORIGINAL_APPLY, _ORIGINAL_MODIFIES
+from ..ensembles.base import PositionOp, MomentumOp, _POINTWISE_ORIGINALS, original_effects
+from .operators import PointwiseOp
 from .ir import Expr, PointwiseProgram, Store, field, timestep, fma
 
-_POSITION_APPLY, _MOMENTUM_APPLY, _MOMENTUM_FORCES = _POINTWISE_ORIGINALS
+_MOMENTUM_FORCES = _POINTWISE_ORIGINALS[2]
 
 
 def configuration_key(op):
@@ -13,17 +13,18 @@ def configuration_key(op):
         from .registry import registered_program
         return id(entry), entry.program, registered_program(op) is not None
     # Inspect immutable data only; do not invoke user lowering code every step.
+    original = original_effects(op)
     if type(op) is PointwiseOp:
-        return op.program, op.label, id(type(op).modifies)
+        return op.program, op.label, original
     from ..ensembles.spin import SIBSpinOp
     if type(op) is SIBSpinOp:
         from ..ensembles import spin
         from .._execution import function
-        return op.alpha_t, op.drift_base, id(function(op.calc_omega)), id(spin.sib_transform)
+        return op.alpha_t, op.drift_base, id(function(op.calc_omega)), id(spin.sib_transform), original
     from ..ensembles.nvt import BerendsenTemperatureOp
     if type(op) is BerendsenTemperatureOp:
-        return op._MIN_SCALE, op._MAX_SCALE
-    return None
+        return op._MIN_SCALE, op._MAX_SCALE, original
+    return original
 
 
 def lower(op):
@@ -32,26 +33,16 @@ def lower(op):
     if registration(op) is not None:
         program = registered_program(op)
         return program, None if program is not None else "Registered implementation/effects changed"
-    if any(name in vars(op) for name in ('apply', 'planning_mode', 'modifies',
-                                          'required_properties', 'required_extensions')):
-        return None, 'Overridden implementation/metadata: Python boundary'
-    if type(op) in (PositionOp, MomentumOp):
-        from ...forces.properties import FORCES
-        expected = (('r',), ()) if type(op) is PositionOp else (('p',), (FORCES,))
-        if (op.modifies, op.required_properties) != expected or op.required_extensions != () or op.planning_mode != 'read_then_write':
-            return None, 'Overridden built-in effect metadata: Python boundary'
-    if type(op) is PositionOp and function(op.apply) is _POSITION_APPLY:
+    if type(op) in (PositionOp, MomentumOp, PointwiseOp) and not original_effects(op):
+        return None, 'Overridden built-in implementation or effect metadata: Python boundary'
+    if type(op) is PositionOp:
         return PointwiseProgram((Store('r', field('r') + timestep()*field('p')/field('m')),)), None
-    if (type(op) is MomentumOp and function(op.apply) is _MOMENTUM_APPLY
-            and function(op._apply_forces) is _MOMENTUM_FORCES):
+    if type(op) is MomentumOp and function(op._apply_forces) is _MOMENTUM_FORCES:
         if not trusted_evaluator(op.force_evaluator):
             return None, 'Unknown force provider: original checked Python boundary'
         # Match the original FP64 ElementwiseKernel contraction and host scale.
         return PointwiseProgram((Store('p', fma(Expr('parameter', ('kick',)), field('force'), field('p'))),)), None
-    if type(op) is PointwiseOp and function(op.apply) is _ORIGINAL_APPLY:
-        if (type(op).modifies is not _ORIGINAL_MODIFIES or op.required_properties != ()
-                or op.required_extensions != () or op.planning_mode != 'read_then_write'):
-            return None, 'Overridden pointwise effect metadata: Python boundary'
+    if type(op) is PointwiseOp:
         if type(op.program) is not PointwiseProgram or 'force' in op.program.reads:
             raise ValueError('Invalid PointwiseOp program')
         return op.program, None

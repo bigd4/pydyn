@@ -101,6 +101,8 @@ class MutableModel(HarmonicModel):
 
 class Read(Operator):
     planning_mode = "read_then_write"
+    reads = ()
+    modifies = ()
 
     def __init__(self, evaluator, *properties):
         self.force_evaluator = evaluator

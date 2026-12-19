@@ -4,6 +4,7 @@ import numpy as np
 from ..constants import Constants
 from ..forces.properties import FORCES
 from .ensembles import npt, nhc
+from .ensembles.base import original_effects
 from .ensembles.barostat import BarostatConfig
 
 _COEFFICIENTS = cp.RawKernel(r'''
@@ -63,8 +64,7 @@ def flow(config,state,barostat,forces,dtp,dtr):
 _TYPES=(nhc.MTTKNPTBarostatOp,nhc.NoseHooverChainThermostatOp,npt.BoxMomentumOp,
         npt.MomentumOp,npt.PositionOp,npt.BoxOp,npt.MomentumOp,npt.BoxMomentumOp,
         nhc.NoseHooverChainThermostatOp,nhc.MTTKNPTBarostatOp)
-_APPLIES=tuple(cls.apply for cls in _TYPES)
-_MOMENTUM_FORCES=npt.MomentumOp._apply_forces
+_MOMENTUM_FORCES=npt._COMPILER_MOMENTUM_FORCES
 _SCALES=(.5,.5,.5,.5,1.,1.,.5,.5,.5,.5)
 
 
@@ -73,8 +73,8 @@ def compile_fragment(sim, *, resident=False):
     if type(sim.ensemble) is not npt.MTTKNPT:return None
     ops=sim.ensemble.op_list
     if len(ops)!=len(_TYPES) or any(type(op) is not cls or scale!=expected
-            or function(op.apply) is not original for (op,scale),cls,expected,original
-            in zip(ops,_TYPES,_SCALES,_APPLIES)):
+            or not original_effects(op) for (op,scale),cls,expected
+            in zip(ops,_TYPES,_SCALES)):
         return None
     if any(not trusted_hook(h) for h in sim.hooks):return None
     momentum,position=ops[3][0],ops[4][0]

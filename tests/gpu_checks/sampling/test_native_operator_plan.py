@@ -73,6 +73,9 @@ def test_unknown_operator_is_an_explicit_fallback(factory):
     from pydyn.dynamics.ensembles.base import Operator
     calls=[]
     class Custom(Operator):
+        reads = ()
+        modifies = ()
+
         def apply(self,state,context,dt): calls.append(dt)
     sim,_,_=factory()
     sim.ensemble.op_list.insert(2,(Custom(),.5))
@@ -81,6 +84,31 @@ def test_unknown_operator_is_an_explicit_fallback(factory):
     assert any('no native NPT lowering' in r for r in report['fallbacks'])
     sim.run(2)
     assert calls==[sim.dt*.5]*2
+
+
+def test_undeclared_writes_before_pressure_drive_stop_biased_npt(factory):
+    from pydyn.dynamics.ensembles.base import Operator
+
+    calls = []
+
+    class LegacyRecorder(Operator):
+        def apply(self, state, context, dt):
+            calls.append(dt)
+
+    sim, bias, _ = factory()
+    sim.ensemble.op_list.insert(2, (LegacyRecorder(), .5))
+    sim.prepare(backend='device')
+    revision = bias.runtime.revision
+
+    # Unknown writes mark geometry dirty. The first pressure drive then requests
+    # a bias evaluation before the normal NPT position update.
+    with pytest.raises(RuntimeError, match='Multiple force/geometry stages'):
+        sim.run(1)
+    assert calls == [sim.dt * .5]
+    assert sim.step_count == bias.runtime.last_step == 0
+    assert bias.runtime.revision == revision
+    with pytest.raises(RuntimeError, match='fresh checkpoint restore'):
+        sim.run(1)
 
 
 def test_plan_coefficients_are_frozen_and_repreparable(factory):

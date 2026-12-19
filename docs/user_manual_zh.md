@@ -426,6 +426,14 @@ python examples/spin/llg-vse2/run.py 300 --steps 20
 构造器关键字保持不变，例如 `State(r=r, p=p, m=m, atomic_number=z)`。
 [驱动器检查点](#保存与续跑完整任务)也保留原字段名。
 
+**自定义扩展更名。** `State.register_extension()` 检查实际注册名的首段
+（`name=` 优先于 `descriptor`）。`atom`、`system` 和 `local` 是保留命名空间，
+带点的名称如 `atom.anchor` 也受此限制。发生冲突时，注册接口在修改状态前
+抛出 `ValueError` 并提示更名。若牵引点扩展原名为 `atom`，可改用 `tip` 注册，
+并同步更新扩展查询、力模型依赖、算子声明和缓存失效调用。
+用 `tip.position` 表示牵引点位置，`atom.position` 仍表示 `state.local.r`。
+详见[弹簧示例](developer_manual_zh.md#状态扩展)。
+
 **保存快照。** 同一驱动器中的 `sim.state` 对象保持不变。借用的 `state.local`、
 数组和切片仅在本次回调或本次公开访问期间有效。每次进入回调，以及每次
 `run()`、`step()`、`prepare()`、清除计划、恢复存档、替换数组或重新绑定后，
@@ -1310,21 +1318,29 @@ sim.run(100)
 
 ### 注册自定义算子与局部 Python 交接
 
-`pydyn.dynamics.compiler.register_pointwise(MyOperator, program)` 将一个精确算子类注册为静态、仅访问状态的 `PointwiseProgram`。类须声明 `planning_mode="read_then_write"`，`modifies` 与程序写集合一致，属性请求与扩展请求为空。注册者保证原 `apply()` 对所有实例与 IR 等价；当前不支持从可变实例参数生成代码，含参数算子可直接构造独立的 `PointwiseOp`。子类不继承注册，覆盖方法或元数据回退，重新注册使已有准备计划失效。注册不接受 CUDA/Python 源码字符串。
+升级自定义 `Operator` 时，请检查 `modifies` 声明。继承的默认值已由 `()` 改为
+`None`。写入范围未知时会同时通知 `r` 和 `box`。若记录算子位于首次读取力或维里之前，
+额外通知可能使带 pyGAS 偏置的 NPT 积分步中止。只需在整步完成后输出数据时，
+请用 `sim.attach(callback, interval=1)`。在子步中只读状态的算子应显式声明
+`modifies = ()` 并用 `reads` 列出读取的状态字段。修改状态的算子须声明全部写入字段。
+详见[迁移示例](developer_manual_zh.md#系综与算子协议)。
+
+`pydyn.dynamics.compiler.register_pointwise(MyOperator, program)` 将一个精确算子类注册为静态、仅访问状态的 `PointwiseProgram`。声明 `planning_mode="read_then_write"`，使 `reads` 和 `modifies` 与程序的读写集合一致，属性请求与扩展请求为空。算子使用[物理字段标识](developer_manual_zh.md#state-核心字段)，`field()` 和 `Store()` 仍用短名称。注册者保证原 `apply()` 对所有实例与 IR 等价。各实例参数不同时，可分别构造 `PointwiseOp`。子类不继承注册，覆盖方法或元数据会回退，重新注册使已有准备计划失效。注册不接受 CUDA 或 Python 源码字符串。
 
 设备混合计划中的未知算子现在保留为局部 Python 节点，其前后受支持节点继续原生执行。未知节点阻断属性预取，调用前后对提供者执行完整结果失效，保留原时间系数、几何通知和数组替换导入；校验成功后才继续下一条指令。中途异常锁定轨迹，禁止清除计划和重放。自定义整步方法、被采样适配器拒绝的配置以及全列表均不可编译时仍保留原路径。此功能不代表任意 Python 自动编译，也不保证混合执行更快。
 
 用 `format_execution_plan(sim.prepare(backend="device"))` 查看原生／Python 节点、回退原因、提供者路由、指令区间与图提交数。指令区间右端不包含在内；图提交数不是 CUDA 核数量，也不是测速。连续 NEP 路径与混合路径使用同一个逐原子注册定义，原生复杂归约与自旋适配仍由内置实现维护。本轮不恢复此前没有收益的跨节点融合。
 
 ```python
-from pydyn.dynamics.ensembles.base import Operator
+from pydyn.dynamics import Operator
 from pydyn.dynamics.compiler import (
     PointwiseProgram, Store, field, register_pointwise, format_execution_plan,
 )
 
 class ScaleMomentum(Operator):
     planning_mode = "read_then_write"
-    modifies = ("p",)
+    reads = ("atom.momentum",)
+    modifies = ("atom.momentum",)
 
     def apply(self, state, context, dt):
         state.local.p *= 0.99

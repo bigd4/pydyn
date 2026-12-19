@@ -1,21 +1,18 @@
 """Operator-owned device routes and conservative legacy compatibility checks."""
 
-
-def _distinct(evaluators):
-    # Evaluator equality/hash behavior is not part of the routing protocol.
-    return tuple({id(e): e for e in evaluators if e is not None}.values())
+from ..forces.ownership import distinct_evaluators
+from ..forces.planning import operator_effects
 
 
 def operator_evaluators(ensemble):
     """Actual force routes, in first-use operator order."""
-    return _distinct(getattr(op, 'force_evaluator', None)
-                     for op, _ in ensemble.op_list)
+    return distinct_evaluators(operator_effects(op).force_evaluator for op, _ in ensemble.op_list)
 
 
 def device_evaluators(ensemble):
     """Check/invalidate actual routes, then the optional legacy ensemble route."""
-    return _distinct((*operator_evaluators(ensemble),
-                      getattr(ensemble, 'force_evaluator', None)))
+    return distinct_evaluators((*operator_evaluators(ensemble),
+                                getattr(ensemble, 'force_evaluator', None)))
 
 
 def resident_evaluator(ensemble):

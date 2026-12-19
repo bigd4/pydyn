@@ -27,7 +27,8 @@ class OptimizedVelocityVerlet(Ensemble):
 
     required_properties = (FORCES,)
     required_extensions = ()
-    modifies = ("p", "r")
+    reads = ("atom.momentum", "atom.position", "atom.mass")
+    modifies = ("atom.momentum", "atom.position")
     op_list = ()
 
     def __init__(self, force_evaluator):

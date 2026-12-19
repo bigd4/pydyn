@@ -1,5 +1,6 @@
 """Explicit static pointwise contracts; registration never compiles user text."""
 from dataclasses import dataclass
+from ..._state_fields import effect_names
 from .ir import PointwiseProgram
 
 
@@ -11,6 +12,22 @@ class OperatorRegistration:
 
 
 _REGISTRY = {}
+
+
+def _effects_match(cls, program):
+    """Check declared physical fields against the state-only IR alphabet."""
+    from ..ensembles.base import Operator
+    writes = effect_names(cls.modifies)
+    if (writes is None or set(writes) != set(program.writes)
+            or cls.required_properties != () or cls.required_extensions != ()
+            or cls.planning_mode != 'read_then_write'):
+        return False
+    # Existing registrations may predate reads. In that case the immutable
+    # program supplies them for compilation only. Explicit unknowns stay opaque.
+    if next(base for base in cls.__mro__ if 'reads' in vars(base)) is Operator:
+        return True
+    reads = effect_names(cls.reads)
+    return reads is not None and set(reads) == program.reads
 
 
 def register_pointwise(operator_type, program):
@@ -26,10 +43,7 @@ def register_pointwise(operator_type, program):
         raise TypeError('Expected an Operator class')
     if type(program) is not PointwiseProgram or 'force' in program.reads:
         raise ValueError('Registration requires a state-only PointwiseProgram')
-    if (set(operator_type.modifies or ()) != set(program.writes)
-            or operator_type.required_properties != ()
-            or operator_type.required_extensions != ()
-            or operator_type.planning_mode != 'read_then_write'):
+    if not _effects_match(operator_type, program):
         raise ValueError('Operator effects must match the registered program')
     entry = OperatorRegistration(operator_type, program, operator_type.apply)
     _REGISTRY[operator_type] = entry
@@ -45,10 +59,8 @@ def registered_program(op):
     if entry is None:
         return None
     if (getattr(op.apply, '__func__', op.apply) is not entry.apply
-            or any(k in vars(op) for k in ('apply', 'modifies', 'required_properties',
+            or any(k in vars(op) for k in ('apply', 'reads', 'modifies', 'required_properties',
                                            'required_extensions', 'planning_mode'))
-            or set(op.modifies or ()) != set(entry.program.writes)
-            or op.required_properties != () or op.required_extensions != ()
-            or op.planning_mode != 'read_then_write'):
+            or not _effects_match(type(op), entry.program)):
         return None
     return entry.program

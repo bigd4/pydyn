@@ -13,7 +13,7 @@ import cupy as cp
 
 from pydyn.dynamics.ensembles.verlet import VelocityVerlet
 from pydyn.dynamics.ensembles.optimized_verlet import OptimizedVelocityVerlet
-from pydyn.dynamics.ensembles.base import PositionOp, MomentumOp, Ensemble
+from pydyn.dynamics.ensembles.base import PositionOp, MomentumOp, Ensemble, Operator
 from pydyn.dynamics.ensembles.barostat import BarostatConfig
 from pydyn.dynamics.ensembles.nhc import (
     FOURTH_ORDER_COEFFS,
@@ -198,6 +198,8 @@ def test_optimized_verlet_matches_standard_geometry_only_route(
     optimized_model = GeometryOnlyHarmonicModel()
     reference = VelocityVerlet(force_evaluator(reference_model))
     optimized = OptimizedVelocityVerlet(force_evaluator(optimized_model))
+    assert optimized.reads == reference.reads
+    assert optimized.modifies == reference.modifies
 
     for _ in range(8):
         reference.step(reference_state, mock_context, dt=0.001)
@@ -2044,6 +2046,48 @@ class TestOperatorMetadata:
     测试操作符元数据聚合和验证。
     """
 
+    @pytest.mark.parametrize("order", ["unknown", "unknown-known", "known-unknown"])
+    def test_unknown_member_keeps_aggregate_writes_unknown(self, order):
+        class Shift(Operator):
+            reads = ("atom.position",)
+            modifies = None
+
+            def apply(self, state, context, dt):
+                state.local.r[:, 0] += 0.01
+
+        operators = {"known": PositionOp(), "unknown": Shift()}
+        ensemble = Ensemble()
+        ensemble.op_list = [(operators[key], 1.) for key in order.split("-")]
+        assert ensemble.modifies is None
+        expected = ("atom.position",) if order == "unknown" else PositionOp.reads
+        assert ensemble.reads == expected
+
+    def test_explicit_empty_writes_and_unknown_reads_are_independent(self):
+        class Snapshot(Operator):
+            modifies = ()
+
+            def apply(self, state, context, dt):
+                self.frame = state.copy()
+
+        ensemble = Ensemble()
+        ensemble.op_list = [(Snapshot(), 1.)]
+        assert ensemble.modifies == ()
+        assert ensemble.reads is None
+
+    def test_aggregate_deduplicates_field_spellings_in_operator_order(self):
+        class Shift(Operator):
+            reads = ("local.r",)
+            modifies = ("local.r",)
+
+            def apply(self, state, context, dt):
+                state.local.r[:, 0] += 0.01
+
+        ensemble = Ensemble()
+        kick = MomentumOp(force_evaluator(MockForceModel()))
+        ensemble.op_list = [(Shift(), .5), (kick, 1.), (PositionOp(), .5), (kick, 1.)]
+        assert ensemble.modifies == ("atom.position", "atom.momentum")
+        assert ensemble.reads == ("atom.position", "atom.momentum", "atom.mass")
+
     def test_velocity_verlet_metadata(self):
         """Velocity Verlet declares force needs and modified coordinates.
         Velocity Verlet 声明力需求和修改的坐标。
@@ -2052,7 +2096,11 @@ class TestOperatorMetadata:
 
         assert ensemble.required_properties == (FORCES,)
         assert ensemble.required_extensions == ()
-        assert ensemble.modifies == ("p", "r")
+        assert ensemble.modifies == ("atom.momentum", "atom.position")
+        assert ensemble.reads == ("atom.momentum", "atom.position", "atom.mass")
+        # The kick requests forces through its evaluator. Its direct State
+        # input is the current momentum, independent of the model's inputs.
+        assert ensemble.op_list[0][0].reads == ("atom.momentum",)
 
     def test_npt_metadata_aggregates_unique_requirements(self):
         """MTTK-NPT metadata deduplicates properties and extensions.
@@ -2068,11 +2116,15 @@ class TestOperatorMetadata:
         assert ensemble.required_extensions == ("mttk_barostat", "nh_thermostat")
         assert ensemble.modifies == (
             "mttk_barostat",
-            "p",
+            "atom.momentum",
             "nh_thermostat",
             "mttk_barostat.box_p",
-            "r",
-            "box",
+            "atom.position",
+            "system.cell",
+        )
+        assert ensemble.reads == (
+            "mttk_barostat", "atom.momentum", "atom.mass", "system.atom_count",
+            "nh_thermostat", "system.cell", "atom.position",
         )
 
     def test_spin_metadata_requires_spin_extension(self):
@@ -2084,6 +2136,26 @@ class TestOperatorMetadata:
         assert ensemble.required_properties == (SPIN_TORQUES,)
         assert ensemble.required_extensions == ("spin",)
         assert ensemble.modifies == ("spin.vector",)
+        assert ensemble.reads == ("spin.vector", "spin.inv_magnitude")
+
+    def test_pimd_centroid_and_cell_effects(self):
+        from pydyn.dynamics import BeadForceEvaluator, PIMDNVE, PIMDMTKNPT
+        from pydyn.forces import EMTForceModel
+
+        def beads():
+            return BeadForceEvaluator(force_evaluator(EMTForceModel()), (FORCES, POTENTIAL_ENERGY, VIRIAL))
+
+        fixed = PIMDNVE(beads())
+        assert fixed.reads == ("ring_polymer", "atom.position", "atom.momentum", "atom.mass")
+        assert fixed.modifies == ("atom.momentum", "ring_polymer", "atom.position")
+        pressure = PIMDMTKNPT(beads(), BarostatConfig.iso(1.0))
+        assert pressure.reads == (
+            "mttk_barostat", "ring_polymer", "atom.mass", "system.cell", "system.atom_count",
+        )
+        assert pressure.modifies == (
+            "mttk_barostat", "mttk_barostat.box_p", "atom.momentum", "ring_polymer",
+            "atom.position", "system.cell",
+        )
 
     def test_validate_state_reports_missing_extensions(self, mock_state):
         """State validation reports missing operator extensions.
@@ -2331,7 +2403,9 @@ class TestSpinNVTNoseHoover:
 
         assert ensemble.required_properties == (FORCES, SPIN_TORQUES)
         assert ensemble.required_extensions == ("nh_thermostat", "spin")
-        assert set(ensemble.modifies) == {"r", "p", "spin.vector", "nh_thermostat"}
+        assert set(ensemble.modifies) == {
+            "atom.position", "atom.momentum", "spin.vector", "nh_thermostat",
+        }
 
     def test_step_advances_atomic_and_spin_degrees_of_freedom(
         self,

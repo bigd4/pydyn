@@ -530,6 +530,55 @@ energy/force/virial outputs, and fresh/cache equivalence with the target stack.
 Keep metadata tests runnable independently of that stack; do not relax the
 version guard without validating actual model execution.
 
+### Model inputs and result scope on one GPU
+
+A Python provider can build a read-only `ModelInput` inside each `compute()`
+call and publish ordinary `results` without changes to the integrator or native loop.
+The [periodic spring provider](../tests/test_model_view.py) uses four owned
+atoms, two contributing centers, six dependency slots and ten force rows
+for five directed edges. Its `topology` supplies these zero-based integer
+CuPy arrays on the current device.
+
+| Input | Meaning |
+| --- | --- |
+| `slot_owners` | Owned atom row for each slot. Several slots can share an owner. |
+| `center_slots` | Slot for each contributing center. Owners must be unique. |
+| `derivative_slots` | Slot for each force contribution, in model output order. |
+| `edge_centers`, `edge_slots` | Center ordinal and neighbor slot for each active edge. |
+| `images` | Signed integer shifts of shape `(n_edges, 3)`, zero on nonperiodic axes. |
+
+Supply one-dimensional index arrays and keep distinct images of a pair.
+Each directed pair of owners with a given image occurs at most once.
+Exclude zero-image self edges.
+Positions and cell use FP64 CuPy storage, atomic numbers use integer CuPy
+storage and the three boolean periodicity flags can also reside on the host.
+`view.displacements` gives `r_j + image @ box - r_i` in Å from unshifted slots.
+
+In this fragment of `compute()`, the provider supplies `topology` and its
+own `evaluate` function. Return only the requested keys in `raw_results`.
+
+```python
+from pydyn.forces import ModelInput, ResultScope
+
+view = ModelInput(state, **topology)
+raw_results = evaluate(view, properties)
+scope = ResultScope(forces="derivative", potential_energy="center", virial="center")
+self.results = view.resolve(raw_results, scope)
+```
+
+Declare all three scopes. Use FP64 CuPy arrays on the same device.
+
+| Key | Contributions | Already reduced |
+| --- | --- | --- |
+| `FORCES` (eV/Å) | `"derivative"` physical forces `(n_derivatives, 3)` | `"owned"` forces `(n_owned, 3)` |
+| `POTENTIAL_ENERGY` (eV) | `"center"` energies `(n_centers,)` | `"global"` scalar `()` |
+| `VIRIAL` (eV) | `"center"` full tensors `(n_centers, 3, 3)` | `"global"` tensor `(3, 3)` |
+
+`resolve()` adds signed forces to `slot_owners[derivative_slots]` and sums
+center contributions before publication. Its results are independent of raw
+model buffers. Discard the view after evaluation. Treat evaluator outputs
+as borrowed and copy any arrays an observer keeps for history.
+
 ### Optional accelerated force lifecycle
 
 `ForceEvaluator.compute_fresh()` uses the provider's fresh method or requires
@@ -564,11 +613,13 @@ retains the original fast path and its `begin_batch()`/`end_batch()` checks.
 
 ### Operator request planning and mutation notifications
 
-A concrete op class must explicitly set `planning_mode = "read_then_write"`
-to opt in: all reads in `required_properties` must precede all writes in
-`modifies`, and reads must concern only the current configuration. Backward
-scanning combines requests for each evaluator and provider instance pair
-until an input changes. Evaluation still occurs at the original read, with
+Property lookahead requires a concrete class that explicitly declares
+`planning_mode = "read_then_write"` and known `reads` and `modifies`.
+Request all `required_properties` for the current configuration before
+writing to State. An unknown read or write set stops lookahead. The planner
+scans backward, combining compatible requests for each evaluator and provider
+instance pair only while the provider's inputs remain valid and its cache
+supports exact reuse. Evaluation still occurs at the original read, with
 unchanged op order and time coefficients. Ordinary execution replans on
 route or declaration changes. After preparation, even replacing a provider
 with an equal instance requires a new `prepare()`. Unknown subclasses,
@@ -602,40 +653,96 @@ so restart readers should call `invalidate("restart")`.
 
 ## Ensemble And Operator Protocol
 
-An `Ensemble` is usually an ordered list of `(operator, timestep_fraction)`.
-Operators declare metadata:
+An `Ensemble` runs `(operator, timestep_fraction)` entries in `op_list` order.
+Declare the State fields that `apply()` reads directly in `reads` and those
+it may write in `modifies`. Include an in-place update in both. Use the
+[core field IDs](#core-state-fields) and retain extension names such as
+`spin.spins`. List required extension slots in `required_extensions`.
+Declare force requests separately in `required_properties` on the operator
+that calls `self.force_evaluator`. The provider declares its own inputs.
 
-- `required_properties`: force properties needed from `ForceEvaluator`.
-- `required_extensions`: state extensions required before stepping.
-- `modifies`: state fields or extensions modified by the operator.
+For reads and writes, omission or `None` means unknown and `()` means empty.
+`Ensemble.reads` and `Ensemble.modifies` independently return tuples of
+distinct fields in first-use order. One unknown member makes the corresponding
+aggregate `None`, even when other members declare fields.
 
-A position operator that writes through `state.local.r` can declare either
-`modifies = ("local.r",)` or `modifies = ("r",)`. Both spellings notify
-`geometry_changed` with `{"r"}` after the update and before the next operator
-in ordinary, prepared and hybrid execution. Unknown writes (`None`) notify
-both `r` and `box`. An empty tuple reports no writes. After editing positions
-between runs, call `sim.invalidate_caches({"local.r"})`.
+When migrating a position update, keep accessing `state.local.r` and declare
+`modifies = ("atom.position",)`. Existing `("local.r",)` and `("r",)`
+declarations resolve to the same ID. Ordinary, prepared and hybrid execution
+call `geometry_changed` once with `{"r"}` after a position-only write and
+before the next operator. Writes to `system.cell` notify `box`.
+After external position edits between runs, call
+`sim.invalidate_caches({"local.r"})`.
 
-Minimal operator:
+**Migrating custom operators.** The inherited default for `Operator.modifies`
+changed from `()` to `None`. With unknown writes, the driver conservatively
+notifies geometry hooks of both `r` and `box`. In a pyGAS-biased `MTTKNPT` step,
+if a recorder inherits this default and runs before the first force or virial
+read, that read can trigger a bias evaluation at the initial geometry. The next position
+update then stops the step because pyGAS already has a pending evaluation.
+
+For read-only output after completed steps, register an observer with
+`sim.attach(callback, interval=1)`. For read-only diagnostics within a step,
+declare `modifies = ()` and list the State fields actually read. The first
+recorder below only saves the substep duration. The second keeps an
+independent snapshot of the cell.
 
 ```python
 from pydyn.dynamics import Operator
+
+
+class RecordSubstep(Operator):
+    reads = ()
+    modifies = ()
+
+    def apply(self, state, context, dt):
+        self.last_dt = dt
+
+
+class RecordCell(Operator):
+    reads = ("system.cell",)
+    modifies = ()
+
+    def apply(self, state, context, dt):
+        self.last_box = state.box.copy()
+```
+
+For an operator that changes State, declare every possible write. Keep
+`modifies = None` if the set is unknown. These declarations describe State
+access for Python extensions. Native compilation separately checks the
+implementation and its metadata.
+
+This kick reads momentum directly and obtains forces through its evaluator.
+
+```python
+from pydyn.constants import Constants
+from pydyn.dynamics import Operator, operator_effects
 from pydyn.forces.properties import FORCES
 
 
 class MyMomentumOp(Operator):
+    planning_mode = "read_then_write"
+    reads = ("atom.momentum",)
+    modifies = ("atom.momentum",)
     required_properties = (FORCES,)
-    modifies = ("p",)
 
     def __init__(self, force_evaluator):
         self.force_evaluator = force_evaluator
 
     def apply(self, state, context, dt):
         results = self.force_evaluator.compute(state, context, properties=[FORCES])
-        state.local.p += dt * results[FORCES]
+        state.local.p += dt * results[FORCES] * Constants.e_to_mv2
+
+
+effects = operator_effects(MyMomentumOp(force_evaluator))
+assert effects.reads == effects.writes == ("atom.momentum",)
+assert effects.force_evaluator is force_evaluator
+assert effects.required_properties == (FORCES,)
 ```
 
-Minimal ensemble:
+`operator_effects(op)` reports normalized declarations and the operator's
+evaluator instance without evaluating forces. `force_evaluators()` declares
+ownership only. The same evaluator can serve several operators.
 
 ```python
 from pydyn.dynamics import Ensemble, PositionOp
@@ -649,10 +756,15 @@ class MyEnsemble(Ensemble):
             (PositionOp(), 1.0),
             (MyMomentumOp(force_evaluator), 0.5),
         ]
+
+
+ensemble = MyEnsemble(force_evaluator)
+assert ensemble.reads == ("atom.momentum", "atom.position", "atom.mass")
+assert ensemble.modifies == ("atom.momentum", "atom.position")
 ```
 
-`Simulation.initialize()` validates `ensemble.required_properties` and
-`ensemble.required_extensions`, so metadata is not just documentation.
+`Simulation.initialize()` checks required extensions and validates each
+operator's requested properties on its own route.
 
 ## Atomic momenta on ASE import
 
@@ -714,11 +826,11 @@ reads that count directly. Size local arrays by the owned count and
 normalize whole-system quantities by the global count. Use each model's
 own center and input counts, excluding any ghost rows from the owned count.
 
-`CACHE_FIELDS` and `CACHE_ALIASES` map dependency names and paths to the
-same fields. Operators and force providers can still declare short names
-such as `"r"` and `"p"`. For a dependency on the total atom count, declare
-`"n_global"`. The retired `"N"` has no such mapping. Unknown changes retain
-conservative invalidation. Flat model inputs such as `BeadView` keep their
+`CACHE_FIELDS` and `CACHE_ALIASES` map physical IDs, dependency names and
+paths to the same fields. Short names such as `"r"` and `"p"` remain valid
+inputs. Use `"system.atom_count"` for the total atom count. The dependency
+name `"n_global"` remains valid. The retired `"N"` has no such mapping.
+Unknown changes retain conservative invalidation. Flat model inputs such as `BeadView` keep their
 own arrays and `N` for the rows in that evaluation.
 
 Keep the original `State` constructor keywords. Driver NPZ v1 and v2 store
@@ -785,7 +897,12 @@ Rules:
   existing State data, methods or properties. Registration failures leave the
   registry unchanged. Re-registering an existing extension name replaces it;
   removing an unregistered name is a no-op and cannot delete core State fields.
-- Register through `state.register_extension(extension)`.
+- `state.register_extension(extension)` uses `extension.descriptor` unless
+  you override it with `name=`. The first segment of the registered name
+  cannot be `atom`, `system` or `local`, even in a dotted name such as
+  `atom.anchor`. PyDyn derives these namespaces from the physical IDs and
+  access paths in `CORE_FIELDS`. On conflict, registration leaves `State`
+  unchanged and raises `ValueError` asking you to rename the extension.
 - Implement `copy()` so cached states and copied states are independent.
 - Implement `configure_same_as(other)` so caches and reused simulations can
   detect incompatible configurations.
@@ -801,6 +918,23 @@ spin = state.get_extension("spin", required=True)
 ```
 
 `required=True` raises with a useful message if the extension is absent.
+
+**Migrating an extension.** If a spring's anchor used the slot `atom`,
+register it as `state.register_extension(anchor, name="tip")` before building
+the simulation. Update all slot references, including operator `reads` and
+`modifies` where applicable. The force model should look up the anchor with
+`state.get_extension("tip", required=True)`. In the model, declare both
+dependencies with `cache_state_fields = frozenset({"atom.position", "tip.position"})`.
+The core ID `atom.position` still identifies `state.local.r`. After moving
+the anchor by 0.05 Å along x between runs, report the change to `tip.position`.
+For a custom extension the driver may conservatively invalidate other cached results too.
+
+```python
+sim.run(1)
+sim.state.get_extension("tip", required=True).position[0] += 0.05
+sim.invalidate_caches({"tip.position"})
+sim.run(1)
+```
 
 Fixed-spin temperature uses the direction-based estimator implemented by
 `SpinExtension.get_spin_temperature`; `SpinMTTKNPT` delegates to it, including
@@ -1496,7 +1630,7 @@ Retain the composable native plan: about 5.067 versus specialized C++ 5.068 and 
 
 Before retrying a negative result, identify a changed premise such as removed state copies, bottleneck share, input size, model or toolchain. Freeze the reference, alternate same-GPU complete-step pairs, and separate probes/traces from throughput measurement. Confirm gains only when all five pairs improve and the median shift exceeds the larger between-run standard deviation. Keep raw reports and frozen experiments under ignored `benchmarks/`; do not add production switches for rejected routes.
 
-Explicit PointwiseOp uses opcode 8: bounded code generation compiles a standalone kernel, warms independent state, and captures submissions bound to resident arrays. C++ replays the graph without per-step Python apply/launch calls. Each segment retains its generated kernel and allocation pool. Resource slots and the force-reduction slot are recorded separately rather than inferring the last graph. Require original effect metadata and modifies descriptors; overrides cause fallback or invalidate an existing plan. Coordinate writes retain explicit geometry instructions; reduction/history boundaries are not crossed.
+Explicit `PointwiseOp` uses opcode 8. Bounded code generation compiles a standalone kernel, warms independent state and captures submissions bound to resident arrays. C++ replays the graph without per-step Python calls. Each segment retains its generated kernel and allocation pool. Record resource slots and the force-reduction slot separately. The original `reads` and `modifies` descriptors report physical IDs from the program. Overriding either descriptor or other effect metadata causes fallback or invalidates an existing plan. Coordinate writes retain explicit geometry instructions. Reductions and history updates remain separate boundaries.
 
 ### Ordinary atomic instructions (device ABI 4)
 
@@ -1613,12 +1747,13 @@ Do not insert a second drift into an existing integrator without deriving the al
 ### 4. Register an existing Python class
 
 ```python
-from pydyn.dynamics.ensembles.base import Operator
+from pydyn.dynamics import Operator
 from pydyn.dynamics.compiler import register_pointwise
 
 class ScaleMomentum(Operator):
     planning_mode = "read_then_write"
-    modifies = ("p",)
+    reads = ("atom.momentum",)
+    modifies = ("atom.momentum",)
     required_properties = ()
     required_extensions = ()
 
@@ -1633,7 +1768,15 @@ sim.ensemble.op_list.insert(1, (ScaleMomentum(), 1.0))
 sim.prepare(backend="device")
 ```
 
-The registrant guarantees numerical and side-effect equivalence for every instance. The framework checks method identity and effects, not mathematical equivalence. Writes must match `modifies`; property/extension requests must be empty. Registration matches exact classes only, does not propagate to subclasses, and re-registration invalidates plans. Overrides fall back or invalidate a prepared plan.
+The registrant guarantees that `apply()` and the IR have equivalent arithmetic
+and effects for every instance.
+Use physical IDs for `reads` and `modifies`. The IR keeps the short names
+`r`, `p` and `m`. Registration checks that both declarations match the program
+and that property and extension requests are empty. For legacy classes that
+omit `reads`, the IR supplies reads for compilation only. The public read
+set stays unknown. Explicit `reads = None` fails registration.
+Registration matches exact classes only. Subclasses do not inherit it.
+Overrides fall back or invalidate a prepared plan. Re-registration invalidates plans.
 
 Programs are class-level static definitions: they do not read mutable `self.factor` values. For per-instance constants, construct separate `PointwiseOp` programs, then prepare again after replacing a program. Keep unsupported runtime-dependent logic in Python. Registering a pointwise class does not require editing the C++ loop.
 
@@ -1642,7 +1785,8 @@ Programs are class-level static definitions: they do not read mutable `self.fact
 ```python
 class CustomMomentumOp(Operator):
     planning_mode = "opaque"
-    modifies = ("p",)
+    reads = ("atom.momentum",)
+    modifies = ("atom.momentum",)
 
     def apply(self, state, context, dt):
         state.local.p = state.local.p.copy() * 0.99

@@ -2,7 +2,7 @@
 NPT（等温等压）系综实现。
 """
 
-from .base import Ensemble, Operator
+from .base import Ensemble, Operator, _compiler_originals
 from . import _linear_kernels, _drive_kernels
 import cupy as cp
 from ...constants import Constants
@@ -51,7 +51,8 @@ class BoxOp(Operator):
     """
     planning_mode = "read_then_write"
     required_extensions = ("mttk_barostat",)
-    modifies = ("box",)
+    reads = ("system.cell", "mttk_barostat", "system.atom_count")
+    modifies = ("system.cell",)
 
     def __init__(self, config):
         self.config = config
@@ -84,7 +85,9 @@ class PositionOp(Operator):
     """
     planning_mode = "read_then_write"
     required_extensions = ("mttk_barostat",)
-    modifies = ("r",)
+    reads = ("atom.position", "atom.momentum", "atom.mass", "system.cell",
+             "mttk_barostat", "system.atom_count")
+    modifies = ("atom.position",)
 
     def __init__(self, config):
         self.config = config
@@ -120,6 +123,7 @@ class BoxMomentumOp(Operator):
     planning_mode = "read_then_write"
     required_properties = (VIRIAL,)
     required_extensions = ("mttk_barostat",)
+    reads = ("atom.momentum", "atom.mass", "system.cell", "mttk_barostat", "system.atom_count")
     modifies = ("mttk_barostat.box_p",)
 
     def __init__(self, force_evaluator, config):
@@ -188,7 +192,8 @@ class MomentumOp(Operator):
     planning_mode = "read_then_write"
     required_properties = (FORCES,)
     required_extensions = ("mttk_barostat",)
-    modifies = ("p",)
+    reads = ("atom.momentum", "system.cell", "mttk_barostat", "system.atom_count")
+    modifies = ("atom.momentum",)
 
     def __init__(self, force_evaluator, config):
         self.force_evaluator = force_evaluator
@@ -364,8 +369,5 @@ class MTTKNPT(_MTTKPressureEnsemble):
 
 
 # Definition-time identities for effect-aware preparation; later overrides remain opaque.
-_COMPILER_ORIGINALS = {
-    cls: (cls.apply, cls.modifies, cls.required_properties, cls.required_extensions, cls.planning_mode)
-    for cls in (BoxMomentumOp, MomentumOp, PositionOp, BoxOp)
-}
+_COMPILER_ORIGINALS = _compiler_originals(BoxMomentumOp, MomentumOp, PositionOp, BoxOp)
 _COMPILER_MOMENTUM_FORCES = MomentumOp._apply_forces
