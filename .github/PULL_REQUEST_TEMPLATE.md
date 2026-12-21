@@ -7,9 +7,13 @@ Credit source authors and commits for reused work. -->
 
 ## Verification
 
-<!-- Give the tested commit, commands, results, skips and unresolved failures.
-For roadmap code, include the full-suite run before requesting formal review.
-For other changes, follow the testing matrix. For docs, check content and diff. -->
+<!-- Follow "Choose tests by risk" in CONTRIBUTING.md for every PR.
+Name the affected workflows and callers. Explain the level selected
+(docs/comments/templates only, local, subsystem, or broad/uncertain).
+Give the tested revision, commands, results, skips and unresolved failures.
+For reused checks, cite the revision and explain why the results still apply.
+For joint integration, link the full run on the final combined tree or mark
+it pending. Identify the input commits and tree ID. -->
 
 ## Scientific and performance evidence
 
@@ -29,10 +33,10 @@ Keep private inputs, credentials and machine-specific logs out of the PR. -->
 
 <!-- Follow "Independent review" and "Review scope and stopping rule" in
 CONTRIBUTING.md. Name the base, head, current requirements and review scope.
-Keep all three rows for changes affecting public API behavior, scientific
-correctness or shared runtime contracts. For other PRs keep applicable rows.
-Gather independent verdicts before sharing findings. Include any combined
-tree and its source commits. -->
+At any test level, keep all three rows for code affecting public API behavior,
+scientific correctness or shared runtime contracts. For other PRs keep
+applicable rows. Gather independent verdicts before sharing findings.
+Include any combined tree and its source commits. -->
 
 | Review | Reviewer | Workflow and expected result | Evidence and verdict |
 | --- | --- | --- | --- |

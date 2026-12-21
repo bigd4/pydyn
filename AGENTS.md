@@ -238,16 +238,17 @@
   identity. Keep graph capture counts and current capacity out of it.
 
 - Keep reproducible tests under `tests/` for public behavior, scientific definitions, and meaningful regressions.
-- During development and PR review, batch related edits and run only the tests covering the affected behavior. Record the results in the PR and reuse passing results until relevant changes or new evidence warrant a rerun.
+- Batch related edits and [choose tests by risk](CONTRIBUTING.md#choose-tests-by-risk) for every PR, including roadmap work. Cover affected callers and existing behavior with a new feature disabled.
+- For a PR that will land independently, use the highest applicable level.
+  - **Documentation, comments or templates only.** Check content, links, structure and diff. Skip code tests.
+  - **Local.** With known callers and unchanged surrounding contracts, test the public entry point and closest regression.
+  - **Shared behavior within one subsystem.** Test the affected subsystem and its callers.
+  - **Broad or uncertain.** If shared behavior changes across subsystems or callers are uncertain, run `python -m pytest tests/ -q` once on the candidate before formal review.
+- For related code PRs delivered together, run focused checks per PR and one full suite on the final combined tree before merging the group into `main`. Record input commits and tree ID. An exploratory interaction check in round three does not require another full run.
+- Keep all required independent review rounds at every test level. After fixes, recheck the findings and affected workflows. Repeat a full run only for broader regression risk. Reuse passing checks while relevant code, tests and environment still match.
+- Record the risk level, affected workflows, tested revision, commands, results, skips and blockers in the PR. Explain reused evidence and flag incomplete runs.
 - The isolated real-Torch sampling subprocess includes native spin checks; allow up to 3600 seconds for it to finish before treating a timeout as an infrastructure failure.
-- For a [roadmap](docs/roadmap.md) code PR, run `python -m pytest tests/ -q` once on the candidate before requesting formal review. After fixes, run affected checks and repeat the full suite only for broader regression risk. Documentation and template changes alone require content and diff checks.
 - Follow the [five stages](CONTRIBUTING.md#coordinate-across-sessions) by dependency. Before freezing the shared program, exercise real NEP and HotPP separately against corrected references on one large cell. Apply [roadmap acceptance](TESTING.md#roadmap-acceptance) per affected combination. Predefine limits for exact events, short-window numerical comparisons, long-run science and complete production costs. Review changed limits independently. Record each P18 decision separately.
-- For other PRs, choose merge tests by the workflows whose behavior can change, including existing callers with a new feature disabled. Line and file counts do not determine scope.
-  - **Small, isolated change.** When an opt-in feature or local fix has identifiable callers and preserves surrounding contracts, run its public entry-point tests and the closest existing regression. Skip the full suite.
-  - **Subsystem change.** When shared behavior changes within one identifiable subsystem, run the affected subsystem tests, covering existing and new workflows. Skip the full suite.
-  - **Broad or uncertain impact.** When shared behavior can change across subsystems or the affected callers cannot be reliably identified, run `python -m pytest tests/ -q` once on the final merge candidate. Shared force-cache invalidation and unit conversions used by multiple drivers are examples.
-- Reassess scope after review fixes. Record the affected workflows, tested commit, commands, results, skips and environment blockers in the PR. Label incomplete runs as such. Reuse passing results while the relevant code and tests are unchanged.
-- For documentation-only changes, check the content and diff. Documentation-only commits can reuse the previous code revision's full-suite result with its tested commit identified.
 
 ## Pull requests
 
