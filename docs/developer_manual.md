@@ -1462,27 +1462,25 @@ python -m pytest tests/test_ensembles.py -q
 python -m pytest tests/test_examples.py -q
 ```
 
-For each [roadmap](roadmap.md) code PR, including the State migration
-sub-PRs and aggregate PR, run `python -m pytest tests/ -q` once on the
-candidate before formal review. After review fixes, rerun affected checks
-and repeat the full suite only for broader regression risk. For documentation
-and GitHub templates alone, check content, links, structure and the diff.
-
-For other PRs, choose merge tests by asking which workflows could produce a different result,
-including runs with a new feature disabled. A one-line change to a shared unit
-conversion can affect several drivers.
+For every PR, including [roadmap](roadmap.md) work,
+[choose tests by risk](../CONTRIBUTING.md#choose-tests-by-risk).
+Consider which workflows could produce a different result, including runs
+with a new feature disabled. A one-line change to a shared unit conversion
+can affect several drivers.
 
 | Impact | Example | Verification before merge |
 |---|---|---|
 | Small, isolated change with identifiable callers | Add an optional COLVAR writer | Exercise its public entry point and the closest existing regression. Skip the full suite. |
 | Shared behavior within one identifiable subsystem | Add optional bias energy to the PIMD force packet and observables | Run the affected subsystem tests, including biased and unbiased PIMD. Skip the full suite. |
-| Shared behavior across subsystems, or callers that cannot be reliably identified | Change force-cache invalidation for multiple drivers | Run `python -m pytest tests/ -q` once on the final merge candidate in a working CUDA/CuPy environment. |
-| Documentation only | Update the developer manual | Check content and diff. |
+| Shared behavior across subsystems, or callers that cannot be reliably identified | Change force-cache invalidation for multiple drivers | Run `python -m pytest tests/ -q` once on the candidate before formal review in a working CUDA/CuPy environment. |
+| Documentation, comments or templates only | Update the developer manual | Check content, links, structure and diff. Skip code tests. |
 
-Reassess the scope if a review fix changes which workflows are affected. Record
-those workflows, the tested commit, commands, results, skips and environment
-blockers in the PR. Report incomplete runs explicitly. Reuse passing results
-while the relevant code and tests are unchanged.
+For related code PRs delivered together, run focused checks on each PR and
+one full suite on the final combined tree before merging the group. Keep
+all [required review rounds](../CONTRIBUTING.md#independent-review).
+After fixes, recheck affected workflows. Repeat a full run only for broader
+regression risk. Record the scope, commits, commands, results, skips and
+blockers in the PR. Flag incomplete runs and explain any reused evidence.
 
 Use the [test environment](../TESTING.md#test-environment) and
 [GPU schedule](../CONTRIBUTING.md#schedule-gpu-validation). Reserve all

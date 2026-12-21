@@ -71,12 +71,9 @@ tasks and close or split those whose assumptions have changed.
   how the user triggers a problem, what you observed and which consequences
   are inferred. Exclude cases that require corrupting internals or violating
   the public contract without a supported way to reach the condition.
-- For a roadmap **code** PR, run `python -m pytest tests/ -q` once on the
-  candidate before requesting formal review. This applies to each State
-  code PR and to the aggregate PR. For review fixes, rerun the
-  affected checks. Repeat the full suite if the fix introduces broader
-  regression risk. For documentation and GitHub templates alone, check
-  content, links, template structure and the diff.
+- For every PR, including roadmap work, choose [tests by risk](#choose-tests-by-risk).
+  Identify affected callers and workflows, including existing behavior with
+  an optional feature disabled. Explain the choice in the PR.
 - Plan [roadmap acceptance](TESTING.md#roadmap-acceptance) separately from
   pytest. Record references and limits before measuring candidates. Run
   costly model, long-run and multi-GPU checks for affected combinations only,
@@ -86,12 +83,41 @@ tasks and close or split those whose assumptions have changed.
   Identify any earlier revision whose results still apply. A blocked or
   incomplete run remains open. See [TESTING.md](TESTING.md) for test setup.
 
+### Choose tests by risk
+
+For a PR that will land independently, use the highest applicable level.
+A one-line unit conversion shared by several drivers can require a full run. See the
+[testing matrix](docs/developer_manual.md#testing-matrix) for examples.
+
+| Impact | Verification |
+| --- | --- |
+| Only documentation, comments or templates change | Check content, links, structure and diff. Skip code tests. |
+| Local change with known callers and unchanged surrounding contracts | Exercise the public entry point and the closest regression. |
+| Shared behavior changes within one identifiable subsystem | Test the affected subsystem and its callers, covering existing and new workflows. |
+| Shared behavior changes across subsystems or the affected callers are uncertain | Run `python -m pytest tests/ -q` once on the candidate before formal review. |
+
+**Joint integration.** When related code PRs are planned for one combined
+delivery, identify the group in each PR. Check each PR's affected workflows
+and callers before review. Run the full suite once for the group on the
+final combined tree before merging it into `main`. Record input commits,
+tree ID and results in the linked PRs. If a PR will land separately,
+reassess it using the table. For an exploratory combination in
+[round three](#independent-review), focused interaction checks suffice.
+
+**Fixes and reuse.** After a fix, reassess risk and recheck the finding and
+affected workflows. Repeat a full run only if the change or new evidence
+reveals broader regression risk. Reuse passing checks across review rounds when the relevant
+code, tests and environment still match. Cite the tested revision and
+explain why the evidence applies. Separate PR results cannot substitute
+for verification of the combined tree.
+
 ## Independent review
 
 Use three rounds for code changes that affect public API behavior, scientific
 correctness or shared runtime contracts. This includes fixes and opt-in paths.
-Other changes keep the usual review and verification scope. Identify the
-affected contract and review assignments in the PR.
+The [test level](#choose-tests-by-risk) does not change the number of
+required rounds. Identify the affected contract and review assignments
+in the PR.
 
 Assign each round to a different person or agent who did not implement the
 change. Give them the same base, head, scope, requirements and dependencies.
@@ -119,7 +145,7 @@ The coordinator maps each current requirement to the workflows and evidence
 in the PR. Check for shared assumptions and fill gaps with focused checks.
 Resolve disagreements against the contract. Missing required evidence stays
 pending. A clean round cannot waive the next one. Reuse applicable results,
-including the candidate's full suite. After fixes, recheck the affected work
+including any full run. After fixes, recheck the affected work
 under the [stopping rule](#review-scope-and-stopping-rule) and record which
 earlier evidence applies to the new head.
 

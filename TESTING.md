@@ -109,23 +109,17 @@ tests/
 During development and PR review, batch related edits and exercise affected
 public workflows, including likely configuration errors. Exclude artificial
 failures that require corrupting internals or violating an API contract.
-For [roadmap](docs/roadmap.md) code PRs, run `python -m pytest tests/ -q` once
-on each candidate before formal review, including State sub-PRs and their
-aggregate PR. After fixes, rerun affected checks and repeat the full suite
-only for broader regression risk. Cite the tested commit when reusing evidence.
-Documentation and GitHub template changes alone need content and diff checks.
+For every PR, including [roadmap](docs/roadmap.md) work,
+[choose tests by risk](CONTRIBUTING.md#choose-tests-by-risk). That policy
+covers when to run the full suite, how to verify a planned integration
+and when to reuse results. The [developer testing matrix](docs/developer_manual.md#testing-matrix)
+gives examples.
 
 Use the [review scope and stopping rule](CONTRIBUTING.md#review-scope-and-stopping-rule)
 before adding review tests. Tie each check to a current acceptance criterion,
 an affected workflow or concrete evidence of a regression. Report any missing
 required check separately from tests scheduled for later roadmap tasks.
 After a fix, extend coverage only where the change or new evidence warrants it.
-
-For other PRs, use the [developer testing matrix](docs/developer_manual.md#testing-matrix) to
-select merge tests. Small changes need a public entry-point check and the closest
-existing regression. For changes confined to one subsystem, exercise its affected
-workflows. Run the full suite on the final merge candidate when shared behavior
-changes across subsystems or the affected callers cannot be reliably identified.
 
 ### Run the full suite
 
@@ -159,7 +153,7 @@ These are acceptance criteria for the [roadmap](docs/roadmap.md) under
 the [architecture specification](docs/architecture.md). They describe
 what an implementation must demonstrate. Track actual support and results
 by revision. Select costly checks by the affected workflows, including
-shared callers, separately from the full-suite requirement above.
+shared callers, independently of the pytest scope above.
 
 ### Scientific acceptance
 
