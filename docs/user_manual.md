@@ -9,6 +9,42 @@ Start with the [frontend reference (Chinese)](python_frontend_zh.md) and [execut
 Register a plain function with `sim.attach(callback, interval=100)`. It receives `callback(sim)` after completed steps 100, 200, etc., after updaters and sampling commit, in registration order. There is no implicit step-zero call. Intervals span multiple `run()` calls. Register before `prepare()`, or prepare again after changing registrations, intervals or callback identities. Existing observer objects remain supported. A known explicit schedule lets resident execution batch until the next callback; opaque legacy observers remain per-step boundaries. Retain `.copy()`/`State.copy()` for array history and notify caches after external numerical edits.
 
 
+## Reading atomic forces, potential energy and virial
+
+On one GPU, read after initialization, after a successful restore, between
+steps or in a `sim.attach` callback. Each call returns a writable, independent
+CuPy array. These values keep their original contents across later steps,
+array replacements and changes of execution plan.
+
+```python
+sim.initialize()
+forces = sim.get_forces()
+energy = sim.get_potential_energy()
+virial = sim.get_virial()
+sim.run(10)
+```
+
+The shapes are `(N, 3)` in eV/Å, `()` in eV and `(3, 3)` in eV respectively.
+Use the trajectory's device and stream. Reads use the current state and
+`sim.conditions`. They can run the physical model again. Keep the usual
+cache notifications after external edits and follow the model's stream
+restrictions. Reading never runs initializers or advances the clock.
+
+With several dynamics evaluators, pass the instance as
+`sim.get_forces(route=evaluator)` or set
+`Simulation(..., default_force_route=evaluator)`. Each getter uses the
+operators requesting that property. For energy or virial without such
+an operator, it uses the atomic force routes. One applicable route is
+selected automatically. Ambiguous or unknown routes, missing properties
+and unknown components raise errors. Bead evaluators are unsupported.
+
+A linear combination returns the weighted total. Pass a name such as
+`sim.get_forces(component="bias")` for an unscaled component. Both
+keywords work with all three getters. After metadynamics deposition, the
+read uses the pre-deposition packet needed for the next momentum update,
+including after cache invalidation or restore. An unsupported geometry
+change or a model with no safe history read raises an error.
+
 ## Explicit preparation (experimental)
 
 Python assembly remains unchanged. After constructing a `Simulation`, call `report = sim.prepare()` before `sim.run(nsteps)` to prepare instance-local operator dispatch and supported normal-only MTTK NPT momentum/position fusion. Existing simulations remain on the generic path unless preparation is requested. `sim.prepare(optimize=False)` clears the plan.

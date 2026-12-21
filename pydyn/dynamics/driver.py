@@ -15,8 +15,10 @@ from .hooks import StepCandidate
 from .._driver_checkpoint import SINGLE_GPU, CheckpointDriver
 from ..forces._validation import validate_provider_neighbors
 from ..forces.cache import normalize_fields
-from ..forces.planning import operator_effects
+from ..forces.evaluator import ForceEvaluator
 from ..forces.ownership import component_evaluators, distinct_evaluators
+from ..forces.planning import operator_effects
+from ..forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 
 from ..observers import (
     CallbackObserver,
@@ -69,6 +71,7 @@ class Simulation(CheckpointDriver):
         *,
         trajectory_seed: Optional[int] = None,
         execution_scope: str = SINGLE_GPU,
+        default_force_route: Optional[ForceEvaluator] = None,
     ) -> None:
         """Initialize a molecular dynamics simulation.
         初始化分子动力学模拟。
@@ -93,6 +96,8 @@ class Simulation(CheckpointDriver):
                 / PIMD 初始化和 PILE 噪声的非负整数根种子，组件显式设置优先。
             execution_scope: Trajectory layout, currently only ``"single_gpu"``.
                 / 轨迹执行范围，当前仅支持单 GPU。
+            default_force_route: Evaluator instance for public result reads.
+                / 公开读取结果时默认选择的求值器实例。
         """
         super().__init__(execution_scope=execution_scope)
         if trajectory_seed is not None:
@@ -105,6 +110,7 @@ class Simulation(CheckpointDriver):
         self._trajectory_noise_pending = trajectory_seed is not None
         self.state = state
         self.ensemble = ensemble
+        self.default_force_route = default_force_route
         self.context = context
         self.dt = dt
         self.initializer = initializer
@@ -575,6 +581,41 @@ class Simulation(CheckpointDriver):
                     native.publish_boundary()
         finally:
             self._observing = False
+
+    def get_forces(self, *, route=None, component=None):
+        """Return an independent snapshot of the current atomic forces (eV/Å).
+
+        At an initialized boundary, select a dynamics evaluator by identity.
+        A named component gives its unscaled contribution to a linear sum.
+        / 在初始化后的边界按求值器实例取力。指定分量时返回未加权快照。
+        """
+        return self._read_result(FORCES, route, component)
+
+    def get_potential_energy(self, *, route=None, component=None):
+        """Return a scalar potential energy snapshot in eV. See get_forces().
+        按 get_forces() 的规则返回势能标量快照（eV）。
+        """
+        return self._read_result(POTENTIAL_ENERGY, route, component)
+
+    def get_virial(self, *, route=None, component=None):
+        """Return the full (3, 3) virial snapshot in eV. See get_forces().
+        按 get_forces() 的规则返回完整的 (3, 3) 维里张量快照（eV）。
+        """
+        return self._read_result(VIRIAL, route, component)
+
+    def _read_result(self, prop, route, component):
+        from ..forces._binding import snapshot_result
+        from ._evaluator_routes import result_evaluator
+
+        self._require_active()
+        if not self._initialized or (self._checkpoint_busy and not self._observing):
+            raise RuntimeError("Read results after initialization or at a completed MD step")
+        if self._execution_plan is not None:
+            self._execution_plan.validate()
+        if route is None:
+            route = self.default_force_route
+        evaluator = result_evaluator(self.ensemble, prop, route)
+        return snapshot_result(self, evaluator, prop, component)
 
     def force_evaluators(self):
         """All declared force routes owned by this simulation's components."""

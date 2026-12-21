@@ -73,3 +73,71 @@ def test_observation_after_deposition(prepared):
     assert seen == [2, 4]
     assert unobserved.requests == [(FORCES,)] * 10
     assert physical.requests == ([(FORCES,)] * 4 + [(POTENTIAL_ENERGY,)]) * 2 + [(FORCES,)] * 2
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["linear", "legacy"])
+def test_public_snapshots_across_deposition_and_restore(tmp_path, legacy):
+    """Even after invalidation, read the old-history packet and preserve the next kick.
+    沉积后即便缓存失效也须读取沉积前的结果，恢复后的首次动量更新保持一致。
+    """
+    def make():
+        sim, bias, physical = make_sim(PairMetaD(), fixture_config("metad"), "nvt")
+        if not legacy:
+            mixed = LinearCombinationForceModel({"physical": physical, "bias": bias})
+            sim.ensemble = NVTNoseHoover(.1, ForceEvaluator.from_model(mixed))
+        sim.ensemble.force_evaluator.registry.default_model.set_weights({"physical": 1., "bias": .5})
+        return sim, bias.runtime
+
+    def read(sim):
+        return [getter(component="bias") for getter in
+                (sim.get_forces, sim.get_potential_energy, sim.get_virial)]
+
+    observed, runtime = make()
+    quiet, reference = make()
+    samples = []
+
+    def record(sim):
+        samples.append(read(sim))
+        sim.get_forces(component="bias").fill(0.)
+        sim.get_forces().fill(0.)
+
+    observed.attach(record, interval=2)
+    with pytest.raises(RuntimeError, match="initialization"):
+        observed.get_forces()
+    assert runtime.model_calls == 0
+    observed.prepare()
+    quiet.prepare()
+    for step in (2, 4):
+        quiet.run(2)
+        observed.run(2)
+        assert runtime.state["saved_cv_nums"].item() == step // 2
+        observed.invalidate_caches()
+        expected = [reference.current[key].detach().cpu().numpy() for key in ("forces", "bias", "virial")]
+        expected[2] = expected[2][[0, 3, 4, 6, 1, 5, 7, 8, 2]].reshape(3, 3)
+        for values in (samples[-1], read(observed)):
+            for value, target in zip(values, expected):
+                np.testing.assert_array_equal(value.get(), target)
+        cp.testing.assert_array_equal(observed.get_forces(),
+                                      observed.get_forces(component="physical") + .5 * samples[-1][0])
+        assert runtime.model_calls == runtime.revision == step + 1
+        torch.testing.assert_close(runtime.state, reference.state, atol=0, rtol=0)
+        assert_frame_equal(observed.state, quiet.state)
+
+    path = observed.save_checkpoint(tmp_path / "deposited.npz")
+    resumed, restored = make()
+    resumed.restore_checkpoint(path)
+    for value, target in zip(read(resumed), samples[-1]):
+        cp.testing.assert_array_equal(value, target)
+    assert restored.model_calls == 0
+    resumed.prepare()
+    resumed.step()
+    quiet.step()
+    assert restored.model_calls == 1
+    assert_frame_equal(resumed.state, quiet.state)
+    torch.testing.assert_close(restored.state, reference.state, atol=0, rtol=0)
+
+    # A trajectory edit cannot be interpreted as another sampling event.
+    resumed.state.local.r[0, 0] += .01
+    with pytest.raises(ValueError, match="Geometry changed"):
+        resumed.get_forces()
+    assert restored.model_calls == 1 and restored.last_step == 5

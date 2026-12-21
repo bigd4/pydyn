@@ -9,7 +9,7 @@ from pydyn.plugins import ForcePlugin
 from pydyn.dynamics.hooks import SimulationHook
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from pydyn.forces.base import ForceModel
-from pydyn.forces._validation import validate_neighbor_coverage
+from pydyn.forces._validation import validate_neighbor_coverage, validate_result_read
 from pydyn.forces.cache import GEOMETRY_FIELDS, neighbor_parameter_key
 from pydyn.forces.evaluator import ForceEvaluator, ForceRegistry, _EXECUTION_ORIGINALS as _BASE_EVALUATOR_ORIGINALS
 from pydyn.forces.composite import LinearCombinationForceModel
@@ -131,6 +131,15 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
 
     def checkpoint_config(self):
         return self.checkpoint_identity()
+
+    def validate_result_read(self, sim, properties):
+        """Authorize only the packet that will supply the next first kick."""
+        if (self._sim is not sim or self._failed or self._active or self._dirty
+                or self._pending is not None or self._packet_step != sim.step_count
+                or self.runtime.last_step != sim.step_count):
+            raise RuntimeError("Bias read requires a committed packet for this MD boundary")
+        self._assert_geometry(sim.state)
+        self._check_geometry(sim.state)
 
     def state_dict(self, state, conditions):
         """Snapshot a committed old-history packet without evaluating or depositing."""
@@ -388,6 +397,11 @@ class _RoutedForceModel(ForceModel):
 
     def validate_neighbor_binding(self, properties, *, state=None):
         self.evaluator.validate_neighbor_binding(properties, state=state)
+
+    def validate_result_read(self, sim, properties):
+        validate_result_read(self.evaluator, sim, properties)
+        for model, props in self.evaluator.registry.group_by_model(properties).items():
+            validate_result_read(model, sim, props)
 
     def _refresh_routing(self):
         # The legacy registry is mutable outside prepared execution. Its

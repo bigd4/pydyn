@@ -1,0 +1,177 @@
+"""Snapshot reads at public MD boundaries. / 在公开的 MD 边界读取结果快照。"""
+import cupy as cp
+import pytest
+
+from pydyn.dynamics import Simulation, VelocityVerlet
+from pydyn.dynamics.ensembles.base import Ensemble, MomentumOp, PositionOp
+from pydyn.forces import (
+    FORCES, POTENTIAL_ENERGY, VIRIAL, ForceEvaluator, LinearCombinationForceModel,
+)
+from tests.checkpoint_workers.physical_state import InitialFrameRestraint
+from tests.test_provider_identity import HarmonicModel, split_routes
+
+
+@pytest.mark.parametrize("use_default", [False, True])
+def test_split_force_routes_and_explicit_property_mapping(mock_state, mock_context, use_default):
+    """Read each kick separately. A compatibility route cannot resolve ambiguity.
+    分别读取拆分的动量更新项，兼容路径不能消除歧义。
+    """
+    first, _, _ = split_routes()
+    second_model = HarmonicModel(2.)
+    second_model.implemented_properties = (FORCES, VIRIAL)
+    second = ForceEvaluator.from_model(second_model)
+    ensemble = Ensemble()
+    ensemble.force_evaluator = first
+    ensemble.op_list = [
+        (MomentumOp(first), .5), (MomentumOp(second), .5), (PositionOp(), 1.),
+        (MomentumOp(second), .5), (MomentumOp(first), .5),
+    ]
+    sim = Simulation(mock_state, mock_context, .001, [], ensemble,
+                     default_force_route=second if use_default else None)
+    sim.step()
+    r = sim.state.local.r
+    if use_default:
+        cp.testing.assert_array_equal(sim.get_forces(), -2 * r)
+        cp.testing.assert_array_equal(sim.get_virial(), -2 * (r.T @ r))
+    else:
+        with pytest.raises(ValueError, match="Ambiguous"):
+            sim.get_forces()
+        cp.testing.assert_array_equal(sim.get_potential_energy(), .5 * cp.sum(r ** 2) + 3)
+    with pytest.raises(ValueError, match="route"):
+        sim.get_virial(route=ForceEvaluator.from_model(HarmonicModel()))
+    with pytest.raises(ValueError, match="component"):
+        sim.get_forces(route=first, component="bias")
+    cp.testing.assert_array_equal(sim.get_forces(route=first), -r)
+    cp.testing.assert_array_equal(sim.get_forces(route=second), -2 * r)
+    cp.testing.assert_array_equal(sim.get_potential_energy(route=first), .5 * cp.sum(r ** 2) + 3)
+
+
+def test_no_force_request_excludes_compatibility_evaluator(mock_state, mock_context):
+    """Free drift has no force, even with a diagnostic evaluator attached.
+    仅做自由漂移时没有动力学求力请求，不能返回诊断用求值器的结果。
+    """
+    drift = Ensemble()
+    drift.op_list = [(PositionOp(), 1.)]
+    drift.force_evaluator = ForceEvaluator.from_model(HarmonicModel())
+    sim = Simulation(mock_state, mock_context, .001, [], drift)
+    sim.step()
+    with pytest.raises(ValueError, match="No dynamics route"):
+        sim.get_forces()
+
+
+def test_snapshot_lifetime_and_linear_weights(mock_state_with_momentum, mock_context):
+    """Editing and retaining snapshots must preserve the next step and current cache.
+    修改和保留总量及分量快照，不应影响下一步和当前缓存。
+    """
+    def make():
+        model = LinearCombinationForceModel(
+            {"base": HarmonicModel(2.), "delta": HarmonicModel(4.)},
+            {"base": 1., "delta": -.25},
+        )
+        return Simulation(mock_state_with_momentum.copy(), mock_context, .001, [],
+                          VelocityVerlet(ForceEvaluator.from_model(model))), model
+
+    sim, model = make()
+    quiet, reference = make()
+    sim.prepare()
+    r = sim.state.local.r.copy()
+    expected = (-r, .5 * cp.sum(r ** 2), -(r.T @ r))
+    saved = []
+    for read, value in zip((sim.get_forces, sim.get_potential_energy, sim.get_virial), expected):
+        total, delta = read(), read(component="delta")
+        saved.append((total, delta))
+        read().fill(0.)
+        read(component="delta").fill(0.)
+        cp.testing.assert_array_equal(read(), value)
+        cp.testing.assert_array_equal(read(component="delta"), 4 * value)
+    # The total force is still cached after an energy and a virial read.
+    cp.testing.assert_array_equal(sim.get_forces(component="delta"), -4 * r)
+    with pytest.raises(ValueError, match="component"):
+        sim.get_potential_energy(component="correction")
+
+    sim.step()
+    quiet.step()
+    cp.testing.assert_array_equal(sim.state.local.p, quiet.state.local.p)
+    sim.prepare(False)
+    for current, mixed in ((sim, model), (quiet, reference)):
+        current.state.local.r[1, 0] += .125
+        mixed.set_weights({"base": 1., "delta": .5})
+    cp.testing.assert_array_equal(sim.get_forces(), -4 * sim.state.local.r)
+    for current in (sim, quiet):
+        current.state.local.r = current.state.local.r + .25
+    cp.testing.assert_array_equal(sim.get_forces(), -4 * sim.state.local.r)
+    sim.run(2)
+    quiet.run(2)
+    cp.testing.assert_array_equal(sim.state.local.p, quiet.state.local.p)
+    cp.testing.assert_array_equal(sim.state.local.r, quiet.state.local.r)
+    for (total, delta), value in zip(saved, expected):
+        cp.testing.assert_array_equal(total, value)
+        cp.testing.assert_array_equal(delta, 4 * value)
+
+
+def test_custom_python_reads_on_nonblocking_stream(mock_state, mock_context):
+    """An uncached FP32 model can reuse storage without changing a saved result.
+    无缓存的 FP32 模型复用缓冲区时，历史快照保持不变。
+    """
+    class Spring:
+        implemented_properties = (FORCES, POTENTIAL_ENERGY)
+
+        def __init__(self):
+            self.results = {}
+            self.buffer = cp.empty_like(mock_state.local.r, dtype=cp.float32)
+
+        def compute(self, state, context, properties=None):
+            self.buffer[...] = -state.local.r
+            self.results.update(forces=self.buffer, potential_energy=float(.5 * cp.sum(state.local.r**2)))
+
+    stream = cp.cuda.Stream(non_blocking=True)
+    stream.wait_event(cp.cuda.get_current_stream().record())
+    with stream:
+        sim = Simulation(mock_state, mock_context, .001, [], VelocityVerlet(ForceEvaluator.from_model(Spring())))
+        sim.initialize()
+        initial = sim.state.local.r.copy()
+        f = sim.get_forces()
+        assert f.dtype == cp.float32
+        assert float(sim.get_potential_energy()) == 1.
+        with pytest.raises(ValueError, match="virial"):
+            sim.get_virial()
+        sim.step()
+        cp.testing.assert_array_equal(f, -initial)
+        cp.testing.assert_array_equal(sim.get_forces(), -sim.state.local.r.astype(cp.float32))
+    stream.synchronize()
+
+
+def test_history_read_refused_before_reference_binding(mock_state, mock_context):
+    """Probing before a run must not pin a restraint to an earlier frame.
+    启动前读取快照不能让约束提前绑定到旧构型。
+    """
+    restraint = InitialFrameRestraint()
+    base = HarmonicModel()
+    mixed = LinearCombinationForceModel({"base": base, "restraint": restraint})
+    sim = Simulation(mock_state, mock_context, .001, [], VelocityVerlet(ForceEvaluator.from_model(mixed)))
+    sim.initialize()
+    with pytest.raises(TypeError, match="validate_result_read"):
+        sim.get_forces()
+    assert not base.calls and restraint.reference is None
+    sim.state.local.r[1, 0] += .125
+    initial = sim.state.local.r.copy()
+    sim.step()
+    cp.testing.assert_array_equal(restraint.reference, initial)
+
+
+def test_read_requires_a_committed_boundary(mock_state, mock_context):
+    """Reading inside a commit hook is too early. A failed step stays locked.
+    提交钩子中尚不可读，提交失败后轨迹仍须锁定。
+    """
+    class PrematureLog:
+        def after_step(self, sim, candidate):
+            sim.get_forces()
+
+    sim = Simulation(mock_state, mock_context, .001, [],
+                     VelocityVerlet(ForceEvaluator.from_model(HarmonicModel())), hooks=[PrematureLog()])
+    with pytest.raises(RuntimeError, match="initialization"):
+        sim.get_forces()
+    with pytest.raises(RuntimeError, match="completed MD step"):
+        sim.step()
+    with pytest.raises(RuntimeError, match="fresh"):
+        sim.get_forces()

@@ -8,6 +8,18 @@ from .base import ForceModel
 from .properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 
 
+def validate_result_read(provider, sim, properties):
+    """Check history owners before evaluating any part of a public read."""
+    check = getattr(provider, "validate_result_read", None)
+    if callable(check):
+        check(sim, properties)
+    elif (getattr(provider, "state_dict", None) is not None
+          or getattr(provider, "load_state_dict", None) is not None
+          or any(provider is hook for hook in sim.hooks)):
+        raise TypeError(f"{type(provider).__name__} needs validate_result_read() "
+                        "to read results without changing model history")
+
+
 def validate_provider_neighbors(provider, properties, *, state):
     """Preflight the selected route without evaluating it or importing a backend."""
     validate = getattr(provider, "validate_neighbor_binding", None)
@@ -98,8 +110,8 @@ def validate_results(model: ForceProviderLike, properties: Iterable[str]) -> Non
 
 
 def validate_physical_result(value, property_name, state, *, provider_name,
-                             check_finite=True):
-    """Require one canonical FP64 physical value without eager backend imports."""
+                             check_finite=True, require_fp64=True):
+    """Check canonical shape and placement. Generic Python snapshots retain precision."""
     import cupy as cp
 
     atoms, n = model_atoms(state)
@@ -112,12 +124,14 @@ def validate_physical_result(value, property_name, state, *, provider_name,
     positions = getattr(atoms, "r", None)
     if not isinstance(positions, cp.ndarray) or positions.shape != (n, 3):
         raise ValueError("Positions must be a CuPy array with shape (N, 3)")
-    if (not isinstance(value, cp.ndarray) or value.dtype != cp.float64
+    if (not isinstance(value, cp.ndarray)
+            or (value.dtype != cp.float64 if require_fp64 else value.dtype.kind not in "fiu")
             or value.shape != expected_shape
             or value.device.id != positions.device.id
             or (check_finite and not bool(cp.isfinite(value).all()))):
         raise ValueError(
-            f"{provider_name} result {property_name!r} must be a finite FP64 CuPy "
+            f"{provider_name} result {property_name!r} must be a finite "
+            f"{'FP64' if require_fp64 else 'real'} CuPy "
             f"array with shape {expected_shape} on the state device"
         )
     return value

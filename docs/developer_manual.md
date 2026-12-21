@@ -557,6 +557,31 @@ energy/force/virial outputs, and fresh/cache equivalence with the target stack.
 Keep metadata tests runnable independently of that stack; do not relax the
 version guard without validating actual model execution.
 
+### Public result snapshots
+
+`Simulation` permits reads at initialized boundaries and during output after
+commit. It validates a prepared plan and selects actual operator requests by
+evaluator identity. With no operators, use the ensemble's own declared
+requests. Updater ownership and compatibility attributes do not pick a
+route. An explicit `route` overrides `default_force_route`. This preference
+only affects diagnostics and stays outside checkpoint identity.
+
+Use the live registry for each property, check neighbor bindings and call
+`ForceEvaluator.compute` with the published conditions. Copy the validated
+result on the current stream. Ordinary Python models can return FP32 forces
+or a scalar energy. Internal borrows and linear composition retain their
+FP64 contract. A cached total can outlive its component packet. A missing
+`component` value triggers reassembly of that property on demand.
+
+Ordinary `compute` must preserve scientific history. Evaluators and providers
+with checkpoint state or a registered hook must implement
+`validate_result_read(sim, properties)` to allow public reads. This pure
+check must raise if the subsequent ordinary request would alter history
+or use the wrong packet. Wrappers check all participating children before
+evaluating any. pyGAS checks the trajectory, committed clock and exact
+geometry, then reuses or republishes its pre-deposition packet. No history
+copy or new validation is added to ordinary integration steps.
+
 ### Trajectory bindings and short reads
 
 For a stateless model on one GPU, the internal `pydyn.forces._binding`

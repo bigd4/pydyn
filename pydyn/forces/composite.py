@@ -17,6 +17,7 @@ from ._validation import (
     evaluate_provider,
     validate_physical_packet,
     validate_provider_neighbors,
+    validate_result_read,
     validate_results,
 )
 from .properties import FORCES, POTENTIAL_ENERGY, VIRIAL
@@ -148,6 +149,11 @@ class LinearCombinationForceModel(ForceModel):
     def _unique_components(self):
         return iter(self._providers)
 
+    def validate_result_read(self, sim, properties):
+        requested = self._component_properties(properties)
+        for provider in self._unique_components():
+            validate_result_read(provider, sim, requested)
+
     def validate_neighbor_binding(self, properties, *, state=None):
         """All children contribute, including those with zero weight."""
         requested = self._component_properties(properties)
@@ -220,6 +226,12 @@ class LinearCombinationForceModel(ForceModel):
             name: MappingProxyType(dict(packet))
             for name, packet in self._component_results.items()
         })
+
+    def _prepare_component_read(self, name, prop):
+        # A total may outlive the most recent component packet. On this
+        # diagnostic request only, rebuild the sum from checked child reads.
+        if prop not in self._component_results.get(name, {}):
+            self.results.pop(prop, None)
 
     def component_result(self, name, property_name):
         try:
