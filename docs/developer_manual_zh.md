@@ -441,6 +441,11 @@ force_evaluator = ForceEvaluator.from_model(HarmonicForce(k=1.0))
 ```
 
 对于混合提供器，请使用 `ForceRegistry.register(properties, model)`。
+通过 `mapping`、`register()` 或任何一次 `default_model` 赋值设置提供器时，
+须在写入前拒绝 `ForceEvaluator` 及其子类的实例。此规则也适用于
+`ForceRegistry.from_model()` 和 `ForceEvaluator.from_model()`。
+继续支持实现提供器协议的普通 Python 对象。
+
 `group_by_model(properties)` 按首次使用顺序返回只读映射。
 可迭代 `.items()` 或直接用注册的实例查找。转换为 `dict` 可能合并比较相等的实例，
 遇到不可哈希的提供器还会报错。普通请求和 fresh 请求均按实例身份分组。
@@ -460,7 +465,9 @@ DPA4C 是限定版本的适配器，要求 Torch 2.11.0 / CUDA 12.8。升级时�
 ### 轨迹绑定和短期读取
 
 单卡、无历史模型可通过内部模块 `pydyn.forces._binding` 复用同一定义。
-每条轨迹调用一次 `bind()`。工厂须在目标设备上分别创建所有可变资源，
+每条轨迹调用一次 `bind()`。每个 `ForceDefinition` 工厂须返回提供器，
+由 `bind()` 构造外层 `ForceEvaluator`。默认路由或显式路由的工厂若返回
+求值器，绑定时均须拒绝。工厂须在目标设备上分别创建所有可变资源，
 包括 NEP 引擎或 HotPP 模型，以及共享邻居服务。配置和模型文件须保持固定。
 能力、依赖与检查点身份仍由实际提供器声明。
 
@@ -1591,8 +1598,11 @@ UFM 使用不可变的无序元素对参数，能量平移标志纳入参数缓�
 
 ## 线性力组合契约
 
-组合属于 ForceModel 边界；ForceRegistry 仍按属性路由。固定分量及顺序，权重
-只读并在完整步之间原子更新。缓存键包含全部权重和子模型参数键；系数更新、
+`LinearCombinationForceModel` 的每个分量都须为提供器。`ForceEvaluator`
+及其子类的实例即使具有 `compute()` 和 `results` 也须拒绝。嵌套组合保留
+原有层次，不展开权重或改变求和顺序。外层 `ForceRegistry` 将各属性路由到
+各自的提供器。分量及顺序固定，权重只读并在完整步之间原子更新。
+缓存键包含全部权重和子模型参数键；系数更新、
 外部完全失效和失败传播到全部子模型的结果缓存。按完整依赖声明决定精确缓存，
 额外分量能量保留在构造时确定。调用下一模型之前复制当前子模型的借用数组，
 再累加拥有独立存储的结果；校验分量及总量的 FP64 形状、设备和有限性。

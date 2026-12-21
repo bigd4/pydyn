@@ -538,6 +538,11 @@ force_evaluator = ForceEvaluator.from_model(HarmonicForce(k=1.0))
 ```
 
 For mixed providers, use `ForceRegistry.register(properties, model)`.
+Reject instances of `ForceEvaluator` or its subclasses before installing
+a provider via `mapping`, `register()` or any assignment to `default_model`.
+This includes both `ForceRegistry.from_model()` and `ForceEvaluator.from_model()`.
+Keep plain Python providers that implement the provider protocol.
+
 `group_by_model(properties)` returns a read-only mapping in first-use order.
 Iterate over `.items()` or look up the registered instance directly. Converting
 the mapping to `dict` can merge equal instances or fail on unhashable providers.
@@ -561,10 +566,12 @@ version guard without validating actual model execution.
 
 For a stateless model on one GPU, the internal `pydyn.forces._binding`
 helpers let two trajectories use the same recipe. Call `bind()` once per
-trajectory. The factory must recreate all mutable resources on the intended
-device, including the NEP engine or HotPP model and any shared neighbor
-service. Keep the configuration and model artifacts fixed. The provider
-supplies its usual capabilities, dependencies and checkpoint identity.
+trajectory. Each `ForceDefinition` factory must return a provider. `bind()`
+rejects evaluators returned by default or explicit route factories and
+returns the outer `ForceEvaluator`. The factory must recreate all mutable
+resources on the intended device, including the NEP engine or HotPP model and
+any shared neighbor service. Keep the configuration and model artifacts fixed.
+The provider supplies its usual capabilities, dependencies and checkpoint identity.
 
 ```python
 from pydyn.forces._binding import ForceDefinition, borrow_result
@@ -1933,9 +1940,12 @@ ForceModel with no TI or dynamics lifecycle dependency.
 
 ## Linear force composition contract
 
-Composition is a ForceModel boundary; ForceRegistry continues to route each
-property to one provider. Providers and their order are fixed, weights are
-read-only and updated atomically between completed steps. Parameter keys include
+Each `LinearCombinationForceModel` component must be a provider. Reject
+instances of `ForceEvaluator` or its subclasses even though they expose
+`compute()` and `results`. Preserve nested combinations without flattening
+their weights or changing summation order. The outer `ForceRegistry` routes
+each property to one provider. Providers and their order are fixed. Weights
+are read-only and updated atomically between completed steps. Parameter keys include
 all coefficients and child parameter keys; updating coefficients invalidates
 wrapper and child packets. External invalidation and failures still reach every
 child. Exact component dependencies determine wrapper caching and geometry-only

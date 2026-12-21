@@ -262,6 +262,12 @@
 
 ## Force cache invariants
 
+- Keep ForceEvaluator on the requesting side. Reject it and its subclasses
+  as linear-combination components or registry models at construction and
+  registration, including default replacement. Never unwrap a default model
+  implicitly. Preserve recursive model grouping, ordinary Python providers,
+  independent operator routes and dedicated evaluator adapters.
+
 - Bind a stateless force definition once per trajectory. Factories create
   fresh providers, workspaces and neighbor services. Preserve repeated
   definition references within a binding by identity and return the ordinary
