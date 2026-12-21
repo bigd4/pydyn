@@ -128,6 +128,23 @@ def test_prepare_includes_late_energy_route():
     assert bias.runtime.model_calls == bias.runtime.revision == 2
 
 
+def test_bias_read_checks_history_only_on_selected_physical_route():
+    """An energy-only diagnostic must not choose a restraint's reference frame.
+    仅读取势能不能让约束提前绑定参考构型。
+    """
+    from tests.checkpoint_workers.physical_state import InitialFrameRestraint
+
+    sim, bias, pair = make_sim(PairCV(), fixture_config('cvonly'))
+    restraint = InitialFrameRestraint()
+    sim.ensemble.force_evaluator.base.registry.register(POTENTIAL_ENERGY, restraint)
+    sim.initialize()
+    cp.testing.assert_array_equal(sim.get_forces(), pair.results[FORCES])
+    with pytest.raises(TypeError, match="validate_result_read"):
+        sim.get_potential_energy()
+    assert restraint.reference is None
+    assert bias.runtime.model_calls == bias.runtime.revision == 1
+
+
 def test_prepared_read_rejects_changed_physical_route():
     sim, bias, _ = make_sim(PairCV(), fixture_config('cvonly'))
     sim.prepare()

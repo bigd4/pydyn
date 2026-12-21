@@ -571,26 +571,35 @@ requests. Updater ownership and compatibility attributes do not pick a
 route. An explicit `route` overrides `default_force_route`. This preference
 only affects diagnostics and stays outside checkpoint identity.
 
-When selecting among force routes for an energy or virial read, check
-the current registry of each nested evaluator without computing results.
-Include every component of a sum. Explicit property mappings take precedence.
-Preparation refreshes the legacy bias adapter's dependency fields before
-freezing the plan. A change to any nested route requires preparation again.
+When no operator requests energy or virial, check the atomic force routes
+for that property without evaluating candidates. Consult the current
+registry of each operator's evaluator. Explicit property mappings take
+precedence. Force models can form nested combinations. `ForceEvaluator`
+instances cannot serve as components or registry models. Intersect declared
+properties recursively across all components, including zero-weight terms.
 
-Use the live registry for each property, check neighbor bindings and call
+The `BiasedForceEvaluator(base, bias)` adapter follows the physical
+evaluator's current property routes. Refresh its dependencies before
+freezing the plan. Changes to prepared routes, including those on `base`,
+require preparation again.
+
+Check neighbor bindings for the selected property and call
 `ForceEvaluator.compute` with the published conditions. Copy the validated
 result on the current stream. Ordinary Python models can return FP32 forces
 or a scalar energy. Internal borrows and linear composition retain their
-FP64 contract. A cached total can outlive its component packet. A missing
-`component` value triggers reassembly of that property on demand.
+FP64 contract. A cached total can outlive its component packet. If the
+named `component` lacks the requested value, reassemble that property on
+demand. Return the direct component's value without its outer weight,
+preserving any weights inside the component.
 
 Ordinary `compute` must preserve scientific history. Evaluators and providers
 with checkpoint state or a registered hook must implement
 `validate_result_read(sim, properties)` to allow public reads. This pure
 check must raise if the subsequent ordinary request would alter history
-or use the wrong packet. Before evaluating any component, follow nested
-evaluators to the providers selected for the actual request. Include
-retained component energies and zero-weight terms. pyGAS checks the
+or use the wrong packet. Before evaluating any component, check the
+selected evaluator and providers for the actual request. Recurse through
+each combination, including retained component energies and zero-weight
+terms, even for a named component read. pyGAS checks the
 trajectory, committed clock and exact geometry, then reuses or republishes
 its pre-deposition packet. Ordinary integration steps incur no extra
 history copies or read preflight.

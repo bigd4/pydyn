@@ -30,21 +30,27 @@ Use the trajectory's device and stream. Reads use the current state and
 cache notifications after external edits and follow the model's stream
 restrictions. Reading never runs initializers or advances the clock.
 
-With several dynamics evaluators, pass the instance as
+Each operator can use its own `ForceEvaluator`. A getter considers the
+evaluators of operators requesting that property. If no operator requests
+energy or virial, the corresponding getter considers the atomic force routes.
+With multiple applicable routes, pass the evaluator instance as
 `sim.get_forces(route=evaluator)` or set
-`Simulation(..., default_force_route=evaluator)`. Each getter uses the
-operators requesting that property. For energy or virial without such
-an operator, it uses the atomic force routes. One applicable route is
-selected automatically. If a second route becomes eligible after registration,
-specify a route from the first read onward. After changing any prepared
-route, even inside a sum, call `prepare()` again before reading. Ambiguous
-or unknown routes, missing properties and unknown components raise errors.
-Bead evaluators are unsupported.
+`Simulation(..., default_force_route=evaluator)`. A single applicable route
+is selected automatically. Registering a second route can make the very
+next read ambiguous. Ambiguous or unknown routes, missing properties and
+unknown components raise errors. Bead evaluators are unsupported.
 
-A linear combination returns the weighted total. Every component must
-support the requested property, including zero-weight terms. Pass a name such as
-`sim.get_forces(component="bias")` for an unscaled component. Both
-keywords work with all three getters. After metadynamics deposition, the
+Linear combinations can contain force models and other linear combinations.
+`ForceEvaluator` instances cannot be components or registry models.
+The default result is the weighted total. Every component must support the
+requested property, including zero-weight terms. Use
+`sim.get_forces(component="bias")` to read a direct component without its
+outer weight. If that component is a combination, its own weights still apply.
+All three getters accept both keywords.
+
+`BiasedForceEvaluator(base, bias)` uses the physical evaluator's current
+property routes. After changing a prepared route, including one on `base`,
+call `prepare()` again before reading. After metadynamics deposition, the
 read uses the pre-deposition packet needed for the next momentum update,
 including after cache invalidation or restore. An unsupported geometry
 change or a model with no safe history read raises an error.

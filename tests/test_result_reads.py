@@ -52,21 +52,20 @@ def test_split_force_routes_and_explicit_property_mapping(mock_state, mock_conte
 
 
 @pytest.mark.parametrize("has_default", [False, True])
-def test_split_routes_check_nested_registry(mock_state, mock_context, has_default):
-    """A force-only component excludes its route until energy and virial are registered.
-    仅提供力的分量会排除整条路径，直到补注册势能和维里。
+def test_split_routes_check_combination_and_outer_mapping(mock_state, mock_context, has_default):
+    """A force-only group remains force-only when a separate provider supplies E/V.
+    外层另行注册势能与维里后，原组合仍只能求力。
     """
     first = ForceEvaluator.from_model(HarmonicModel())
     base, delta = HarmonicModel(2.), HarmonicModel(3.)
-    if has_default:
-        delta.implemented_properties = (FORCES,)
-        inner = ForceEvaluator.from_model(delta)
-    else:
-        inner = ForceEvaluator(ForceRegistry({FORCES: delta}))
+    delta.implemented_properties = (FORCES,)
+    inner = LinearCombinationForceModel({"spring": delta})
     mixed = LinearCombinationForceModel(
         {"base": base, "delta": inner}, {"base": 1., "delta": 0.},
     )
-    second = ForceEvaluator.from_model(mixed)
+    assert mixed.implemented_properties == [FORCES]
+    registry = ForceRegistry.from_model(mixed) if has_default else ForceRegistry({FORCES: mixed})
+    second = ForceEvaluator(registry)
     sim = Simulation(mock_state, mock_context, .001, [], _split_ensemble(first, second))
     sim.initialize()
     r = sim.state.local.r
@@ -74,23 +73,29 @@ def test_split_routes_check_nested_registry(mock_state, mock_context, has_defaul
     cp.testing.assert_array_equal(sim.get_virial(), -(r.T @ r))
     assert not base.calls and not delta.calls
 
-    extra = HarmonicModel(4.)
-    inner.registry.register((POTENTIAL_ENERGY, VIRIAL), extra)
+    extra = HarmonicModel(2., offset=3.)
+    registry.register((POTENTIAL_ENERGY, VIRIAL), extra)
     sim.invalidate_caches()
-    for read in (sim.get_potential_energy, sim.get_virial):
+    for read, expected in ((sim.get_potential_energy, cp.sum(r ** 2) + 3.),
+                           (sim.get_virial, -2 * (r.T @ r))):
         with pytest.raises(ValueError, match="Ambiguous"):
             read()
-    assert not base.calls and not extra.calls
+        cp.testing.assert_array_equal(read(route=second), expected)
+        with pytest.raises(ValueError, match="Ambiguous"):
+            read()
+    assert not base.calls and not delta.calls
 
 
-def test_prepared_reads_freeze_nested_routes(mock_state, mock_context):
-    """Reprepare after replacing a provider inside a linear sum.
-    在线性组合内部更换提供器后须重新准备才能读取。
+def test_prepared_reads_freeze_outer_route(mock_state, mock_context):
+    """Reprepare after replacing a registered sum, preserving its nested groups.
+    整体替换已注册的组合势后须重新准备，保留内部模型分组。
     """
-    inner = ForceEvaluator.from_model(HarmonicModel())
-    mixed = LinearCombinationForceModel({"base": HarmonicModel(), "delta": inner})
-    sim = Simulation(mock_state, mock_context, .001, [],
-                     VelocityVerlet(ForceEvaluator.from_model(mixed)))
+    def mixed(delta):
+        group = LinearCombinationForceModel({"spring": delta})
+        return LinearCombinationForceModel({"base": HarmonicModel(), "delta": group})
+
+    evaluator = ForceEvaluator.from_model(mixed(HarmonicModel()))
+    sim = Simulation(mock_state, mock_context, .001, [], VelocityVerlet(evaluator))
     sim.prepare()
     r = sim.state.local.r
     reads = ((sim.get_forces, -2 * r), (sim.get_potential_energy, cp.sum(r ** 2)),
@@ -99,7 +104,7 @@ def test_prepared_reads_freeze_nested_routes(mock_state, mock_context):
         cp.testing.assert_array_equal(read(), expected)
 
     replacement = HarmonicModel(3.)
-    inner.registry.register((FORCES, POTENTIAL_ENERGY, VIRIAL), replacement)
+    evaluator.registry.default_model = mixed(replacement)
     sim.invalidate_caches()
     for read, _ in reads:
         with pytest.raises(RuntimeError, match="prepare"):
@@ -176,6 +181,46 @@ def test_snapshot_lifetime_and_linear_weights(mock_state_with_momentum, mock_con
         cp.testing.assert_array_equal(delta, 4 * value)
 
 
+@pytest.mark.parametrize("prepared", [False, True])
+def test_initial_read_preserves_first_kick_after_retuning(mock_state_with_momentum, mock_context, prepared):
+    """An initial log must not leave the old stiffness in the first kick.
+    首帧日志不能让调参后的首个动量半步使用旧刚度。
+    """
+    class AdjustableSpring(HarmonicModel):
+        def cache_parameter_key(self):
+            # This external parameter is updated via explicit invalidation.
+            return ()
+
+    def make(stiffness):
+        spring = AdjustableSpring(stiffness)
+        group = LinearCombinationForceModel({"spring": spring}, {"spring": .5})
+        total = LinearCombinationForceModel(
+            {"base": HarmonicModel(), "group": group}, {"base": 1., "group": .25},
+        )
+        sim = Simulation(mock_state_with_momentum.copy(), mock_context, .001, [],
+                         VelocityVerlet(ForceEvaluator.from_model(total)))
+        if prepared:
+            sim.prepare()
+        else:
+            sim.initialize()
+        return sim, spring
+
+    sim, spring = make(1.)
+    quiet, _ = make(2.)
+    initial = sim.state.local.r.copy()
+    saved = sim.get_forces()
+    group = sim.get_forces(component="group")
+    spring.stiffness = 2.
+    sim.invalidate_caches()
+    sim.step()
+    quiet.step()
+    cp.testing.assert_array_equal(sim.state.local.p, quiet.state.local.p)
+    cp.testing.assert_array_equal(sim.state.local.r, quiet.state.local.r)
+    cp.testing.assert_array_equal(saved, -1.125 * initial)
+    cp.testing.assert_array_equal(group, -.5 * initial)
+    cp.testing.assert_array_equal(sim.get_forces(component="group"), -sim.state.local.r)
+
+
 def test_custom_python_reads_on_nonblocking_stream(mock_state, mock_context):
     """An uncached FP32 model can reuse storage without changing a saved result.
     无缓存的 FP32 模型复用缓冲区时，历史快照保持不变。
@@ -208,7 +253,7 @@ def test_custom_python_reads_on_nonblocking_stream(mock_state, mock_context):
     stream.synchronize()
 
 
-@pytest.mark.parametrize("nested", [False, True], ids=["model", "evaluator"])
+@pytest.mark.parametrize("nested", [False, True], ids=["model", "group"])
 def test_history_read_refused_before_reference_binding(mock_state, mock_context, nested):
     """Probing before a run must not pin a restraint to an earlier frame.
     启动前读取快照不能让约束提前绑定到旧构型。
@@ -216,7 +261,7 @@ def test_history_read_refused_before_reference_binding(mock_state, mock_context,
     def make():
         base = HarmonicModel()
         restraint = InitialFrameRestraint()
-        correction = ForceEvaluator.from_model(restraint) if nested else restraint
+        correction = LinearCombinationForceModel({"anchor": restraint}) if nested else restraint
         mixed = LinearCombinationForceModel({"base": base, "restraint": correction})
         sim = Simulation(mock_state.copy(), mock_context, .001, [],
                          VelocityVerlet(ForceEvaluator.from_model(mixed)))
@@ -244,24 +289,37 @@ def test_nested_read_checks_only_requested_properties(mock_state, mock_context, 
     """Even a zero-weight component evaluates its retained energy on a force read.
     读取力时，零权重分量也会计算要求保留的势能。
     """
-    base, spring = HarmonicModel(), HarmonicModel(2.)
-    restraint = InitialFrameRestraint()
-    routed = ForceEvaluator.from_model(spring)
-    routed.registry.register(POTENTIAL_ENERGY, restraint)
+    class RelativeEnergySpring(HarmonicModel):
+        # The first energy evaluation sets the reference for later differences.
+        reference = None
+
+        def validate_result_read(self, sim, properties):
+            if POTENTIAL_ENERGY in properties and self.reference is None:
+                raise RuntimeError("Uninitialized energy reference")
+
+        def evaluate(self, state, requested):
+            super().evaluate(state, requested)
+            if POTENTIAL_ENERGY in requested:
+                energy = self.results[POTENTIAL_ENERGY]
+                if self.reference is None:
+                    self.reference = energy.copy()
+                self.results[POTENTIAL_ENERGY] = energy - self.reference
+
+    base, spring = HarmonicModel(), RelativeEnergySpring(2.)
+    group = LinearCombinationForceModel({"spring": spring}, retain_component_energy=retain_energy)
     mixed = LinearCombinationForceModel(
-        {"base": base, "probe": routed}, {"base": 1., "probe": 0.},
-        retain_component_energy=retain_energy,
+        {"base": base, "probe": group}, {"base": 1., "probe": 0.},
     )
     sim = Simulation(mock_state, mock_context, .001, [],
                      VelocityVerlet(ForceEvaluator.from_model(mixed)))
     sim.initialize()
     read = sim.get_forces if retain_energy else sim.get_potential_energy
-    with pytest.raises(TypeError, match="validate_result_read"):
+    with pytest.raises(RuntimeError, match="energy reference"):
         read()
-    assert not base.calls and not spring.calls and restraint.reference is None
+    assert not base.calls and not spring.calls and spring.reference is None
     if not retain_energy:
         cp.testing.assert_array_equal(sim.get_forces(component="probe"), -2 * sim.state.local.r)
-        assert restraint.reference is None
+        assert spring.reference is None
 
 
 def test_read_requires_a_committed_boundary(mock_state, mock_context):

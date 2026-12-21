@@ -21,8 +21,8 @@ def validate_result_read(provider, sim, properties):
         raise TypeError(f"{type(provider).__name__} needs validate_result_read() "
                         "to read results without changing model history")
 
-    # An evaluator can itself be a component. Its own history check does
-    # not authorize the providers selected by the current property routes.
+    # Check the providers selected by the operator's evaluator or by the
+    # dedicated bias adapter's physical evaluator before computing any result.
     if isinstance(provider, ForceEvaluator):
         for model, requested in provider.registry.group_by_model(properties).items():
             validate_result_read(model, sim, requested)
