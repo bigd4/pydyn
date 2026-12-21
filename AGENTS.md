@@ -291,7 +291,9 @@
 - Candidate rows and images may persist until rebuild, while distances and exact geometry validity must be refreshed against current coordinates and cell. Native NEP applies its physical cutoffs to the whole candidate graph, including skin and larger shared requests. Preserve every image edge, row capacity and current-stream ownership.
 
 - Resolve public read capabilities from current property routes without
-  evaluating candidates. Check history on the selected providers and their
+  evaluating candidates. Refresh the selected combinations' property
+  intersections from the leaves up before evaluating a snapshot.
+  Check history on the selected providers and their
   recursive model components, including retained energy and zero-weight terms.
   Refresh the legacy bias adapter's dependencies before plan capture and
   include its physical evaluator's registry in the prepared signature.

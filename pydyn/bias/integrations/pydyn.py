@@ -500,13 +500,7 @@ class BiasedForceEvaluator(ForceEvaluator):
             if type(physical) is _RoutedForceModel and physical.evaluator is self.base:
                 physical._refresh_routing()
                 self._providers = physical._providers
-                available = set(physical.implemented_properties)
-                for child in model.components.values():
-                    declared = ForceRegistry._declared_properties(child)
-                    if declared is not None:
-                        available.intersection_update(declared)
-                model.implemented_properties = [prop for prop in (POTENTIAL_ENERGY, FORCES, VIRIAL)
-                                                if prop in available]
+                model.implemented_properties = model._common_properties()
                 model.cache_state_fields = model._merge_dependencies("cache_state_fields")
                 model.cache_context_fields = model._merge_dependencies("cache_context_fields")
                 model.geometry_only = all(getattr(child, "geometry_only", False)

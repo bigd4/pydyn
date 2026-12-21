@@ -86,6 +86,46 @@ def test_split_routes_check_combination_and_outer_mapping(mock_state, mock_conte
     assert not base.calls and not delta.calls
 
 
+def test_split_reads_follow_current_component_outputs(mock_state, mock_context):
+    """Enable and disable energy reporting in a nested correction between steps.
+    在完整步之间开启和关闭嵌套修正项的势能输出。
+    """
+    class ReportingSpring(HarmonicModel):
+        report_energy = False
+
+        @property
+        def implemented_properties(self):
+            return (FORCES, POTENTIAL_ENERGY) if self.report_energy else (FORCES,)
+
+    first = ForceEvaluator.from_model(HarmonicModel())
+    delta = ReportingSpring(2.)
+    group = LinearCombinationForceModel({"spring": delta})
+    mixed = LinearCombinationForceModel(
+        {"base": HarmonicModel(), "delta": group}, {"base": 1., "delta": .25},
+    )
+    second = ForceEvaluator.from_model(mixed)
+    sim = Simulation(mock_state, mock_context, .001, [], _split_ensemble(first, second))
+    sim.step()
+    r2 = cp.sum(sim.state.local.r ** 2)
+    cp.testing.assert_array_equal(sim.get_potential_energy(), .5 * r2)
+
+    delta.report_energy = True
+    sim.invalidate_caches()
+    with pytest.raises(ValueError, match="Ambiguous"):
+        sim.get_potential_energy()
+    cp.testing.assert_array_equal(sim.get_potential_energy(route=first), .5 * r2)
+    cp.testing.assert_array_equal(sim.get_potential_energy(route=second), .75 * r2)
+    cp.testing.assert_array_equal(sim.get_potential_energy(route=second, component="delta"), r2)
+
+    delta.report_energy = False
+    sim.invalidate_caches()
+    calls = len(delta.calls)
+    cp.testing.assert_array_equal(sim.get_potential_energy(), .5 * r2)
+    with pytest.raises(ValueError, match="potential_energy"):
+        sim.get_potential_energy(route=second)
+    assert len(delta.calls) == calls
+
+
 def test_prepared_reads_freeze_outer_route(mock_state, mock_context):
     """Reprepare after replacing a registered sum, preserving its nested groups.
     整体替换已注册的组合势后须重新准备，保留内部模型分组。

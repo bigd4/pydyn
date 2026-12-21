@@ -577,6 +577,10 @@ registry of each operator's evaluator. Explicit property mappings take
 precedence. Force models can form nested combinations. `ForceEvaluator`
 instances cannot serve as components or registry models. Intersect declared
 properties recursively across all components, including zero-weight terms.
+During a public read, refresh the selected groups' declarations from the
+leaves up before the registry validates the request. This keeps the
+selection and evaluation in agreement when a Python model changes its
+outputs between steps. Ordinary integration needs no additional traversal.
 
 The `BiasedForceEvaluator(base, bias)` adapter follows the physical
 evaluator's current property routes. Refresh its dependencies before
