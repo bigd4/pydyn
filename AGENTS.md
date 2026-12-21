@@ -239,11 +239,12 @@
 
 - Keep reproducible tests under `tests/` for public behavior, scientific definitions, and meaningful regressions.
 - Batch related edits and [choose tests by risk](CONTRIBUTING.md#choose-tests-by-risk) for every PR, including roadmap work. Cover affected callers and existing behavior with a new feature disabled.
+- For a PR that will land independently, use the highest applicable level.
   - **Documentation, comments or templates only.** Check content, links, structure and diff. Skip code tests.
   - **Local.** With known callers and unchanged surrounding contracts, test the public entry point and closest regression.
   - **Shared behavior within one subsystem.** Test the affected subsystem and its callers.
   - **Broad or uncertain.** If shared behavior changes across subsystems or callers are uncertain, run `python -m pytest tests/ -q` once on the candidate before formal review.
-- For related code PRs delivered together, run focused checks per PR and one full suite on the final combined tree before merging the group. Record input commits and tree ID. Apply each independently delivered PR's own risk level. A focused interaction check in round three does not require another full run.
+- For related code PRs delivered together, run focused checks per PR and one full suite on the final combined tree before merging the group into `main`. Record input commits and tree ID. An exploratory interaction check in round three does not require another full run.
 - Keep all required independent review rounds at every test level. After fixes, recheck the findings and affected workflows. Repeat a full run only for broader regression risk. Reuse passing checks while relevant code, tests and environment still match.
 - Record the risk level, affected workflows, tested revision, commands, results, skips and blockers in the PR. Explain reused evidence and flag incomplete runs.
 - The isolated real-Torch sampling subprocess includes native spin checks; allow up to 3600 seconds for it to finish before treating a timeout as an infrastructure failure.

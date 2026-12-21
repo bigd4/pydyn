@@ -1466,12 +1466,13 @@ For every PR, including [roadmap](roadmap.md) work,
 [choose tests by risk](../CONTRIBUTING.md#choose-tests-by-risk).
 Consider which workflows could produce a different result, including runs
 with a new feature disabled. A one-line change to a shared unit conversion
-can affect several drivers.
+can affect several drivers. For a PR that will land independently, use
+the highest applicable level in the table.
 
 | Impact | Example | Verification before merge |
 |---|---|---|
 | Small, isolated change with identifiable callers | Add an optional COLVAR writer | Exercise its public entry point and the closest existing regression. Skip the full suite. |
-| Shared behavior within one identifiable subsystem | Add optional bias energy to the PIMD force packet and observables | Run the affected subsystem tests, including biased and unbiased PIMD. Skip the full suite. |
+| Shared behavior within one identifiable subsystem | Add optional bias energy to the PIMD force packet and observables | Test the affected subsystem and its callers, including biased and unbiased PIMD. Skip the full suite. |
 | Shared behavior across subsystems, or callers that cannot be reliably identified | Change force-cache invalidation for multiple drivers | Run `python -m pytest tests/ -q` once on the candidate before formal review in a working CUDA/CuPy environment. |
 | Documentation, comments or templates only | Update the developer manual | Check content, links, structure and diff. Skip code tests. |
 

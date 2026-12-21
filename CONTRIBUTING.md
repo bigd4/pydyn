@@ -86,8 +86,8 @@ tasks and close or split those whose assumptions have changed.
 ### Choose tests by risk
 
 For a PR that will land independently, use the highest applicable level.
-A one-line unit conversion shared by several drivers can require a full run. See the
-[testing matrix](docs/developer_manual.md#testing-matrix) for examples.
+A one-line unit conversion shared by several drivers can require a full run.
+See the [testing matrix](docs/developer_manual.md#testing-matrix) for examples.
 
 | Impact | Verification |
 | --- | --- |
@@ -106,8 +106,8 @@ reassess it using the table. For an exploratory combination in
 
 **Fixes and reuse.** After a fix, reassess risk and recheck the finding and
 affected workflows. Repeat a full run only if the change or new evidence
-reveals broader regression risk. Reuse passing checks across review rounds when the relevant
-code, tests and environment still match. Cite the tested revision and
+reveals broader regression risk. Reuse passing checks across review rounds
+when the relevant code, tests and environment still match. Cite the tested revision and
 explain why the evidence applies. Separate PR results cannot substitute
 for verification of the combined tree.
 

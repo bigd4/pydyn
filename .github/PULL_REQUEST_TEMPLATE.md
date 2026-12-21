@@ -35,8 +35,8 @@ Keep private inputs, credentials and machine-specific logs out of the PR. -->
 CONTRIBUTING.md. Name the base, head, current requirements and review scope.
 At any test level, keep all three rows for code affecting public API behavior,
 scientific correctness or shared runtime contracts. For other PRs keep
-applicable rows. Gather independent verdicts
-before sharing findings. Include any combined tree and its source commits. -->
+applicable rows. Gather independent verdicts before sharing findings.
+Include any combined tree and its source commits. -->
 
 | Review | Reviewer | Workflow and expected result | Evidence and verdict |
 | --- | --- | --- | --- |
