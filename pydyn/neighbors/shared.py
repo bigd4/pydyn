@@ -69,6 +69,19 @@ class NeighborRequest:
             raise ValueError('minimum-image pairs require a full list and max_neighbors')
 
 
+@dataclass(frozen=True)
+class EdgeDemand:
+    """Host counts for the retained search and one current, unpadded view."""
+
+    n_owned: int | None
+    n_centers: int
+    n_slots: int
+    candidate_edges: int
+    candidate_max_neighbors: int
+    n_edges: int
+    max_neighbors: int
+
+
 class SharedNeighborList:
     """Collect all cutoffs before execution; one service per trajectory.
 
@@ -224,6 +237,39 @@ class NeighborView:
             capacity = max(1, self.service._master.candidate_max_neighbors)
             self.service._csr[key] = (j, rows, cp.ascontiguousarray(offsets), capacity)
         return self.service._csr[key]
+
+    def edge_demand(self, state, *, edge_capacity=None, row_capacity=None):
+        """Measure this view before allocating or filling an external buffer.
+
+        This explicit diagnostic synchronizes. The master may include skin
+        and other views. Counts refer to the requested cutoff and direction,
+        before any model-specific filtering, padding or image checks.
+        """
+        for label, limit in (("edge_capacity", edge_capacity), ("row_capacity", row_capacity)):
+            if limit is not None and (isinstance(limit, bool)
+                                      or not isinstance(limit, numbers.Integral) or limit < 0):
+                raise ValueError(f"{label} must be a nonnegative integer")
+
+        j, rows, _, _ = self.find_csr(state)
+        master = self.service._master
+        atoms, n_centers = model_atoms(state)
+        demand = EdgeDemand(
+            n_owned=getattr(atoms, "n_owned", None),
+            n_centers=n_centers,
+            n_slots=atoms.r.shape[0],
+            candidate_edges=master.candidate_edge_count,
+            candidate_max_neighbors=master.candidate_max_neighbors,
+            n_edges=j.size,
+            max_neighbors=int(cp.diff(rows).max()) if j.size else 0,
+        )
+        errors = []
+        if edge_capacity is not None and demand.n_edges > edge_capacity:
+            errors.append(f"edges required {demand.n_edges}, available {edge_capacity}")
+        if row_capacity is not None and demand.max_neighbors > row_capacity:
+            errors.append(f"row required {demand.max_neighbors}, available {row_capacity}")
+        if errors:
+            raise ValueError(f"Neighbor view {self.name!r}: " + ", ".join(errors))
+        return demand
 
     def find_candidate_csr(self, state):
         """Borrow unfiltered master CSR, integer images and the current GPU cell.

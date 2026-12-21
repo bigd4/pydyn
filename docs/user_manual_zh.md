@@ -207,6 +207,15 @@ neighbors = SharedNeighborList.bind({"nep": nep, "hotpp": hotpp}, skin=0.3)
 这个服务只共享近邻，不改变多个物理势的合成规则。其他组件实现相同的需求声明
 和近邻接口即可参与；sampling 适配器及示例在独立的 `sampling` 分支开发。
 
+为独立的输入缓冲区估算容量时，可在代表性构型上调用
+`demand = neighbors.view("hotpp").edge_demand(state)`。用 `demand.n_edges`
+和 `demand.max_neighbors` 读取此视图的总边数与每个中心的最大邻居数，
+用 `candidate_edges` 和 `candidate_max_neighbors` 查看共享候选表的相应计数。
+传入 `edge_capacity=` 或 `row_capacity=` 可分别检查拟用总容量和单行容量。
+不足时会抛出 `ValueError`，列出所需与可用数量。此诊断会同步 GPU，并可能刷新邻居表。
+在写入有容量上限的缓冲区前须按实际构型重新检查。手动绑定较宽的视图时，
+视图可包含比模型实际使用量更多的边。
+
 模型截断半径不同时，建议使用 `bind`。手动绑定时要核对每个模型实际拿到的
 **视图**。例如，截断半径为 2.3 Å 的 HotPP 模型误绑 1.1 Å 的视图，即使主表
 覆盖 3.2 Å 或增大 skin，PyDyn 也会在积分前拒绝。请按 `model.neighbor_request()`

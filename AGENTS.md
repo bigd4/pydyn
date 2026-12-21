@@ -290,6 +290,11 @@
   for unknown half-neighbor providers. Only exact built-in checked views may
   reuse current-geometry packet checks.
 
+- Keep shared-view demand measurement explicit. Read retained master counts
+  at rebuild scope and measure actual filtered rows at current geometry.
+  Distinguish row and total limits. A diagnostic snapshot never authorizes a
+  later bounded write or replaces consumer image and capacity checks.
+
 - Shared neighbors are explicit and trajectory-local. Collect component cutoffs
   before execution, build at max cutoff plus skin, and preserve full/half and
   periodic-image semantics during filtering. Never deduplicate distinct images
