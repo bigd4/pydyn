@@ -6,12 +6,18 @@
   Check the actual base and head, the task's acceptance criteria, current
   guarantees and affected callers. Apply future requirements at their assigned
   stage. Pass the same scope and stopping rule to delegated reviewers.
+- Apply the [independent review rules](CONTRIBUTING.md#independent-review).
+  Changes affecting public API behavior, scientific correctness or shared
+  runtime contracts need three different reviewers independent of development.
+  Start each agent without inherited conversation. Give reviewers the scope
+  and let them choose their own cases. Collect independent initial verdicts
+  before sharing earlier findings. Check coverage and record gaps on the PR.
 - Block on an unmet current requirement or a regression. Include existing
   defects that defeat the task. Identify the supported trigger, evidence and
   impact. Report missing required evidence separately. Record permitted safe
   limits, unrelated defects and later work separately from blockers.
 - After fixes, recheck the findings, the changes since review and affected
-  workflows. Once required checks are satisfied and no blocker remains,
+  workflows. Once required rounds and checks pass and no blocker remains,
   report that conclusion and stop. Zero findings is a valid outcome.
   Expand only for relevant changes, new evidence or an explicit wider review.
 
