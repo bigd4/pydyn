@@ -378,3 +378,48 @@ def test_enable_resident_saves_after_warmup(make_plain, tmp_path):
         sim.run(7)
     assert sim.step_count == 7 and snapshots == [3, 3]
     assert read_checkpoint_frame(target).step == 6
+
+
+def test_ordered_npt_native_split_and_reductions(make_plain):
+    """Run a repeated thermostat and asymmetric pressure loops without Python probes."""
+    from tests._ordered_npt import assert_frame, reference_frames, snapshot, split_simulation
+    from pydyn.forces.properties import FORCES, VIRIAL
+
+    source, physical = make_plain("nve")
+    control, independent = make_plain("nve")
+    sim = split_simulation(source.state, source.ensemble.force_evaluator)
+    sim.initialize()
+
+    def packet(r, box):
+        control.state.local.r[:] = cp.asarray(r)
+        control.state.box[:] = cp.asarray(box)
+        independent.compute_fresh(control.state)
+        return tuple(cp.asnumpy(independent.results[key]) for key in (FORCES, VIRIAL))
+
+    expected = reference_frames(sim.state, packet)
+    report = sim.prepare(backend="device")
+    assert report["execution_type"] == "resident", report
+    plan = sim._execution_plan
+    assert plan.program[1].operator is plan.program[2].operator
+    assert plan.program[1] is not plan.program[2]
+    piston = ("piston_kinetic_before_scale", "piston_kinetic_after_scale")
+    drive = (VIRIAL, "kinetic_virial")
+    assert list(plan.reductions) == [
+        (0, piston, 3), (1, ("kinetic_energy",), 6), (2, ("kinetic_energy",), 6),
+        (3, drive, 1), (8, drive, 1), (9, ("kinetic_energy",), 3), (10, piston, 6),
+    ]
+    trace = [
+        ("pressure_chain", 0, .5), ("thermostat", 1, .2), ("thermostat", 2, .3),
+        ("force_request", 3, 0.), ("pressure_drive", 3, .5), ("momentum", 4, .5),
+        ("position", 5, 1.), ("geometry_changed", 5, 0.), ("box", 6, 1.),
+        ("geometry_changed", 6, 0.), ("force_request", 7, 0.), ("momentum", 7, .5),
+        ("pressure_drive", 8, .5), ("thermostat", 9, .5), ("pressure_chain", 10, .5),
+    ]
+    for node, row, (kind, index, scale) in zip(
+            plan.native_operator_program, report["operator_compilation"], trace, strict=True):
+        assert node.source is plan.program[index]
+        assert (row["kind"], row["operator_indices"], row["dt"]) == (kind, [index], sim.dt * scale)
+    assert physical.evaluation_count == 0
+    sim.step()
+    assert physical.evaluation_count == 2
+    assert_frame(snapshot(sim.state), expected[-1], atol=1e-10)

@@ -61,8 +61,11 @@ def _rebuild_schedule(service):
     return master.delay, master.every, master.check, master.safety_check
 
 
-def native_support(sim, instructions=None):
-    evaluator, reason = resident_evaluator(sim.ensemble)
+def native_support(sim, instructions=None, *, program=None):
+    if program is None:  # Standalone eligibility probe.
+        from .ensembles.base import _operator_program
+        program = _operator_program(sim.ensemble.op_list, lookahead=False)
+    evaluator, reason = resident_evaluator(program)
     if reason:
         return reason
     from ._atomic_nodes import thermal_methods_supported
@@ -101,10 +104,10 @@ def native_support(sim, instructions=None):
     from cupyx import geterr
     from .ensembles import _work_kernels
     from .compiler.npt import pressure_config
-    config=pressure_config(sim)
+    config = pressure_config(program)
     if config is not None and (cp.__version__ != '13.6.0' or geterr()['linalg'] != 'ignore' or not _work_kernels._KNOWN_LU):
         return 'Native captured BLAS requires the verified CuPy 13.6 FP64/LU configuration'
-    if any(hasattr(op,'config') and op.config is not config for op,_ in sim.ensemble.op_list):
+    if any(getattr(item.operator, 'config', config) is not config for item in program):
         return 'Different NPT component configurations retain Python execution'
     if instructions is None:
         return 'Resident execution requires a compiled operator program'
@@ -152,7 +155,7 @@ def native_support(sim, instructions=None):
 
 class ResidentExecution:
     def __init__(self, sim, plan, module):
-        evaluator, reason = resident_evaluator(sim.ensemble)
+        evaluator, reason = resident_evaluator(plan.program)
         if reason:
             raise RuntimeError(reason)
         import torch
@@ -173,7 +176,7 @@ class ResidentExecution:
         self.barostat = barostat = state.get_extension('mttk_barostat')
         self.pressure_spec = sim.context.target_stress
         from .compiler.npt import pressure_config
-        config = pressure_config(sim)
+        config = pressure_config(plan.program)
         self.can_switch_pressure = config is not None and callable(getattr(sim.ensemble, "prepare_pressure_step", None))
         self.tensors = {}
         def tensor(a):
@@ -202,15 +205,13 @@ class ResidentExecution:
         self.virial = self.engine.array(2,(9,state.local.n_owned))
         arrays['physical_force'] = self.force
         if instructions is None:
-            op,scale = sim.ensemble.op_list[0]
+            op, scale = plan.program[0].operator, plan.program[0].scale
             arrays['barostat_times'] = cp.asarray([c*(sim.dt*scale)/op.ploop for _ in range(op.ploop) for c in nhc.FOURTH_ORDER_COEFFS])
         else:
             # Each pressure-chain node owns its original time coefficients.
             for node in instructions:
                 if node.kind == BAROSTAT:
-                    op = sim.ensemble.op_list[node.indices[0]][0]
-                    arrays['barostat_times_'+str(node.indices[0])] = cp.asarray(
-                        [c*node.dt/op.ploop for _ in range(op.ploop) for c in nhc.FOURTH_ORDER_COEFFS])
+                    arrays['barostat_times_'+str(node.indices[0])] = cp.asarray(node.chain_times())
             arrays['barostat_times'] = cp.empty(0,dtype=cp.float64)
         self.arrays = arrays
         self.tensors = {k:tensor(a) for k,a in arrays.items()}
@@ -284,11 +285,7 @@ class ResidentExecution:
                 if node.kind not in (POINTWISE, ATOMIC_POSITION, ATOMIC_MOMENTUM):
                     continue
                 index = node.indices[0]
-                from .compiler.planner import lower
-                program, reason = lower(sim.ensemble.op_list[index][0])
-                if program is None:
-                    raise RuntimeError(reason)
-                region = CompiledRegion([program])
+                region = CompiledRegion([node.pointwise])
                 # Compile and execute warmup only on independent state. Capture
                 # binds resident addresses without advancing the live trajectory.
                 segment = CapturedSegment(_native_npt,
@@ -305,7 +302,7 @@ class ResidentExecution:
                 if node.kind != BERENDSEN:
                     continue
                 index = node.indices[0]
-                op = sim.ensemble.op_list[index][0]
+                op = node.source.operator
                 params = arrays['thermal0']
                 dof = sim.conditions.particle_dof(state)
                 segment = CapturedSegment(_native_npt,
@@ -461,7 +458,7 @@ class ResidentExecution:
 
 
 def compile_resident(sim,plan):
-    reason=native_support(sim,getattr(plan,"native_operator_program",None))
+    reason = native_support(sim, getattr(plan, "native_operator_program", None), program=plan.program)
     if reason:
         return None,reason
     import importlib.util

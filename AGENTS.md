@@ -417,8 +417,10 @@
 - Preparation is instance-local. Until the S06 policy is implemented, keep preparation explicit. Under S06, automatic and explicit preparation share a plan. Only P18-qualified defaults may be selected automatically. Preserve live state views under automatic selection, honor checked execution and reject unsupported strict resident requests before advancement.
 - Freeze operator structure and routing, but keep numeric arrays and thermodynamic targets live. Revalidate at public run/direct-step entry and after opaque callbacks; preserve request scopes, operation order, geometry notifications, failure locking and checkpoint restoration without plans. Trust built-in operators only against definition-time method identities; class and instance overrides must remain checked boundaries before subsequent work.
 - When binding prepared step hooks, omit only the original empty `SimulationHook` methods. Keep their identities in the structural signature and retain checks after opaque callbacks.
-- Ordinary operator dispatch and explicit `auto` and `checked` preparation
-  share the private ordered program. Preserve each occurrence, actual
+- Ordinary operator dispatch, explicit `auto` and `checked` preparation,
+  and continuous native device lowering share the private ordered program.
+  Bind resident instructions and graphs to the source occurrences and reuse
+  their lowered pointwise expressions. Preserve each occurrence, actual
   evaluator, coefficient, effects and geometry boundary. Use the resolved
   substep's constraints. Keep reduction marks private and opaque steps intact.
   Under `checked`, skip request lookahead (also in a delegated
