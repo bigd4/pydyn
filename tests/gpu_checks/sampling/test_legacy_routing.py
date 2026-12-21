@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from pydyn.bias import BiasedForceEvaluator
+from pydyn.dynamics import VelocityVerlet
 from pydyn.dynamics.ensembles.base import MomentumOp, PositionOp
 from pydyn.forces import ForceEvaluator, ForceModel, ForceRegistry
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
@@ -98,6 +99,33 @@ def test_split_verlet_reads_use_current_physical_routes(prop, step):
     assert sim.step_count == runtime.last_step == step
     assert runtime.model_calls == runtime.revision == step + 1
     torch.testing.assert_close(runtime.state, history, rtol=0, atol=0)
+
+
+def test_prepare_includes_late_energy_route():
+    """Freeze the uncached energy route along with the cached force route.
+    准备执行计划时应同时固定可缓存的力路径和新登记的无缓存势能路径。
+    """
+    class ForceOnlyPair(HarmonicPair):
+        implemented_properties = [FORCES]
+        cache_state_fields = frozenset({'local.r', 'box'})
+        cache_context_fields = frozenset()
+
+    sim, bias, energy = make_sim(PairCV(), fixture_config('cvonly'))
+    base = ForceEvaluator.from_model(ForceOnlyPair())
+    evaluator = BiasedForceEvaluator(base, bias)
+    sim.ensemble = VelocityVerlet(evaluator)
+    sim.initialize()
+    base.registry.register(POTENTIAL_ENERGY, energy)
+    sim.invalidate_caches()
+    sim.prepare()
+
+    first = sim.get_potential_energy()
+    cp.testing.assert_array_equal(first, energy.results[POTENTIAL_ENERGY])
+    cp.testing.assert_array_equal(sim.get_potential_energy(route=evaluator), first)
+    assert bias.runtime.model_calls == bias.runtime.revision == 1
+    sim.step()
+    assert sim.step_count == bias.runtime.last_step == 1
+    assert bias.runtime.model_calls == bias.runtime.revision == 2
 
 
 def test_prepared_read_rejects_changed_physical_route():

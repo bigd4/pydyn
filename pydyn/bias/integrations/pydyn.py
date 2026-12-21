@@ -398,6 +398,9 @@ class _RoutedForceModel(ForceModel):
     def validate_neighbor_binding(self, properties, *, state=None):
         self.evaluator.validate_neighbor_binding(properties, state=state)
 
+    def _validate_result_properties(self, properties):
+        self.evaluator._validate_result_properties(properties)
+
     def validate_result_read(self, sim, properties):
         validate_result_read(self.evaluator, sim, properties)
 
@@ -489,27 +492,8 @@ class BiasedForceEvaluator(ForceEvaluator):
         # Describe the live composite and explicit routes through the base API.
         return evaluator_identity(ForceEvaluator(self.registry))
 
-    def _validate_result_properties(self, properties):
-        """Probe current routes without refreshing caches or evaluating a model."""
-        model = self.registry.default_model
-        if type(model) is not LinearCombinationForceModel:
-            return self.validate_properties(properties)
-        physical = model.components.get("physical")
-        if type(physical) is not _RoutedForceModel or physical.evaluator is not self.base:
-            return self.validate_properties(properties)
-
-        for prop in properties:
-            if prop in self.registry._providers:
-                continue
-            self.base.registry.validate_properties((prop,))
-            for child in model.components.values():
-                if child is physical:
-                    continue
-                declared = ForceRegistry._declared_properties(child)
-                if declared is not None and prop not in declared:
-                    raise ValueError(f"Unsupported combination property {prop!r}")
-
-    def _compute(self, state, context, properties, *, fresh):
+    def _prepare_force_routes(self):
+        """Update dependencies before a plan freezes them or a live call uses them."""
         model = self.registry.default_model
         if type(model) is LinearCombinationForceModel:
             physical = model.components.get("physical")
@@ -527,6 +511,9 @@ class BiasedForceEvaluator(ForceEvaluator):
                 model.cache_context_fields = model._merge_dependencies("cache_context_fields")
                 model.geometry_only = all(getattr(child, "geometry_only", False)
                                           for child in model.components.values())
+
+    def _compute(self, state, context, properties, *, fresh):
+        self._prepare_force_routes()
         return super()._compute(state, context, properties, fresh=fresh)
 
     def begin_batch(self):
@@ -544,6 +531,7 @@ _ROUTED_ORIGINALS = {name: getattr(_RoutedForceModel, name) for name in
 
 
 _LEGACY_EVALUATOR_ORIGINALS = dict(_BASE_EVALUATOR_ORIGINALS,
+    _prepare_force_routes=BiasedForceEvaluator._prepare_force_routes,
     _compute=BiasedForceEvaluator._compute, begin_batch=BiasedForceEvaluator.begin_batch, end_batch=BiasedForceEvaluator.end_batch)
 
 

@@ -5,10 +5,20 @@ import pytest
 from pydyn.dynamics import Simulation, VelocityVerlet
 from pydyn.dynamics.ensembles.base import Ensemble, MomentumOp, PositionOp
 from pydyn.forces import (
-    FORCES, POTENTIAL_ENERGY, VIRIAL, ForceEvaluator, LinearCombinationForceModel,
+    FORCES, POTENTIAL_ENERGY, VIRIAL, ForceEvaluator, ForceRegistry, LinearCombinationForceModel,
 )
 from tests.checkpoint_workers.physical_state import InitialFrameRestraint
 from tests.test_provider_identity import HarmonicModel, split_routes
+
+
+def _split_ensemble(first, second):
+    ensemble = Ensemble()
+    ensemble.force_evaluator = first
+    ensemble.op_list = [
+        (MomentumOp(first), .5), (MomentumOp(second), .5), (PositionOp(), 1.),
+        (MomentumOp(second), .5), (MomentumOp(first), .5),
+    ]
+    return ensemble
 
 
 @pytest.mark.parametrize("use_default", [False, True])
@@ -20,12 +30,7 @@ def test_split_force_routes_and_explicit_property_mapping(mock_state, mock_conte
     second_model = HarmonicModel(2.)
     second_model.implemented_properties = (FORCES, VIRIAL)
     second = ForceEvaluator.from_model(second_model)
-    ensemble = Ensemble()
-    ensemble.force_evaluator = first
-    ensemble.op_list = [
-        (MomentumOp(first), .5), (MomentumOp(second), .5), (PositionOp(), 1.),
-        (MomentumOp(second), .5), (MomentumOp(first), .5),
-    ]
+    ensemble = _split_ensemble(first, second)
     sim = Simulation(mock_state, mock_context, .001, [], ensemble,
                      default_force_route=second if use_default else None)
     sim.step()
@@ -44,6 +49,68 @@ def test_split_force_routes_and_explicit_property_mapping(mock_state, mock_conte
     cp.testing.assert_array_equal(sim.get_forces(route=first), -r)
     cp.testing.assert_array_equal(sim.get_forces(route=second), -2 * r)
     cp.testing.assert_array_equal(sim.get_potential_energy(route=first), .5 * cp.sum(r ** 2) + 3)
+
+
+@pytest.mark.parametrize("has_default", [False, True])
+def test_split_routes_check_nested_registry(mock_state, mock_context, has_default):
+    """A force-only component excludes its route until energy and virial are registered.
+    仅提供力的分量会排除整条路径，直到补注册势能和维里。
+    """
+    first = ForceEvaluator.from_model(HarmonicModel())
+    base, delta = HarmonicModel(2.), HarmonicModel(3.)
+    if has_default:
+        delta.implemented_properties = (FORCES,)
+        inner = ForceEvaluator.from_model(delta)
+    else:
+        inner = ForceEvaluator(ForceRegistry({FORCES: delta}))
+    mixed = LinearCombinationForceModel(
+        {"base": base, "delta": inner}, {"base": 1., "delta": 0.},
+    )
+    second = ForceEvaluator.from_model(mixed)
+    sim = Simulation(mock_state, mock_context, .001, [], _split_ensemble(first, second))
+    sim.initialize()
+    r = sim.state.local.r
+    cp.testing.assert_array_equal(sim.get_potential_energy(), .5 * cp.sum(r ** 2))
+    cp.testing.assert_array_equal(sim.get_virial(), -(r.T @ r))
+    assert not base.calls and not delta.calls
+
+    extra = HarmonicModel(4.)
+    inner.registry.register((POTENTIAL_ENERGY, VIRIAL), extra)
+    sim.invalidate_caches()
+    for read in (sim.get_potential_energy, sim.get_virial):
+        with pytest.raises(ValueError, match="Ambiguous"):
+            read()
+    assert not base.calls and not extra.calls
+
+
+def test_prepared_reads_freeze_nested_routes(mock_state, mock_context):
+    """Reprepare after replacing a provider inside a linear sum.
+    在线性组合内部更换提供器后须重新准备才能读取。
+    """
+    inner = ForceEvaluator.from_model(HarmonicModel())
+    mixed = LinearCombinationForceModel({"base": HarmonicModel(), "delta": inner})
+    sim = Simulation(mock_state, mock_context, .001, [],
+                     VelocityVerlet(ForceEvaluator.from_model(mixed)))
+    sim.prepare()
+    r = sim.state.local.r
+    reads = ((sim.get_forces, -2 * r), (sim.get_potential_energy, cp.sum(r ** 2)),
+             (sim.get_virial, -2 * (r.T @ r)))
+    for read, expected in reads:
+        cp.testing.assert_array_equal(read(), expected)
+
+    replacement = HarmonicModel(3.)
+    inner.registry.register((FORCES, POTENTIAL_ENERGY, VIRIAL), replacement)
+    sim.invalidate_caches()
+    for read, _ in reads:
+        with pytest.raises(RuntimeError, match="prepare"):
+            read()
+    with pytest.raises(RuntimeError, match="prepare"):
+        sim.run(1)
+    assert not replacement.calls
+
+    sim.prepare()
+    for read, expected in reads:
+        cp.testing.assert_array_equal(read(), 2 * expected)
 
 
 def test_no_force_request_excludes_compatibility_evaluator(mock_state, mock_context):

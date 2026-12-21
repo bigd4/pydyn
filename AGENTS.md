@@ -280,6 +280,8 @@
 - Resolve public read capabilities from current property routes without
   evaluating candidates. Preflight history through nested evaluators and
   their selected providers, including retained energy and zero-weight terms.
+  Refresh the legacy bias route dependencies before plan capture. Freeze
+  nested evaluator registries in the same signature as direct routes.
 - Linear force composition owns scaled totals and unscaled component snapshots.
   Copy each child's borrowed arrays before invoking the next. Weight updates are
   atomic between completed steps and belong in cache parameter keys; coefficient

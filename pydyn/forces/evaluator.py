@@ -136,6 +136,15 @@ class ForceEvaluator:
         """Validate that this evaluator can provide all requested properties."""
         self.registry.validate_properties(properties)
 
+    def _validate_result_properties(self, properties):
+        """Probe a diagnostic candidate without evaluating or updating it."""
+        for model, requested in self.registry.group_by_model(properties).items():
+            probe = getattr(model, "_validate_result_properties", None)
+            if probe is None:
+                self.validate_properties(requested)
+            else:
+                probe(requested)
+
     def validate_neighbor_binding(self, properties: Iterable[str], *, state=None) -> None:
         """Check just the providers selected by ordinary property routing."""
         # Preflight spans multiple operators. Equal providers may have different

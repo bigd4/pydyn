@@ -2,8 +2,11 @@
 from contextlib import ExitStack
 from inspect import getattr_static
 from types import MethodType
+from ..forces.composite import LinearCombinationForceModel
+from ..forces.evaluator import ForceEvaluator
 from ..forces.planning import plan_signature
 from .._state_fields import PERSISTENT_FIELDS
+from ._execution_adapters import provider_key
 from .ensembles.base import (
     _CHECKED_OVERRIDE, _ORIGINAL_STEP, _apply_constraints, _operator_program,
 )
@@ -64,6 +67,16 @@ def observer_key(observer):
     return callback_key(observer), scheduled_interval(observer), registration
 
 
+def _bound_provider_key(provider):
+    """A fixed linear combination can contain mutable evaluator registries."""
+    if isinstance(provider, ForceEvaluator):
+        return evaluator_key(provider)
+    key = provider_key(provider)
+    if isinstance(provider, LinearCombinationForceModel):
+        return key, tuple(_bound_provider_key(child) for child in provider.components.values())
+    return key
+
+
 def evaluator_key(evaluator):
     if evaluator is None:
         return None
@@ -73,8 +86,7 @@ def evaluator_key(evaluator):
         tuple((k, id(v), id(function(v.compute))) for k, v in sorted(registry._providers.items())),
         id(function(getattr(registry.default_model, 'compute', None))))
     from ..forces.evaluator import _EXECUTION_ORIGINALS
-    from ._execution_adapters import provider_key
-    provider_keys = (() if registry is None else tuple(provider_key(p) for p in
+    provider_keys = (() if registry is None else tuple(_bound_provider_key(p) for p in
         (registry.default_model, *registry._providers.values()) if p is not None))
     return (id(evaluator), tuple(id(function(getattr(evaluator, name, None)))
                                 for name in _EXECUTION_ORIGINALS), id(function(evaluator.compute)),
@@ -216,6 +228,10 @@ class ExecutionPlan:
         self.buffer_bytes = 0
         self.device_executors = []
         self.sim = sim
+        for evaluator in sim.force_evaluators():
+            prepare_routes = getattr(evaluator, "_prepare_force_routes", None)
+            if prepare_routes is not None:
+                prepare_routes()
         self.expected = signature(sim)
         self.generic = getattr_static(sim.ensemble, "step", None) is not _ORIGINAL_STEP
         self.nodes = []

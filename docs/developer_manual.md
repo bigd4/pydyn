@@ -566,10 +566,11 @@ requests. Updater ownership and compatibility attributes do not pick a
 route. An explicit `route` overrides `default_force_route`. This preference
 only affects diagnostics and stays outside checkpoint identity.
 
-Resolve ambiguous energy and virial requests against the current registry
-without evaluating candidates. The legacy bias adapter checks the live
-physical routes and the other components of the sum. Explicit property
-mappings take precedence. Prepared plans still reject routing changes.
+When selecting among force routes for an energy or virial read, check
+the current registry of each nested evaluator without computing results.
+Include every component of a sum. Explicit property mappings take precedence.
+Preparation refreshes the legacy bias adapter's dependency fields before
+freezing the plan. A change to any nested route requires preparation again.
 
 Use the live registry for each property, check neighbor bindings and call
 `ForceEvaluator.compute` with the published conditions. Copy the validated
@@ -585,9 +586,9 @@ check must raise if the subsequent ordinary request would alter history
 or use the wrong packet. Before evaluating any component, follow nested
 evaluators to the providers selected for the actual request. Include
 retained component energies and zero-weight terms. pyGAS checks the
-trajectory, committed clock and exact
-geometry, then reuses or republishes its pre-deposition packet. No history
-copy or new validation is added to ordinary integration steps.
+trajectory, committed clock and exact geometry, then reuses or republishes
+its pre-deposition packet. Ordinary integration steps incur no extra
+history copies or read preflight.
 
 ### Trajectory bindings and short reads
 

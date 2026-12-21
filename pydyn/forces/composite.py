@@ -149,6 +149,18 @@ class LinearCombinationForceModel(ForceModel):
     def _unique_components(self):
         return iter(self._providers)
 
+    def _validate_result_properties(self, properties):
+        """A sum needs each live route, including retained or zero-weight terms."""
+        requested = self._component_properties(properties)
+        for name, provider in self.components.items():
+            probe = getattr(provider, "_validate_result_properties", None)
+            if probe is not None:
+                probe(requested)
+                continue
+            declared = declared_properties(provider)
+            if declared is not None and not declared.issuperset(requested):
+                raise ValueError(f"Component {name!r} cannot supply {requested}")
+
     def validate_result_read(self, sim, properties):
         requested = self._component_properties(properties)
         for provider in self._unique_components():

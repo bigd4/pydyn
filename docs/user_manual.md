@@ -36,8 +36,10 @@ With several dynamics evaluators, pass the instance as
 operators requesting that property. For energy or virial without such
 an operator, it uses the atomic force routes. One applicable route is
 selected automatically. If a second route becomes eligible after registration,
-specify a route from the first read onward. Ambiguous or unknown routes, missing properties
-and unknown components raise errors. Bead evaluators are unsupported.
+specify a route from the first read onward. After changing any prepared
+route, even inside a sum, call `prepare()` again before reading. Ambiguous
+or unknown routes, missing properties and unknown components raise errors.
+Bead evaluators are unsupported.
 
 A linear combination returns the weighted total. Every component must
 support the requested property, including zero-weight terms. Pass a name such as
