@@ -12,6 +12,7 @@ import cupy as cp
 from .base import ForceModel
 from .checkpoint import model_identity
 from .cache import InputSnapshot
+from .evaluator import _reject_nested_evaluator
 from ._validation import (
     declared_properties,
     evaluate_provider,
@@ -61,6 +62,7 @@ class LinearCombinationForceModel(ForceModel):
         for name, provider in component_items:
             if not isinstance(name, str) or not name or name.startswith("_"):
                 raise ValueError("component names must be nonempty public strings")
+            _reject_nested_evaluator(provider)
             if id(provider) in provider_ids:
                 raise ValueError("each provider must be registered once")
             provider_ids.add(id(provider))

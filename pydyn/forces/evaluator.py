@@ -13,6 +13,14 @@ from .base import ForceModel
 from .cache import fields_intersect, normalize_fields
 
 
+def _reject_nested_evaluator(model):
+    if isinstance(model, ForceEvaluator):
+        raise TypeError(
+            "ForceEvaluator cannot be used as a model. "
+            "Pass a physical provider or an explicit model adapter."
+        )
+
+
 def _group_routes(registry, properties):
     """Group direct selections in first-use order for dispatch and preflight."""
     routes = {}
@@ -45,6 +53,15 @@ class ForceRegistry:
             for prop, model in mapping.items():
                 self.register(prop, model)
 
+    @property
+    def default_model(self) -> Optional[ForceProviderLike]:
+        return self._default_model
+
+    @default_model.setter
+    def default_model(self, model: Optional[ForceProviderLike]) -> None:
+        _reject_nested_evaluator(model)
+        self._default_model = model
+
     @classmethod
     def from_model(cls, model: ForceProviderLike) -> "ForceRegistry":
         """Create a registry that routes all properties to one model."""
@@ -52,6 +69,7 @@ class ForceRegistry:
 
     def register(self, properties, model: ForceProviderLike) -> None:
         """Register one model for one property or an iterable of properties."""
+        _reject_nested_evaluator(model)
         if isinstance(properties, str):
             properties = [properties]
         for prop in properties:

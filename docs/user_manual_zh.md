@@ -658,6 +658,13 @@ force_evaluator = ForceEvaluator.from_model(EMTForceModel())
 例如由机器学习势提供原子力，由磁性模型提供自旋力矩。规范属性名称位于
 [`pydyn/forces/properties.py`](../pydyn/forces/properties.py)。
 
+`LinearCombinationForceModel` 和 `ForceRegistry` 现在都拒绝将
+`ForceEvaluator` 及其子类的实例用作提供器。此限制适用于
+组合分量、`default_model`（包括重新赋值）、`mapping` 的值、`register()`、
+`ForceRegistry.from_model()` 和 `ForceEvaluator.from_model()`。
+各算子仍可使用自己的求值器。`BiasedForceEvaluator(base, bias)` 和
+`BeadForceEvaluator` 的第一个参数仍可传入物理力求值器。
+
 按名称请求属性时，显式注册的模型优先于默认模型。若希望一次计算多个属性，
 请为这些属性注册同一个实例。两个实例即使比较相等，也会分别接收计算请求和
 缓存失效通知。若在准备执行后更改了注册关系，请重新调用 `sim.prepare()`。
@@ -1429,8 +1436,24 @@ print(format_execution_plan(sim.prepare(backend="device")))
 可用属性取已声明分量能力的交集，未知声明保留运行时检查。Delta 模型必须预测
 相对于基线的残差。TI 耦合路径使用 `reference:1-lambda, target:lambda`。
 
-分量名称和模型固定，`weights` 为只读映射；在完整步之间调用
-`mixed.set_weights({"base":1.0,"delta":0.5})` 原子地替换完整权重映射。
+```python
+from pydyn import LinearCombinationForceModel, ForceEvaluator
+
+mixed = LinearCombinationForceModel({"base": base, "delta": delta})
+evaluator = ForceEvaluator.from_model(mixed)
+# 在完整步之间调整修正项的强度
+mixed.set_weights({"base": 1.0, "delta": 0.5})
+```
+
+如果分量或注册项只用 `ForceEvaluator.from_model(base)` 包装单个模型，
+请直接传入 `base`。嵌套的线性组合保留原有分组。组合模型和注册表均不会自动解包
+求值器或取其默认模型。外层 `ForceRegistry` 为所请求的整个属性选择提供器。
+如果在单个分量内部还需按属性选择不同提供器，则没有通用的等价改写。
+此时请用一个提供器实现这些路由，并向底层提供器传递缓存失效通知、
+fresh 请求和批次边界通知。
+
+分量名称和模型固定，`weights` 为只读映射。在完整步之间调用
+`set_weights()` 原子地替换完整权重映射。
 更新清除组合结果、分量快照及子模型结果，邻居资源仍由提供者独立维护；已有优化 Verlet 参数键检查
 自动刷新保存的旧力。连续改变哈密顿量会做功，本身不等于平衡 TI。
 

@@ -40,9 +40,10 @@ class ForceDefinition:
                 providers[definition] = model
             return providers[definition]
 
-        default = build(self)
-        mapping = {prop: build(definition) for prop, definition in (routes or {}).items()}
-        return ForceEvaluator(ForceRegistry(mapping, default_model=default))
+        registry = ForceRegistry.from_model(build(self))
+        for prop, definition in (routes or {}).items():
+            registry.register(prop, build(definition))
+        return ForceEvaluator(registry)
 
 
 def snapshot_result(sim, evaluator, prop, component):

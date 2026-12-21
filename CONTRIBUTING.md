@@ -17,8 +17,8 @@ interfaces. For an ordinary fix, start with the user workflow and the
    acceptance criteria and rollback. Check the actual base and prerequisite
    commits. Mention source commits and authors when reusing code, including
    partial ports.
-3. Name an implementer and a different reviewer. An agent implementing the change
-   cannot serve as its independent reviewer. Use a separate worktree and branch
+3. Name the implementer and [independent reviewers](#independent-review).
+   Keep implementation and review separate. Use a separate worktree and branch
    for each PR. Fetch the current target branch before creating the worktree.
    Keep existing checkouts and uncommitted changes intact.
 4. Open a draft PR and link the issue. Use more than one PR if the pieces have
@@ -51,9 +51,9 @@ from the issue and the repository without access to a particular chat.
 | Stage | What to record before moving on |
 | --- | --- |
 | Proposed | Scope, dependencies, user-visible outcome and how to verify it |
-| Ready | Confirmed prerequisites, implementer, independent reviewer and available test resources |
+| Ready | Confirmed prerequisites, implementer, review assignments and available test resources |
 | In progress | Branch, base commit, draft PR and any overlapping work |
-| Independent review | Exact candidate, developer verification, findings and requested changes |
+| Independent review | Exact candidate, developer verification, workflows checked in each round, findings and gaps |
 | GPU validation | Applicable scientific checks, resource allocation and results, or why this stage is inapplicable |
 | Awaiting merge | Reviewed revision, resolved findings, remaining limitations and rollback |
 | Done | Merged PR, resulting commit and any follow-up issues |
@@ -71,12 +71,9 @@ tasks and close or split those whose assumptions have changed.
   how the user triggers a problem, what you observed and which consequences
   are inferred. Exclude cases that require corrupting internals or violating
   the public contract without a supported way to reach the condition.
-- For a roadmap **code** PR, run `python -m pytest tests/ -q` once on the
-  candidate before requesting formal review. This applies to each State
-  code PR and to the aggregate PR. For review fixes, rerun the
-  affected checks. Repeat the full suite if the fix introduces broader
-  regression risk. For documentation and GitHub templates alone, check
-  content, links, template structure and the diff.
+- For every PR, including roadmap work, choose [tests by risk](#choose-tests-by-risk).
+  Identify affected callers and workflows, including existing behavior with
+  an optional feature disabled. Explain the choice in the PR.
 - Plan [roadmap acceptance](TESTING.md#roadmap-acceptance) separately from
   pytest. Record references and limits before measuring candidates. Run
   costly model, long-run and multi-GPU checks for affected combinations only,
@@ -85,17 +82,80 @@ tasks and close or split those whose assumptions have changed.
 - Report the revision, commands, outcomes, skips and environment blockers.
   Identify any earlier revision whose results still apply. A blocked or
   incomplete run remains open. See [TESTING.md](TESTING.md) for test setup.
-- The reviewer independently checks the diff against the issue and reproduces
-  the critical behavior on the named revision. Verify affected workflows even
-  with a new option disabled.
+
+### Choose tests by risk
+
+For a PR that will land independently, use the highest applicable level.
+A one-line unit conversion shared by several drivers can require a full run.
+See the [testing matrix](docs/developer_manual.md#testing-matrix) for examples.
+
+| Impact | Verification |
+| --- | --- |
+| Only documentation, comments or templates change | Check content, links, structure and diff. Skip code tests. |
+| Local change with known callers and unchanged surrounding contracts | Exercise the public entry point and the closest regression. |
+| Shared behavior changes within one identifiable subsystem | Test the affected subsystem and its callers, covering existing and new workflows. |
+| Shared behavior changes across subsystems or the affected callers are uncertain | Run `python -m pytest tests/ -q` once on the candidate before formal review. |
+
+**Joint integration.** When related code PRs are planned for one combined
+delivery, identify the group in each PR. Check each PR's affected workflows
+and callers before review. Run the full suite once for the group on the
+final combined tree before merging it into `main`. Record input commits,
+tree ID and results in the linked PRs. If a PR will land separately,
+reassess it using the table. For an exploratory combination in
+[round three](#independent-review), focused interaction checks suffice.
+
+**Fixes and reuse.** After a fix, reassess risk and recheck the finding and
+affected workflows. Repeat a full run only if the change or new evidence
+reveals broader regression risk. Reuse passing checks across review rounds
+when the relevant code, tests and environment still match. Cite the tested revision and
+explain why the evidence applies. Separate PR results cannot substitute
+for verification of the combined tree.
+
+## Independent review
+
+Use three rounds for code changes that affect public API behavior, scientific
+correctness or shared runtime contracts. This includes fixes and opt-in paths.
+The [test level](#choose-tests-by-risk) does not change the number of
+required rounds. Identify the affected contract and review assignments
+in the PR.
+
+Assign each round to a different person or agent who did not implement the
+change. Give them the same base, head, scope, requirements and dependencies.
+Each reviewer selects a supported workflow, records the expected result and
+checks it on the named revision. Start agents in fresh contexts. Let reviewers
+choose their own cases and save an initial verdict before sharing earlier
+findings or conclusions. Then compare the evidence and recheck known issues.
+
+1. **Implementation and contracts.** Check the diff against the issue and
+   trace the change through affected callers.
+   Reproduce the critical behavior, including existing paths with the option
+   disabled where applicable.
+2. **User workflows.** Start from the public interface. Vary a normal way to
+   use it and compare the consequences against an independent control. For
+   example, pass a model directly or through an evaluator and check that
+   logging the initial force cannot change the next step.
+3. **Integration and call order.** Exercise an affected caller on the PR head.
+   For example, when a new mapping makes two routes eligible without a
+   default, implicit reads must report ambiguity both before and after an
+   explicit read. When related PRs interact, also check their combined tree
+   in isolation. Record the input commits and tree. Distinguish failures on
+   one head from failures in combination.
+
+The coordinator maps each current requirement to the workflows and evidence
+in the PR. Check for shared assumptions and fill gaps with focused checks.
+Resolve disagreements against the contract. Missing required evidence stays
+pending. A clean round cannot waive the next one. Reuse applicable results,
+including any full run. After fixes, recheck the affected work
+under the [stopping rule](#review-scope-and-stopping-rule) and record which
+earlier evidence applies to the new head.
 
 ## Review scope and stopping rule
 
 For each PR, identify the base and head commits, the user workflows, the
 acceptance criteria due now and any agreed changes to existing guarantees.
 Use the issue, manuals and applicable [roadmap checks](TESTING.md#roadmap-acceptance).
-Follow the impact into shared callers. Give delegated reviewers the same
-scope and any previous findings. A broader audit is a separate assignment.
+Follow the impact into shared callers. Apply the same scope and stopping
+rule to delegated reviews. A broader audit is a separate assignment.
 
 | Disposition | When to use it |
 | --- | --- |
@@ -114,8 +174,8 @@ After fixes, check the new head against the reviewed revision, recheck
 the original findings and cover affected callers. Reuse valid evidence.
 Expand only when a relevant change, new evidence or an explicit request
 warrants it. Explain what changed. Complete the feasible checks in scope
-and report blockers and pending checks together. If all required checks are
-satisfied and no blocker remains, say so, hand off to the owner and stop.
+and report blockers and pending checks together. Once all required rounds
+and checks are complete and no blocker remains, hand off to the owner and stop.
 A review can finish with zero findings. Follow-ups alone do not reopen it.
 
 ## Schedule GPU validation
