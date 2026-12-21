@@ -566,6 +566,11 @@ requests. Updater ownership and compatibility attributes do not pick a
 route. An explicit `route` overrides `default_force_route`. This preference
 only affects diagnostics and stays outside checkpoint identity.
 
+Resolve ambiguous energy and virial requests against the current registry
+without evaluating candidates. The legacy bias adapter checks the live
+physical routes and the other components of the sum. Explicit property
+mappings take precedence. Prepared plans still reject routing changes.
+
 Use the live registry for each property, check neighbor bindings and call
 `ForceEvaluator.compute` with the published conditions. Copy the validated
 result on the current stream. Ordinary Python models can return FP32 forces
@@ -577,8 +582,10 @@ Ordinary `compute` must preserve scientific history. Evaluators and providers
 with checkpoint state or a registered hook must implement
 `validate_result_read(sim, properties)` to allow public reads. This pure
 check must raise if the subsequent ordinary request would alter history
-or use the wrong packet. Wrappers check all participating children before
-evaluating any. pyGAS checks the trajectory, committed clock and exact
+or use the wrong packet. Before evaluating any component, follow nested
+evaluators to the providers selected for the actual request. Include
+retained component energies and zero-weight terms. pyGAS checks the
+trajectory, committed clock and exact
 geometry, then reuses or republishes its pre-deposition packet. No history
 copy or new validation is added to ordinary integration steps.
 

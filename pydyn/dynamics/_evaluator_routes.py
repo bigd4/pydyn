@@ -27,8 +27,10 @@ def result_evaluator(ensemble, prop, route):
             # explicit selection when more than one model might provide them.
             candidates = []
             for evaluator in routes:
+                validate = getattr(evaluator, "_validate_result_properties",
+                                   evaluator.validate_properties)
                 try:
-                    evaluator.validate_properties((prop,))
+                    validate((prop,))
                 except (KeyError, ValueError):
                     continue
                 candidates.append(evaluator)

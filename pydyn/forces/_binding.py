@@ -60,7 +60,6 @@ def snapshot_result(sim, evaluator, prop, component):
     if cp.cuda.runtime.getDevice() != sim.state.local.r.device.id:
         raise ValueError("Read results on the current state device")
     validate_result_read(evaluator, sim, (prop,))
-    validate_result_read(model, sim, (prop,))
     evaluator.validate_neighbor_binding((prop,), state=sim.state)
     if component is not None:
         model._prepare_component_read(component, prop)

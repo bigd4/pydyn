@@ -1,9 +1,13 @@
 """The legacy physical registry remains live outside prepared execution."""
 import cupy as cp
+import pytest
+import torch
 
-from pydyn.forces.base import ForceModel
+from pydyn.bias import BiasedForceEvaluator
+from pydyn.dynamics.ensembles.base import MomentumOp, PositionOp
+from pydyn.forces import ForceEvaluator, ForceModel, ForceRegistry
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
-from .engine import make_sim
+from .engine import HarmonicPair, make_sim
 from .models import PairCV, fixture_config
 
 
@@ -33,8 +37,6 @@ class MassHarmonic(PositionHarmonic):
 
 
 def test_legacy_registry_routing_changes_do_not_retain_stale_dependency_union():
-    from pydyn.bias import BiasedForceEvaluator
-    from pydyn.forces import ForceEvaluator
     sim, bias, _ = make_sim(PairCV(), fixture_config('cvonly'))
     old = sim.ensemble.force_evaluator
     base = ForceEvaluator.from_model(PositionHarmonic())
@@ -57,9 +59,59 @@ def test_legacy_registry_routing_changes_do_not_retain_stale_dependency_union():
     assert bias.runtime.model_calls == 1 and bias.runtime.last_step == 0
 
 
+@pytest.mark.parametrize('prop', [POTENTIAL_ENERGY, VIRIAL])
+@pytest.mark.parametrize('step', [0, 1], ids=['before-init', 'after-first-step'])
+def test_split_verlet_reads_use_current_physical_routes(prop, step):
+    """An added route makes the very first implicit read ambiguous.
+    补登记第二条路径后，首次省略路径的读取就应报告歧义。
+    """
+    sim, bias, first_pair = make_sim(PairCV(), fixture_config('cvonly'), r0=1.1)
+    first = sim.ensemble.force_evaluator
+    second_pair = HarmonicPair(r0=1.35)
+    registry = ForceRegistry({FORCES: second_pair})
+    second = BiasedForceEvaluator(ForceEvaluator(registry), bias)
+    sim.ensemble.op_list = [
+        (MomentumOp(first), .25), (MomentumOp(second), .25), (PositionOp(), 1.),
+        (MomentumOp(second), .25), (MomentumOp(first), .25),
+    ]
+    read = sim.get_potential_energy if prop == POTENTIAL_ENERGY else sim.get_virial
+    if step:
+        sim.run(1)
+        cp.testing.assert_array_equal(read(), read(route=first))
+
+    registry.register(prop, second_pair)
+    if step:
+        sim.invalidate_caches()
+    else:
+        sim.initialize()
+
+    runtime = bias.runtime
+    history = {key: value.clone() for key, value in runtime.state.items()}
+    with pytest.raises(ValueError, match='Ambiguous'):
+        read()
+    assert not first_pair.results and not second_pair.results
+    # CV-only monitoring leaves each physical contribution unchanged.
+    cp.testing.assert_array_equal(read(route=first), first_pair.results[prop])
+    cp.testing.assert_array_equal(read(route=second), second_pair.results[prop])
+    with pytest.raises(ValueError, match='Ambiguous'):
+        read()
+    assert sim.step_count == runtime.last_step == step
+    assert runtime.model_calls == runtime.revision == step + 1
+    torch.testing.assert_close(runtime.state, history, rtol=0, atol=0)
+
+
+def test_prepared_read_rejects_changed_physical_route():
+    sim, bias, _ = make_sim(PairCV(), fixture_config('cvonly'))
+    sim.prepare()
+    replacement = HarmonicPair(r0=1.35)
+    sim.ensemble.force_evaluator.base.registry.register(POTENTIAL_ENERGY, replacement)
+    with pytest.raises(RuntimeError, match='prepare'):
+        sim.get_potential_energy()
+    assert not replacement.results
+    assert bias.runtime.model_calls == bias.runtime.revision == 1
+
+
 def test_legacy_composition_respects_custom_no_cache_policy():
-    from pydyn.bias import BiasedForceEvaluator
-    from pydyn.forces import ForceEvaluator
     class Uncached(PositionHarmonic):
         def cache_matches(self, state, context):
             return False

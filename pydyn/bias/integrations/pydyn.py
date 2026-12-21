@@ -400,8 +400,6 @@ class _RoutedForceModel(ForceModel):
 
     def validate_result_read(self, sim, properties):
         validate_result_read(self.evaluator, sim, properties)
-        for model, props in self.evaluator.registry.group_by_model(properties).items():
-            validate_result_read(model, sim, props)
 
     def _refresh_routing(self):
         # The legacy registry is mutable outside prepared execution. Its
@@ -490,6 +488,26 @@ class BiasedForceEvaluator(ForceEvaluator):
 
         # Describe the live composite and explicit routes through the base API.
         return evaluator_identity(ForceEvaluator(self.registry))
+
+    def _validate_result_properties(self, properties):
+        """Probe current routes without refreshing caches or evaluating a model."""
+        model = self.registry.default_model
+        if type(model) is not LinearCombinationForceModel:
+            return self.validate_properties(properties)
+        physical = model.components.get("physical")
+        if type(physical) is not _RoutedForceModel or physical.evaluator is not self.base:
+            return self.validate_properties(properties)
+
+        for prop in properties:
+            if prop in self.registry._providers:
+                continue
+            self.base.registry.validate_properties((prop,))
+            for child in model.components.values():
+                if child is physical:
+                    continue
+                declared = ForceRegistry._declared_properties(child)
+                if declared is not None and prop not in declared:
+                    raise ValueError(f"Unsupported combination property {prop!r}")
 
     def _compute(self, state, context, properties, *, fresh):
         model = self.registry.default_model

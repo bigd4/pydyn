@@ -10,6 +10,8 @@ from .properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 
 def validate_result_read(provider, sim, properties):
     """Check history owners before evaluating any part of a public read."""
+    from .evaluator import ForceEvaluator
+
     check = getattr(provider, "validate_result_read", None)
     if callable(check):
         check(sim, properties)
@@ -18,6 +20,12 @@ def validate_result_read(provider, sim, properties):
           or any(provider is hook for hook in sim.hooks)):
         raise TypeError(f"{type(provider).__name__} needs validate_result_read() "
                         "to read results without changing model history")
+
+    # An evaluator can itself be a component. Its own history check does
+    # not authorize the providers selected by the current property routes.
+    if isinstance(provider, ForceEvaluator):
+        for model, requested in provider.registry.group_by_model(properties).items():
+            validate_result_read(model, sim, requested)
 
 
 def validate_provider_neighbors(provider, properties, *, state):

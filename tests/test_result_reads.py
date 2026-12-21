@@ -141,22 +141,60 @@ def test_custom_python_reads_on_nonblocking_stream(mock_state, mock_context):
     stream.synchronize()
 
 
-def test_history_read_refused_before_reference_binding(mock_state, mock_context):
+@pytest.mark.parametrize("nested", [False, True], ids=["model", "evaluator"])
+def test_history_read_refused_before_reference_binding(mock_state, mock_context, nested):
     """Probing before a run must not pin a restraint to an earlier frame.
     启动前读取快照不能让约束提前绑定到旧构型。
     """
-    restraint = InitialFrameRestraint()
-    base = HarmonicModel()
-    mixed = LinearCombinationForceModel({"base": base, "restraint": restraint})
-    sim = Simulation(mock_state, mock_context, .001, [], VelocityVerlet(ForceEvaluator.from_model(mixed)))
-    sim.initialize()
+    def make():
+        base = HarmonicModel()
+        restraint = InitialFrameRestraint()
+        correction = ForceEvaluator.from_model(restraint) if nested else restraint
+        mixed = LinearCombinationForceModel({"base": base, "restraint": correction})
+        sim = Simulation(mock_state.copy(), mock_context, .001, [],
+                         VelocityVerlet(ForceEvaluator.from_model(mixed)))
+        sim.initialize()
+        return sim, base, restraint
+
+    sim, base, restraint = make()
+    quiet, _, _ = make()
     with pytest.raises(TypeError, match="validate_result_read"):
         sim.get_forces()
     assert not base.calls and restraint.reference is None
-    sim.state.local.r[1, 0] += .125
-    initial = sim.state.local.r.copy()
+    for current in (sim, quiet):
+        current.state.local.r[1, 0] += .125
+        current.invalidate_caches()
+    edited = sim.state.local.r.copy()
     sim.step()
-    cp.testing.assert_array_equal(restraint.reference, initial)
+    quiet.step()
+    cp.testing.assert_array_equal(restraint.reference, edited)
+    cp.testing.assert_array_equal(sim.state.local.r, quiet.state.local.r)
+    cp.testing.assert_array_equal(sim.state.local.p, quiet.state.local.p)
+
+
+@pytest.mark.parametrize("retain_energy", [False, True])
+def test_nested_read_checks_only_requested_properties(mock_state, mock_context, retain_energy):
+    """Even a zero-weight component evaluates its retained energy on a force read.
+    读取力时，零权重分量也会计算要求保留的势能。
+    """
+    base, spring = HarmonicModel(), HarmonicModel(2.)
+    restraint = InitialFrameRestraint()
+    routed = ForceEvaluator.from_model(spring)
+    routed.registry.register(POTENTIAL_ENERGY, restraint)
+    mixed = LinearCombinationForceModel(
+        {"base": base, "probe": routed}, {"base": 1., "probe": 0.},
+        retain_component_energy=retain_energy,
+    )
+    sim = Simulation(mock_state, mock_context, .001, [],
+                     VelocityVerlet(ForceEvaluator.from_model(mixed)))
+    sim.initialize()
+    read = sim.get_forces if retain_energy else sim.get_potential_energy
+    with pytest.raises(TypeError, match="validate_result_read"):
+        read()
+    assert not base.calls and not spring.calls and restraint.reference is None
+    if not retain_energy:
+        cp.testing.assert_array_equal(sim.get_forces(component="probe"), -2 * sim.state.local.r)
+        assert restraint.reference is None
 
 
 def test_read_requires_a_committed_boundary(mock_state, mock_context):
