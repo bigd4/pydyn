@@ -6,10 +6,11 @@ import torch
 from pydyn.bias import BiasedForceEvaluator
 from pydyn.dynamics import VelocityVerlet
 from pydyn.dynamics.ensembles.base import MomentumOp, PositionOp
-from pydyn.forces import ForceEvaluator, ForceModel, ForceRegistry
+from pydyn.forces import ForceEvaluator, ForceModel, ForceRegistry, LinearCombinationForceModel
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+from tests.test_provider_identity import HarmonicModel
 from .engine import HarmonicPair, make_sim
-from .models import PairCV, fixture_config
+from .models import PairCV, PairMetaD, fixture_config
 
 
 class PositionHarmonic(ForceModel):
@@ -128,6 +129,89 @@ def test_prepare_includes_late_energy_route():
     assert bias.runtime.model_calls == bias.runtime.revision == 2
 
 
+def _metad_with_optional_energy():
+    sim, bias, _ = make_sim(PairMetaD(), fixture_config('metad'))
+    force = HarmonicModel()
+    correction = HarmonicModel(2., offset=2.)
+    correction.implemented_properties = (FORCES,)
+    # The weighted springs give the same force and shift the energy by 0.5 eV.
+    group = LinearCombinationForceModel({'spring': correction})
+    diagnostic = LinearCombinationForceModel(
+        {'base': HarmonicModel(.5), 'correction': group}, {'base': 1., 'correction': .25},
+    )
+    base = ForceEvaluator(ForceRegistry({FORCES: force}, default_model=diagnostic))
+    sim.ensemble = VelocityVerlet(BiasedForceEvaluator(base, bias))
+    return sim, bias.runtime, force, correction
+
+
+@pytest.mark.parametrize('mode', ['unprepared', 'prepared', 'reprepared'])
+@pytest.mark.parametrize('callback', [False, True], ids=['between-steps', 'after-commit'])
+def test_first_optional_energy_read_preserves_verlet(mode, callback):
+    """Enable diagnostics after warmup and keep stepping across deposition.
+    热身后开启诊断，首次读取势能不能打断沉积和续跑。
+    """
+    sim, runtime, _, correction = _metad_with_optional_energy()
+    seen = []
+
+    def record(current):
+        total = current.get_potential_energy()
+        step = current.step_count
+        assert runtime.last_step == step
+        assert runtime.model_calls == runtime.revision == step + 1
+        assert runtime.state['saved_cv_nums'].item() == step // 2
+        expected = .5 * cp.sum(current.state.local.r ** 2) + .5
+        cp.testing.assert_allclose(total, expected + runtime.current['bias'].item(),
+                                   rtol=0, atol=1e-10)
+        seen.append(step)
+
+    if callback:
+        sim.attach(record, interval=2)
+    if mode != 'unprepared':
+        sim.prepare()
+    sim.step()
+    correction.implemented_properties = (FORCES, POTENTIAL_ENERGY)
+    sim.invalidate_caches()
+    if mode == 'reprepared':
+        sim.prepare()
+    if not callback:
+        record(sim)
+    sim.step()
+    assert seen == [2 if callback else 1]
+    assert correction.calls == [(POTENTIAL_ENERGY,)]
+
+    correction.implemented_properties = (FORCES,)
+    sim.invalidate_caches()
+    with pytest.raises(ValueError, match='potential_energy'):
+        sim.get_potential_energy(route=sim.ensemble.force_evaluator)
+    assert correction.calls == [(POTENTIAL_ENERGY,)]
+    sim.step()
+
+    correction.implemented_properties = (FORCES, POTENTIAL_ENERGY)
+    sim.invalidate_caches()
+    assert runtime.current['bias'].item() > 0
+    record(sim)
+    cp.testing.assert_allclose(sim.get_potential_energy(component='physical'),
+                               .5 * cp.sum(sim.state.local.r ** 2) + .5, rtol=0, atol=1e-10)
+    assert sim.step_count == runtime.last_step == 3
+    assert runtime.model_calls == runtime.revision == 4
+
+
+def test_momentum_notification_preserves_cached_physical_force():
+    """Rescaling momenta does not change the force for the next first kick.
+    仅缩放动量不应让下一步第一次动量更新重新计算物理力。
+    """
+    sim, runtime, force, correction = _metad_with_optional_energy()
+    sim.prepare()
+    sim.step()
+    assert force.calls == [(FORCES,)] * 2
+    sim.state.local.p *= .95
+    sim.invalidate_caches({'local.p'})
+    sim.step()
+    assert force.calls == [(FORCES,)] * 3
+    assert not correction.calls
+    assert runtime.model_calls == runtime.revision == 3
+
+
 def test_bias_read_checks_history_only_on_selected_physical_route():
     """An energy-only diagnostic must not choose a restraint's reference frame.
     仅读取势能不能让约束提前绑定参考构型。
@@ -147,13 +231,27 @@ def test_bias_read_checks_history_only_on_selected_physical_route():
 
 def test_prepared_read_rejects_changed_physical_route():
     sim, bias, _ = make_sim(PairCV(), fixture_config('cvonly'))
+    registry = sim.ensemble.force_evaluator.base.registry
+    registry.default_model = HarmonicModel()
+    registry.register(POTENTIAL_ENERGY, HarmonicModel(offset=1.))
     sim.prepare()
-    replacement = HarmonicPair(r0=1.35)
-    sim.ensemble.force_evaluator.base.registry.register(POTENTIAL_ENERGY, replacement)
+    first = sim.get_potential_energy()
+    replacement = HarmonicModel(offset=2.)
+    registry.register(POTENTIAL_ENERGY, replacement)
+    sim.invalidate_caches()
     with pytest.raises(RuntimeError, match='prepare'):
         sim.get_potential_energy()
-    assert not replacement.results
+    with pytest.raises(RuntimeError, match='prepare'):
+        sim.step()
+    assert not replacement.calls
+    assert sim.step_count == bias.runtime.last_step == 0
     assert bias.runtime.model_calls == bias.runtime.revision == 1
+    sim.prepare()
+    cp.testing.assert_array_equal(sim.get_potential_energy(), first + 1.)
+    assert replacement.calls == [(POTENTIAL_ENERGY,)]
+    sim.step()
+    assert sim.step_count == bias.runtime.last_step == 1
+    assert bias.runtime.model_calls == bias.runtime.revision == 2
 
 
 def test_legacy_composition_respects_custom_no_cache_policy():

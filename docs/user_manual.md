@@ -47,9 +47,10 @@ requested property, including zero-weight terms. Use
 `sim.get_forces(component="bias")` to read a direct component without its
 outer weight. If that component is a combination, its own weights still apply.
 All three getters accept both keywords.
-If a Python component changes its declared outputs between steps, call
-`sim.invalidate_caches()` before reading. The getters use the current
-outputs of every component, including those in nested groups.
+After switching optional Python outputs between steps, call
+`sim.invalidate_caches()` before reading or continuing. When only these
+outputs change and the same models still supply the required properties,
+the prepared plan remains usable, including after a read in a callback.
 
 `BiasedForceEvaluator(base, bias)` uses the physical evaluator's current
 property routes. After changing a prepared route, including one on `base`,

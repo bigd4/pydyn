@@ -8,6 +8,13 @@ from .base import ForceModel
 from .properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 
 
+def refresh_force_properties(provider):
+    """Resolve derived declarations at configuration boundaries, without evaluation."""
+    refresh = getattr(provider, "_refresh_force_properties", None)
+    if refresh is not None:
+        refresh()
+
+
 def validate_result_read(provider, sim, properties):
     """Check history owners before evaluating any part of a public read."""
     from .evaluator import ForceEvaluator

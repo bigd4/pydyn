@@ -16,6 +16,7 @@ from .evaluator import _reject_nested_evaluator
 from ._validation import (
     declared_properties,
     evaluate_provider,
+    refresh_force_properties,
     validate_physical_packet,
     validate_provider_neighbors,
     validate_result_read,
@@ -81,12 +82,23 @@ class LinearCombinationForceModel(ForceModel):
         self._components = MappingProxyType(ordered)
         self._weights = MappingProxyType(fixed_weights)
         self._retain_component_energy = retain_component_energy
-        self.implemented_properties = self._common_properties()
-        if not self.implemented_properties:
-            raise ValueError("components have no common supported physical properties")
         self._evaluating = False
         self._providers = tuple(ordered.values())
         self._component_results = {}
+        self._refresh_force_properties()
+        if not self.implemented_properties:
+            if retain_component_energy:
+                raise ValueError("all components must be able to retain potential energy")
+            raise ValueError("components have no common supported physical properties")
+
+    def _refresh_force_properties(self):
+        for provider in self._providers:
+            refresh_force_properties(provider)
+        self._bind_components()
+
+    def _bind_components(self):
+        """Combine current direct declarations, without walking nested groups."""
+        self.implemented_properties = self._common_properties()
         self.cache_state_fields = self._merge_dependencies("cache_state_fields")
         self.cache_context_fields = self._merge_dependencies("cache_context_fields")
         self.geometry_only = all(getattr(provider, "geometry_only", False)
@@ -147,12 +159,12 @@ class LinearCombinationForceModel(ForceModel):
 
     def _common_properties(self):
         available = set(_PROPERTIES)
-        for name, provider in self.components.items():
+        for provider in self._providers:
             declared = declared_properties(provider)
             if declared is not None:
                 available.intersection_update(declared)
                 if self.retain_component_energy and POTENTIAL_ENERGY not in declared:
-                    raise ValueError(f"component {name!r} cannot retain potential energy")
+                    return []
         return [prop for prop in _PROPERTIES if prop in available]
 
     def _validate_result_properties(self, properties):
@@ -171,11 +183,6 @@ class LinearCombinationForceModel(ForceModel):
         requested = self._component_properties(properties)
         for provider in self._unique_components():
             validate_result_read(provider, sim, requested)
-        # A Python model can change its declared outputs between steps.
-        # Refresh selected groups inside out, before ordinary registry checks.
-        current = self._common_properties()
-        if current != self.implemented_properties:
-            self.implemented_properties = current
 
     def validate_neighbor_binding(self, properties, *, state=None):
         """All children contribute, including those with zero weight."""
@@ -418,7 +425,8 @@ class LinearCombinationForceModel(ForceModel):
 # Definition-time identities used by optional exact-class execution adapters.
 _EXECUTION_ORIGINALS = {name: getattr(LinearCombinationForceModel, name) for name in
     ('compute', 'compute_fresh', '_compute', 'need_compute', 'cache_parameter_key',
-     'validate_neighbor_binding', '_component_properties',
+     'validate_neighbor_binding', '_component_properties', '_common_properties',
+     '_bind_components', '_refresh_force_properties',
      'invalidate_results', 'invalidate_components', 'begin_batch', 'end_batch',
      '_notify', '_unique_components', '_discard_provider')}
 

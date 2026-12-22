@@ -86,17 +86,18 @@ def test_split_routes_check_combination_and_outer_mapping(mock_state, mock_conte
     assert not base.calls and not delta.calls
 
 
+class ReportingSpring(HarmonicModel):
+    report_energy = False
+
+    @property
+    def implemented_properties(self):
+        return (FORCES, POTENTIAL_ENERGY) if self.report_energy else (FORCES,)
+
+
 def test_split_reads_follow_current_component_outputs(mock_state, mock_context):
     """Enable and disable energy reporting in a nested correction between steps.
     在完整步之间开启和关闭嵌套修正项的势能输出。
     """
-    class ReportingSpring(HarmonicModel):
-        report_energy = False
-
-        @property
-        def implemented_properties(self):
-            return (FORCES, POTENTIAL_ENERGY) if self.report_energy else (FORCES,)
-
     first = ForceEvaluator.from_model(HarmonicModel())
     delta = ReportingSpring(2.)
     group = LinearCombinationForceModel({"spring": delta})
@@ -124,6 +125,52 @@ def test_split_reads_follow_current_component_outputs(mock_state, mock_context):
     with pytest.raises(ValueError, match="potential_energy"):
         sim.get_potential_energy(route=second)
     assert len(delta.calls) == calls
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_first_evaluation_uses_current_group_outputs(mock_state, mock_context, replace):
+    """Configure reporting after assembly, before initialization or registration.
+    组合完成后，在初始化或替换注册模型之前开启势能输出。
+    """
+    spring = ReportingSpring(2.)
+    group = LinearCombinationForceModel({"spring": spring})
+    evaluator = ForceEvaluator.from_model(HarmonicModel() if replace else group)
+    sim = Simulation(mock_state, mock_context, .001, [], VelocityVerlet(evaluator))
+    if replace:
+        sim.initialize()
+        spring.report_energy = True
+        evaluator.registry.default_model = group
+    else:
+        spring.report_energy = True
+        sim.prepare()
+    assert not spring.calls
+    for compute in (evaluator.compute, evaluator.compute_fresh):
+        value = compute(sim.state, sim.conditions, [POTENTIAL_ENERGY])
+        cp.testing.assert_array_equal(value[POTENTIAL_ENERGY], cp.sum(sim.state.local.r ** 2))
+    assert spring.calls == [(POTENTIAL_ENERGY,)] * 2
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_retained_energy_required_before_any_kick(mock_state, mock_context, initialized):
+    """Turning off a retained energy invalidates even a zero-weight term.
+    保留分量能量时，零权重项也不能关闭势能输出。
+    """
+    spring = ReportingSpring()
+    spring.report_energy = True
+    group = LinearCombinationForceModel({"spring": spring}, retain_component_energy=True)
+    total = LinearCombinationForceModel(
+        {"base": HarmonicModel(), "delta": group}, {"base": 1., "delta": 0.},
+    )
+    evaluator = ForceEvaluator(ForceRegistry({FORCES: total}))
+    sim = Simulation(mock_state, mock_context, .001, [], VelocityVerlet(evaluator))
+    if initialized:
+        sim.initialize()
+    momentum = sim.state.local.p.copy()
+    spring.report_energy = False
+    with pytest.raises(ValueError, match="potential_energy"):
+        sim.invalidate_caches() if initialized else sim.step()
+    cp.testing.assert_array_equal(sim.state.local.p, momentum)
+    assert not spring.calls and not total.components["base"].calls
 
 
 def test_prepared_reads_freeze_outer_route(mock_state, mock_context):

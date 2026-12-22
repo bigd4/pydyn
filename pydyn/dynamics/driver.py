@@ -236,6 +236,18 @@ class Simulation(CheckpointDriver):
             if properties and evaluator is not None:
                 yield evaluator, properties
 
+    def _prepare_force_routes(self):
+        """Resolve current model declarations before validating actual operator requests."""
+        for evaluator in self.force_evaluators():
+            prepare = getattr(evaluator, "_prepare_force_routes", None)
+            if prepare is not None:
+                prepare()
+        for evaluator, properties in self._force_requests():
+            # Explicit routes select the model, but all terms of a sum
+            # must still support the request and any retained energy.
+            validate = getattr(evaluator, "_validate_result_properties", evaluator.validate_properties)
+            validate(properties)
+
     def _validate_neighbor_bindings(self):
         """Check metadata before a thermostat or another operator can write."""
         requests = {}
@@ -291,6 +303,7 @@ class Simulation(CheckpointDriver):
         if self._initialized:
             return
 
+        self._prepare_force_routes()
         self._validate_neighbor_bindings()
         self._validate_mtk_entry()
         if self.hooks:
@@ -333,9 +346,6 @@ class Simulation(CheckpointDriver):
 
             if hasattr(self.ensemble, "validate_state"):
                 self.ensemble.validate_state(self.state)
-
-            for evaluator, properties in self._force_requests():
-                evaluator.validate_properties(properties)
 
             writes_started = True
             self._initialize_components(conditions)
@@ -411,6 +421,7 @@ class Simulation(CheckpointDriver):
             raise ValueError("backend must be auto, device or checked")
         start = time.perf_counter()
         if optimize and self._initialized:
+            self._prepare_force_routes()
             self._validate_neighbor_bindings()
         self._clear_execution_plan()
         if not optimize:
@@ -636,6 +647,10 @@ class Simulation(CheckpointDriver):
             invalidate = getattr(evaluator, "invalidate", None)
             if callable(invalidate):
                 invalidate(fields, state=self.state, context=self.conditions)
+        # A public full notification can also change optional Python outputs.
+        # Internal step updates and resident publication only discard results.
+        if fields is None and self._initialized and (not self._checkpoint_busy or self._observing):
+            self._prepare_force_routes()
 
     def run(self, nsteps: int) -> None:
         """Run the simulation for a specified number of steps.

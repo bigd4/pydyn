@@ -216,10 +216,6 @@ class ExecutionPlan:
         self.buffer_bytes = 0
         self.device_executors = []
         self.sim = sim
-        for evaluator in sim.force_evaluators():
-            prepare_routes = getattr(evaluator, "_prepare_force_routes", None)
-            if prepare_routes is not None:
-                prepare_routes()
         self.expected = signature(sim)
         self.generic = getattr_static(sim.ensemble, "step", None) is not _ORIGINAL_STEP
         self.nodes = []

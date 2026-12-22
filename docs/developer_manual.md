@@ -577,15 +577,19 @@ registry of each operator's evaluator. Explicit property mappings take
 precedence. Force models can form nested combinations. `ForceEvaluator`
 instances cannot serve as components or registry models. Intersect declared
 properties recursively across all components, including zero-weight terms.
-During a public read, refresh the selected groups' declarations from the
-leaves up before the registry validates the request. This keeps the
-selection and evaluation in agreement when a Python model changes its
-outputs between steps. Ordinary integration needs no additional traversal.
+Resolve these declarations from the leaves up on registration, before
+initialization and plan capture, and on external full invalidation. Probing
+read candidates and checking history never changes the declarations.
+Ordinary integration needs no additional traversal.
 
 The `BiasedForceEvaluator(base, bias)` adapter follows the physical
 evaluator's current property routes. Refresh its dependencies before
 freezing the plan. Changes to prepared routes, including those on `base`,
-require preparation again.
+require preparation again. If explicit mappings and a distinct default
+allow the physical provider set to vary with optional outputs, keep the
+original requests for this evaluator/model pair. Omit its variable input
+fields from the plan signature. Preserve write barriers for other requests
+and the actual input fields for cache invalidation.
 
 Check neighbor bindings for the selected property and call
 `ForceEvaluator.compute` with the published conditions. Copy the validated
