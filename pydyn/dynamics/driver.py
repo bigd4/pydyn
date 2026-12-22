@@ -243,10 +243,11 @@ class Simulation(CheckpointDriver):
             if prepare is not None:
                 prepare()
         for evaluator, properties in self._force_requests():
-            # Explicit routes select the model, but all terms of a sum
-            # must still support the request and any retained energy.
-            validate = getattr(evaluator, "_validate_result_properties", evaluator.validate_properties)
-            validate(properties)
+            # Check derived groups (including retained energy) before writes.
+            # Initial validation of other properties follows extension setup.
+            probe = getattr(evaluator, "_validate_result_properties", None)
+            if probe is not None:
+                probe(properties, groups_only=not self._initialized)
 
     def _validate_neighbor_bindings(self):
         """Check metadata before a thermostat or another operator can write."""
@@ -346,6 +347,9 @@ class Simulation(CheckpointDriver):
 
             if hasattr(self.ensemble, "validate_state"):
                 self.ensemble.validate_state(self.state)
+
+            for evaluator, properties in self._force_requests():
+                evaluator.validate_properties(properties)
 
             writes_started = True
             self._initialize_components(conditions)

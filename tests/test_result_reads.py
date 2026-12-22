@@ -2,7 +2,7 @@
 import cupy as cp
 import pytest
 
-from pydyn.dynamics import Simulation, VelocityVerlet
+from pydyn.dynamics import MaxwellBoltzmannDistribution, Simulation, VelocityVerlet
 from pydyn.dynamics.ensembles.base import Ensemble, MomentumOp, PositionOp
 from pydyn.forces import (
     FORCES, POTENTIAL_ENERGY, VIRIAL, ForceEvaluator, ForceRegistry, LinearCombinationForceModel,
@@ -162,13 +162,17 @@ def test_retained_energy_required_before_any_kick(mock_state, mock_context, init
         {"base": HarmonicModel(), "delta": group}, {"base": 1., "delta": 0.},
     )
     evaluator = ForceEvaluator(ForceRegistry({FORCES: total}))
-    sim = Simulation(mock_state, mock_context, .001, [], VelocityVerlet(evaluator))
+    sim = Simulation(mock_state, mock_context, .001, [MaxwellBoltzmannDistribution()],
+                     VelocityVerlet(evaluator))
     if initialized:
         sim.initialize()
     momentum = sim.state.local.p.copy()
     spring.report_energy = False
     with pytest.raises(ValueError, match="potential_energy"):
-        sim.invalidate_caches() if initialized else sim.step()
+        if initialized:
+            sim.invalidate_caches()
+        else:
+            sim.step()
     cp.testing.assert_array_equal(sim.state.local.p, momentum)
     assert not spring.calls and not total.components["base"].calls
 

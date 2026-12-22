@@ -145,14 +145,14 @@ class ForceEvaluator:
         for model in self.providers():
             refresh_force_properties(model)
 
-    def _validate_result_properties(self, properties):
-        """Probe a diagnostic candidate without evaluating or updating it."""
+    def _validate_result_properties(self, properties, *, groups_only=False):
+        """Probe provider declarations without evaluating or updating them."""
         for model, requested in self.registry.group_by_model(properties).items():
             probe = getattr(model, "_validate_result_properties", None)
-            if probe is None:
-                self.validate_properties(requested)
-            else:
+            if probe is not None:
                 probe(requested)
+            elif not groups_only:
+                self.validate_properties(requested)
 
     def validate_neighbor_binding(self, properties: Iterable[str], *, state=None) -> None:
         """Check just the providers selected by ordinary property routing."""
