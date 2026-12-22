@@ -89,9 +89,46 @@ def test_split_routes_check_combination_and_outer_mapping(mock_state, mock_conte
 class ReportingSpring(HarmonicModel):
     report_energy = False
 
+    def checkpoint_identity(self):
+        return dict(stiffness=self.stiffness, offset=self.offset, report_energy=self.report_energy)
+
     @property
     def implemented_properties(self):
         return (FORCES, POTENTIAL_ENERGY) if self.report_energy else (FORCES,)
+
+
+def test_restart_with_outputs_enabled_after_assembly(tmp_path, mock_state, mock_context):
+    """The same factory must bind the same nested outputs on startup and restore.
+    组合后开启输出，首次运行和恢复必须识别相同的嵌套分量。
+    """
+    def make(enabled):
+        spring = ReportingSpring(2.)
+        inner = LinearCombinationForceModel({"spring": spring})
+        route = ForceEvaluator.from_model(LinearCombinationForceModel({"group": inner}))
+        spring.report_energy = enabled
+        sim = Simulation(mock_state.copy(), mock_context, .001, [], VelocityVerlet(route))
+        return sim, spring
+
+    path = tmp_path / "spring.npz"
+    control, _ = make(True)
+    control.step()
+    control.save_checkpoint(path)
+    control.step()
+
+    different, spring = make(False)
+    with pytest.raises(ValueError, match="Checkpoint mismatch"):
+        different.restore_checkpoint(path)
+    assert not spring.calls and different.step_count == 0
+    cp.testing.assert_array_equal(different.state.local.r, mock_state.local.r)
+
+    restored, spring = make(True)
+    restored.restore_checkpoint(path)
+    assert not spring.calls
+    cp.testing.assert_array_equal(restored.get_potential_energy(component="group"),
+                                  cp.sum(restored.state.local.r ** 2))
+    restored.step()
+    cp.testing.assert_array_equal(restored.state.local.r, control.state.local.r)
+    cp.testing.assert_array_equal(restored.state.local.p, control.state.local.p)
 
 
 def test_split_reads_follow_current_component_outputs(mock_state, mock_context):

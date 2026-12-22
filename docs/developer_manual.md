@@ -578,8 +578,9 @@ precedence. Force models can form nested combinations. `ForceEvaluator`
 instances cannot serve as components or registry models. Intersect declared
 properties recursively across all components, including zero-weight terms.
 Resolve these declarations from the leaves up on registration, before
-initialization and plan capture, and on external full invalidation. Probing
-read candidates and checking history never changes the declarations.
+initialization and plan capture, and on external full invalidation. Restore
+resolves them before matching checkpoint identities without replaying startup.
+Probing read candidates and checking history never changes the declarations.
 Ordinary integration needs no additional traversal.
 
 The `BiasedForceEvaluator(base, bias)` adapter follows the physical
