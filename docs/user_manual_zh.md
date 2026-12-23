@@ -62,6 +62,10 @@ device 路径需要可选原生扩展、匹配的 CUDA/Torch 构建、受支持�
 
 算子可各自持有不同的力 evaluator，系综不必统一持有 evaluator。hybrid device 执行保留各算子的路由。完整 resident 执行目前要求恰好一个不同的算子 evaluator；没有或存在多个 evaluator 时，准备报告会明确说明 resident 的回退原因，并继续尝试受支持的 hybrid/Python 路径。
 
+覆盖 `SimulationContext.resolve` 时，`prepare(backend="device")` 会报告
+`fallback`。Python 调度使用每步解析出的约束和自由度，因此可以将
+`RemoveCOMMomentum` 等投影操作延迟到后续步骤。
+
 `sim.attach(callback, interval=100)` 在总完成步数 100、200 等调用 `callback(sim)`，不会在第 0 步自动调用。普通、prepared 和 resident 路径使用相同的注册顺序。应在 prepare 前注册回调，修改注册后重新 prepare。受支持的显式间隔允许 resident 路径运行到下一次回调边界。
 
 ## 显式运行前准备（实验功能）

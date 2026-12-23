@@ -38,7 +38,10 @@ eager 权重。检查缓存复用、原位坐标更新、`publish_fresh_cache`�
 
 ## Prepared 与 resident 执行约定
 
-device 准备按 `op_list` 收集并按身份去重 evaluator。可选的系综字段仅补充兼容性检查与不透明边界失效，不决定 resident 力路由。hybrid 力请求继续使用各算子自己的 evaluator。resident 降低和绑定要求恰好一个算子 evaluator；缺失或多个路由时，在分配之前返回明确的回退原因，hybrid 报告也保留 resident 的拒绝原因。prepared 签名同时冻结可选的兼容路由。
+device 准备按首次使用顺序从执行计划收集算子的 evaluator，并按身份去重。
+可选的系综 evaluator 只参与签名检查、兼容性检查和不透明边界的失效操作。
+resident 执行要求恰好一个算子 evaluator。缺失或存在多条路由时，
+在分配前给出原因，hybrid 报告也保留该原因。
 
 `pydyn.dynamics._execution` 将算子结构和路由冻结在实例专属计划中。公共 run、直接 step 入口及不透明回调之后重新验证结构；数值数组与热力学目标保持实时读取。生成调用序列仅绑定内部数值名称，保留力请求作用域、算子顺序、几何通知和异常退出。原生 pointwise 降低只接受不可变的受支持程序，不编译任意用户源码。未知算子形成显式 Python 边界，在确认游标继续前完整失效并验证 provider；部分步骤失败后锁定轨迹。
 
@@ -1428,7 +1431,17 @@ PyDyn 全量套件通过子进程调用前者。先初始化 workspace，再运�
 | `TSPINNoseHooverChainThermostatOp` | TSPINNVT (hybrid) | 活动域／链校验 |
 | `SIBSpinOp` | SpinLLG/SpinNVT/SpinNPT (hybrid) | 一次 RNG、两次磁力请求、独立预测态 |
 
-`_hybrid_execution` 按实际 `op_list` 顺序绑定数值图，再由连续执行器共用的指令游标提交节点，直到遇到 Python 边界。边界记录包含原算子索引、属性请求及真实态／预测态。Python 在原属性规划作用域内调用受检查提供者接口，导入允许的数组替换、检查冻结结构后确认边界。失败锁定游标和轨迹，不重放参考路径。传播结束后驱动依次执行更新器、提交历史、发布进度并通知观察器。未知算子、方法覆盖及自定义 ensemble.step 保留原实现。
+`_hybrid_execution` 将每个节点绑定到 `plan.program` 的对应条目，沿用该条目的
+时间系数、evaluator 和几何通知，并复用编译时选定的逐原子表达式。没有局部
+Python 算子时直接复用已规划的请求。否则，共用规划器再次扫描相同的读写声明，
+遇到每个 Python 算子都停止前瞻，即使它声明了 `read_then_write`。混合执行
+会预先绑定约束，Berendsen 图还会捕获粒子自由度，因此覆盖
+`SimulationContext.resolve` 时保留 Python 调度。
+
+共用指令游标在每个 Python 边界暂停。边界记录给出来源索引、属性和真实态或预测态。
+Python 在规划的作用域内发起受检请求，校验结构并导入允许的数组替换后才确认边界。
+失败时锁定游标和轨迹，禁止重放。传播结束后，驱动依次执行更新器、提交历史、
+发布进度并通知观察器。未知算子、方法覆盖及自定义 `ensemble.step` 保留原实现。
 
 Canonical spin 的活动掩码和活动自由度被冻结，修改后须重新准备；自旋坐标、动量以及受检查的正有限惯量仍是运行时输入。活动行保留原升序，非活动行不变，每个恒温链子步重新执行原动能归约。SIB 保留原分量公式、一次 `cupy.random.randn(N, 3)`，两次磁力求值复用同一份噪声；预测态采用独立 `State.copy()`，不替换成另一种归一化公式。捕获的前因子、噪声及预测缓冲区始终由执行器持有。保存的裸常驻数组是实时视图，保留历史必须复制。
 

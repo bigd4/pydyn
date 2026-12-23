@@ -1,4 +1,5 @@
 """Device execution follows operator routes without an ensemble force owner."""
+from dataclasses import replace
 from operator import attrgetter
 import cupy as cp
 import pytest
@@ -6,7 +7,7 @@ import pytest
 from pydyn.dynamics.ensembles.base import MomentumOp, PositionOp, Operator
 from pydyn.dynamics.compiler.npt import lower_program
 from pydyn.dynamics._resident_execution import native_support
-from pydyn.forces import ForceEvaluator, ForceRegistry
+from pydyn.forces import ForceEvaluator
 from tests.test_force_cache import CountingForceModel
 from tests.test_prepared_execution import make
 from tests.test_native_chains import native
@@ -67,7 +68,6 @@ def test_operator_owned_routes_match_ordinary_execution(native, count):
 @pytest.mark.parametrize('adapter_index', [0, 1])
 def test_hybrid_checks_each_operator_adapter(monkeypatch, adapter_index):
     from pydyn.dynamics import _execution_adapters as adapters
-    from pydyn.dynamics._hybrid_execution import supported
     monkeypatch.setattr(adapters, '_evaluators', {})
     monkeypatch.setattr(adapters, '_hooks', {})
     class OptionalEvaluator(ForceEvaluator):
@@ -80,9 +80,6 @@ def test_hybrid_checks_each_operator_adapter(monkeypatch, adapter_index):
     sim, _, evaluators = routed_simulation(2)
     optional = OptionalEvaluator(evaluators[adapter_index].registry)
     sim.ensemble.op_list[adapter_index * 2][0].force_evaluator = optional
-    sim.initialize()
-    reason = supported(sim)
-    assert reason is not None and 'Optional force integrations' in reason
     report = sim.prepare(backend='device')
     assert report['execution_type'] == 'fallback'
     assert any('Optional force integrations' in entry for entry in report['fallbacks'])
@@ -99,6 +96,8 @@ def test_device_freezes_compatibility_evaluator_route(native):
 
 
 def test_opaque_boundary_invalidates_all_unique_routes(native, monkeypatch):
+    from pydyn.constants import Constants
+
     sim, _, evaluators = routed_simulation(2)
     compatibility = ForceEvaluator.from_model(CountingForceModel())
     sim.ensemble.force_evaluator = compatibility
@@ -109,15 +108,93 @@ def test_opaque_boundary_invalidates_all_unique_routes(native, monkeypatch):
             events.append(label)
             return original(*args, **kwargs)
         monkeypatch.setattr(evaluator, 'invalidate', invalidate)
-    class Opaque(Operator):
+    momenta = []
+
+    class Observe(Operator):
+        reads = ('atom.momentum',)
+        modifies = ()
+
         def apply(self, state, context, dt):
-            events.append('opaque')
+            events.append(dt)
+            momenta.append(state.local.p.copy())
+
     # Repeated operator routes invalidate once; the legacy route is supplementary.
-    sim.ensemble.op_list.insert(0, (MomentumOp(evaluators[0]), 0.0))
+    kick = sim.ensemble.op_list[0][0]
+    sim.ensemble.op_list[:1] = [(kick, .125), (Observe(), .25), (kick, .375)]
     report = sim.prepare(backend='device')
     assert report['execution_type'] == 'hybrid'
+    assert [entry['operator_indices'] for entry in report['operator_compilation']] == [
+        [0], [1], [2], [3], [4]
+    ]
+    plan = sim._execution_plan
+    assert plan.program[0].operator is plan.program[2].operator is kick
+    for node, item in zip(plan.hybrid_execution.nodes, plan.program, strict=True):
+        assert node.source is item
     events.clear()
-    sim._execution_plan.hybrid_execution.apply_opaque(Opaque(), sim.dt)
-    assert events[3] == 'opaque'
-    assert set(events[:3]) == set(events[4:]) == {'a', 'b', 'compatibility'}
-    assert len(events) == 7
+    sim.step()
+    routes = ['a', 'b', 'compatibility']
+    assert events == [*routes, .25 * sim.dt, *routes]
+    cp.testing.assert_allclose(momenta[0], 1. - .125 * sim.dt * Constants.e_to_mv2 * .2,
+                               rtol=0., atol=1e-13)
+
+
+def test_hybrid_stops_lookahead_at_an_energy_probe(native, mock_state):
+    """A Python energy read splits only the first NPT virial/force pair.
+    Python 能量探针只隔开第一组维里和力请求，第二组仍可合并。
+    """
+    from pydyn import SimulationContext, TargetStress
+    from pydyn.dynamics import BarostatConfig, MTTKNPT, Simulation
+    from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
+    from tests.test_device_execution import require_verified_pressure_capture
+    from tests.test_force_planning import ReadPropertyOp
+
+    require_verified_pressure_capture()
+    model = CountingForceModel()
+    evaluator = ForceEvaluator.from_model(model)
+    ensemble = MTTKNPT(.1, BarostatConfig.iso(1.), evaluator)
+    probe = ReadPropertyOp(evaluator, POTENTIAL_ENERGY)
+    ensemble.op_list.insert(3, (probe, 1.))
+    context = SimulationContext(target_temp=300.,
+                                target_stress=TargetStress.constant(dict.fromkeys('xyz', 0.)))
+    sim = Simulation(mock_state, context, .0001, [], ensemble)
+    report = sim.prepare(backend='device')
+    assert report['execution_type'] == 'hybrid'
+    assert report['operator_compilation'][3]['kind'] == 'python_operator'
+    assert not model.calls and not probe.values
+    sim.step()
+    assert model.calls == [{VIRIAL}, {POTENTIAL_ENERGY}, {FORCES}, {FORCES, VIRIAL}]
+    assert len(probe.values) == 1
+
+
+@pytest.mark.parametrize('override', [None, 'instance', 'class'])
+def test_device_uses_resolved_constraints(native, monkeypatch, override):
+    """A delayed COM projection must leave the first step unprojected.
+    延迟施加质心动量约束时，第一步必须保留总动量。
+    """
+    from pydyn import SimulationContext
+    from pydyn.constraints import RemoveCOMMomentum
+
+    original = SimulationContext.resolve
+
+    def delayed(context, *, step, time):
+        conditions = original(context, step=step, time=time)
+        return conditions if step else replace(conditions, constraints=())
+
+    if override == 'class':
+        monkeypatch.setattr(SimulationContext, 'resolve', delayed)
+    sim, _, _ = routed_simulation(2)
+    sim.context.constraints.append(RemoveCOMMomentum())
+    if override == 'instance':
+        sim.context.resolve = delayed.__get__(sim.context)
+    report = sim.prepare(backend='device')
+    assert report['execution_type'] == ('fallback' if override else 'hybrid'), report
+    if override:
+        assert any('resolved constraints' in reason for reason in report['fallbacks'])
+    sim.step()
+    momentum = sim.state.local.p.sum(axis=0)
+    if override:
+        assert bool(cp.all(momentum > 0.))
+    else:
+        cp.testing.assert_allclose(momentum, 0., atol=1e-13)
+    sim.run(1)
+    cp.testing.assert_allclose(sim.state.local.p.sum(axis=0), 0., atol=1e-13)

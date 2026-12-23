@@ -111,6 +111,11 @@ The device route requires the optional native extension, a compatible CUDA/Torch
 
 Operators may own different force evaluators without an ensemble-level evaluator. Hybrid device execution preserves these routes. Full resident execution currently requires one distinct operator evaluator; zero or multiple evaluators produce an explicit resident fallback reason, while a supported hybrid/Python route can still run.
 
+If you override `SimulationContext.resolve`, `prepare(backend="device")`
+reports `fallback`. Python dispatch uses the constraints and degrees of freedom
+resolved for each step. This lets you delay a projection such as
+`RemoveCOMMomentum` until a later step.
+
 Use `sim.attach(callback, interval=100)` for a callback after completed steps 100, 200, and so on. Registration and ordering are shared by ordinary, prepared and resident execution; there is no automatic step-zero call. Register callbacks before preparation or prepare again after changing them. Explicit supported schedules permit native batching up to the next callback.
 
 The immutable `pydyn.dynamics.compiler` pointwise API can compose supported FP64 state expressions. The [model-free example](../examples/dynamics/operator-compiler/run.py) shows generated regions and compares them with independent kernels. Force requests, geometry publication, reductions and unknown callbacks remain boundaries. Generated coverage alone does not establish complete-step speedup.
