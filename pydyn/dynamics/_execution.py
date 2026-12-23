@@ -235,6 +235,9 @@ class ExecutionPlan:
                     "kind": "boundary", "reason": "Custom whole-step implementation",
                 })
             return
+        from ._boundaries import operator_reductions
+        self.program = _operator_program(sim.ensemble.op_list, lookahead=not checked)
+        self.reductions = tuple(operator_reductions(sim.ensemble, sim.context, program=self.program))
         if backend == "device":
             from .compiler.npt import prepare
             if prepare(self, sim):
@@ -243,9 +246,6 @@ class ExecutionPlan:
             if prepare_hybrid(self, sim):
                 return
 
-        from ._boundaries import operator_reductions
-        self.program = _operator_program(sim.ensemble.op_list, lookahead=not checked)
-        self.reductions = tuple(operator_reductions(sim.ensemble, sim.context, program=self.program))
         if checked:
             self.operator_compilation = [
                 {"operator_indices": [item.source_index], "operators": [type(item.operator).__name__],

@@ -15,9 +15,9 @@ def device_evaluators(ensemble):
                                 getattr(ensemble, 'force_evaluator', None)))
 
 
-def resident_evaluator(ensemble):
+def resident_evaluator(program):
     """Resident execution binds exactly one actual operator force route."""
-    evaluators = operator_evaluators(ensemble)
+    evaluators = distinct_evaluators(item.effects.force_evaluator for item in program)
     if not evaluators:
         return None, 'Resident execution: no operator force evaluator'
     if len(evaluators) != 1:

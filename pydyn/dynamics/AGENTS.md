@@ -13,7 +13,10 @@ for shared state, lightweight imports and embedded MC updaters.
   explicit preparation share a plan. Only P18-qualified defaults may be
   automatic. Preserve live views and reject unsupported strict resident
   requests before advancing.
-- Ordinary dispatch and prepared `auto` and `checked` share the ordered program.
+- Ordinary dispatch, prepared `auto` and `checked`, and continuous native
+  device lowering share the private ordered program. Bind resident
+  instructions and graphs to their source occurrences, including repeated
+  uses of the same operator. Reuse their lowered pointwise expressions.
   Keep every occurrence, evaluator, coefficient, effect and geometry boundary,
   resolved substep constraints, private reduction marks and opaque steps.
   `checked` disables generated dispatch, lowering, fusion, capture and request

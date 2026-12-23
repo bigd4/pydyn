@@ -1689,7 +1689,14 @@ Generated pointwise regions run through the prepared dispatcher. The device back
 
 ### Effect-bearing native NPT instruction IR
 
-`compiler/npt.py` lowers each recognized original operator to an immutable instruction carrying source indices and actual substep lengths. It does not match the MTTK ten-entry sequence. Momentum and position remain separate instructions; a prepare-time pass coalesces known NEP/static-bias requests within a geometry lifetime. Explicit geometry instructions invalidate the native packet; force instructions retain exact coordinate/cell checks. The C++ `ResidentProgram` executes validated opcodes without invoking Python operators inside a chunk. Graph slots, pressure-chain time arrays and drive coefficients are built from the actual list, including repeated entries and asymmetric pressure subloops. Global reductions retain the original CuPy capture order, unit conversions and per-substep kinetic recomputation.
+`compiler/npt.py` consumes the prepared plan's ordered operations. Each
+native instruction points to its source occurrence, including repeated
+uses of the same operator. Its property requirements and geometry writes
+determine packet requests and invalidation. The resident graph builder
+uses the same evaluator route, time coefficients and lowered pointwise
+expressions. Reduction marks stay private to the plan.
+
+Momentum and position remain separate instructions. Preparation coalesces known NEP/static-bias requests within a geometry lifetime. Explicit geometry instructions invalidate the native packet; force instructions retain exact coordinate/cell checks. The C++ `ResidentProgram` executes validated opcodes without invoking Python operators inside a chunk. Graph slots, pressure-chain time arrays and drive coefficients are built from the actual list, including repeated entries and asymmetric pressure subloops. Global reductions retain the original CuPy capture order, unit conversions and per-substep kinetic recomputation.
 
 The optional device extension exposes `operator_plan_abi=4`; incompatible installed extensions require rebuilding. `configure_plan` validates opcodes/resources once and refuses replacement after installation or execution. Compilation/warmup uses independent scratch data, capture does not replay live state, and failures never replay a partially executed reference path. Native storage, model identity, stream handoff and checkpoint contracts remain those of the resident backend. Definition-time operator and barostat method identities prevent an override from silently taking a compiled route; rejected eligibility must not be bypassed by the legacy fixed-pattern resident route. That compatibility route is retained for unsupported integration combinations and test-only baseline comparisons, not exposed as a production performance switch.
 
