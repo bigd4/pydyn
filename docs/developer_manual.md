@@ -147,6 +147,16 @@ images in range. Filtering a wider list removes excess edges before edge
 budgets and model input construction. It cannot recover missing edges.
 Correctly sized built-in lists retain their native cutoff arithmetic.
 
+The optional `NeighborView.edge_demand(state)` diagnostic reads the
+retained master totals and maxima from the last rebuild and reduces current
+filtered CSR row lengths. Each distinct periodic image counts. A half view
+uses its own direction convention. The immutable host counts distinguish
+`n_owned` (unknown for flat inputs without ownership), `n_centers` and
+`n_slots`. The result describes the geometrical view before model-specific
+filtering or padding. It grants no image validation, storage lifetime or
+permission to change a model limit. Ordinary neighbor queries do not run
+this diagnostic.
+
 `SharedNeighborList.bind` gathers every explicit `NeighborRequest` before
 attaching views and rejects unsupported or already-running components. A
 trajectory-local master Verlet graph uses max cutoff plus skin. Exact geometry

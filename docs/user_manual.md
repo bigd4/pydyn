@@ -198,6 +198,16 @@ Other components can participate by implementing the same request/list contract.
 This changes neighbor ownership, not how physical forces are combined. The
 sampling integration and its examples are developed separately on `sampling`.
 
+To size a separate input buffer, call
+`demand = neighbors.view("hotpp").edge_demand(state)` on a representative
+frame. Read `demand.n_edges` and `demand.max_neighbors` for this view, and
+`candidate_edges` and `candidate_max_neighbors` for the shared search.
+Pass `edge_capacity=` or `row_capacity=` to check a proposed total or
+per-center limit. An undersized limit raises `ValueError` with the required
+and available counts. This diagnostic synchronizes the GPU and may refresh
+the list. Repeat at the actual input geometry before a bounded write.
+A wider manually assigned view can include more edges than the model uses.
+
 Prefer `bind` when models have different cutoffs. For a manual assignment,
 check the **view** you pass to each model. A 1.1 Å view cannot serve a 2.3 Å
 HotPP model even with a 3.2 Å master list or extra skin. PyDyn rejects the

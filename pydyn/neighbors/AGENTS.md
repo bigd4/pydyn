@@ -10,6 +10,11 @@
   consumer. Bind shared lists per trajectory at max requested cutoff plus skin
   before execution. Keep full checks for unknown providers. Only matching
   exact built-in views may reuse current-geometry checks.
+- Keep shared-view demand diagnostics opt-in. `NeighborView.edge_demand(state)`
+  reads retained master counts from the last rebuild and measures filtered
+  rows at current geometry. Distinguish per-row and total limits. A diagnostic
+  snapshot never authorizes a later bounded write or replaces consumer
+  checks for periodic images and capacity.
 - Check external indices before indexing or adding bead offsets. Filter
   wider HotPP packets to directed physical edges before counting or batching.
   Preserve edge order and every image. For SOC apply the strict cutoff to
