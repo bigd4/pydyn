@@ -23,6 +23,38 @@ exclusive job allocation so child processes can create CUDA contexts.
 Report missing devices, libraries, weights and incomplete runs explicitly.
 A skipped or blocked check provides no passing evidence.
 
+Allow up to 3600 seconds for the isolated sampling subprocess, including
+native spin checks. Run imported pyGAS tests separately with real Torch
+(`python -m pytest pydyn/bias/upstream_tests -q`). Isolate
+[spin-field tests](tests/gpu_checks/spin_fields) from the shared fixtures too.
+For HotPP compare the same weights with independent ASE neighbors and FP64
+energy, force and virial references. Keep Flash checks opt-in and separate
+from fast and TorchScript. Include numerical options in restart identity.
+Graph counts and runtime capacity stay transient.
+
+### Comparing revisions
+
+- Record the imported package root, source revision and native library hashes.
+  Build in a fresh directory or force recompilation when older file timestamps
+  could hide source changes. Share an untracked binary between checkouts only
+  after verifying matching sources.
+- Use plain reference callables that release arguments. Recording mocks may
+  retain device arrays. Between independent large trajectory cases collect
+  finished Python cycles and release unused CuPy and Torch allocator caches
+  outside timing windows. Keep fixture sizes and tolerances intact.
+- Follow the [GPU schedule](CONTRIBUTING.md#schedule-gpu-validation).
+  Measure combined changes directly. Report whole-step, component and
+  independent-system measurements separately. A median shift within
+  between-run variation does not establish a speedup.
+
+For [thermodynamic integration](tests/gpu_checks/ti_windows.py), keep real
+HotPP weights external. Record raw component energies, path direction and
+input/model fingerprints. Check each window's Hamiltonian and cadence before
+integration. Require two or more retained samples and two or more nonempty
+blocks per window, with finite means and standard errors. Reject invalid
+statistics before reporting free energy. Distinct seeds and two quadratures
+do not establish equilibration, independence or convergence.
+
 ### Pinned HotPP Flash inputs
 
 Run these optional single-system checks from a Git checkout outside the
@@ -361,6 +393,13 @@ needed at the next kick. Loading consumes no model evaluation or deposition.
 Migrate the supported sampling workflows to NPZ. The retired paired
 format requires no compatibility checks. Keep tests for atomic frames
 and component companions.
+
+When the change affects result access after restart, restore the same file
+into two fresh drivers after process exit. Read an affected quantity before
+advancing one driver and advance the other directly. Check the first read
+and both continuations against the uninterrupted run, including history
+and event counts. Reject genuine configuration mismatches before applying
+saved state.
 
 **Pressure control and output.** Schedule an NPZ save at step 4 with
 MetaD deposition and a stateful pressure update. Publish after all required
