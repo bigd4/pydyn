@@ -548,6 +548,11 @@ force_evaluator = ForceEvaluator.from_model(HarmonicForce(k=1.0))
 ```
 
 For mixed providers, use `ForceRegistry.register(properties, model)`.
+Reject instances of `ForceEvaluator` or its subclasses before installing
+a provider via `mapping`, `register()` or any assignment to `default_model`.
+This includes both `ForceRegistry.from_model()` and `ForceEvaluator.from_model()`.
+Keep plain Python providers that implement the provider protocol.
+
 `group_by_model(properties)` returns a read-only mapping in first-use order.
 Iterate over `.items()` or look up the registered instance directly. Converting
 the mapping to `dict` can merge equal instances or fail on unhashable providers.
@@ -571,10 +576,12 @@ version guard without validating actual model execution.
 
 For a stateless model on one GPU, the internal `pydyn.forces._binding`
 helpers let two trajectories use the same recipe. Call `bind()` once per
-trajectory. The factory must recreate all mutable resources on the intended
-device, including the NEP engine or HotPP model and any shared neighbor
-service. Keep the configuration and model artifacts fixed. The provider
-supplies its usual capabilities, dependencies and checkpoint identity.
+trajectory. Each `ForceDefinition` factory must return a provider. `bind()`
+rejects evaluators returned by default or explicit route factories and
+returns the outer `ForceEvaluator`. The factory must recreate all mutable
+resources on the intended device, including the NEP engine or HotPP model and
+any shared neighbor service. Keep the configuration and model artifacts fixed.
+The provider supplies its usual capabilities, dependencies and checkpoint identity.
 
 ```python
 from pydyn.forces._binding import ForceDefinition, borrow_result
@@ -1472,27 +1479,26 @@ python -m pytest tests/test_ensembles.py -q
 python -m pytest tests/test_examples.py -q
 ```
 
-For each [roadmap](roadmap.md) code PR, including the State migration
-sub-PRs and aggregate PR, run `python -m pytest tests/ -q` once on the
-candidate before formal review. After review fixes, rerun affected checks
-and repeat the full suite only for broader regression risk. For documentation
-and GitHub templates alone, check content, links, structure and the diff.
-
-For other PRs, choose merge tests by asking which workflows could produce a different result,
-including runs with a new feature disabled. A one-line change to a shared unit
-conversion can affect several drivers.
+For every PR, including [roadmap](roadmap.md) work,
+[choose tests by risk](../CONTRIBUTING.md#choose-tests-by-risk).
+Consider which workflows could produce a different result, including runs
+with a new feature disabled. A one-line change to a shared unit conversion
+can affect several drivers. For a PR that will land independently, use
+the highest applicable level in the table.
 
 | Impact | Example | Verification before merge |
 |---|---|---|
 | Small, isolated change with identifiable callers | Add an optional COLVAR writer | Exercise its public entry point and the closest existing regression. Skip the full suite. |
-| Shared behavior within one identifiable subsystem | Add optional bias energy to the PIMD force packet and observables | Run the affected subsystem tests, including biased and unbiased PIMD. Skip the full suite. |
-| Shared behavior across subsystems, or callers that cannot be reliably identified | Change force-cache invalidation for multiple drivers | Run `python -m pytest tests/ -q` once on the final merge candidate in a working CUDA/CuPy environment. |
-| Documentation only | Update the developer manual | Check content and diff. |
+| Shared behavior within one identifiable subsystem | Add optional bias energy to the PIMD force packet and observables | Test the affected subsystem and its callers, including biased and unbiased PIMD. Skip the full suite. |
+| Shared behavior across subsystems, or callers that cannot be reliably identified | Change force-cache invalidation for multiple drivers | Run `python -m pytest tests/ -q` once on the candidate before formal review in a working CUDA/CuPy environment. |
+| Documentation, comments or templates only | Update the developer manual | Check content, links, structure and diff. Skip code tests. |
 
-Reassess the scope if a review fix changes which workflows are affected. Record
-those workflows, the tested commit, commands, results, skips and environment
-blockers in the PR. Report incomplete runs explicitly. Reuse passing results
-while the relevant code and tests are unchanged.
+For related code PRs delivered together, run focused checks on each PR and
+one full suite on the final combined tree before merging the group. Keep
+all [required review rounds](../CONTRIBUTING.md#independent-review).
+After fixes, recheck affected workflows. Repeat a full run only for broader
+regression risk. Record the scope, commits, commands, results, skips and
+blockers in the PR. Flag incomplete runs and explain any reused evidence.
 
 Use the [test environment](../TESTING.md#test-environment) and
 [GPU schedule](../CONTRIBUTING.md#schedule-gpu-validation). Reserve all
@@ -1944,9 +1950,12 @@ ForceModel with no TI or dynamics lifecycle dependency.
 
 ## Linear force composition contract
 
-Composition is a ForceModel boundary; ForceRegistry continues to route each
-property to one provider. Providers and their order are fixed, weights are
-read-only and updated atomically between completed steps. Parameter keys include
+Each `LinearCombinationForceModel` component must be a provider. Reject
+instances of `ForceEvaluator` or its subclasses even though they expose
+`compute()` and `results`. Preserve nested combinations without flattening
+their weights or changing summation order. The outer `ForceRegistry` routes
+each property to one provider. Providers and their order are fixed. Weights
+are read-only and updated atomically between completed steps. Parameter keys include
 all coefficients and child parameter keys; updating coefficients invalidates
 wrapper and child packets. External invalidation and failures still reach every
 child. Exact component dependencies determine wrapper caching and geometry-only

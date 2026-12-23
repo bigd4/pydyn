@@ -706,6 +706,13 @@ More advanced setups can route different properties to different providers via
 from a magnetic model. Canonical property names live in
 [`pydyn/forces/properties.py`](../pydyn/forces/properties.py).
 
+`LinearCombinationForceModel` and `ForceRegistry` now reject instances of
+`ForceEvaluator` or its subclasses as providers. This applies to components,
+`default_model` (including reassignment), `mapping` values, `register()`,
+`ForceRegistry.from_model()` and `ForceEvaluator.from_model()`.
+Each operator can still use its own evaluator. `BiasedForceEvaluator(base, bias)`
+and `BeadForceEvaluator` still accept a physical evaluator as their first argument.
+
 When you request named properties, explicit registrations take precedence over
 the default model. To compute several properties together, register the same
 instance for each one. Two instances that compare equal still receive separate
@@ -1604,6 +1611,15 @@ evaluator = ForceEvaluator.from_model(mixed)
 # Between completed steps, change the correction strength:
 mixed.set_weights({"base": 1.0, "delta": 0.5})
 ```
+
+If a component or registry entry only wrapped a single model with
+`ForceEvaluator.from_model(base)`, pass `base` directly. Nested combinations keep their original
+grouping. Combinations and registries never unwrap evaluators or substitute
+their default models.
+An outer `ForceRegistry` selects the provider for the entire requested property.
+There is no general conversion for property routing inside one component.
+In that case, supply a provider that implements those routes and propagates
+invalidation, fresh requests and batch boundaries to the underlying providers.
 
 A delta model must predict the residual relative to the baseline. For a TI
 coupling window, supply `{"reference": 1-lam, "target": lam}`. Component names
