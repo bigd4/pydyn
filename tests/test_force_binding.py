@@ -11,7 +11,8 @@ from pydyn import SimulationContext, State
 from pydyn.dynamics import Simulation, VelocityVerlet
 from pydyn.dynamics.ensembles.base import MomentumOp
 from pydyn.forces import (
-    FORCES, POTENTIAL_ENERGY, VIRIAL, ForceEvaluator, NEPForceModel, UFMForceModel, UFMParameter,
+    FORCES, POTENTIAL_ENERGY, VIRIAL, ForceEvaluator, ForceRegistry,
+    LinearCombinationForceModel, NEPForceModel, UFMForceModel, UFMParameter,
 )
 from pydyn.forces._binding import ForceDefinition, borrow_result
 from pydyn.neighbors import SharedNeighborList
@@ -27,6 +28,82 @@ def _compare(actual, reference):
     assert actual.step_count == reference.step_count
     cp.testing.assert_allclose(actual.state.local.r, reference.state.local.r, rtol=0, atol=1e-12)
     cp.testing.assert_allclose(actual.state.local.p, reference.state.local.p, rtol=0, atol=1e-10)
+
+
+def test_evaluator_cannot_stand_in_for_a_model():
+    physical = MutableModel()
+    route = ForceEvaluator.from_model(physical)
+    route.registry.register(POTENTIAL_ENERGY, MutableModel(offset=3.0))
+    with pytest.raises(TypeError, match="ForceEvaluator"):
+        LinearCombinationForceModel({"base": MutableModel(), "delta": route})
+    with pytest.raises(TypeError, match="ForceEvaluator"):
+        ForceEvaluator.from_model(route)
+    with pytest.raises(TypeError, match="ForceEvaluator"):
+        ForceRegistry({FORCES: route})
+    assert not physical.calls
+
+
+def test_failed_registry_edits_preserve_existing_routes(mock_state):
+    class CustomEvaluator(ForceEvaluator):
+        pass
+
+    registry = ForceRegistry(
+        {POTENTIAL_ENERGY: MutableModel(offset=3.0)}, default_model=MutableModel()
+    )
+    route = CustomEvaluator.from_model(MutableModel(2.0))
+    with pytest.raises(TypeError, match="ForceEvaluator"):
+        registry.default_model = route
+    with pytest.raises(TypeError, match="ForceEvaluator"):
+        registry.register([FORCES, POTENTIAL_ENERGY], route)
+    packet = ForceEvaluator(registry).compute(mock_state, None, [FORCES, POTENTIAL_ENERGY, VIRIAL])
+    check_properties(packet, mock_state.local.r.get())
+
+
+def test_bind_stops_at_first_factory_returning_an_evaluator():
+    physical = ForceDefinition(MutableModel)
+    wrapped = ForceDefinition(physical.bind)
+    later = ForceDefinition(lambda: pytest.fail("unexpected extra model allocation"))
+    with pytest.raises(TypeError, match="ForceEvaluator"):
+        wrapped.bind({VIRIAL: later})
+    with pytest.raises(TypeError, match="ForceEvaluator"):
+        physical.bind({FORCES: wrapped, VIRIAL: later})
+
+
+def test_recursive_model_keeps_group_weights_and_forwards_full_invalidation(mock_state):
+    class AdjustableSpring(MutableModel):
+        def cache_parameter_key(self):
+            # External stiffness changes are announced via sim.invalidate_caches().
+            return ()
+
+    class PythonSpring:
+        def __init__(self):
+            self.results = {}
+
+        def compute(self, state, context, properties=None):
+            r = state.local.r
+            self.results = {FORCES: -r, POTENTIAL_ENERGY: 0.5 * cp.sum(r**2), VIRIAL: -(r.T @ r)}
+
+    spring = AdjustableSpring()
+    physical = LinearCombinationForceModel(
+        {"base": MutableModel(), "spring": spring}, {"base": 1.0, "spring": 0.5}
+    )
+    total = LinearCombinationForceModel(
+        {"physical": physical, "bias": PythonSpring()}, {"physical": 0.25, "bias": 1.0},
+        retain_component_energy=True,
+    )
+    evaluator = ForceEvaluator.from_model(total)
+    sim = _verlet(mock_state, evaluator)
+    sim.initialize()
+    r = mock_state.local.r
+    before = evaluator.compute(mock_state, sim.conditions, [FORCES])
+    cp.testing.assert_array_equal(before[FORCES], -1.375 * r)
+    spring.stiffness = 2.0
+    sim.invalidate_caches()
+    after = evaluator.compute(mock_state, sim.conditions, [FORCES, VIRIAL])
+    cp.testing.assert_array_equal(after[FORCES], -1.5 * r)
+    cp.testing.assert_array_equal(after[VIRIAL], -1.5 * (r.T @ r))
+    cp.testing.assert_array_equal(total.component_result("physical", FORCES), -2 * r)
+    cp.testing.assert_array_equal(physical.component_result("spring", POTENTIAL_ENERGY), cp.sum(r**2))
 
 
 def test_interleaved_verlet_owns_neighbors_and_caches_per_trajectory(mock_state_with_momentum):
