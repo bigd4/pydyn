@@ -198,3 +198,41 @@ def test_device_uses_resolved_constraints(native, monkeypatch, override):
         cp.testing.assert_allclose(momentum, 0., atol=1e-13)
     sim.run(1)
     cp.testing.assert_allclose(sim.state.local.p.sum(axis=0), 0., atol=1e-13)
+
+
+def test_hybrid_berendsen_reprepare_constraints(native):
+    """Rebind the thermal DOF before the first kick after a constraint change.
+    更改约束并重新准备后，首次动量更新前的温控应使用新自由度。
+    """
+    from pydyn.constants import Constants
+    from pydyn.constraints import RemoveCOMMomentum
+    from pydyn.dynamics import NVTBerendsen
+
+    sim, _, (evaluator,) = routed_simulation(1)
+    sim.context.target_temp = 300.
+    sim.ensemble = NVTBerendsen(.1, evaluator)
+    sim.state.local.p[:] = cp.asarray([[15., -15., 15.], [-15., 15., 15.]])
+    sim.initialize()
+    report = sim.prepare(backend='device')
+    assert report['execution_type'] == 'hybrid', report
+    sim.step()
+
+    for constraints in ([RemoveCOMMomentum()], []):
+        previous = sim.conditions
+        r, p = sim.state.local.r.copy(), sim.state.local.p.copy()
+        sim.context.constraints[:] = constraints
+        report = sim.prepare(backend='device')
+        assert report['execution_type'] == 'hybrid', report
+        assert sim.conditions is previous
+        # Unit masses and a unit spring give an independent, unclipped Verlet step.
+        dof = 3 if constraints else 6
+        temperature = float((p * p).sum()) * Constants.mv2_to_e / (dof * Constants.kB)
+        scale = (1 + sim.dt / .1 * (300. / temperature - 1)) ** .5
+        half = p * scale - .5 * sim.dt * Constants.e_to_mv2 * r
+        r += sim.dt * half
+        p = half - .5 * sim.dt * Constants.e_to_mv2 * r
+        if constraints:
+            p -= p.mean(axis=0)
+        sim.step()
+        cp.testing.assert_allclose(sim.state.local.r, r, rtol=0., atol=1e-12)
+        cp.testing.assert_allclose(sim.state.local.p, p, rtol=0., atol=1e-12)

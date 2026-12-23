@@ -140,7 +140,9 @@ class HybridExecution:
         self.context = sim.conditions
         self.graphs, self.segments, self.code, self.boundaries, self.handlers = [], [], [], [], []
         self.counts = Counter()
-        self.parameters = cp.asarray([sim.conditions.particle_dof(sim.state), .026, Constants.mv2_to_e])
+        # Re-preparation can bind new constraints while conditions still describe the last step.
+        dof = sim.context.particle_dof(sim.state)
+        self.parameters = cp.asarray([dof, .026, Constants.mv2_to_e])
         self.has_sib = any(type(item.operator) is spin.SIBSpinOp for item in plan.program)
         # A Python node ends even explicitly declared read-before-write lookahead.
         barriers = {node.source.source_index for node in nodes if node.reason}
@@ -188,7 +190,7 @@ class HybridExecution:
             elif cls is nvt.BerendsenTemperatureOp:
                 from ._atomic_nodes import berendsen
                 self.boundary(index,'temperature validation',self.validate_temperature)
-                self.capture(lambda s,dt=dt,tau=op.t_tau:berendsen(s,self.parameters,sim.conditions.particle_dof(s),dt,tau),state,dummy)
+                self.capture(lambda s,dt=dt,tau=op.t_tau:berendsen(s,self.parameters,dof,dt,tau),state,dummy)
             elif cls in (tspin.TSPINDriftOp,tspin.TSPINKickOp):
                 if cls is tspin.TSPINKickOp:
                     self.request(item, self.force)

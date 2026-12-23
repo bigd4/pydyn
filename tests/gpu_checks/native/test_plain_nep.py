@@ -66,6 +66,33 @@ def test_plain_native_matches_unprepared_steps(make_plain, kind):
     assert physical.evaluation_count > 0
 
 
+def test_resident_berendsen_reprepare_constraints(make_plain):
+    """Changing COM projection must keep resident NVT in sync with checked steps.
+    增删质心投影后，常驻 NVT 的位置和动量应与受检执行一致。
+    """
+    from pydyn.constraints import RemoveCOMMomentum
+    from pydyn.dynamics import NVTBerendsen
+
+    reference, _ = make_plain("nve")
+    device, _ = make_plain("nve")
+    for sim in (reference, device):
+        sim.ensemble = NVTBerendsen(.1, sim.ensemble.force_evaluator)
+        # Stay away from the scaling limits so a stale DOF changes the result.
+        sim.state.local.p *= (300. / sim.context.get_temperature(sim.state)) ** .5
+        sim.initialize()
+    for project in (False, True, False):
+        for sim in (reference, device):
+            sim.context.constraints[:] = [RemoveCOMMomentum()] if project else []
+        reference.prepare(backend="checked")
+        report = device.prepare(backend="device")
+        assert report["execution_type"] == "resident", report
+        reference.step()
+        device.step()
+        for field in ("local.r", "local.p"):
+            cp.testing.assert_allclose(attrgetter(field)(device.state), attrgetter(field)(reference.state),
+                                       rtol=0., atol=1e-10)
+
+
 @pytest.mark.parametrize("stale_device", [False, True], ids=["resident", "older-device-binary"])
 def test_resident_npt_inactive_pressure_ramp_keeps_static_work(make_plain, monkeypatch, stale_device):
     from pydyn.dynamics import _native_device

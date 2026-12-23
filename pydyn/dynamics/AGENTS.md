@@ -47,8 +47,10 @@ for shared state, lightweight imports and embedded MC updaters.
   use their own evaluators. Replan requests from bound effects at local
   Python operators even with declared read-before-write semantics. Keep
   overridden context resolvers on Python dispatch for per-step constraints
-  and DOF. Report missing or multiple resident routes before allocation and
-  retain the reason on hybrid fallback.
+  and DOF. At device preparation bind particle DOF from the current constraint
+  list. Preserve completed conditions and avoid reevaluating schedules.
+  Report missing or multiple resident routes before allocation and retain
+  the reason on hybrid fallback.
 - Compare the effective NEP rebuild schedule and bindings, including after
   callbacks. Lazy creation of a default Verlet list alone changes neither.
   Count diagnostic evaluations separately and preserve committed bias packets.

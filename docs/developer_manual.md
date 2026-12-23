@@ -1810,6 +1810,9 @@ reuses planned requests. Otherwise the shared planner scans the same effects
 with a barrier at each Python operator, even one declaring `read_then_write`.
 Overriding `SimulationContext.resolve` retains Python dispatch because hybrid
 binds constraint slots and the Berendsen graph captures particle DOF.
+When preparing again after a constraint change, hybrid and resident executors
+bind particle DOF from `sim.context` with the new projection list. This leaves
+the completed step's `sim.conditions` intact without reevaluating schedules.
 
 The shared instruction cursor stops at each Python boundary. Its record gives
 the source index, properties and real or predictor state. Python issues the

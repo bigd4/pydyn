@@ -173,6 +173,8 @@ class ResidentExecution:
         service = self.physical.neighbor_list.service
         self.service = service
         state = sim.state
+        # Bind the same constraints as the projection graph, even between stages.
+        dof = sim.context.particle_dof(state)
         self.barostat = barostat = state.get_extension('mttk_barostat')
         self.pressure_spec = sim.context.target_stress
         from .compiler.npt import pressure_config
@@ -190,7 +192,7 @@ class ResidentExecution:
         if instructions is None:
             arrays.update(thermal0=thermal[0].parameters,thermal1=thermal[1].parameters)
         else:
-            shared_parameters = thermal[0].parameters if thermal else cp.asarray([3.*state.n_global,.026,1.])
+            shared_parameters = thermal[0].parameters if thermal else cp.asarray([dof,.026,1.])
             arrays.update(thermal0=shared_parameters,thermal1=shared_parameters)
         self.engine = self.physical._new_engine(state.local.n_owned, state.local.r.device.id)
         elements = np.asarray([atomic_numbers[s] for s in self.physical.symbols])
@@ -274,7 +276,7 @@ class ResidentExecution:
                                         lambda:reduce(self.energy,self.virial))
         thermal = plan.device_executors
         for segment in thermal:
-            segment.parameters[:] = cp.asarray([sim.conditions.particle_dof(state),Constants.kB*sim.conditions.target_temp,Constants.mv2_to_e])
+            segment.parameters[:] = cp.asarray([dof,Constants.kB*sim.conditions.target_temp,Constants.mv2_to_e])
         graphlist = [t.graph for t in thermal]+[t.graph for t in self.drive_segments]+[self.reduction.graph]
         reduction_slot = len(graphlist)-1
         self.pointwise_segments = {}
@@ -304,7 +306,6 @@ class ResidentExecution:
                 index = node.indices[0]
                 op = node.source.operator
                 params = arrays['thermal0']
-                dof = sim.conditions.particle_dof(state)
                 segment = CapturedSegment(_native_npt,
                     lambda dt=node.dt, tau=op.t_tau: berendsen(dummy, params, dof, dt, tau),
                     lambda dt=node.dt, tau=op.t_tau: berendsen(state, params, dof, dt, tau))
@@ -324,7 +325,7 @@ class ResidentExecution:
         self.sampling_implementation = self.binding.implementation
         self.program = module.ResidentProgram(self.tensors,self.binding.history or {},graphlist,self.neighbors,
             self.binding.artifact,bridge,axes,sim.dt,Constants.e_to_mv2,Constants.kB*(sim.conditions.target_temp if sim.conditions.target_temp is not None else 1.),
-            sim.conditions.particle_dof(state),Constants.mv2_to_e,
+            dof,Constants.mv2_to_e,
             barostat.pressure_dof if barostat is not None else 0.,len(barostat.R)-1 if barostat is not None else 0,
             self.binding.cv_size)
         if instructions is not None:
