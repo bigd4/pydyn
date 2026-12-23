@@ -64,6 +64,34 @@ current stage, head commit, outstanding checks and next action. Recheck the
 live PR and branch before resuming. At each phase boundary, revisit open
 tasks and close or split those whose assumptions have changed.
 
+## Design and defect checks
+
+Start with an observable result and an independent way to check it. Work
+from the actual target revision. Link its guidance when handing off work
+across checkouts, especially when testing or review policy has changed.
+
+- **Reproducible defect.** Where feasible, reproduce the failure on the old
+  revision through a supported interface before editing. Save the smallest
+  useful regression, fix the cause and verify the same case and a nearby
+  control. If reproduction is blocked, record what the evidence establishes
+  and what remains open. For a behavior-preserving refactor, capture the
+  existing behavior first.
+- **Consequential design choice.** When alternatives change a scientific
+  guarantee, a public interface or a costly implementation, identify a normal
+  workflow that could disprove each proposal. For example, would a diagnostic
+  read after preparation change the next step? If independent proposals help,
+  collect them before sharing conclusions. Compare their predictions against
+  the same contract and evidence. Record the decision and any change to
+  acceptance on the issue. Design discussion cannot replace independent PR
+  review. When repeated fixes fail, test their shared assumption first.
+- **Competing optimizations.** If a small prototype can resolve a real
+  performance question, give independent implementers the same baseline,
+  workload, correctness checks and resource budget. Isolate their worktrees.
+  Keep a working baseline as an option. Reject scientific regressions first,
+  then have an independent evaluator [compare matched runs](#schedule-gpu-validation)
+  on the same GPU allocation. Record the trade-off or an inconclusive result
+  and keep prototypes out of the production path until qualified.
+
 ## Verify the change
 
 - During development, batch related edits and run focused checks. Exercise
@@ -203,3 +231,45 @@ Update the affected English and Chinese manuals and examples when behavior
 changes. Explain breaking changes, replacements, supported checkpoint
 versions and rollback. Only the project owner merges. Leave automatic merging
 off and never push directly to `main`.
+
+## Maintain agent instructions
+
+Keep [the repository entry point](AGENTS.md) focused on shared decisions and
+links to the relevant local instructions. Put implementation detail in the
+developer manuals and repeatable checks in the API, tests or tools. Preserve
+unique scientific constraints when consolidating text. Update links in the
+same change. When integrating work based on older instructions, move each new
+rule to the owning section before resolving the old root-file diff.
+
+Codex [loads project instructions](https://developers.openai.com/codex/guides/agents-md/)
+from the root down to the starting directory. A root session needs explicit
+links to module instructions. After changing guidance, check those links and
+the size of every project path. This example counts bytes on disk plus blank
+lines between files against the default 32 KiB budget. Run it from the root
+with this repository's normal `AGENTS.md` names and no local overrides.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+from subprocess import check_output
+
+files = check_output(["git", "ls-files", "-co", "--exclude-standard", "-z",
+                      "--", "AGENTS.md", "*/AGENTS.md"])
+paths = [Path(name.decode()) for name in files.split(b"\0") if name]
+sizes = {path.parent: path.stat().st_size for path in paths if path.is_file()}
+if Path(".") not in sizes:
+    raise SystemExit("Missing root AGENTS.md")
+oversize = False
+for directory in sorted(sizes):
+    total = sizes[directory] + sum(sizes[p] + 2 for p in directory.parents if p in sizes)
+    print(total, directory)
+    oversize |= total > 32 * 1024
+raise SystemExit(oversize)
+PY
+```
+
+For substantial reorganizations, try the old and new guidance on the same
+historical workflows in separate fresh contexts. Keep the source revision,
+questions and model fixed. Decide the checks in advance and compare answers
+without revealing the variant. Check for lost scientific constraints,
+misapplied future requirements and unnecessary GPU work before comparing cost.
