@@ -8,9 +8,8 @@
 - Fixed-spin `magnetic_moment` is dimensionless normalized magnetization.
   Spin NPT reuses the extension's direction-based temperature estimate and
   zero-denominator handling.
-
-For temperature ramps keep reference-temperature chain masses and resolve
-current targets on each substep.
+- For temperature ramps keep reference-temperature chain masses and resolve
+  current targets on each substep.
 
 ## Classical MTK
 

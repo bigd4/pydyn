@@ -394,6 +394,13 @@ Migrate the supported sampling workflows to NPZ. The retired paired
 format requires no compatibility checks. Keep tests for atomic frames
 and component companions.
 
+When the change affects result access after restart, restore the same file
+into two fresh drivers after process exit. Read an affected quantity before
+advancing one driver and advance the other directly. Check the first read
+and both continuations against the uninterrupted run, including history
+and event counts. Reject genuine configuration mismatches before applying
+saved state.
+
 **Pressure control and output.** Schedule an NPZ save at step 4 with
 MetaD deposition and a stateful pressure update. Publish after all required
 output and deferred checks. Start at 1.0 GPa and increase by 0.5 GPa every

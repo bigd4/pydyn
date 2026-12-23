@@ -79,13 +79,19 @@
   trusted generation on failure. Lock advancement, preparation and saving.
   Keep global cadence and reserve new segments per writer, including late
   writers. Reuse each segment across FIRE runs.
-- Check [P02](../TESTING.md#p02-driver-npz-checkpoints) and
-  [directional restart](../TESTING.md#nonhydrostatic-npt-restart) using
-  real files and fresh processes. Test pending and bound pressure separately.
-  Keep today's pressure binding until R05. Apply the [S08 requirements](../docs/architecture.md#s08-failure-and-restart)
+- For [P02](../TESTING.md#p02-driver-npz-checkpoints), restore into a matching
+  fresh driver before startup. Compare the writer's and reader's resolved
+  configuration at their respective boundaries. Save-time identity checks
+  must leave active providers untouched. For affected reads compare both
+  orders after restore (read first or step first) with uninterrupted execution.
+  Test pending and bound [pressure](../TESTING.md#nonhydrostatic-npt-restart)
+  separately. Keep current binding behavior until R05.
+- Apply the [S08 requirements](../docs/architecture.md#s08-failure-and-restart)
   for startup, pending loads, operation identity and self-describing recovery
-  at the assigned stages. Track execution changes on the original force
-  backend separately from scientific identity.
+  at the assigned stages. For R05 and R06, match fixed real-valued controls
+  and controller initial settings by exact numerical value. Restore managed
+  values together with controller progress. Track execution changes on the
+  original force backend separately from scientific identity.
 
 ## Refactoring targets
 
