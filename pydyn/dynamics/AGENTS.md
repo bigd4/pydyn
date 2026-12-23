@@ -48,7 +48,8 @@ for shared state, lightweight imports and embedded MC updaters.
   Python operators even with declared read-before-write semantics. Keep
   overridden context resolvers on Python dispatch for per-step constraints
   and DOF. At device preparation bind particle DOF from the current constraint
-  list. Preserve completed conditions and avoid reevaluating schedules.
+  list. Check existing atomic thermostat chains against that DOF before
+  capture. Preserve completed conditions and avoid reevaluating schedules.
   Report missing or multiple resident routes before allocation and retain
   the reason on hybrid fallback.
 - Compare the effective NEP rebuild schedule and bindings, including after

@@ -93,6 +93,45 @@ def test_resident_berendsen_reprepare_constraints(make_plain):
                                        rtol=0., atol=1e-10)
 
 
+@pytest.mark.parametrize("route", ["resident", "hybrid"])
+@pytest.mark.parametrize("initial_com", [False, True], ids=["add", "remove"])
+def test_device_nhc_reprepare_rejects_incompatible_chain(make_plain, route, initial_com):
+    """A new projection list cannot silently reuse a chain with different DOF.
+    更改投影列表后，应在推进前拒绝自由度不匹配的温控链，并保留链历史。
+    """
+    from pydyn.constraints import RemoveCOMMomentum
+    from pydyn.dynamics import SimulationHook
+
+    outputs = []
+
+    class LogSteps(SimulationHook):
+        def on_output(self, driver):
+            outputs.append(driver.step_count)
+
+    sim, physical = make_plain("nhc")
+    if route == "hybrid":
+        sim.hooks.append(LogSteps())
+    original = [RemoveCOMMomentum()] if initial_com else []
+    sim.context.constraints[:] = original
+    sim.initialize()
+    report = sim.prepare(backend="device")
+    assert report["execution_type"] == route, report
+    sim.step()
+    before = sim.state.copy()
+    conditions, calls = sim.conditions, physical.evaluation_count
+    sim.context.constraints[:] = [] if initial_com else [RemoveCOMMomentum()]
+    with pytest.raises(ValueError, match="thermostat"):
+        sim.prepare(backend="device")
+    assert sim.step_count == 1 and sim.conditions is conditions and physical.evaluation_count == calls
+    for field in ("local.r", "local.p", "nh_thermostat.Q", "nh_thermostat.eta", "nh_thermostat.p_eta"):
+        cp.testing.assert_array_equal(attrgetter(field)(sim.state), attrgetter(field)(before))
+    sim.context.constraints[:] = original
+    report = sim.prepare(backend="device")
+    assert report["execution_type"] == route, report
+    sim.step()
+    assert sim.step_count == 2 and outputs == ([1, 2] if route == "hybrid" else [])
+
+
 @pytest.mark.parametrize("stale_device", [False, True], ids=["resident", "older-device-binary"])
 def test_resident_npt_inactive_pressure_ramp_keeps_static_work(make_plain, monkeypatch, stale_device):
     from pydyn.dynamics import _native_device

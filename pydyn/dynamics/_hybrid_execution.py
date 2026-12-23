@@ -30,14 +30,10 @@ class _Node:
 
 def _lower_program(sim, program, evaluators):
     """Classify each occurrence once before binding any resident storage."""
-    from ..context import _RESIDENT_RESOLVERS
-    from ._atomic_nodes import thermal_methods_supported
-    from ._execution import function
-    if not thermal_methods_supported(sim):
-        return None, "Custom temperature/DOF semantics retain original execution"
-    # Both constraint slots and the captured Berendsen DOF must stay fixed.
-    if 'resolve' in vars(sim.context) or function(sim.context.resolve) is not _RESIDENT_RESOLVERS[0]:
-        return None, "Custom context resolution requires Python execution of resolved constraints"
+    from ._atomic_nodes import thermal_preparation_reason
+    reason = thermal_preparation_reason(sim)
+    if reason:
+        return None, reason
     from .compiler.codegen import supported as layout
     from ..state import State
     if type(sim.state) is not State or not layout(sim.state):
@@ -181,9 +177,11 @@ class HybridExecution:
                 segment = self.capture(lambda s,r=region,dt=dt:r.launch(s,[dt],self.force if r.needs_force else None),state,dummy)
                 segment.region = region
             elif cls is nhc.NoseHooverChainThermostatOp:
-                self.validate_chain(op)
+                from ._atomic_nodes import prepared_atomic_chain
+                chain = prepared_atomic_chain(sim, op, dof)
+                if chain is None:
+                    raise ValueError('Existing thermostat extension does not match operator configuration')
                 self.boundary(index,'chain validation',lambda op=op:self.validate_chain(op))
-                chain = state.get_extension(op.thermostat_descriptor,required=True)
                 times = [c*dt/op.tloop for _ in range(op.tloop) for c in nhc.FOURTH_ORDER_COEFFS]
                 segment = ResidentThermostatGraph(module,state,chain,op.tchain,times,parameters=self.parameters)
                 self.add_graph(segment)

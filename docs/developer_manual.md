@@ -1813,6 +1813,8 @@ binds constraint slots and the Berendsen graph captures particle DOF.
 When preparing again after a constraint change, hybrid and resident executors
 bind particle DOF from `sim.context` with the new projection list. This leaves
 the completed step's `sim.conditions` intact without reevaluating schedules.
+Validate the existing atomic Nosé–Hoover chain against this DOF and the
+reference temperature before capturing it. Preserve its masses and history.
 
 The shared instruction cursor stops at each Python boundary. Its record gives
 the source index, properties and real or predictor state. Python issues the

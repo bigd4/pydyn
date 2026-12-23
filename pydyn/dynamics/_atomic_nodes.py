@@ -28,3 +28,26 @@ def thermal_methods_supported(sim):
         if originals is None or (function(context.get_temperature),function(context.particle_dof)) != originals:
             return False
     return True
+
+
+def thermal_preparation_reason(sim):
+    """Only the original resolver binds the configured constraints directly."""
+    from ..context import _RESIDENT_RESOLVERS
+    from ._execution import function
+    if not thermal_methods_supported(sim):
+        return "Custom temperature/DOF semantics retain original execution"
+    if 'resolve' in vars(sim.context) or function(sim.context.resolve) is not _RESIDENT_RESOLVERS[0]:
+        return "Custom context resolution requires Python execution of resolved constraints"
+    return None
+
+
+def prepared_atomic_chain(sim, op, dof):
+    """Check the existing chain against current DOF and its reference temperature."""
+    op._validate_target_temperature(sim.conditions)
+    op._validate_runtime_domain(sim.state)
+    chain = sim.state.get_extension(op.thermostat_descriptor, required=True)
+    expected = op._make_extension(Q=None, eta=None, p_eta=None, context=sim.conditions, dof=dof)
+    if type(chain) is not type(expected) or not chain.configure_same_as(expected):
+        return None
+    op._validate_chain_structure(chain)
+    return chain

@@ -66,6 +66,10 @@ device 路径需要可选原生扩展、匹配的 CUDA/Torch 构建、受支持�
 `fallback`。Python 调度使用每步解析出的约束和自由度，因此可以将
 `RemoveCOMMomentum` 等投影操作延迟到后续步骤。
 
+两次运行之间增删约束后，请重新准备。Berendsen 温控器会采用新的粒子自由度。
+在受支持的混合和常驻路径上，若已有原子 Nosé–Hoover 温控链的自由度
+不匹配，PyDyn 会在准备阶段拒绝该配置，保留链质量和历史。
+
 `sim.attach(callback, interval=100)` 在总完成步数 100、200 等调用 `callback(sim)`，不会在第 0 步自动调用。普通、prepared 和 resident 路径使用相同的注册顺序。应在 prepare 前注册回调，修改注册后重新 prepare。受支持的显式间隔允许 resident 路径运行到下一次回调边界。
 
 ## 显式运行前准备（实验功能）

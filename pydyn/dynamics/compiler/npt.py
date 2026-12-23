@@ -83,6 +83,7 @@ def lower_program(sim, *, program=None):
     if any(left[1] > right[0] for left,right in zip(spans,spans[1:])):
         return None, 'Aliased state/chain storage retains original operator execution'
     lowered = []
+    particle_dof = None
     for item in program:
         i, op, scale = item.source_index, item.operator, item.scale
         cls = type(op)
@@ -130,15 +131,14 @@ def lower_program(sim, *, program=None):
             if kind == BAROSTAT and any(getattr(chain,k).shape != (length+1,) for k in ('xi','p_xi','R')):
                 return None, f'Operator {i}: pressure chain layout mismatch'
             if kind == THERMOSTAT:
-                # Same validation as the original operator, without evolving data.
-                op._validate_target_temperature(sim.conditions)
-                op._validate_runtime_domain(sim.state)
-                thermal = sim.state.get_extension(op.thermostat_descriptor, required=True)
-                expected = op._make_extension(Q=None,eta=None,p_eta=None,context=sim.conditions,
-                                              dof=op._degrees_of_freedom(sim.state,sim.conditions))
-                if type(thermal) is not type(expected) or not thermal.configure_same_as(expected):
+                from .._atomic_nodes import prepared_atomic_chain, thermal_preparation_reason
+                if particle_dof is None:
+                    reason = thermal_preparation_reason(sim)
+                    if reason:
+                        return None, reason
+                    particle_dof = sim.context.particle_dof(sim.state)
+                if prepared_atomic_chain(sim, op, particle_dof) is None:
                     return None, f'Operator {i}: thermostat configuration mismatch'
-                op._validate_chain_structure(thermal)
                 if op.thermostat_descriptor != 'nh_thermostat':
                     return None, f'Operator {i}: custom thermostat state'
         lowered.append(Instruction(kind, item, sim.dt*scale))

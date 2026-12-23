@@ -116,6 +116,11 @@ reports `fallback`. Python dispatch uses the constraints and degrees of freedom
 resolved for each step. This lets you delay a projection such as
 `RemoveCOMMomentum` until a later step.
 
+After adding or removing a constraint between runs, prepare again.
+Berendsen uses the new particle degrees of freedom. When preparing a supported
+hybrid or resident run, PyDyn rejects an existing atomic Nosé–Hoover chain
+with incompatible degrees of freedom and leaves its masses and history intact.
+
 Use `sim.attach(callback, interval=100)` for a callback after completed steps 100, 200, and so on. Registration and ordering are shared by ordinary, prepared and resident execution; there is no automatic step-zero call. Register callbacks before preparation or prepare again after changing them. Explicit supported schedules permit native batching up to the next callback.
 
 The immutable `pydyn.dynamics.compiler` pointwise API can compose supported FP64 state expressions. The [model-free example](../examples/dynamics/operator-compiler/run.py) shows generated regions and compares them with independent kernels. Force requests, geometry publication, reductions and unknown callbacks remain boundaries. Generated coverage alone does not establish complete-step speedup.
