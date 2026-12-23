@@ -55,7 +55,10 @@ def _routed(op, effects):
     evaluator = effects.force_evaluator
     if not callable(getattr(evaluator, 'planned_requests', None)):
         return None
-    return tuple((evaluator, model, tuple(props))
+    # Only stable routes may contribute cache dependencies to the plan.
+    # A dynamic route still owns its original request and its runtime cache.
+    stable = getattr(evaluator, '_stable_request_source', None)
+    return tuple((evaluator, model, tuple(props), stable is None or stable(model))
                  for model, props in evaluator.registry.group_by_model(properties).items())
 
 
@@ -73,9 +76,10 @@ def plan_signature(op_list):
                           id(effects.force_evaluator), effects.required_properties,
                           None if routes is None else tuple(
                               (id(e), id(p), props,
-                               _fields(getattr(p, 'cache_state_fields', None)),
-                               _fields(getattr(p, 'cache_context_fields', None)))
-                              for e, p, props in routes)))
+                               (_fields(getattr(p, 'cache_state_fields', None)),
+                                _fields(getattr(p, 'cache_context_fields', None)))
+                               if stable else None)
+                              for e, p, props, stable in routes)))
     return tuple(signature)
 
 
@@ -95,9 +99,9 @@ def compile_force_plan(op_list, *, effects=None):
             if fields_intersect(effect.writes,
                                 getattr(provider, 'cache_state_fields', None)):
                 del pending[key]
-        for evaluator, provider, props in routes:
+        for evaluator, provider, props, stable in routes:
             key = (id(evaluator), id(provider))
-            if not getattr(provider, 'has_exact_cache', False):
+            if not stable or not getattr(provider, 'has_exact_cache', False):
                 pending.pop(key, None)
                 continue
             _, later = pending.get(key, (provider, ()))

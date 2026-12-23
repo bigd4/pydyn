@@ -572,6 +572,57 @@ energy/force/virial outputs, and fresh/cache equivalence with the target stack.
 Keep metadata tests runnable independently of that stack; do not relax the
 version guard without validating actual model execution.
 
+### Public result snapshots
+
+`Simulation` permits reads at initialized boundaries and during output after
+commit. It validates a prepared plan and selects actual operator requests by
+evaluator identity. With no operators, use the ensemble's own declared
+requests. Updater ownership and compatibility attributes do not pick a
+route. An explicit `route` overrides `default_force_route`. This preference
+only affects diagnostics and stays outside checkpoint identity.
+
+When no operator requests energy or virial, check the atomic force routes
+for that property without evaluating candidates. Consult the current
+registry of each operator's evaluator. Explicit property mappings take
+precedence. Force models can form nested combinations. `ForceEvaluator`
+instances cannot serve as components or registry models. Intersect declared
+properties recursively across all components, including zero-weight terms.
+Resolve these declarations from the leaves up on registration, before
+initialization and plan capture, and on external full invalidation. Restore
+resolves them before matching checkpoint identities without replaying startup.
+Probing read candidates and checking history never changes the declarations.
+Ordinary integration needs no additional traversal.
+
+The `BiasedForceEvaluator(base, bias)` adapter follows the physical
+evaluator's current property routes. Refresh its dependencies before
+freezing the plan. Changes to prepared routes, including those on `base`,
+require preparation again. If explicit mappings and a distinct default
+allow the physical provider set to vary with optional outputs, keep the
+original requests for this evaluator/model pair. Omit its variable input
+fields from the plan signature. Preserve write barriers for other requests
+and the actual input fields for cache invalidation.
+
+Check neighbor bindings for the selected property and call
+`ForceEvaluator.compute` with the published conditions. Copy the validated
+result on the current stream. Ordinary Python models can return FP32 forces
+or a scalar energy. Internal borrows and linear composition retain their
+FP64 contract. A cached total can outlive its component packet. If the
+named `component` lacks the requested value, reassemble that property on
+demand. Return the direct component's value without its outer weight,
+preserving any weights inside the component.
+
+Ordinary `compute` must preserve scientific history. Evaluators and providers
+with checkpoint state or a registered hook must implement
+`validate_result_read(sim, properties)` to allow public reads. This pure
+check must raise if the subsequent ordinary request would alter history
+or use the wrong packet. Before evaluating any component, check the
+selected evaluator and providers for the actual request. Recurse through
+each combination, including retained component energies and zero-weight
+terms, even for a named component read. pyGAS checks the
+trajectory, committed clock and exact geometry, then reuses or republishes
+its pre-deposition packet. Ordinary integration steps incur no extra
+history copies or read preflight.
+
 ### Trajectory bindings and short reads
 
 For a stateless model on one GPU, the internal `pydyn.forces._binding`

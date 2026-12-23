@@ -1,10 +1,16 @@
 """The legacy physical registry remains live outside prepared execution."""
 import cupy as cp
+import pytest
+import torch
 
-from pydyn.forces.base import ForceModel
+from pydyn.bias import BiasedForceEvaluator
+from pydyn.dynamics import VelocityVerlet
+from pydyn.dynamics.ensembles.base import MomentumOp, PositionOp
+from pydyn.forces import ForceEvaluator, ForceModel, ForceRegistry, LinearCombinationForceModel
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
-from .engine import make_sim
-from .models import PairCV, fixture_config
+from tests.test_provider_identity import HarmonicModel
+from .engine import HarmonicPair, make_sim
+from .models import PairCV, PairMetaD, fixture_config
 
 
 class PositionHarmonic(ForceModel):
@@ -33,8 +39,6 @@ class MassHarmonic(PositionHarmonic):
 
 
 def test_legacy_registry_routing_changes_do_not_retain_stale_dependency_union():
-    from pydyn.bias import BiasedForceEvaluator
-    from pydyn.forces import ForceEvaluator
     sim, bias, _ = make_sim(PairCV(), fixture_config('cvonly'))
     old = sim.ensemble.force_evaluator
     base = ForceEvaluator.from_model(PositionHarmonic())
@@ -57,9 +61,200 @@ def test_legacy_registry_routing_changes_do_not_retain_stale_dependency_union():
     assert bias.runtime.model_calls == 1 and bias.runtime.last_step == 0
 
 
+@pytest.mark.parametrize('prop', [POTENTIAL_ENERGY, VIRIAL])
+@pytest.mark.parametrize('step', [0, 1], ids=['before-init', 'after-first-step'])
+def test_split_verlet_reads_use_current_physical_routes(prop, step):
+    """An added route makes the very first implicit read ambiguous.
+    补登记第二条路径后，首次省略路径的读取就应报告歧义。
+    """
+    sim, bias, first_pair = make_sim(PairCV(), fixture_config('cvonly'), r0=1.1)
+    first = sim.ensemble.force_evaluator
+    second_pair = HarmonicPair(r0=1.35)
+    registry = ForceRegistry({FORCES: second_pair})
+    second = BiasedForceEvaluator(ForceEvaluator(registry), bias)
+    sim.ensemble.op_list = [
+        (MomentumOp(first), .25), (MomentumOp(second), .25), (PositionOp(), 1.),
+        (MomentumOp(second), .25), (MomentumOp(first), .25),
+    ]
+    read = sim.get_potential_energy if prop == POTENTIAL_ENERGY else sim.get_virial
+    if step:
+        sim.run(1)
+        cp.testing.assert_array_equal(read(), read(route=first))
+
+    registry.register(prop, second_pair)
+    if step:
+        sim.invalidate_caches()
+    else:
+        sim.initialize()
+
+    runtime = bias.runtime
+    history = {key: value.clone() for key, value in runtime.state.items()}
+    with pytest.raises(ValueError, match='Ambiguous'):
+        read()
+    assert not first_pair.results and not second_pair.results
+    # CV-only monitoring leaves each physical contribution unchanged.
+    cp.testing.assert_array_equal(read(route=first), first_pair.results[prop])
+    cp.testing.assert_array_equal(read(route=second), second_pair.results[prop])
+    with pytest.raises(ValueError, match='Ambiguous'):
+        read()
+    assert sim.step_count == runtime.last_step == step
+    assert runtime.model_calls == runtime.revision == step + 1
+    torch.testing.assert_close(runtime.state, history, rtol=0, atol=0)
+
+
+def test_prepare_includes_late_energy_route():
+    """Freeze the uncached energy route along with the cached force route.
+    准备执行计划时应同时固定可缓存的力路径和新登记的无缓存势能路径。
+    """
+    class ForceOnlyPair(HarmonicPair):
+        implemented_properties = [FORCES]
+        cache_state_fields = frozenset({'local.r', 'box'})
+        cache_context_fields = frozenset()
+
+    sim, bias, energy = make_sim(PairCV(), fixture_config('cvonly'))
+    base = ForceEvaluator.from_model(ForceOnlyPair())
+    evaluator = BiasedForceEvaluator(base, bias)
+    sim.ensemble = VelocityVerlet(evaluator)
+    sim.initialize()
+    base.registry.register(POTENTIAL_ENERGY, energy)
+    sim.invalidate_caches()
+    sim.prepare()
+
+    first = sim.get_potential_energy()
+    cp.testing.assert_array_equal(first, energy.results[POTENTIAL_ENERGY])
+    cp.testing.assert_array_equal(sim.get_potential_energy(route=evaluator), first)
+    assert bias.runtime.model_calls == bias.runtime.revision == 1
+    sim.step()
+    assert sim.step_count == bias.runtime.last_step == 1
+    assert bias.runtime.model_calls == bias.runtime.revision == 2
+
+
+def _metad_with_optional_energy():
+    sim, bias, _ = make_sim(PairMetaD(), fixture_config('metad'))
+    force = HarmonicModel()
+    correction = HarmonicModel(2., offset=2.)
+    correction.implemented_properties = (FORCES,)
+    # The weighted springs give the same force and shift the energy by 0.5 eV.
+    group = LinearCombinationForceModel({'spring': correction})
+    diagnostic = LinearCombinationForceModel(
+        {'base': HarmonicModel(.5), 'correction': group}, {'base': 1., 'correction': .25},
+    )
+    base = ForceEvaluator(ForceRegistry({FORCES: force}, default_model=diagnostic))
+    sim.ensemble = VelocityVerlet(BiasedForceEvaluator(base, bias))
+    return sim, bias.runtime, force, correction
+
+
+@pytest.mark.parametrize('mode', ['unprepared', 'prepared', 'reprepared'])
+@pytest.mark.parametrize('callback', [False, True], ids=['between-steps', 'after-commit'])
+def test_first_optional_energy_read_preserves_verlet(mode, callback):
+    """Enable diagnostics after warmup and keep stepping across deposition.
+    热身后开启诊断，首次读取势能不能打断沉积和续跑。
+    """
+    sim, runtime, _, correction = _metad_with_optional_energy()
+    seen = []
+
+    def record(current):
+        total = current.get_potential_energy()
+        step = current.step_count
+        assert runtime.last_step == step
+        assert runtime.model_calls == runtime.revision == step + 1
+        assert runtime.state['saved_cv_nums'].item() == step // 2
+        expected = .5 * cp.sum(current.state.local.r ** 2) + .5
+        cp.testing.assert_allclose(total, expected + runtime.current['bias'].item(),
+                                   rtol=0, atol=1e-10)
+        seen.append(step)
+
+    if callback:
+        sim.attach(record, interval=2)
+    if mode != 'unprepared':
+        sim.prepare()
+    sim.step()
+    correction.implemented_properties = (FORCES, POTENTIAL_ENERGY)
+    sim.invalidate_caches()
+    if mode == 'reprepared':
+        sim.prepare()
+    if not callback:
+        record(sim)
+    sim.step()
+    assert seen == [2 if callback else 1]
+    assert correction.calls == [(POTENTIAL_ENERGY,)]
+
+    correction.implemented_properties = (FORCES,)
+    sim.invalidate_caches()
+    with pytest.raises(ValueError, match='potential_energy'):
+        sim.get_potential_energy(route=sim.ensemble.force_evaluator)
+    assert correction.calls == [(POTENTIAL_ENERGY,)]
+    sim.step()
+
+    correction.implemented_properties = (FORCES, POTENTIAL_ENERGY)
+    sim.invalidate_caches()
+    assert runtime.current['bias'].item() > 0
+    record(sim)
+    cp.testing.assert_allclose(sim.get_potential_energy(component='physical'),
+                               .5 * cp.sum(sim.state.local.r ** 2) + .5, rtol=0, atol=1e-10)
+    assert sim.step_count == runtime.last_step == 3
+    assert runtime.model_calls == runtime.revision == 4
+
+
+def test_momentum_notification_preserves_cached_physical_force():
+    """Rescaling momenta does not change the force for the next first kick.
+    仅缩放动量不应让下一步第一次动量更新重新计算物理力。
+    """
+    sim, runtime, force, correction = _metad_with_optional_energy()
+    sim.prepare()
+    sim.step()
+    assert force.calls == [(FORCES,)] * 2
+    sim.state.local.p *= .95
+    sim.invalidate_caches({'local.p'})
+    sim.step()
+    assert force.calls == [(FORCES,)] * 3
+    assert not correction.calls
+    assert runtime.model_calls == runtime.revision == 3
+
+
+def test_bias_read_checks_history_only_on_selected_physical_route():
+    """An energy-only diagnostic must not choose a restraint's reference frame.
+    仅读取势能不能让约束提前绑定参考构型。
+    """
+    from tests.checkpoint_workers.physical_state import InitialFrameRestraint
+
+    sim, bias, pair = make_sim(PairCV(), fixture_config('cvonly'))
+    restraint = InitialFrameRestraint()
+    sim.ensemble.force_evaluator.base.registry.register(POTENTIAL_ENERGY, restraint)
+    sim.initialize()
+    cp.testing.assert_array_equal(sim.get_forces(), pair.results[FORCES])
+    with pytest.raises(TypeError, match="validate_result_read"):
+        sim.get_potential_energy()
+    assert restraint.reference is None
+    assert bias.runtime.model_calls == bias.runtime.revision == 1
+
+
+def test_prepared_read_rejects_changed_physical_route():
+    sim, bias, _ = make_sim(PairCV(), fixture_config('cvonly'))
+    registry = sim.ensemble.force_evaluator.base.registry
+    registry.default_model = HarmonicModel()
+    registry.register(POTENTIAL_ENERGY, HarmonicModel(offset=1.))
+    sim.prepare()
+    first = sim.get_potential_energy()
+    replacement = HarmonicModel(offset=2.)
+    registry.register(POTENTIAL_ENERGY, replacement)
+    sim.invalidate_caches()
+    with pytest.raises(RuntimeError, match='prepare'):
+        sim.get_potential_energy()
+    with pytest.raises(RuntimeError, match='prepare'):
+        sim.step()
+    assert not replacement.calls
+    assert sim.step_count == bias.runtime.last_step == 0
+    assert bias.runtime.model_calls == bias.runtime.revision == 1
+    sim.prepare()
+    cp.testing.assert_array_equal(sim.get_potential_energy(), first + 1.)
+    assert replacement.calls == [(POTENTIAL_ENERGY,)]
+    sim.step()
+    assert sim.step_count == bias.runtime.last_step == 1
+    assert bias.runtime.model_calls == bias.runtime.revision == 2
+
+
 def test_legacy_composition_respects_custom_no_cache_policy():
-    from pydyn.bias import BiasedForceEvaluator
-    from pydyn.forces import ForceEvaluator
     class Uncached(PositionHarmonic):
         def cache_matches(self, state, context):
             return False

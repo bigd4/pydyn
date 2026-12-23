@@ -8,8 +8,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from ..protocols import ForceProviderLike
 from ._identity import IdentityMap
-from ._validation import validate_provider_neighbors
-from .base import ForceModel
+from ._validation import declared_properties, refresh_force_properties, validate_provider_neighbors
 from .cache import fields_intersect, normalize_fields
 
 
@@ -60,6 +59,7 @@ class ForceRegistry:
     @default_model.setter
     def default_model(self, model: Optional[ForceProviderLike]) -> None:
         _reject_nested_evaluator(model)
+        refresh_force_properties(model)
         self._default_model = model
 
     @classmethod
@@ -70,6 +70,7 @@ class ForceRegistry:
     def register(self, properties, model: ForceProviderLike) -> None:
         """Register one model for one property or an iterable of properties."""
         _reject_nested_evaluator(model)
+        refresh_force_properties(model)
         if isinstance(properties, str):
             properties = [properties]
         for prop in properties:
@@ -110,21 +111,7 @@ class ForceRegistry:
                 + "; ".join(parts)
             )
 
-    @staticmethod
-    def _declared_properties(model: ForceProviderLike) -> Optional[set]:
-        """Read instance/MRO declarations, ignoring ForceModel's placeholder."""
-        if "implemented_properties" not in getattr(model, "__dict__", {}):
-            for cls in type(model).__mro__:
-                if "implemented_properties" in cls.__dict__:
-                    if cls is ForceModel:
-                        return None
-                    break
-            else:
-                return None
-        implemented = getattr(model, "implemented_properties", None)
-        if implemented is None:
-            return None
-        return set(implemented)
+    _declared_properties = staticmethod(declared_properties)
 
     def group_by_model(
         self, properties: Iterable[str]
@@ -153,6 +140,19 @@ class ForceEvaluator:
     def validate_properties(self, properties: Iterable[str]) -> None:
         """Validate that this evaluator can provide all requested properties."""
         self.registry.validate_properties(properties)
+
+    def _prepare_force_routes(self):
+        for model in self.providers():
+            refresh_force_properties(model)
+
+    def _validate_result_properties(self, properties, *, groups_only=False):
+        """Probe provider declarations without evaluating or updating them."""
+        for model, requested in self.registry.group_by_model(properties).items():
+            probe = getattr(model, "_validate_result_properties", None)
+            if probe is not None:
+                probe(requested)
+            elif not groups_only:
+                self.validate_properties(requested)
 
     def validate_neighbor_binding(self, properties: Iterable[str], *, state=None) -> None:
         """Check just the providers selected by ordinary property routing."""
@@ -319,7 +319,7 @@ class ForceEvaluator:
 
 # Preserve original evaluator behavior when optional execution bypasses Python.
 _EXECUTION_ORIGINALS = {name: getattr(ForceEvaluator, name) for name in
-    ('compute', 'compute_fresh', '_compute', 'planned_requests', 'invalidate',
+    ('compute', 'compute_fresh', '_compute', 'planned_requests', 'invalidate', '_prepare_force_routes',
      'validate_properties', 'validate_neighbor_binding', 'begin_batch', 'end_batch', '_evaluate_model',
      '_compute_method', '_validate_results', 'providers', '_notify_batch')}
 

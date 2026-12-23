@@ -9,7 +9,7 @@ from pydyn.plugins import ForcePlugin
 from pydyn.dynamics.hooks import SimulationHook
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 from pydyn.forces.base import ForceModel
-from pydyn.forces._validation import validate_neighbor_coverage
+from pydyn.forces._validation import validate_neighbor_coverage, validate_result_read
 from pydyn.forces.cache import GEOMETRY_FIELDS, neighbor_parameter_key
 from pydyn.forces.evaluator import ForceEvaluator, ForceRegistry, _EXECUTION_ORIGINALS as _BASE_EVALUATOR_ORIGINALS
 from pydyn.forces.composite import LinearCombinationForceModel
@@ -131,6 +131,15 @@ class PyGASForceModel(ForcePlugin, SimulationHook):
 
     def checkpoint_config(self):
         return self.checkpoint_identity()
+
+    def validate_result_read(self, sim, properties):
+        """Authorize only the packet that will supply the next first kick."""
+        if (self._sim is not sim or self._failed or self._active or self._dirty
+                or self._pending is not None or self._packet_step != sim.step_count
+                or self.runtime.last_step != sim.step_count):
+            raise RuntimeError("Bias read requires a committed packet for this MD boundary")
+        self._assert_geometry(sim.state)
+        self._check_geometry(sim.state)
 
     def state_dict(self, state, conditions):
         """Snapshot a committed old-history packet without evaluating or depositing."""
@@ -389,6 +398,18 @@ class _RoutedForceModel(ForceModel):
     def validate_neighbor_binding(self, properties, *, state=None):
         self.evaluator.validate_neighbor_binding(properties, state=state)
 
+    def _validate_result_properties(self, properties):
+        self.evaluator._validate_result_properties(properties)
+
+    def validate_result_read(self, sim, properties):
+        validate_result_read(self.evaluator, sim, properties)
+
+    def _refresh_force_properties(self):
+        # The default group can gain an output even if every kick uses
+        # an explicitly registered force model.
+        self.evaluator._prepare_force_routes()
+        self._refresh_routing()
+
     def _refresh_routing(self):
         # The legacy registry is mutable outside prepared execution. Its
         # supported properties and dependencies must describe current routes.
@@ -469,7 +490,6 @@ class BiasedForceEvaluator(ForceEvaluator):
         super().__init__(registry)
         self.base = base_evaluator
         self.bias = bias
-        self._providers = physical._providers
 
     def checkpoint_identity(self):
         from pydyn.forces.checkpoint import evaluator_identity
@@ -477,24 +497,33 @@ class BiasedForceEvaluator(ForceEvaluator):
         # Describe the live composite and explicit routes through the base API.
         return evaluator_identity(ForceEvaluator(self.registry))
 
+    def _stable_request_source(self, model):
+        """Is the set of physical providers independent of optional outputs?"""
+        if model is not self.registry.default_model:
+            return True
+        registry = self.base.registry
+        default = registry.default_model
+        if default is None or not registry._providers:
+            return True
+        explicit = fallback = False
+        for prop in (FORCES, POTENTIAL_ENERGY, VIRIAL):
+            if prop not in registry._providers:
+                fallback = True
+            elif registry._providers[prop] is default:
+                return True  # The default already participates unconditionally.
+            else:
+                explicit = True
+        return not (explicit and fallback)
+
     def _compute(self, state, context, properties, *, fresh):
+        # Direct, unprepared calls can change the base registry. Read only
+        # its immediate routes here, never walk the nested model tree.
         model = self.registry.default_model
         if type(model) is LinearCombinationForceModel:
             physical = model.components.get("physical")
             if type(physical) is _RoutedForceModel and physical.evaluator is self.base:
                 physical._refresh_routing()
-                self._providers = physical._providers
-                available = set(physical.implemented_properties)
-                for child in model.components.values():
-                    declared = ForceRegistry._declared_properties(child)
-                    if declared is not None:
-                        available.intersection_update(declared)
-                model.implemented_properties = [prop for prop in (POTENTIAL_ENERGY, FORCES, VIRIAL)
-                                                if prop in available]
-                model.cache_state_fields = model._merge_dependencies("cache_state_fields")
-                model.cache_context_fields = model._merge_dependencies("cache_context_fields")
-                model.geometry_only = all(getattr(child, "geometry_only", False)
-                                          for child in model.components.values())
+                model._bind_components()
         return super()._compute(state, context, properties, fresh=fresh)
 
     def begin_batch(self):
@@ -507,11 +536,12 @@ class BiasedForceEvaluator(ForceEvaluator):
 
 
 _ROUTED_ORIGINALS = {name: getattr(_RoutedForceModel, name) for name in
-    ('_refresh_routing', 'validate_neighbor_binding', 'compute', 'cache_parameter_key',
+    ('_refresh_routing', '_refresh_force_properties', 'validate_neighbor_binding', 'compute', 'cache_parameter_key',
      'invalidate_results', 'begin_batch', 'end_batch')}
 
 
 _LEGACY_EVALUATOR_ORIGINALS = dict(_BASE_EVALUATOR_ORIGINALS,
+    _stable_request_source=BiasedForceEvaluator._stable_request_source,
     _compute=BiasedForceEvaluator._compute, begin_batch=BiasedForceEvaluator.begin_batch, end_batch=BiasedForceEvaluator.end_batch)
 
 

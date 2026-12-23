@@ -100,6 +100,10 @@ def _routes(sim):
 def configuration(sim):
     from ..forces.checkpoint import evaluator_graph
 
+    # Restore compares identities before initialization. Resolve declarations
+    # in the same order as startup without running initializers or force models.
+    if not sim._initialized:
+        sim._prepare_force_routes()
     records, evaluators = _routes(sim)
     return {"dt": float(sim.dt), "components": records,
             "models": evaluator_graph(evaluators, sim.hooks),

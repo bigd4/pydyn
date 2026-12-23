@@ -80,9 +80,11 @@
   Keep global cadence and reserve new segments per writer, including late
   writers. Reuse each segment across FIRE runs.
 - For [P02](../TESTING.md#p02-driver-npz-checkpoints), restore into a matching
-  fresh driver before startup. Compare the writer's and reader's resolved
-  configuration at their respective boundaries. Save-time identity checks
-  must leave active providers untouched. For affected reads compare both
+  fresh driver before startup. Before comparing checkpoint identities,
+  resolve nested property intersections on the new MD driver without
+  replaying startup or evaluating providers. Compare the writer's and reader's
+  resolved configuration at their respective boundaries. Save-time identity
+  checks must leave active providers untouched. For affected reads compare both
   orders after restore (read first or step first) with uninterrupted execution.
   Test pending and bound [pressure](../TESTING.md#nonhydrostatic-npt-restart)
   separately. Keep current binding behavior until R05.

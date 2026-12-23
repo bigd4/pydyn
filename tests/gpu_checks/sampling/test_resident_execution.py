@@ -376,3 +376,30 @@ def test_resident_mtk_rejects_external_cell_swap(factory, direct_step):
     report = sim.prepare(backend="device")
     assert report["execution_type"] == "resident", report
     assert_external_cell_swap_rejected(sim, direct_step)
+
+
+def test_public_snapshots_at_resident_boundary(factory):
+    """Read from a native NPT callback without replacing the next bias packet.
+    在常驻 NPT 回调中读取独立快照，不替换下一步所用的偏置结果。
+    """
+    ordinary, native = factory(), factory()
+    sim, bias, _ = native
+    saved = []
+
+    def record(current):
+        calls = bias.runtime.model_calls
+        saved.append((current.get_forces(), current.get_potential_energy(), current.get_virial()))
+        current.get_forces(component="bias").fill(0.)
+        assert bias.runtime.model_calls == calls
+
+    sim.attach(record, interval=2)
+    report = sim.prepare(backend="device")
+    assert report["execution_type"] == "resident", report
+    ordinary[0].run(2)
+    sim.run(3)
+    forces, energy, virial = saved[0]
+    cp.testing.assert_allclose(forces, ordinary[0].get_forces(), atol=1e-10, rtol=0)
+    cp.testing.assert_allclose(energy, ordinary[0].get_potential_energy(), atol=1e-10, rtol=0)
+    cp.testing.assert_allclose(virial, ordinary[0].get_virial(), atol=1e-10, rtol=0)
+    ordinary[0].step()
+    compare(ordinary, native)

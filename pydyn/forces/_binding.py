@@ -1,4 +1,4 @@
-"""Internal, single-GPU bindings and short reads of stateless physical results."""
+"""Internal, single-GPU bindings and reads of physical results."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 from ..protocols import ForceProviderLike
-from ._validation import validate_physical_result
+from ._validation import validate_physical_result, validate_result_read
 from .evaluator import ForceEvaluator, ForceRegistry, _checked_force_registry
 from .model_view import ResultScope
 from .properties import FORCES, POTENTIAL_ENERGY, VIRIAL
@@ -44,6 +44,33 @@ class ForceDefinition:
         for prop, definition in (routes or {}).items():
             registry.register(prop, build(definition))
         return ForceEvaluator(registry)
+
+
+def snapshot_result(sim, evaluator, prop, component):
+    """Read through ordinary routing. Never infer validity from .results alone."""
+    import cupy as cp
+    from .composite import LinearCombinationForceModel
+
+    if not isinstance(evaluator, ForceEvaluator):
+        raise TypeError("Atomic result reads require a ForceEvaluator route")
+    model = evaluator.registry.model_for(prop)
+    if component is not None:
+        if (not isinstance(component, str) or not isinstance(model, LinearCombinationForceModel)
+                or component not in model.components):
+            raise ValueError(f"Unknown component {component!r} for {prop!r}")
+    if cp.cuda.runtime.getDevice() != sim.state.local.r.device.id:
+        raise ValueError("Read results on the current state device")
+    validate_result_read(evaluator, sim, (prop,))
+    evaluator.validate_neighbor_binding((prop,), state=sim.state)
+    if component is not None:
+        model._prepare_component_read(component, prop)
+    packet = evaluator.compute(sim.state, sim.conditions, properties=[prop])
+    value = packet[prop] if component is None else model.component_result(component, prop)
+    if prop == POTENTIAL_ENERGY and not isinstance(value, cp.ndarray):
+        value = cp.asarray(value)
+    validate_physical_result(value, prop, sim.state, provider_name=type(model).__name__,
+                             require_fp64=False)
+    return value.copy()
 
 
 def _dependencies(owner, name):

@@ -9,6 +9,56 @@ Start with the [frontend reference (Chinese)](python_frontend_zh.md) and [execut
 Register a plain function with `sim.attach(callback, interval=100)`. It receives `callback(sim)` after completed steps 100, 200, etc., after updaters and sampling commit, in registration order. There is no implicit step-zero call. Intervals span multiple `run()` calls. Register before `prepare()`, or prepare again after changing registrations, intervals or callback identities. Existing observer objects remain supported. A known explicit schedule lets resident execution batch until the next callback; opaque legacy observers remain per-step boundaries. Retain `.copy()`/`State.copy()` for array history and notify caches after external numerical edits.
 
 
+## Reading atomic forces, potential energy and virial
+
+On one GPU, read after initialization, after a successful restore, between
+steps or in a `sim.attach` callback. Each call returns a writable, independent
+CuPy array. These values keep their original contents across later steps,
+array replacements and changes of execution plan.
+
+```python
+sim.initialize()
+forces = sim.get_forces()
+energy = sim.get_potential_energy()
+virial = sim.get_virial()
+sim.run(10)
+```
+
+The shapes are `(N, 3)` in eV/Å, `()` in eV and `(3, 3)` in eV respectively.
+Use the trajectory's device and stream. Reads use the current state and
+`sim.conditions`. They can run the physical model again. Keep the usual
+cache notifications after external edits and follow the model's stream
+restrictions. Reading never runs initializers or advances the clock.
+
+Each operator can use its own `ForceEvaluator`. A getter considers the
+evaluators of operators requesting that property. If no operator requests
+energy or virial, the corresponding getter considers the atomic force routes.
+With multiple applicable routes, pass the evaluator instance as
+`sim.get_forces(route=evaluator)` or set
+`Simulation(..., default_force_route=evaluator)`. A single applicable route
+is selected automatically. Registering a second route can make the very
+next read ambiguous. Ambiguous or unknown routes, missing properties and
+unknown components raise errors. Bead evaluators are unsupported.
+
+Linear combinations can contain force models and other linear combinations.
+`ForceEvaluator` instances cannot be components or registry models.
+The default result is the weighted total. Every component must support the
+requested property, including zero-weight terms. Use
+`sim.get_forces(component="bias")` to read a direct component without its
+outer weight. If that component is a combination, its own weights still apply.
+All three getters accept both keywords.
+After switching optional Python outputs between steps, call
+`sim.invalidate_caches()` before reading or continuing. When only these
+outputs change and the same models still supply the required properties,
+the prepared plan remains usable, including after a read in a callback.
+
+`BiasedForceEvaluator(base, bias)` uses the physical evaluator's current
+property routes. After changing a prepared route, including one on `base`,
+call `prepare()` again before reading. After metadynamics deposition, the
+read uses the pre-deposition packet needed for the next momentum update,
+including after cache invalidation or restore. An unsupported geometry
+change or a model with no safe history read raises an error.
+
 ## Explicit preparation (experimental)
 
 Python assembly remains unchanged. After constructing a `Simulation`, call `report = sim.prepare()` before `sim.run(nsteps)` to prepare instance-local operator dispatch and supported normal-only MTTK NPT momentum/position fusion. Existing simulations remain on the generic path unless preparation is requested. `sim.prepare(optimize=False)` clears the plan.

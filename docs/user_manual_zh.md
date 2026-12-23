@@ -8,6 +8,46 @@ PyDyn 支持 Python 3.10 及更高版本，并需要匹配的 CuPy/CUDA 环境�
 
 通过 `sim.attach(callback, interval=100)` 注册普通函数；函数接收 `callback(sim)`，在完成步 100、200 等执行，位于 updater 和采样提交之后，按注册顺序调用。不自动调用第 0 步，间隔跨多次 `run()` 累计。请在 `prepare()` 前注册；修改注册表、间隔或回调身份后重新准备。显式间隔让常驻后端运行到下一回调再交给 Python；旧未知 observer 仍保留逐步调用。保存历史使用 `.copy()`／`State.copy()`，外部数值修改后通知缓存。
 
+## 读取原子力、势能和维里
+
+单卡模拟可在初始化后、成功恢复后、完整步之间或 `sim.attach` 回调中读取结果。
+每次调用都返回独立、可写的 CuPy 数组。后续积分、替换数组或更换执行计划
+都不会改动已保存的值。
+
+```python
+sim.initialize()
+forces = sim.get_forces()
+energy = sim.get_potential_energy()
+virial = sim.get_virial()
+sim.run(10)
+```
+
+三项的形状和单位依次为 `(N, 3)`（eV/Å）、`()`（eV）和 `(3, 3)`（eV）。
+请在轨迹所用的设备和流上读取。读取使用当前状态和 `sim.conditions`，
+可能再次计算物理模型。外部修改后仍须按原约定通知缓存，并遵守模型的流限制。
+读取不会执行初始化器或推进时钟。
+
+每个算子可使用自己的 `ForceEvaluator`。读取时从请求该属性的算子所用的求值器中
+选择。若没有算子请求势能或维里，对应的读取方法会考虑求原子力的路径。
+有多条适用路径时，通过 `sim.get_forces(route=evaluator)` 传入求值器实例，
+或设置 `Simulation(..., default_force_route=evaluator)`。只有一条适用路径时
+可自动选择。新增一条适用路径后，下一次读取就可能出现歧义。
+路径不明确或未知、属性不可用以及分量名称错误时均报错。
+珠子求值器暂不支持此接口。
+
+线性组合可包含力模型和其他线性组合。`ForceEvaluator` 实例不能用作分量或
+注册表中的模型。默认返回加权总量。所有分量都须支持所请求的属性，包括零权重分量。
+用 `sim.get_forces(component="bias")` 读取直接分量时，不乘本层权重。
+若该分量本身是组合，其内部权重仍然生效。三个方法都支持上述两个关键字。
+若在步间开关 Python 分量的可选输出，读取或继续运行前须调用
+`sim.invalidate_caches()`。只改变可选输出且原模型仍提供积分所需属性时，
+可继续使用已准备的计划，在回调中读取后也一样。
+
+`BiasedForceEvaluator(base, bias)` 使用物理求值器当前的属性路由。
+若已准备执行计划，改动任何路由（包括 `base` 的路由）后须重新调用 `prepare()` 再读取。
+元动力学沉积后读取下一次动量更新所需的沉积前结果包，缓存失效或恢复后也一样。
+若几何修改不受支持，或模型没有安全的历史读取方式，则报错。
+
 ## 显式加速动力学
 
 构造 `Simulation` 后调用 `sim.prepare()`，可启用实例专属的算子调度和受支持的 NPT、恒温器 CUDA 片段。`sim.prepare(backend="device")` 请求实验性的 resident 算子循环；返回报告区分完整 `resident` 执行、带受检 Python 边界的 `hybrid` 执行和 `fallback`。默认 `auto` 后端保留 prepared Python/CuPy 路径。`sim.prepare(optimize=False)` 清除计划。预热使用独立数组，不会推进已初始化轨迹。

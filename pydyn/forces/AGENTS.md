@@ -9,6 +9,23 @@
   dedicated adapters and independent operator routes. Check instance then
   full MRO for capabilities, skipping only the base `ForceModel` placeholder.
   Explicit routes win.
+- Resolve nested property intersections from the leaves up at registration,
+  before initialization and plan capture, on external full invalidation and
+  before [checkpoint identity checks on restore](../AGENTS.md#progress-and-restart).
+  Probe candidates and check histories without modifying declarations or
+  evaluating providers.
+- For [public result snapshots](../../docs/developer_manual.md#public-result-snapshots),
+  return independent values from `sim.get_forces()`, `get_potential_energy()`
+  and `get_virial()` at initialized MD boundaries and during output after
+  commit. Select actual requests by evaluator identity. An explicit `route`
+  overrides `default_force_route`. Without either, require a unique route.
+  Preserve property routing. Return weighted totals or a named `component`
+  without its outer weight, retaining any weights inside it.
+- Before evaluating any component for a public read, check all relevant
+  history owners through `validate_result_read`. Include retained component
+  energies and zero-weight terms even for a named component. Reuse the
+  applicable pre-deposition packet even after invalidation. Keep writer
+  and history snapshots independent.
 - [Bind](../../docs/developer_manual.md#trajectory-bindings-and-short-reads)
   each stateless definition once per trajectory. Reuse repeated references by
   identity within that binding only. Return ordinary evaluators with fresh
@@ -35,9 +52,14 @@
   completed steps, invalidating all packets. Propagate resets, failures, fresh
   calls and batch boundaries to all children. Unknown providers stay checked.
 - Legacy bias adapters refresh routes, capabilities and dependencies before
-  cached or fresh requests. Honor opaque physical cache policies. Freeze
-  prepared routing and error-hook identities. Run their overrides at checked
-  failure boundaries outside native MD.
+  cached or fresh requests. Honor opaque physical cache policies. Freeze both
+  registries (adapter and physical evaluator), routing and error-hook identities
+  in the prepared signature. Run overrides at checked failure boundaries
+  outside native MD.
+  If optional outputs can change the physical provider set, exclude only
+  that evaluator/model pair from request coalescing and omit its variable
+  dependencies from the plan signature. Preserve write barriers and actual
+  dependencies for partial cache invalidation.
 
 ## Model-specific checks
 
