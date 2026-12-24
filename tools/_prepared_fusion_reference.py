@@ -37,8 +37,9 @@ _FLOW = cp.ElementwiseKernel(
 
 
 def supported(config, state, barostat, forces=None):
+    # The frozen kernel adds the MTK correction to every Cartesian axis.
     if (type(config) is not BarostatConfig or 'rate_tensor' in vars(config)
-            or not config.components or config.components != tuple(c for c in ('x','y','z') if c in config.components)):
+            or config.components != ('x', 'y', 'z')):
         return False
     n=state.local.n_owned;count=len(config.components)
     specs=[(state.local.r,(n,3)),(state.local.p,(n,3)),(state.local.m,(n,)),(state.box,(3,3)),

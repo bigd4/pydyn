@@ -7,7 +7,7 @@ def chain_path(enabled):
     from pydyn.dynamics import _native_chains
     original=_native_chains.compile_nodes
     if not enabled:
-        _native_chains.compile_nodes=lambda sim,module: {}
+        _native_chains.compile_nodes=lambda sim,program: {}
     try:
         yield
     finally:

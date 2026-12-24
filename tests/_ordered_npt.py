@@ -59,8 +59,8 @@ def _affine(value, rate, source, dt):
     value[:] = value * np.exp(z) + dt * source * ratio
 
 
-def reference_frames(state, force_and_virial):
-    """Spell out the split directly, without consulting PyDyn's program or kernels."""
+def reference_frames(state, force_and_virial, *, split=True):
+    """Independent split or symmetric two-loop NPT, without PyDyn's program or kernels."""
     dt = .0005
     frame = snapshot(state)
     r, p, box, piston, xi, p_xi, eta, p_eta = frame
@@ -88,10 +88,13 @@ def reference_frames(state, force_and_virial):
         _affine(p, -rate - rate.mean() / len(r), Constants.e_to_mv2 * force, .5 * dt)
         record()
 
-    _chain(piston, w, xi, p_xi, pressure_mass, 3, 1., .5 * dt, 1)
+    _chain(piston, w, xi, p_xi, pressure_mass, 3, 1., .5 * dt, 1 if split else 2)
     record()
-    bath(.2, 2)
-    bath(.3, 2)
+    if split:
+        bath(.2, 2)
+        bath(.3, 2)
+    else:
+        bath(.5, 2)
     force, virial = force_and_virial(r, box)
     drive(virial)
     kick(force)
@@ -102,7 +105,7 @@ def reference_frames(state, force_and_virial):
     force, virial = force_and_virial(r, box)
     kick(force)
     drive(virial)
-    bath(.5, 1)
+    bath(.5, 1 if split else 2)
     _chain(piston, w, xi, p_xi, pressure_mass, 3, 1., .5 * dt, 2)
     record()
     p -= mass * p.sum(axis=0) / mass.sum()

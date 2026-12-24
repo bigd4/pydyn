@@ -143,7 +143,7 @@ def test_user_nep_pairs_trajectory_and_deposited_restart(inputs, ensemble, tmp_p
     compare(fast, interpreted)
     planned = make()
     from pydyn.dynamics import _npt_fusion
-    with patch.object(_npt_fusion, 'compile_fragment', new=lambda sim: None):
+    with patch.object(_npt_fusion, 'compile_fragment', new=lambda sim, program: None):
         planned[0].prepare()
     planned[0].run(4)
     compare(fast, planned)
