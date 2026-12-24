@@ -2,6 +2,7 @@
 力属性路由和评估辅助工具。
 """
 
+import sys
 from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import deepcopy
@@ -35,9 +36,20 @@ def _group_routes(registry, properties):
 def _retain_group(results, packet, properties):
     """Keep aliases within this call, even if later groups reuse the same buffer."""
     memo = {}
+    # Python providers can return Torch energies without making Torch a core dependency.
+    tensor_type = getattr(sys.modules.get("torch"), "Tensor", ())
     for prop in properties:
         value = packet[prop]
-        results[prop] = value if isinstance(value, Number) else deepcopy(value, memo)
+        if isinstance(value, Number):
+            results[prop] = value
+        elif isinstance(value, tensor_type):
+            # Non-leaf tensors reject deepcopy. Clone once and keep the gradient path.
+            key = id(value)
+            if key not in memo:
+                memo[key] = value.clone()
+            results[prop] = memo[key]
+        else:
+            results[prop] = deepcopy(value, memo)
 
 
 class ForceRegistry:

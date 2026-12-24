@@ -605,8 +605,10 @@ A later group can reuse an earlier group's workspace, even through a nested
 combination or a different Python provider. Before dispatching the next
 group, retain only the requested return values. Keep numeric scalars and
 copy mutable values on the calling stream, preserving precision, device
-and same-object aliases within the group. Reset the copy memo for each
-group. A reused buffer can hold a different value on the next call.
+and same-object aliases within the group. For a Torch tensor returned by
+a Python provider, use `clone()` to keep its gradient path. Non-leaf tensors
+cannot be deep-copied. Reset the copy memo for each group. A reused buffer
+can hold a different value on the next call.
 Exclude properties added only for lookahead. The final group, including
 a single group, needs no such copy. Publish only after all groups succeed.
 
