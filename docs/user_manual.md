@@ -789,6 +789,12 @@ instance for each one. Two instances that compare equal still receive separate
 requests and cache invalidations. After changing a prepared simulation's
 registrations, call `sim.prepare()` again.
 
+A single `ForceEvaluator.compute()` or `compute_fresh()` call returns all
+requested values together, even when the force comes directly from a model
+and the energy from a sum that includes that model. Treat these results as
+borrowed. Copy any arrays you need to keep before the next evaluation,
+input change or invalidation.
+
 Only load HotPP model files from a trusted source: the optimized loader uses
 Python object deserialization (`torch.load(weights_only=False)`). A checksum
 can establish file identity, but does not make an untrusted model safe.

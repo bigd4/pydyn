@@ -601,6 +601,15 @@ Both ordinary and fresh requests group by identity. MC energy invalidation
 visits each selected instance once. A provider-local energy difference requires
 one instance to own every requested term.
 
+A later group can reuse an earlier group's workspace, even through a nested
+combination or a different Python provider. Before dispatching the next
+group, retain only the requested return values. Keep numeric scalars and
+copy mutable values on the calling stream, preserving precision, device
+and same-object aliases within the group. Reset the copy memo for each
+group. A reused buffer can hold a different value on the next call.
+Exclude properties added only for lookahead. The final group, including
+a single group, needs no such copy. Publish only after all groups succeed.
+
 Provider capability declarations follow instance attributes, then Python's
 full MRO. `ForceModel.implemented_properties = []` is a compatibility placeholder
 and does not declare an empty capability set; an explicit subclass empty list
