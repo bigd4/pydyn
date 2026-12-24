@@ -45,6 +45,31 @@ def test_prepared_npt_trajectory(config):
         cp.testing.assert_allclose(attrgetter(name)(fast.state),attrgetter(name)(old.state),rtol=1e-11,atol=1e-11)
 
 
+@pytest.mark.parametrize("axes", ["x", "y", "z", "xy", "xz", "yz", "xyz"])
+def test_frozen_npt_reference_preserves_inactive_axes(axes):
+    from tests._ordered_npt import assert_frame, snapshot
+    from tools._prepared_runtime_reference import runtime_path
+
+    def make():
+        pressure = {"x": 2., "y": -.5, "z": 1.}
+        target = TargetStress.constant({axis: pressure[axis] for axis in axes}, unit="GPa")
+        return make_copper_simulation(target_stress=target, barostat=BarostatConfig(tuple(axes), p_tau=.1))
+
+    checked = make()
+    checked.prepare(backend="checked")
+    frozen = make()
+    with runtime_path("reference"):
+        report = frozen.prepare()
+    fused = "NPT momentum half-step + position full-step" in report["optimized"]
+    assert fused == (axes == "xyz")
+    if not fused:
+        assert any("separate operators" in reason for reason in report["fallbacks"])
+    for _ in range(2):
+        checked.step()
+        frozen.step()
+        assert_frame(snapshot(frozen.state), snapshot(checked.state), atol=1e-10)
+
+
 @pytest.mark.parametrize('kind',['shear','hook','operator','storage'])
 def test_compile_fallback(kind):
     config=BarostatConfig.tri(1.) if kind=='shear' else BarostatConfig.iso(1.)

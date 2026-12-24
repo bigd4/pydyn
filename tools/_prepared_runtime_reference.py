@@ -142,7 +142,9 @@ class ExecutionPlan:
             index += count
         self.optimized.insert(0, 'Prepared force requests and operator dispatch')
         if fused is None:
-            self.fallbacks.append('NPT fusion unavailable for this sequence/configuration/hooks/storage')
+            self.fallbacks.append(
+                'Using separate operators. Frozen NPT fusion requires all three normal axes '
+                '(x, y, z) and a supported sequence, configuration, hooks and storage.')
 
     def validate(self):
         if signature(self.sim) != self.expected:
