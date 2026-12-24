@@ -446,14 +446,14 @@ class Simulation(CheckpointDriver):
                 "prepare_seconds": time.perf_counter() - start,
             }
 
-        if (self._initialized and hasattr(self.ensemble, "prepare_pressure_step")
-                and getattr(self.conditions, "target_stress_spec", None) is not self.context.target_stress):
-            self.ensemble.validate_context(self.context)
-            self._resolve_conditions(self._check_step_entry)
+        pressure_changed = (
+            self._initialized and hasattr(self.ensemble, "prepare_pressure_step")
+            and getattr(self.conditions, "target_stress_spec", None) is not self.context.target_stress
+        )
         self.initialize()
         from ._execution import ExecutionPlan
 
-        plan = ExecutionPlan(self, backend=backend)
+        plan = ExecutionPlan(self, backend=backend, pressure_changed=pressure_changed)
         self._execution_plan = plan
         has_native_loop = getattr(plan, "resident_execution", None) is not None
         if has_native_loop:

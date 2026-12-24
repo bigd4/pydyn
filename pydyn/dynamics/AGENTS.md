@@ -48,9 +48,10 @@ for shared state, lightweight imports and embedded MC updaters.
   Python operators even with declared read-before-write semantics. Keep
   overridden context resolvers on Python dispatch for per-step constraints
   and DOF. Bind atomic thermostat inputs once before device selection.
-  Capture only proven fixed DOF. Check existing chains against all known
-  inputs, including the new specification's zero-clock reference. Keep
-  completed conditions intact. Unknown inputs retain Python execution.
+  Capture only proven fixed DOF. Before rebinding pressure or selecting
+  fallback, check known targets at the step clock and chain configuration
+  against the zero-clock reference. Reject known conflicts without changing
+  completed conditions or external work. Defer unknown inputs to Python.
   Report missing or multiple resident routes before allocation and retain
   the reason on hybrid fallback.
 - Compare the effective NEP rebuild schedule and bindings, including after

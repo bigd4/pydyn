@@ -1816,12 +1816,15 @@ or original `RemoveCOMMomentum` projections. Include the fixed DOF declaration
 in the prepared signature. Other constraints require the prepared Python
 path so even repeated calls separated by a callback see the current count.
 
-For each original atomic Nosé–Hoover chain, check the stored configuration
-and layout before device allocation. Use the new scalar or original built-in
-schedule at step and time zero for the mass reference. Leave the completed
-`sim.conditions` intact. Defer unknown inputs to Python without calling user
-schedules or constraint getters during this check. Still reject conflicts
-in known fields. The hybrid atomic chain also checks the resolved reference
+Check known thermostat inputs before binding a changed pressure stage or
+allocating device storage. Even with a custom resolver, the original atomic
+Nosé–Hoover operator determines the coupling time and chain length. For
+the original resolver, validate the scalar or built-in schedule at the
+upcoming step. Only the chain needs a mass reference at step and time zero.
+Defer unknown inputs to Python without calling user schedules or constraint
+getters during this check. A known conflict leaves `sim.conditions` and the
+external-work reference intact. Successful pressure edits retain their
+normal preparation semantics. The hybrid atomic chain also checks the resolved reference
 before publishing conditions, running hooks or propagating. A change made
 by a step hook applies at the next entry. The resident loop keeps its own
 schedule guard and clock. Preserve Q, W, R and generalized momenta on rebind.

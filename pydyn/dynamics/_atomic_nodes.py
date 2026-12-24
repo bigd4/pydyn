@@ -5,6 +5,7 @@ from typing import NamedTuple
 
 import cupy as cp
 from ..constants import Constants
+from ..state import NHThermostatExtension, _UNRESOLVED
 from .._validation import _validate_positive_real
 
 
@@ -42,30 +43,50 @@ class _ThermalInputs(NamedTuple):
     fallback: str | None = None
 
 
-def _reference_temperature(source):
-    """Use the resolver's zero clock only for an original built-in schedule."""
+def _mass_reference(sim, needs_reference):
+    """Validate the coming target independently of the zero-clock mass reference."""
     from ..schedules import _BUILTIN_SCHEDULE_VALUES
-    from ..state import _UNRESOLVED
 
+    source = getattr_static(sim.context, 'target_temp', _UNRESOLVED)
+    if source is None:
+        raise ValueError("Atomic thermostat requires target_temp")
     method = _BUILTIN_SCHEDULE_VALUES.get(type(source))
     if method is not None and getattr_static(source, 'value_at') is method:
-        return method(source, step=0, time=0.)
+        current = method(source, step=sim.step_count, time=sim.time)
+        _validate_positive_real(current, 'target_temp')
+        return method(source, step=0, time=0.) if needs_reference else None
+    if isinstance(source, Real) and getattr_static(source, 'value_at', None) is None:
+        current = _validate_positive_real(source, 'target_temp')
+        return current if needs_reference else None
+    return _UNRESOLVED if needs_reference else None
+
+
+def _fixed_dof(sim):
+    from ..constraints import RemoveCOMMomentum, _RESIDENT_COM_APPLY, _RESIDENT_COM_DOF
+    from ..context import particle_dof
+
+    constraints = getattr_static(sim.context, 'constraints', None)
+    if type(constraints) in (list, tuple) and all(
+        type(c) is RemoveCOMMomentum and getattr_static(c, 'apply') is _RESIDENT_COM_APPLY
+        and getattr_static(c, 'removed_dof') is _RESIDENT_COM_DOF for c in constraints
+    ):
+        return particle_dof(sim.state, constraints)
     return _UNRESOLVED
 
 
 def thermal_inputs(sim, program):
-    """Bind only inputs shared by all original atomic thermostat occurrences."""
-    from ..constraints import RemoveCOMMomentum, _RESIDENT_COM_APPLY, _RESIDENT_COM_DOF
-    from ..context import _RESIDENT_RESOLVERS
-    from ..state import NHThermostatExtension, _UNRESOLVED
+    """Check known inputs first, then decide whether device capture is safe."""
+    from ..context import _RESIDENT_RESOLVERS, _RESIDENT_THERMAL_METHODS, ResolvedSimulationContext
     from .ensembles import base, nhc, nvt
-    from ._execution import function
 
-    if not thermal_methods_supported(sim):
-        return _ThermalInputs(fallback="Custom temperature/DOF semantics retain original execution")
     context = sim.context
-    if 'resolve' in vars(context) or function(context.resolve) is not _RESIDENT_RESOLVERS[0]:
-        return _ThermalInputs(fallback="Custom context resolution requires Python execution of resolved constraints")
+    original = (getattr_static(context, 'resolve') is _RESIDENT_RESOLVERS[0]
+                and type(context).__getattribute__ is object.__getattribute__)
+    fallback = None
+    if not original:
+        fallback = "Custom context resolution requires Python execution of resolved constraints"
+    elif not thermal_methods_supported(sim):
+        fallback = "Custom temperature/DOF semantics retain original execution"
 
     chains = []
     berendsen_used = False
@@ -78,21 +99,13 @@ def thermal_inputs(sim, program):
             if (op._MIN_SCALE, op._MAX_SCALE) == nvt._COMPILER_BERENDSEN:
                 berendsen_used = True
     if not chains and not berendsen_used:
-        return _ThermalInputs()
-    source = context.target_temp
-    if source is None:
-        raise ValueError("Atomic thermostat requires target_temp")
-    reference = None
-    if isinstance(source, Real) and getattr_static(source, 'value_at', None) is None:
-        target = _validate_positive_real(source, 'target_temp')
-        if chains:
-            reference = target
-    elif chains:
-        reference = _reference_temperature(source)
+        return _ThermalInputs(fallback=fallback)
 
-    fixed = all(type(c) is RemoveCOMMomentum and getattr_static(c, 'apply') is _RESIDENT_COM_APPLY
-                and getattr_static(c, 'removed_dof') is _RESIDENT_COM_DOF for c in context.constraints)
-    dof = context.particle_dof(sim.state) if fixed else _UNRESOLVED
+    dof = reference = _UNRESOLVED
+    if original:
+        reference = _mass_reference(sim, bool(chains))
+        if ResolvedSimulationContext.particle_dof is _RESIDENT_THERMAL_METHODS[ResolvedSimulationContext][1]:
+            dof = _fixed_dof(sim)
     # A dynamic field must not hide a conflict in another known field.
     for item in chains:
         op = item.operator
@@ -104,7 +117,9 @@ def thermal_inputs(sim, program):
         if mismatch:
             raise ValueError(f"{label} configuration mismatch ({mismatch})")
         op._validate_chain_structure(chain)
-    if not fixed:
+    if fallback:
+        return _ThermalInputs(fallback=fallback)
+    if dof is _UNRESOLVED:
         return _ThermalInputs(fallback="Dynamic particle DOF requires Python thermostat execution")
     if reference is _UNRESOLVED:
         return _ThermalInputs(fallback="Custom reference temperature requires Python thermostat execution")

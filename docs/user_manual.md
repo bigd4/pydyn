@@ -121,9 +121,10 @@ Berendsen uses the new particle degrees of freedom. If a custom constraint
 can change this count during a run, device preparation reports `fallback`.
 Each thermostat call uses the constraints in effect at that point.
 
-An existing atomic Nosé–Hoover chain keeps its masses and momenta. With
-the built-in resolver, device preparation rejects known changes to the
-chain's degrees of freedom or reference temperature. For example, after
+Device preparation checks the upcoming target for built-in temperature
+schedules. An existing atomic Nosé–Hoover chain keeps its masses and momenta.
+PyDyn rejects known conflicts in the coupling time, chain length, degrees
+of freedom or reference temperature before applying a new pressure stage. For example, after
 starting at 300 K, setting a constant 450 K changes the reference too.
 To heat with the same chain, use a schedule such as
 `LinearRamp(300., 450., 0., 1.)` whose value at time zero remains 300 K.

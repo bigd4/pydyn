@@ -384,3 +384,55 @@ def test_hybrid_nhc_reference_checked_before_kick_and_hooks(native):
     assert sim.prepare(backend='device')['execution_type'] == 'hybrid'
     sim.step()
     assert entered == [400., 375.]
+
+
+def test_device_rejects_invalid_scheduled_bath_before_kick(native):
+    """A zero-temperature start can be corrected before the first step.
+    内置日程给出零温目标时，允许在第一步之前纠正配置。
+    """
+    from pydyn.dynamics import NVTBerendsen
+    from pydyn.schedules import Constant, LinearRamp
+
+    sim, (model,), (evaluator,) = routed_simulation(1)
+    sim.ensemble = NVTBerendsen(.1, evaluator)
+    for target in (Constant(0.), LinearRamp(0., 300., 0., .1)):
+        sim.context.target_temp = target
+        with pytest.raises(ValueError, match='target_temp'):
+            sim.prepare(backend='device')
+    assert sim.step_count == 0 and not model.calls
+    # Only the current temperature matters to Berendsen.
+    sim.context.target_temp = 300.
+    sim.step()
+    sim.context.target_temp = LinearRamp(0., 300., 0., sim.dt)
+    assert sim.prepare(backend='device')['execution_type'] == 'hybrid'
+    sim.step()
+    assert sim.conditions.target_temp == 300.
+
+
+def test_device_custom_resolver_cannot_hide_chain_change():
+    """An operator's coupling time is known independently of temperature resolution.
+    自定义温度解析不会改变算子指定的耦合时间。
+    """
+    from pydyn import SimulationContext
+    from pydyn.dynamics import NVTNoseHoover
+
+    calls = []
+
+    class Heating(SimulationContext):
+        def resolve(self, *, step, time):
+            calls.append(step)
+            return replace(super().resolve(step=step, time=time), target_temp=300. + step)
+
+    sim, _, (evaluator,) = routed_simulation(1)
+    sim.context = Heating(target_temp=300.)
+    sim.ensemble = NVTNoseHoover(.1, evaluator)
+    sim.step()
+    calls.clear()
+    sim.ensemble = NVTNoseHoover(.2, evaluator)
+    with pytest.raises(ValueError, match='t_tau'):
+        sim.prepare(backend='device')
+    assert not calls
+    sim.ensemble = NVTNoseHoover(.1, evaluator)
+    assert sim.prepare(backend='device')['execution_type'] == 'fallback'
+    sim.step()
+    assert calls == [1] and sim.conditions.target_temp == 301.

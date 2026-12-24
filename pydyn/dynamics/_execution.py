@@ -211,7 +211,7 @@ def compile_executor(nodes, validate):
 class ExecutionPlan:
     atomic_reference = None
 
-    def __init__(self, sim, *, backend="auto"):
+    def __init__(self, sim, *, backend="auto", pressure_changed=False):
         self.resident_state = None
         self.resident_execution = None
         checked = backend == "checked"
@@ -221,8 +221,18 @@ class ExecutionPlan:
         self.buffer_bytes = 0
         self.device_executors = []
         self.sim = sim
-        self.expected = signature(sim)
         self.generic = getattr_static(sim.ensemble, "step", None) is not _ORIGINAL_STEP
+        if not self.generic:
+            self.program = _operator_program(sim.ensemble.op_list, lookahead=not checked)
+            if backend == "device":
+                from ._atomic_nodes import thermal_inputs
+                self.thermal = thermal_inputs(sim, self.program)
+        if pressure_changed:
+            # Rebinding external work changes the physical reference cell. Reject
+            # known thermal conflicts first, then freeze the updated piston layout.
+            sim.ensemble.validate_context(sim.context)
+            sim._resolve_conditions(sim._check_step_entry)
+        self.expected = signature(sim)
         self.nodes = []
         self.hook_calls = {
             name: tuple(_bind_step_hooks(sim.hooks, name, empty_method))
@@ -241,11 +251,8 @@ class ExecutionPlan:
                 })
             return
         from ._boundaries import operator_reductions
-        self.program = _operator_program(sim.ensemble.op_list, lookahead=not checked)
         self.reductions = tuple(operator_reductions(sim.ensemble, sim.context, program=self.program))
         if backend == "device":
-            from ._atomic_nodes import thermal_inputs
-            self.thermal = thermal_inputs(sim, self.program)
             if self.thermal.fallback:
                 self.fallbacks.append(self.thermal.fallback)
                 self.block_legacy_device = True
