@@ -59,7 +59,9 @@ def test_compile_fallback(kind):
 def test_unsupported_force_storage_reuses_evaluation():
     config=BarostatConfig.iso(1.)
     sim=make_copper_simulation(target_stress=TargetStress.constant(dict.fromkeys(config.components,0.)),barostat=config)
-    sim.initialize();fragment=fusion.compile_fragment(sim);assert fragment is not None
+    sim.prepare()
+    fragment = sim._execution_plan.nodes[3][0]
+    assert fragment.sources == sim._execution_plan.program[3:5]
     evaluator=sim.ensemble.force_evaluator;original=evaluator.compute;calls=[]
     def strided(*args,**kw):
         calls.append(1);result=dict(original(*args,**kw))

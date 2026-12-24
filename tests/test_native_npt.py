@@ -130,10 +130,12 @@ def test_resident_reference_fallback_preserves_buffers_and_force_lifetime(native
     from pydyn import TargetStress
     from tests.test_npt_emt import make_copper_simulation
     from pydyn.dynamics._npt_fusion import compile_fragment
+    from pydyn.dynamics.ensembles.base import _operator_program
     sim = make_copper_simulation(target_stress=TargetStress.constant(dict.fromkeys('xyz', 0.)),
                                  barostat=BarostatConfig.iso(1.))
     sim.initialize()
-    flow = compile_fragment(sim, resident=True)
+    program = _operator_program(sim.ensemble.op_list, lookahead=True)
+    flow = compile_fragment(sim, program, resident=True)
     executor = flow.native_executor
     assert isinstance(executor, _native_execution.ResidentAffine)
     for method in ('flow', 'box', 'momentum'):
@@ -150,8 +152,8 @@ def test_resident_reference_fallback_preserves_buffers_and_force_lifetime(native
         return compute(*args, **kwargs)
     monkeypatch.setattr(evaluator, 'compute', counted)
     flow(sim.state, sim.conditions, sim.dt * .5)
-    flow.native_nodes[5](sim.state, sim.conditions, sim.dt)
-    flow.native_nodes[6](sim.state, sim.conditions, sim.dt * .5)
+    flow.native_nodes[program[5]](sim.state, sim.conditions, sim.dt)
+    flow.native_nodes[program[6]](sim.state, sim.conditions, sim.dt * .5)
     assert len(calls) == 2
     assert all(attrgetter(name)(sim.state) is array for name, array in arrays.items())
     # A graph captured on those buffers remains executable after reference fallback.

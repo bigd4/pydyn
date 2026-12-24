@@ -5,15 +5,15 @@ from .ensembles import nhc
 from ..constants import Constants
 
 
-def compile_nodes(sim, module):
-    from ._execution import function
+def compile_nodes(sim, program):
+    from ._native_execution import load_native
+    module = load_native()
     if not hasattr(module, 'ChainExecutor'):
         return {}
     nodes={}
-    for index, (op, scale) in enumerate(sim.ensemble.op_list):
-        originals=nhc._NATIVE_CHAIN_ORIGINALS.get(type(op))
-        if originals is None or any(function(getattr(op,name,None)) is not original
-                                    for name,original in originals.items()):
+    for item in program:
+        op = item.operator
+        if not nhc._original_chain_methods(op):
             continue
         thermostat=type(op) is nhc.NoseHooverChainThermostatOp
         loops=op.tloop if thermostat else op.ploop
@@ -21,7 +21,8 @@ def compile_nodes(sim, module):
         if (type(loops) is not int or type(length) is not int
                 or not 1<=loops<=1024 or not 1<=length<=1024):
             continue
-        times=[coeff*(sim.dt*scale)/loops for _ in range(loops) for coeff in nhc.FOURTH_ORDER_COEFFS]
+        dt = sim.dt * item.scale
+        times = [c * dt / loops for _ in range(loops) for c in nhc.FOURTH_ORDER_COEFFS]
         executor=module.ChainExecutor(sim.state.local.n_owned,length,times)
         warm=module.ChainExecutor(2,length,times)
         if thermostat:
@@ -36,7 +37,7 @@ def compile_nodes(sim, module):
             warm.barostat(chain,Constants.kB*300)
             apply=_barostat(op,executor,times)
         apply.chain_executor=executor
-        nodes[index]=apply
+        nodes[item] = apply
     cp.cuda.get_current_stream().synchronize()
     return nodes
 

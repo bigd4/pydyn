@@ -12,6 +12,16 @@ refactoring changes must preserve or establish.
 
 ## Prepared dynamics execution
 
+Prepared `auto` binds NPT affine and chain executors to occurrences in
+`ExecutionPlan.program`. Each occurrence has its own coefficient, force route
+and boundaries, even when the same operator object appears twice. The fused
+kick and drift retain both source occurrences. The standard ten-entry pattern
+only gates eligibility because the native affine executor derives both half
+kicks from one full timestep. Other splittings keep their declared order and
+coefficients. Signature checks still read the live `op_list` to detect edits.
+The frozen interpreter in test tooling supports comparisons at a fixed
+pressure specification and rejects preparation that requires rebinding it.
+
 Prepared sequences of at most 128 nodes/requests now lower to a fixed Python call sequence built from numeric binding names, never user-provided source text. Bound request methods retain nested context-manager lifetimes; nodes without requests create no `ExitStack`. Hook trust decisions are made during preparation, while opaque callbacks still validate structure after returning. Large sequences retain the interpreter. The normal-only NPT fragment prepares static axis/count/time arguments once and checks all current arrays and returned forces once before launch; no device-array pointers, geometry validity or force validity are cached. `tools/_prepared_runtime_reference.py` and `_prepared_fusion_reference.py` freeze the earlier interpreter/fragment for paired benchmarking. Count Python calls separately from throughput timing; generated Python calls are still Python, not a native MD loop.
 
 The optional `_native_npt` extension owns only static normal-axis/count/time metadata and Python allocator/type references. Each call obtains and checks current plain contiguous FP64 CuPy arrays and device before allocating independent outputs; no device pointers or coefficients survive calls. One CUDA launch per affine fragment computes ordered coefficients in block shared memory and then updates owned arrays with FMA contraction disabled. Cell and position results publish at their original separate geometry-notification boundaries; forces are requested in existing scopes and unsupported returned storage reuses that packet in the CuPy fallback. Kernels follow the current CuPy stream. Warmup uses separate dummy states, launch errors propagate to ordinary trajectory failure handling, and the executor never enters a checkpoint. Standard sequence/configuration/provider checks gate selection; physical force kernels remain outside this prototype. `tools._native_execution_reference.native_path(False)` disables native selection only in test tooling. `python -m tools.benchmark_native_execution` compares separately requested generic/CuPy/affine-only/native routes using supplied velocities and records actual native launch counts; collect fresh-process paired repeats and keep `--profile`/`--diagnostic` runs separate from unprobed timing.

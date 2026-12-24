@@ -192,11 +192,16 @@ from unittest.mock import patch
 def runtime_path(path):
     from pydyn.dynamics import _execution
     if path == 'reference':
-        def reference_plan(sim, *, backend="auto"):
+        def reference_plan(sim, *, backend="auto", pressure_changed=False):
             if backend != "auto":
                 raise ValueError("Frozen interpreter does not support device graphs")
+            if pressure_changed:
+                raise ValueError("Frozen interpreter does not support pressure rebinding")
             plan = ExecutionPlan(sim)
             plan.backend = "auto"
+            # The frozen interpreter binds no thermostat inputs or resident state.
+            plan.atomic_reference = None
+            plan.validate_structure = plan.validate
             plan.captured = []
             plan.buffer_bytes = 0
             return plan
