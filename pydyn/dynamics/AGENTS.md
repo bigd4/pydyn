@@ -47,9 +47,10 @@ for shared state, lightweight imports and embedded MC updaters.
   use their own evaluators. Replan requests from bound effects at local
   Python operators even with declared read-before-write semantics. Keep
   overridden context resolvers on Python dispatch for per-step constraints
-  and DOF. At device preparation bind particle DOF from the current constraint
-  list. Check existing atomic thermostat chains against that DOF before
-  capture. Preserve completed conditions and avoid reevaluating schedules.
+  and DOF. Bind atomic thermostat inputs once before device selection.
+  Capture only proven fixed DOF. Check existing chains against all known
+  inputs, including the new specification's zero-clock reference. Keep
+  completed conditions intact. Unknown inputs retain Python execution.
   Report missing or multiple resident routes before allocation and retain
   the reason on hybrid fallback.
 - Compare the effective NEP rebuild schedule and bindings, including after

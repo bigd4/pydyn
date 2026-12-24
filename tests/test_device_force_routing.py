@@ -236,3 +236,151 @@ def test_hybrid_berendsen_reprepare_constraints(native):
         sim.step()
         cp.testing.assert_allclose(sim.state.local.r, r, rtol=0., atol=1e-12)
         cp.testing.assert_allclose(sim.state.local.p, p, rtol=0., atol=1e-12)
+
+
+@pytest.mark.parametrize('split', [False, True], ids=['full-step', 'two-half-steps'])
+def test_device_berendsen_dynamic_com(native, split):
+    """Enable COM removal on step three, optionally between two thermostat calls.
+    第三步启用质心约束，分步温控时在两次调用之间启用。
+    """
+    import numpy as np
+    from ase.build import bulk
+    from pydyn import SimulationContext, State
+    from pydyn.constants import Constants
+    from pydyn.constraints import Constraint, RemoveCOMMomentum
+    from pydyn.dynamics import NVTBerendsen, Simulation, SimulationHook
+    from pydyn.forces.emt_force import EMTForceModel
+
+    atoms = bulk('Cu', 'fcc', a=3.61, cubic=True)
+    atoms.positions[1, 0] += .02
+    mass = atoms.get_masses()[:, None]
+    sigma = np.sqrt(mass * Constants.kB * 300. / Constants.mv2_to_e)
+    atoms.set_momenta(np.random.default_rng(210).standard_normal((4, 3)) * sigma)
+
+    def run(backend):
+        class DelayedCOM(Constraint):
+            after_drift = False
+
+            @property
+            def removed_dof(self):
+                active = self.after_drift if split else sim.step_count >= 2
+                return 3 if active else 0
+
+            def apply(self, state, context):
+                if self.removed_dof:
+                    RemoveCOMMomentum().apply(state, context)
+
+        class Record(SimulationHook):
+            def before_step(self, sim):
+                initial_dof.append(sim.conditions.particle_dof(sim.state))
+
+            def geometry_changed(self, state, context, fields):
+                if sim.step_count == 2:
+                    com.after_drift = True
+
+            def after_step(self, sim, candidate):
+                assert candidate.step == len(frames) + 1
+                final_dof.append(candidate.conditions.particle_dof(sim.state))
+                frames.append((sim.state.local.r.get(), sim.state.local.p.get()))
+
+        initial_dof, final_dof, frames = [], [], []
+        com = DelayedCOM()
+        context = SimulationContext(target_temp=300., constraints=[com])
+        ensemble = NVTBerendsen(.08, ForceEvaluator.from_model(EMTForceModel()))
+        if split:
+            ensemble.op_list[0] = (ensemble.op_list[0][0], .5)
+            ensemble.op_list.append(ensemble.op_list[0])
+        state = State().from_atoms(atoms, momentum_units='pydyn')
+        sim = Simulation(state, context, .001, [], ensemble, hooks=[Record()])
+        report = sim.prepare(backend=backend)
+        sim.run(4)
+        assert sim.step_count == 4 and final_dof == [12, 12, 9, 9]
+        assert initial_dof == ([12, 12, 12, 9] if split else final_dof)
+        for _, p in frames[2:]:
+            np.testing.assert_allclose(p.sum(axis=0), 0., atol=1e-10)
+        return frames, report
+
+    checked, _ = run('checked')
+    actual, report = run('device')
+    np.testing.assert_allclose(actual, checked, rtol=0., atol=1e-10)
+    assert report['execution_type'] == 'fallback', report
+
+
+def test_device_nhc_checks_known_inputs_without_sampling_user_code():
+    """A runtime input cannot hide a known mismatch in the other input.
+    仅在运行时才能确定的输入不能掩盖另一个已知的配置冲突。
+    """
+    from pydyn.constraints import Constraint, RemoveCOMMomentum
+    from pydyn.dynamics import NVTNoseHoover
+
+    calls = []
+
+    class Schedule:
+        def value_at(self, *, step, time):
+            calls.append((step, time))
+            return 300.
+
+    class Dynamic(Constraint):
+        @property
+        def removed_dof(self):
+            calls.append('dof')
+            return 0
+
+        def apply(self, state, context):
+            pass
+
+    sim, _, (evaluator,) = routed_simulation(1)
+    sim.ensemble = NVTNoseHoover(.1, evaluator)
+    sim.context.target_temp = 300.
+    sim.step()
+    sim.context.constraints = [Dynamic()]
+    sim.context.target_temp = 450.
+    with pytest.raises(ValueError, match='reference_target_temp'):
+        sim.prepare(backend='device')
+
+    sim.context.constraints = [RemoveCOMMomentum()]
+    sim.context.target_temp = Schedule()
+    with pytest.raises(ValueError, match='particle_dof'):
+        sim.prepare(backend='device')
+    sim.context.constraints.clear()
+    assert sim.prepare(backend='device')['execution_type'] == 'fallback'
+    assert calls == []
+    sim.step()
+    assert calls == [(1, sim.dt), (0, 0.)]
+
+
+def test_hybrid_nhc_reference_checked_before_kick_and_hooks(native):
+    """A change during before_step takes effect only at the next entry.
+    步首回调更改下一步温度，下一步必须在回调和半踢前核对参考值。
+    """
+    from pydyn.dynamics import NVTNoseHoover, SimulationHook
+    from pydyn.schedules import LinearRamp, PiecewiseConstant
+
+    entered = []
+
+    class Switch(SimulationHook):
+        def before_step(self, sim):
+            entered.append(sim.conditions.target_temp)
+            sim.context.target_temp = 450.
+
+    sim, (model,), (evaluator,) = routed_simulation(1)
+    sim.ensemble = NVTNoseHoover(.1, evaluator)
+    ops = sim.ensemble.op_list
+    ops[:] = [ops[i] for i in (1, 0, 2, 4, 3)]
+    sim.context.target_temp = 300.
+    sim.step()
+    sim.hooks.append(Switch())
+    sim.context.target_temp = LinearRamp(200., 400., -sim.dt, sim.dt)
+    assert sim.prepare(backend='device')['execution_type'] == 'hybrid'
+    sim.step()
+    conditions, p, calls = sim.conditions, sim.state.local.p.copy(), len(model.calls)
+    with pytest.raises(ValueError, match='reference_target_temp'):
+        sim.run(1)
+    assert entered == [400.] and sim.step_count == 2
+    assert sim.conditions is conditions and len(model.calls) == calls
+    cp.testing.assert_array_equal(sim.state.local.p, p)
+
+    sim.context.target_temp = PiecewiseConstant(((-1., 200.), (0., 300.), (sim.dt, 375.)))
+    assert sim.prepare(backend='device')['execution_type'] == 'hybrid'
+    sim.step()
+    assert entered == [400., 375.]

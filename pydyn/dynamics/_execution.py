@@ -106,6 +106,7 @@ def trusted_evaluator(evaluator):
 
 
 def signature(sim):
+    from ..constraints import RemoveCOMMomentum
     from .ensembles.nhc import _NATIVE_CHAIN_METHOD_NAMES, FOURTH_ORDER_COEFFS
     from .compiler.planner import configuration_key
     from ._execution_adapters import signature as adapters_signature
@@ -122,7 +123,9 @@ def signature(sim):
             tuple(callback_key(h) for h in sim.hooks),
             tuple(callback_key(u) for u in sim.updaters),
             tuple(observer_key(o) for o in sim.observers),
-            tuple(callback_key(c) for c in sim.context.constraints), state_layout(sim.state),
+            tuple((callback_key(c), id(getattr_static(c, 'removed_dof'))
+                   if type(c) is RemoveCOMMomentum else None) for c in sim.context.constraints),
+            state_layout(sim.state),
             evaluator_key(getattr(sim.ensemble, 'force_evaluator', None)), ownership_key(sim.ensemble))
 
 
@@ -206,6 +209,8 @@ def compile_executor(nodes, validate):
 
 
 class ExecutionPlan:
+    atomic_reference = None
+
     def __init__(self, sim, *, backend="auto"):
         self.resident_state = None
         self.resident_execution = None
@@ -239,12 +244,19 @@ class ExecutionPlan:
         self.program = _operator_program(sim.ensemble.op_list, lookahead=not checked)
         self.reductions = tuple(operator_reductions(sim.ensemble, sim.context, program=self.program))
         if backend == "device":
-            from .compiler.npt import prepare
-            if prepare(self, sim):
-                return
-            from ._hybrid_execution import prepare as prepare_hybrid
-            if prepare_hybrid(self, sim):
-                return
+            from ._atomic_nodes import thermal_inputs
+            self.thermal = thermal_inputs(sim, self.program)
+            if self.thermal.fallback:
+                self.fallbacks.append(self.thermal.fallback)
+                self.block_legacy_device = True
+            else:
+                from .compiler.npt import prepare
+                if prepare(self, sim):
+                    return
+                from ._hybrid_execution import prepare as prepare_hybrid
+                if prepare_hybrid(self, sim):
+                    self.atomic_reference = self.thermal.reference
+                    return
 
         if checked:
             self.operator_compilation = [

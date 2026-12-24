@@ -1810,11 +1810,21 @@ reuses planned requests. Otherwise the shared planner scans the same effects
 with a barrier at each Python operator, even one declaring `read_then_write`.
 Overriding `SimulationContext.resolve` retains Python dispatch because hybrid
 binds constraint slots and the Berendsen graph captures particle DOF.
-When preparing again after a constraint change, hybrid and resident executors
-bind particle DOF from `sim.context` with the new projection list. This leaves
-the completed step's `sim.conditions` intact without reevaluating schedules.
-Validate the existing atomic Nosé–Hoover chain against this DOF and the
-reference temperature before capturing it. Preserve its masses and history.
+Before choosing resident or hybrid execution, inspect actual built-in atomic
+thermostats in the ordered program. Bind particle DOF only for no constraints
+or original `RemoveCOMMomentum` projections. Include the fixed DOF declaration
+in the prepared signature. Other constraints require the prepared Python
+path so even repeated calls separated by a callback see the current count.
+
+For each original atomic Nosé–Hoover chain, check the stored configuration
+and layout before device allocation. Use the new scalar or original built-in
+schedule at step and time zero for the mass reference. Leave the completed
+`sim.conditions` intact. Defer unknown inputs to Python without calling user
+schedules or constraint getters during this check. Still reject conflicts
+in known fields. The hybrid atomic chain also checks the resolved reference
+before publishing conditions, running hooks or propagating. A change made
+by a step hook applies at the next entry. The resident loop keeps its own
+schedule guard and clock. Preserve Q, W, R and generalized momenta on rebind.
 
 The shared instruction cursor stops at each Python boundary. Its record gives
 the source index, properties and real or predictor state. Python issues the

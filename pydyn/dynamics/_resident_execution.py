@@ -42,7 +42,7 @@ def runtime_methods(sim, target):
     sources.extend(v.source for v in stress_schedules(target).values())
     return (function(sim.context.resolve),function(target.resolve) if target is not None else None,
             tuple(function(s.value_at) for s in sources),
-            tuple((function(c.apply),c.removed_dof) for c in sim.context.constraints))
+            tuple(function(c.apply) for c in sim.context.constraints))
 
 
 def stress_schedules(target):
@@ -64,13 +64,14 @@ def _rebuild_schedule(service):
 def native_support(sim, instructions=None, *, program=None):
     if program is None:  # Standalone eligibility probe.
         from .ensembles.base import _operator_program
+        from ._atomic_nodes import thermal_inputs
         program = _operator_program(sim.ensemble.op_list, lookahead=False)
+        reason = thermal_inputs(sim, program).fallback
+        if reason:
+            return reason
     evaluator, reason = resident_evaluator(program)
     if reason:
         return reason
-    from ._atomic_nodes import thermal_methods_supported
-    if not thermal_methods_supported(sim):
-        return "Custom temperature/DOF semantics retain Python execution"
     from ._execution import trusted_evaluator
     from ._execution_adapters import resident_binding
     from ..state import State
@@ -173,8 +174,7 @@ class ResidentExecution:
         service = self.physical.neighbor_list.service
         self.service = service
         state = sim.state
-        # Bind the same constraints as the projection graph, even between stages.
-        dof = sim.context.particle_dof(state)
+        dof = plan.thermal.dof
         self.barostat = barostat = state.get_extension('mttk_barostat')
         self.pressure_spec = sim.context.target_stress
         from .compiler.npt import pressure_config
@@ -274,9 +274,6 @@ class ResidentExecution:
             return energy,virial,virial_order
         self.reduction = CapturedSegment(_native_npt,lambda:reduce(cp.zeros_like(self.energy),cp.zeros_like(self.virial)),
                                         lambda:reduce(self.energy,self.virial))
-        thermal = plan.device_executors
-        for segment in thermal:
-            segment.parameters[:] = cp.asarray([dof,Constants.kB*sim.conditions.target_temp,Constants.mv2_to_e])
         graphlist = [t.graph for t in thermal]+[t.graph for t in self.drive_segments]+[self.reduction.graph]
         reduction_slot = len(graphlist)-1
         self.pointwise_segments = {}
@@ -324,7 +321,8 @@ class ResidentExecution:
         axes = [config.components.index(a) if config is not None and a in config.components else -1 for a in ('x','y','z')]
         self.sampling_implementation = self.binding.implementation
         self.program = module.ResidentProgram(self.tensors,self.binding.history or {},graphlist,self.neighbors,
-            self.binding.artifact,bridge,axes,sim.dt,Constants.e_to_mv2,Constants.kB*(sim.conditions.target_temp if sim.conditions.target_temp is not None else 1.),
+            # The native clock uploads the current target before the first instruction.
+            self.binding.artifact,bridge,axes,sim.dt,Constants.e_to_mv2,Constants.kB,
             dof,Constants.mv2_to_e,
             barostat.pressure_dof if barostat is not None else 0.,len(barostat.R)-1 if barostat is not None else 0,
             self.binding.cv_size)

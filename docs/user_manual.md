@@ -117,9 +117,18 @@ resolved for each step. This lets you delay a projection such as
 `RemoveCOMMomentum` until a later step.
 
 After adding or removing a constraint between runs, prepare again.
-Berendsen uses the new particle degrees of freedom. When preparing a supported
-hybrid or resident run, PyDyn rejects an existing atomic Nosé–Hoover chain
-with incompatible degrees of freedom and leaves its masses and history intact.
+Berendsen uses the new particle degrees of freedom. If a custom constraint
+can change this count during a run, device preparation reports `fallback`.
+Each thermostat call uses the constraints in effect at that point.
+
+An existing atomic Nosé–Hoover chain keeps its masses and momenta. With
+the built-in resolver, device preparation rejects known changes to the
+chain's degrees of freedom or reference temperature. For example, after
+starting at 300 K, setting a constant 450 K changes the reference too.
+To heat with the same chain, use a schedule such as
+`LinearRamp(300., 450., 0., 1.)` whose value at time zero remains 300 K.
+A custom schedule for this chain uses Python dispatch and is checked at
+the thermostat call. A failure after propagation starts requires restoration.
 
 Use `sim.attach(callback, interval=100)` for a callback after completed steps 100, 200, and so on. Registration and ordering are shared by ordinary, prepared and resident execution; there is no automatic step-zero call. Register callbacks before preparation or prepare again after changing them. Explicit supported schedules permit native batching up to the next callback.
 

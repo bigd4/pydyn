@@ -260,13 +260,15 @@ class Simulation(CheckpointDriver):
             validate_provider_neighbors(evaluator, tuple(dict.fromkeys(properties)), state=self.state)
 
     def _check_step_entry(self, state, conditions):
-        if self._execution_plan is not None:
+        plan = self._execution_plan
+        if plan is not None:
             from ._execution import custom_conditions
             if custom_conditions(self.context):
-                self._execution_plan.validate()
+                plan.validate()
+            if plan.atomic_reference is not None and conditions.reference_target_temp != plan.atomic_reference:
+                raise ValueError("Existing thermostat configuration mismatch (reference_target_temp)")
         stage = getattr(self.ensemble, "prepare_pressure_step", None)
         if stage is not None:
-            plan = self._execution_plan
             stage(state, self.conditions, conditions, self._clear_execution_plan)
             # A changed load can replace the piston reference arrays. Keep an
             # explicit checked request even when that invalidates the plan.

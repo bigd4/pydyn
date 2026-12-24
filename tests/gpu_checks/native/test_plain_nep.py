@@ -93,13 +93,7 @@ def test_resident_berendsen_reprepare_constraints(make_plain):
                                        rtol=0., atol=1e-10)
 
 
-@pytest.mark.parametrize("route", ["resident", "hybrid"])
-@pytest.mark.parametrize("initial_com", [False, True], ids=["add", "remove"])
-def test_device_nhc_reprepare_rejects_incompatible_chain(make_plain, route, initial_com):
-    """A new projection list cannot silently reuse a chain with different DOF.
-    更改投影列表后，应在推进前拒绝自由度不匹配的温控链，并保留链历史。
-    """
-    from pydyn.constraints import RemoveCOMMomentum
+def _start_device_nhc(sim, route):
     from pydyn.dynamics import SimulationHook
 
     outputs = []
@@ -108,28 +102,87 @@ def test_device_nhc_reprepare_rejects_incompatible_chain(make_plain, route, init
         def on_output(self, driver):
             outputs.append(driver.step_count)
 
-    sim, physical = make_plain("nhc")
     if route == "hybrid":
         sim.hooks.append(LogSteps())
-    original = [RemoveCOMMomentum()] if initial_com else []
-    sim.context.constraints[:] = original
+    else:
+        sim.attach(lambda driver: outputs.append(driver.step_count))
     sim.initialize()
     report = sim.prepare(backend="device")
     assert report["execution_type"] == route, report
     sim.step()
+    return outputs
+
+
+def _assert_nhc_reprepare_rejected(sim, physical, outputs):
     before = sim.state.copy()
     conditions, calls = sim.conditions, physical.evaluation_count
-    sim.context.constraints[:] = [] if initial_com else [RemoveCOMMomentum()]
     with pytest.raises(ValueError, match="thermostat"):
         sim.prepare(backend="device")
-    assert sim.step_count == 1 and sim.conditions is conditions and physical.evaluation_count == calls
-    for field in ("local.r", "local.p", "nh_thermostat.Q", "nh_thermostat.eta", "nh_thermostat.p_eta"):
+    assert (sim.step_count, sim.time) == (1, sim.dt) and outputs == [1]
+    assert sim.conditions is conditions and physical.evaluation_count == calls
+    for field in ("local.r", "local.p", "box"):
         cp.testing.assert_array_equal(attrgetter(field)(sim.state), attrgetter(field)(before))
+    np.testing.assert_equal(sim.state.nh_thermostat.state_dict(sim.state, conditions),
+                            before.nh_thermostat.state_dict(before, conditions))
+
+
+@pytest.mark.parametrize("route", ["resident", "hybrid"])
+@pytest.mark.parametrize("initial_com", [False, True], ids=["add", "remove"])
+def test_device_nhc_reprepare_rejects_incompatible_chain(make_plain, route, initial_com):
+    """A new projection list cannot silently reuse a chain with different DOF.
+    更改投影列表后，应在推进前拒绝自由度不匹配的温控链，并保留链历史。
+    """
+    from pydyn.constraints import RemoveCOMMomentum
+
+    sim, physical = make_plain("nhc")
+    original = [RemoveCOMMomentum()] if initial_com else []
+    sim.context.constraints[:] = original
+    outputs = _start_device_nhc(sim, route)
+    sim.context.constraints[:] = [] if initial_com else [RemoveCOMMomentum()]
+    _assert_nhc_reprepare_rejected(sim, physical, outputs)
     sim.context.constraints[:] = original
     report = sim.prepare(backend="device")
     assert report["execution_type"] == route, report
     sim.step()
-    assert sim.step_count == 2 and outputs == ([1, 2] if route == "hybrid" else [])
+    assert sim.step_count == 2 and outputs == [1, 2]
+
+
+@pytest.mark.parametrize("route", ["resident", "hybrid"])
+@pytest.mark.parametrize("kick_first", [False, True], ids=["thermostat-first", "kick-first"])
+def test_device_nhc_reprepare_rejects_changed_reference(make_plain, route, kick_first):
+    """Reject a different mass temperature before any kick, then resume or ramp.
+    参考温度变化应在半踢前被拒绝。恢复原温度或沿用原参考温度升温应能续跑。
+    """
+    reference, _ = make_plain("nhc")
+    sim, physical = make_plain("nhc")
+    if kick_first:
+        for driver in (reference, sim):
+            ops = driver.ensemble.op_list
+            ops[:] = [ops[i] for i in (1, 0, 2, 4, 3)]
+    reference.prepare(backend="checked")
+    reference.step()
+    outputs = _start_device_nhc(sim, route)
+    masses = sim.state.nh_thermostat.Q.copy()
+    sim.context.target_temp = 450.
+    _assert_nhc_reprepare_rejected(sim, physical, outputs)
+
+    ramp = LinearRamp(300., 450., 0., 4 * sim.dt)
+    for target, expected in ((300., 300.), (ramp, 375.)):
+        reference.context.target_temp = sim.context.target_temp = target
+        completed = sim.conditions
+        report = sim.prepare(backend="device")
+        assert report["execution_type"] == route, report
+        assert sim.conditions is completed
+        reference.step()
+        sim.step()
+        assert (sim.step_count, sim.time) == (reference.step_count, reference.time)
+        assert sim.conditions.target_temp == expected
+        assert sim.conditions.reference_target_temp == sim.state.nh_thermostat.reference_target_temp == 300.
+        cp.testing.assert_array_equal(sim.state.nh_thermostat.Q, masses)
+        for field in ("local.r", "local.p", "nh_thermostat.eta", "nh_thermostat.p_eta"):
+            cp.testing.assert_allclose(attrgetter(field)(sim.state), attrgetter(field)(reference.state),
+                                       rtol=0., atol=1e-10)
+    assert outputs == [1, 2, 3]
 
 
 @pytest.mark.parametrize("stale_device", [False, True], ids=["resident", "older-device-binary"])

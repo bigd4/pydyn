@@ -1056,6 +1056,9 @@ class MTTKBarostatExtension(Extension):
         return bool(cp.allclose(cp.asarray(left), cp.asarray(right)))
 
 
+_UNRESOLVED = object()
+
+
 class NHThermostatExtension(Extension):
     """Extension for Nose-Hoover thermostat variables.
     Nose-Hoover 恒温器变量的扩展。
@@ -1145,12 +1148,21 @@ class NHThermostatExtension(Extension):
         Returns:
             True if the thermostat configuration metadata matches.
         """
-        return (
-            self.t_tau == other.t_tau
-            and self.tchain == other.tchain
-            and self.reference_target_temp == other.reference_target_temp
-            and self.particle_dof == other.particle_dof
-        )
+        return self._configuration_mismatch(
+            other.t_tau, other.tchain, other.reference_target_temp, other.particle_dof
+        ) is None
+
+    def _configuration_mismatch(self, t_tau, tchain, reference_target_temp, particle_dof):
+        """Device preflight may defer a runtime input. Missing metadata is never a wildcard."""
+        if self.t_tau != t_tau:
+            return "t_tau"
+        if self.tchain != tchain:
+            return "tchain"
+        if reference_target_temp is not _UNRESOLVED and self.reference_target_temp != reference_target_temp:
+            return "reference_target_temp"
+        if particle_dof is not _UNRESOLVED and self.particle_dof != particle_dof:
+            return "particle_dof"
+        return None
 
     def get_thermostat_energy(self, state: State, context: Any) -> float:
         """Compute thermostat chain energy contribution.

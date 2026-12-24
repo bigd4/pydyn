@@ -30,10 +30,6 @@ class _Node:
 
 def _lower_program(sim, program, evaluators):
     """Classify each occurrence once before binding any resident storage."""
-    from ._atomic_nodes import thermal_preparation_reason
-    reason = thermal_preparation_reason(sim)
-    if reason:
-        return None, reason
     from .compiler.codegen import supported as layout
     from ..state import State
     if type(sim.state) is not State or not layout(sim.state):
@@ -107,7 +103,7 @@ def _native_reason(sim, op, i):
         dimensions = (op.pchain,op.ploop) if cls is nhc.MTTKNPTBarostatOp else (op.tchain,op.tloop)
         if any(type(v) is not int or not 1<=v<=1024 for v in dimensions):
             return f"Operator {i}: unsupported chain dimensions"
-        if any(function(getattr(op,k,None)) is not v for k,v in nhc._NATIVE_CHAIN_ORIGINALS[cls].items()):
+        if not nhc._original_chain_methods(op):
             return f'Operator {i}: overridden chain recurrence'
     if cls is spin.SIBSpinOp:
         if function(op.calc_omega) is not spin._COMPILER_SIB_OMEGA or spin.sib_transform is not spin._COMPILER_SIB_TRANSFORM:
@@ -136,8 +132,7 @@ class HybridExecution:
         self.context = sim.conditions
         self.graphs, self.segments, self.code, self.boundaries, self.handlers = [], [], [], [], []
         self.counts = Counter()
-        # Re-preparation can bind new constraints while conditions still describe the last step.
-        dof = sim.context.particle_dof(sim.state)
+        dof = plan.thermal.dof
         self.parameters = cp.asarray([dof, .026, Constants.mv2_to_e])
         self.has_sib = any(type(item.operator) is spin.SIBSpinOp for item in plan.program)
         # A Python node ends even explicitly declared read-before-write lookahead.
@@ -177,10 +172,7 @@ class HybridExecution:
                 segment = self.capture(lambda s,r=region,dt=dt:r.launch(s,[dt],self.force if r.needs_force else None),state,dummy)
                 segment.region = region
             elif cls is nhc.NoseHooverChainThermostatOp:
-                from ._atomic_nodes import prepared_atomic_chain
-                chain = prepared_atomic_chain(sim, op, dof)
-                if chain is None:
-                    raise ValueError('Existing thermostat extension does not match operator configuration')
+                chain = state.get_extension(op.thermostat_descriptor, required=True)
                 self.boundary(index,'chain validation',lambda op=op:self.validate_chain(op))
                 times = [c*dt/op.tloop for _ in range(op.tloop) for c in nhc.FOURTH_ORDER_COEFFS]
                 segment = ResidentThermostatGraph(module,state,chain,op.tchain,times,parameters=self.parameters)
@@ -375,7 +367,7 @@ class HybridExecution:
         self.validate()
         if context.target_temp is None and self.has_sib:
             raise TypeError("SIB requires a numeric target_temp")
-        _PARAMETERS((1,),(1,),(self.parameters,np.float64(context.particle_dof(state)),
+        _PARAMETERS((1,),(1,),(self.parameters,np.float64(self.plan.thermal.dof),
             np.float64(Constants.kB*(context.target_temp if context.target_temp is not None else 1.)),np.float64(Constants.mv2_to_e)))
         for segment in self.segments:
             if hasattr(segment, "stress"):
@@ -390,7 +382,7 @@ class HybridExecution:
                 self.plan.validate()
                 if self.boundaries[boundary].reason.startswith('opaque operator:'):
                     # Opaque callbacks may update live thermodynamic inputs.
-                    _PARAMETERS((1,),(1,),(self.parameters,np.float64(context.particle_dof(state)),
+                    _PARAMETERS((1,),(1,),(self.parameters,np.float64(self.plan.thermal.dof),
                         np.float64(Constants.kB*(context.target_temp if context.target_temp is not None else 1.)),
                         np.float64(Constants.mv2_to_e)))
                     for segment in self.segments:
