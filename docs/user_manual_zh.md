@@ -62,6 +62,20 @@ device 路径需要可选原生扩展、匹配的 CUDA/Torch 构建、受支持�
 
 算子可各自持有不同的力 evaluator，系综不必统一持有 evaluator。hybrid device 执行保留各算子的路由。完整 resident 执行目前要求恰好一个不同的算子 evaluator；没有或存在多个 evaluator 时，准备报告会明确说明 resident 的回退原因，并继续尝试受支持的 hybrid/Python 路径。
 
+覆盖 `SimulationContext.resolve` 时，`prepare(backend="device")` 会报告
+`fallback`。Python 调度使用每步解析出的约束和自由度，因此可以将
+`RemoveCOMMomentum` 等投影操作延迟到后续步骤。
+
+两次运行之间增删约束后，请重新准备。Berendsen 温控器会采用新的粒子自由度。
+若自定义约束可能在运行中改变自由度，设备准备会报告 `fallback`，
+每次温控调用都按当时生效的约束计算自由度。
+
+设备准备会检查内置温度日程在下一步入口的目标值。已有原子 Nosé–Hoover 链保留质量和动量。
+PyDyn 在应用新外压之前拒绝已知的耦合时间、链长、自由度或参考温度冲突。例如从 300 K 启动后，直接改为常数 450 K 也会改变
+参考温度。若要沿用原链升温，可使用 `LinearRamp(300., 450., 0., 1.)` 等
+零时刻仍为 300 K 的调度。该链使用自定义日程时由 Python 调度，在温控调用处
+校验。若传播开始后才报错，须从可信状态恢复。
+
 `sim.attach(callback, interval=100)` 在总完成步数 100、200 等调用 `callback(sim)`，不会在第 0 步自动调用。普通、prepared 和 resident 路径使用相同的注册顺序。应在 prepare 前注册回调，修改注册后重新 prepare。受支持的显式间隔允许 resident 路径运行到下一次回调边界。
 
 ## 显式运行前准备（实验功能）

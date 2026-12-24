@@ -25,9 +25,13 @@ from . import _chain_kernels
 
 def _original_chain_methods(operator, *names):
     originals = _NATIVE_CHAIN_ORIGINALS.get(type(operator))
-    return originals is not None and all(
-        getattr(getattr(operator, name), '__func__', getattr(operator, name))
-        is originals[name] for name in names)
+    if originals is None:
+        return False
+    for name in names or originals:
+        method = getattr(operator, name, None)
+        if getattr(method, '__func__', method) is not originals[name]:
+            return False
+    return True
 
 """
 Nosé-Hoover chain update:

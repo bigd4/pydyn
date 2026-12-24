@@ -27,7 +27,8 @@ def configuration_key(op):
     return original
 
 
-def lower(op):
+def lower(op, *, checked_force=False):
+    """Hybrid supplies the force through a separate checked Python request."""
     from .._execution import function, trusted_evaluator
     from .registry import registration, registered_program
     if registration(op) is not None:
@@ -38,7 +39,7 @@ def lower(op):
     if type(op) is PositionOp:
         return PointwiseProgram((Store('r', field('r') + timestep()*field('p')/field('m')),)), None
     if type(op) is MomentumOp and function(op._apply_forces) is _MOMENTUM_FORCES:
-        if not trusted_evaluator(op.force_evaluator):
+        if not checked_force and not trusted_evaluator(op.force_evaluator):
             return None, 'Unknown force provider: original checked Python boundary'
         # Match the original FP64 ElementwiseKernel contraction and host scale.
         return PointwiseProgram((Store('p', fma(Expr('parameter', ('kick',)), field('force'), field('p'))),)), None

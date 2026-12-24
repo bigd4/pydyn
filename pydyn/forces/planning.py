@@ -85,12 +85,19 @@ def plan_signature(op_list):
 
 def compile_force_plan(op_list, *, effects=None):
     """Union reads up to the next dependency write, using known effects if supplied."""
+    return _plan_requests(tuple(
+        (op, operator_effects(op) if effects is None else effects[i])
+        for i, (op, _) in enumerate(op_list)
+    ))
+
+
+def _plan_requests(operations, *, barriers=()):
+    """Scan (operator, effects) pairs, stopping at any extra execution boundaries."""
     pending = {}
-    steps = [{} for _ in op_list]
-    for index in reversed(range(len(op_list))):
-        op, _ = op_list[index]
-        effect = operator_effects(op) if effects is None else effects[index]
-        routes = _routed(op, effect)
+    steps = [{} for _ in operations]
+    for index in reversed(range(len(operations))):
+        op, effect = operations[index]
+        routes = None if index in barriers else _routed(op, effect)
         if routes is None:
             pending.clear()
             continue

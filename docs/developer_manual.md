@@ -35,7 +35,12 @@ extensions, minimizers, observers, or examples.
 
 ## Prepared and resident execution contracts
 
-Device preparation collects distinct evaluator identities from `op_list`. The optional ensemble evaluator supplements compatibility checks and opaque-boundary invalidation; it does not select the resident force route. Hybrid force requests retain each operator's evaluator. Resident lowering and binding require exactly one operator evaluator; missing or multiple routes produce explicit fallback reasons before allocation, and hybrid reports retain the resident rejection reason. Prepared signatures also freeze the optional compatibility route.
+Device preparation takes evaluator routes in first-use order from the prepared
+program and deduplicates them by identity. The optional ensemble evaluator
+participates in signature checks, compatibility checks and opaque-boundary
+invalidation only. Resident execution requires exactly one operator evaluator.
+Missing or multiple routes produce a reason before allocation. Hybrid reports
+retain that reason.
 
 `pydyn.dynamics._execution` freezes operator structure and routing in an instance-local plan. Public run/direct-step entry and opaque callbacks revalidate structure; numeric arrays and thermodynamic targets remain live. Generated call sequences bind only internal numeric names and retain request scopes, operation order, geometry notifications and exception unwinding. Native pointwise lowering accepts immutable supported programs, never arbitrary user source text. Unknown operators become explicit Python boundaries with provider invalidation and checked cursor acknowledgment; failed partial steps lock the trajectory.
 
@@ -1798,7 +1803,39 @@ All 14 concrete built-in/explicit operators have native numerical nodes. A numer
 | `TSPINNoseHooverChainThermostatOp` | TSPINNVT (hybrid) | active-domain/chain validation |
 | `SIBSpinOp` | SpinLLG/SpinNVT/SpinNPT (hybrid) | one RNG draw, two magnetic requests, independent predictor |
 
-`_hybrid_execution` binds numerical graphs in the actual `op_list` order, then the same instruction cursor used by the continuous executor submits successive nodes until a Python boundary. Boundary records identify the original operator index, properties and real/predictor state. Python calls the original checked provider interface under the property-planning scope, imports allowed replacements, validates the frozen structure and acknowledges the boundary. Failure locks the cursor and trajectory; no reference replay is attempted. After propagation the driver runs updaters, commits histories, publishes progress and notifies observers in that order. Unknown operators, overrides and custom ensemble steps retain their original implementation.
+`_hybrid_execution` binds each node to its source in `plan.program`, including
+its coefficient, evaluator and geometry notifications. It reuses the pointwise
+expression selected during lowering. Without local Python operators it also
+reuses planned requests. Otherwise the shared planner scans the same effects
+with a barrier at each Python operator, even one declaring `read_then_write`.
+Overriding `SimulationContext.resolve` retains Python dispatch because hybrid
+binds constraint slots and the Berendsen graph captures particle DOF.
+Before choosing resident or hybrid execution, inspect actual built-in atomic
+thermostats in the ordered program. Bind particle DOF only for no constraints
+or original `RemoveCOMMomentum` projections. Include the fixed DOF declaration
+in the prepared signature. Other constraints require the prepared Python
+path so even repeated calls separated by a callback see the current count.
+
+Check known thermostat inputs before binding a changed pressure stage or
+allocating device storage. Even with a custom resolver, the original atomic
+Nosé–Hoover operator determines the coupling time and chain length. For
+the original resolver, validate the scalar or built-in schedule at the
+upcoming step. Only the chain needs a mass reference at step and time zero.
+Defer unknown inputs to Python without calling user schedules or constraint
+getters during this check. A known conflict leaves `sim.conditions` and the
+external-work reference intact. Successful pressure edits retain their
+normal preparation semantics. The hybrid atomic chain also checks the resolved reference
+before publishing conditions, running hooks or propagating. A change made
+by a step hook applies at the next entry. The resident loop keeps its own
+schedule guard and clock. Preserve Q, W, R and generalized momenta on rebind.
+
+The shared instruction cursor stops at each Python boundary. Its record gives
+the source index, properties and real or predictor state. Python issues the
+checked request in its planned scope, validates the structure and imports
+allowed replacements before acknowledgment. Failure locks the cursor and
+trajectory without replay. After propagation the driver runs updaters, commits
+histories, publishes progress and notifies observers in that order. Unknown
+operators, overrides and custom ensemble steps retain their original implementation.
 
 Canonical spin masks and active DOF are frozen; changing them requires preparation again. Spins, momenta and checked positive finite inertias remain runtime inputs. Active rows retain their original ascending order, inactive rows remain unchanged, and every thermostat substep recomputes the original kinetic reduction. SIB retains the existing component formula, one `cupy.random.randn(N, 3)` call and the same noise for both field evaluations. Its predictor uses an independent `State.copy()`; no normalization formula is substituted. Captured prefactors, noise and predictor buffers remain owned throughout graph replay. A saved raw resident array is a live view; copy it to retain history.
 

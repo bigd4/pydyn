@@ -77,3 +77,4 @@ class RemoveCOMMomentum(Constraint):
 
 # Original implementations eligible for native execution.
 _RESIDENT_COM_APPLY = RemoveCOMMomentum.apply
+_RESIDENT_COM_DOF = RemoveCOMMomentum.removed_dof

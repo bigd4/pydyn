@@ -174,3 +174,31 @@ def test_hybrid_mtk_rejects_external_cell_swap(native, direct_step):
     report = sim.prepare(backend="device")
     assert report["execution_type"] == "hybrid", report
     assert_external_cell_swap_rejected(sim, direct_step)
+
+
+def test_rejected_bath_preserves_npt_work_reference(native):
+    """Cancelling an incompatible stage must leave the previous load intact.
+    取消不兼容的温压阶段后应保留原来的外功参考态。
+    """
+    from pydyn import TargetStress
+    from pydyn.dynamics import BarostatConfig
+    from tests.test_npt_emt import make_copper_simulation
+
+    original = TargetStress.constant(dict(x=1., y=.4, z=.7), unit='GPa')
+    sim = make_copper_simulation(target_stress=original, barostat=BarostatConfig.aniso(.5))
+    sim.prepare(backend='device')
+    sim.run(5)
+    conditions = sim.conditions
+    piston = sim.state.mttk_barostat.copy()
+    sim.context.target_temp = 450.
+    sim.context.update_target_stress({'x': 2.}, unit='GPa')
+    with pytest.raises(ValueError, match='reference_target_temp'):
+        sim.prepare(backend='device')
+    assert sim.conditions is conditions and sim.step_count == 5
+    sim.context.target_temp = 300.
+    sim.context.target_stress = original
+    sim.prepare(backend='device')
+    for name in ('reference_box', 'reference_target_stress', 'reference_deviatoric_sigma'):
+        cp.testing.assert_array_equal(getattr(sim.state.mttk_barostat, name), getattr(piston, name))
+    sim.step()
+    assert sim.step_count == 6

@@ -5,9 +5,9 @@ from ..forces.planning import operator_effects
 from ..forces.properties import FORCES
 
 
-def operator_evaluators(ensemble):
+def operator_evaluators(program):
     """Actual force routes, in first-use operator order."""
-    return distinct_evaluators(operator_effects(op).force_evaluator for op, _ in ensemble.op_list)
+    return distinct_evaluators(item.effects.force_evaluator for item in program)
 
 
 def result_evaluator(ensemble, prop, route):
@@ -46,15 +46,15 @@ def result_evaluator(ensemble, prop, route):
     return route
 
 
-def device_evaluators(ensemble):
+def device_evaluators(program, ensemble):
     """Check/invalidate actual routes, then the optional legacy ensemble route."""
-    return distinct_evaluators((*operator_evaluators(ensemble),
+    return distinct_evaluators((*operator_evaluators(program),
                                 getattr(ensemble, 'force_evaluator', None)))
 
 
 def resident_evaluator(program):
     """Resident execution binds exactly one actual operator force route."""
-    evaluators = distinct_evaluators(item.effects.force_evaluator for item in program)
+    evaluators = operator_evaluators(program)
     if not evaluators:
         return None, 'Resident execution: no operator force evaluator'
     if len(evaluators) != 1:

@@ -13,8 +13,8 @@ for shared state, lightweight imports and embedded MC updaters.
   explicit preparation share a plan. Only P18-qualified defaults may be
   automatic. Preserve live views and reject unsupported strict resident
   requests before advancing.
-- Ordinary dispatch, prepared `auto` and `checked`, and continuous native
-  device lowering share the private ordered program. Bind resident
+- Ordinary dispatch, prepared `auto` and `checked`, and both hybrid and
+  resident device lowering share the private ordered program. Bind device
   instructions and graphs to their source occurrences, including repeated
   uses of the same operator. Reuse their lowered pointwise expressions.
   Keep every occurrence, evaluator, coefficient, effect and geometry boundary,
@@ -42,10 +42,18 @@ for shared state, lightweight imports and embedded MC updaters.
 ## Force routes and failures
 
 - Apply [device route checks](../../docs/developer_manual.md#prepared-and-resident-execution-contracts).
-  Deduplicate `op_list` routes by identity. Freeze the optional ensemble
+  Deduplicate program routes by identity. Freeze the optional ensemble
   evaluator for compatibility checks and invalidation only. Hybrid nodes
-  use their own evaluators. Report missing or multiple resident routes before
-  allocation and retain the reason on hybrid fallback.
+  use their own evaluators. Replan requests from bound effects at local
+  Python operators even with declared read-before-write semantics. Keep
+  overridden context resolvers on Python dispatch for per-step constraints
+  and DOF. Bind atomic thermostat inputs once before device selection.
+  Capture only proven fixed DOF. Before rebinding pressure or selecting
+  fallback, check known targets at the step clock and chain configuration
+  against the zero-clock reference. Reject known conflicts without changing
+  completed conditions or external work. Defer unknown inputs to Python.
+  Report missing or multiple resident routes before allocation and retain
+  the reason on hybrid fallback.
 - Compare the effective NEP rebuild schedule and bindings, including after
   callbacks. Lazy creation of a default Verlet list alone changes neither.
   Count diagnostic evaluations separately and preserve committed bias packets.

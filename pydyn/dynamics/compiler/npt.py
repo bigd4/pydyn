@@ -54,7 +54,11 @@ def lower_program(sim, *, program=None):
     from .._npt_fusion import supported
     from .._evaluator_routes import resident_evaluator
     if program is None:  # Standalone eligibility probe.
+        from .._atomic_nodes import thermal_inputs
         program = base._operator_program(sim.ensemble.op_list, lookahead=False)
+        reason = thermal_inputs(sim, program).fallback
+        if reason:
+            return None, reason
     evaluator, reason = resident_evaluator(program)
     if reason:
         return None, reason
@@ -106,7 +110,6 @@ def lower_program(sim, *, program=None):
                 return None, f'Operator {i}: overridden Berendsen implementation'
             from ..._validation import _validate_positive_real
             _validate_positive_real(op.t_tau, 't_tau')
-            _validate_positive_real(sim.conditions.target_temp, 'target_temp')
             lowered.append(Instruction(BERENDSEN, item, sim.dt*scale))
             continue
         if cls not in _TYPES:
@@ -121,26 +124,15 @@ def lower_program(sim, *, program=None):
         if kind == MOMENTUM and function(op._apply_forces) is not _MOMENTUM_FORCES:
             return None, f'Operator {i}: overridden force application'
         if kind in (BAROSTAT, THERMOSTAT):
-            originals = nhc._NATIVE_CHAIN_ORIGINALS[cls]
-            if any(function(getattr(op, k, None)) is not v for k,v in originals.items()):
+            if not nhc._original_chain_methods(op):
                 return None, f'Operator {i}: overridden chain implementation'
             loops, length = (op.ploop, op.pchain) if kind == BAROSTAT else (op.tloop, op.tchain)
             if any(type(v) is not int or not 1 <= v <= 1024 for v in (loops, length)):
                 return None, f'Operator {i}: unsupported chain dimensions'
             if kind == BAROSTAT and any(getattr(chain,k).shape != (length+1,) for k in ('xi','p_xi','R')):
                 return None, f'Operator {i}: pressure chain layout mismatch'
-            if kind == THERMOSTAT:
-                # Same validation as the original operator, without evolving data.
-                op._validate_target_temperature(sim.conditions)
-                op._validate_runtime_domain(sim.state)
-                thermal = sim.state.get_extension(op.thermostat_descriptor, required=True)
-                expected = op._make_extension(Q=None,eta=None,p_eta=None,context=sim.conditions,
-                                              dof=op._degrees_of_freedom(sim.state,sim.conditions))
-                if type(thermal) is not type(expected) or not thermal.configure_same_as(expected):
-                    return None, f'Operator {i}: thermostat configuration mismatch'
-                op._validate_chain_structure(thermal)
-                if op.thermostat_descriptor != 'nh_thermostat':
-                    return None, f'Operator {i}: custom thermostat state'
+            if kind == THERMOSTAT and op.thermostat_descriptor != 'nh_thermostat':
+                return None, f'Operator {i}: custom thermostat state'
         lowered.append(Instruction(kind, item, sim.dt*scale))
     instructions = []
     current_force = False
