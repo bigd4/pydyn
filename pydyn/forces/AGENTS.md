@@ -38,6 +38,9 @@
   differences need one provider for all terms. Expand requests only within
   explicit read-before-write operators and valid input lifetimes. Keep
   operator order, time coefficients and separate opaque predictor evaluations.
+  Before dispatching another group, preserve the caller's requested mutable
+  results and their aliases within this group. Exclude lookahead-only values.
+  Keep the single and final groups borrowed.
 - Distinguish unknown (`None`) from explicitly empty declarations, including
   mutations. Default caching requires complete state/context dependencies,
   parameter keys and exact equality. Use `CACHE_ALIASES` on capture and match.

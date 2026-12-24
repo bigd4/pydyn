@@ -2,8 +2,11 @@
 力属性路由和评估辅助工具。
 """
 
+import sys
 from collections.abc import Mapping
 from contextlib import contextmanager
+from copy import deepcopy
+from numbers import Number
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..protocols import ForceProviderLike
@@ -28,6 +31,25 @@ def _group_routes(registry, properties):
         _, requested = routes.setdefault(id(model), (model, []))
         requested.append(prop)
     return routes.values()
+
+
+def _retain_group(results, packet, properties):
+    """Keep aliases within this call, even if later groups reuse the same buffer."""
+    memo = {}
+    # Python providers can return Torch energies without making Torch a core dependency.
+    tensor_type = getattr(sys.modules.get("torch"), "Tensor", ())
+    for prop in properties:
+        value = packet[prop]
+        if isinstance(value, Number):
+            results[prop] = value
+        elif isinstance(value, tensor_type):
+            # Non-leaf tensors reject deepcopy. Clone once and keep the gradient path.
+            key = id(value)
+            if key not in memo:
+                memo[key] = value.clone()
+            results[prop] = memo[key]
+        else:
+            results[prop] = deepcopy(value, memo)
 
 
 class ForceRegistry:
@@ -203,14 +225,24 @@ class ForceEvaluator:
         self.validate_properties(properties)
         grouped = self.registry.group_by_model(properties)
         results: Dict[str, Any] = {}
-        for model, props in grouped.items():
+        last = len(grouped) - 1
+        for index, (model, props) in enumerate(grouped.items()):
             requested = props
             if self._request_scope is not None and self._request_scope[0] is state:
                 planned = self._request_scope[1].get(model, ())
                 requested = list(dict.fromkeys((*props, *planned)))
             self._evaluate_model(model, state, context, requested, fresh)
-            for prop in props:
-                results[prop] = model.results[prop]
+            if index == last:
+                for prop in props:
+                    results[prop] = model.results[prop]
+            else:
+                # Even distinct providers can borrow the same scratch. Retain
+                # only caller-visible values, never the lookahead properties.
+                try:
+                    _retain_group(results, model.results, props)
+                except BaseException:
+                    self.results.clear()
+                    raise
         self.results = results
         return self.results
 
@@ -231,13 +263,16 @@ class ForceEvaluator:
             self._compute_method(model, fresh)(state, context, properties=props)
             if props is not None:
                 self._validate_results(model, props)
-        except BaseException:
+        except BaseException as error:
             self.results.clear()
-            invalidate = getattr(model, "invalidate_results", None)
-            if callable(invalidate):
-                invalidate()
-            else:
-                model.results.clear()
+            try:
+                invalidate = getattr(model, "invalidate_results", None)
+                if callable(invalidate):
+                    invalidate()
+                else:
+                    model.results.clear()
+            except BaseException as cleanup_error:
+                raise error from cleanup_error
             raise
 
     @staticmethod
