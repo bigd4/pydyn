@@ -239,6 +239,42 @@ recorded. Native parity tests validate the adapter rather than an independent
 NEP implementation. No performance result on an older driver establishes the
 timing of a changed upstream driver.
 
+#### Comparing edge reserves offline
+
+From the checkout root, import [the offline tool](../tools/edge_reserve.py)
+to analyze saved `EdgeDemand` counts without CUDA. Keep one system,
+layout, view (including full or half direction and distinct images)
+and units per series. Record cutoffs, skin,
+density, temperature and the source of comparable history. The tool sees
+only nonnegative integer pairs `(n_edges, max_neighbors)`. For the initial
+master use `(candidate_edges, candidate_max_neighbors)`. Optional `shell`
+counts **all** edges through a slightly wider cutoff at the initial geometry.
+
+Freeze estimates before sampling a separate trajectory. The fixed `margin`
+comparison adds 20% rounded up. With history, take each axis's maximum
+over the initial view and prior frames.
+
+```python
+from tools.edge_reserve import assess_reserve, estimate_reserves
+
+estimates = estimate_reserves(
+    (10, 3), (20, 6), shell=(14, 5), history=[(14, 2), (12, 4)]
+)
+frames = [(10, 3), (12, 3), (10, 4), (14, 5), (14, 5), (8, 2)]
+reports = {k: assess_reserve(v, frames) for k, v in estimates.items()}
+assert reports["initial"]["miss_counts"] == (3, 3)
+assert reports["initial"]["growth_events"] == 3
+```
+
+Read `peak`, `max_shortfall`, `miss_counts`, maximum unused slots
+(`max_excess`) and `mean_unused` per axis against the frozen limits.
+Unused space is zero on a deficient axis. Here `miss_fraction` is 4/6
+because four frames exceed at least one limit. Replay grows only
+deficient axes to `max(needed, ceil(1.2 * previous))`. Simultaneous growth
+counts once in `growth_events` and once per axis in `growth_counts`.
+Record actual buffer changes separately. No estimate sets a runtime
+default or replaces current geometry and capacity checks.
+
 ### NPT + sampling performance work
 
 The baseline below was recorded against `6d1a464`; implementation status is listed separately. User-reported RTX 5090 timings for complete NPT + sampling steps

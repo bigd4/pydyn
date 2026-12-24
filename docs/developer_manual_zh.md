@@ -182,6 +182,38 @@ CSR 行起点从有序中心编号在 GPU 直接查找，容量取建表时已�
 原生对照证明接口一致性，不等价于独立 NEP 实现验证；旧驱动器的测速结论不能直接
 套用到更新后的上游驱动器。
 
+#### 离线比较边容量预留
+
+在仓库根目录导入[离线工具](../tools/edge_reserve.py)，
+无需 CUDA 即可分析已保存的 `EdgeDemand` 计数。
+每个序列保持相同的体系、布局、视图（含全表或半表的方向约定与各个独立周期像）
+和单位。记录 cutoff、skin、密度、温度和可比历史数据的来源。工具只接收非负整数对
+`(n_edges, max_neighbors)`。初始主表用 `(candidate_edges, candidate_max_neighbors)`。
+可选的 `shell` 在初始构型上略微增大 cutoff，统计新范围内的**全部**边。
+
+先冻结预估，再采集独立轨迹。固定比例对照 `margin` 增加 20% 后向上取整。
+提供历史数据时，分别取初始视图与各历史帧在两个维度上的最大值。
+
+```python
+from tools.edge_reserve import assess_reserve, estimate_reserves
+
+estimates = estimate_reserves(
+    (10, 3), (20, 6), shell=(14, 5), history=[(14, 2), (12, 4)]
+)
+frames = [(10, 3), (12, 3), (10, 4), (14, 5), (14, 5), (8, 2)]
+reports = {k: assess_reserve(v, frames) for k, v in estimates.items()}
+assert reports["initial"]["miss_counts"] == (3, 3)
+assert reports["initial"]["growth_events"] == 3
+```
+
+按总边数和单行最大值分别读取峰值 `peak`、相对初始预留的最大缺口
+`max_shortfall`、超限帧数 `miss_counts`、最大闲置 `max_excess` 与平均闲置
+`mean_unused`。某一维超限时该维闲置为零。例中任一维超限的帧占比
+`miss_fraction` 为 4/6。回放只将超限维度扩至
+`max(needed, ceil(1.2 * previous))`。同帧同时扩容在 `growth_events` 中记一次，
+在 `growth_counts` 中每维各记一次。实际缓冲区变化另行记录。
+预估不会设置运行时默认值，也不能替代当前构型和容量检查。
+
 ### NPT + sampling 优化进度
 
 以下基线针对 `6d1a464`，具体实现状态另列。用户提供的 RTX 5090
