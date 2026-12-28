@@ -56,6 +56,7 @@ or [GPUMD deployment](agents/skills/gpumd-gpu-sampling-wsl/SKILL.md).
   history intact. Separate observation, control and output.
 - For each new abstraction, copy, synchronization or runtime check, name
   the [supported workflow and consequence of omitting it](CONTRIBUTING.md#design-and-defect-checks).
+  Apply the same test to other work added to the step loop.
   Validate inputs where they enter or change. Reuse a check only while its
   assumptions hold. Unknown providers and overrides retain checked execution.
 - Keep cached result validity, storage lifetime and neighbor safety separate.
