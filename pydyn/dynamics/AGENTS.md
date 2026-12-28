@@ -8,6 +8,10 @@ for shared state, lightweight imports and embedded MC updaters.
 
 ## Ordered execution and callbacks
 
+- Keep native imports lazy. Only absent optional extensions permit a
+  missing-module fallback. Report broken imports and check resident ABI
+  compatibility before allocating state or capturing graphs. Follow the
+  [installed wheel checks](../../TESTING.md#verify-an-installed-wheel).
 - Keep preparation explicit and instance-local. Under the future
   [S06 policy](../../docs/architecture.md#execution-routes), automatic and
   explicit preparation share a plan. Only P18-qualified defaults may be

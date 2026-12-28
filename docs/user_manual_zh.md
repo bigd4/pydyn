@@ -430,7 +430,38 @@ pip freeze | grep -i cupy
 python -c "import cupy as cp; print(cp.__version__); print(cp.cuda.runtime.runtimeGetVersion())"
 ```
 
-需要时构建 CUDA 邻居表扩展：
+### 原生扩展构建选项
+
+使用 Python 3.10 及以上版本及其开发头文件、兼容的 C++17 编译器、nvcc
+和支持目标 GPU 的驱动。默认安装编译 `libneighbor`。构建环境需要
+CMake 3.20+、setuptools 61+、wheel 和 pybind11 2.11+。从干净的源码目录
+选择一种构建方式。以下 Linux 示例针对 sm_89，请按硬件和工具链设置 `CUDA_ARCHES`。
+
+```bash
+# 默认近邻扩展
+CUDA_ARCHES=89 python -m pip install .
+# 增加原生 NPT
+CUDA_ARCHES=89 PYDYN_BUILD_NATIVE_NPT=1 python -m pip install .
+# 使用当前环境的 CUDA Torch，同时构建 NPT 和常驻执行器
+python -m pip install "setuptools>=61" wheel "cmake>=3.20" "pybind11>=2.11"
+CUDA_ARCHES=89 PYDYN_WITH_TORCH=ON python -m pip install --no-build-isolation .
+```
+
+最后一种方式需提前装好兼容的 CUDA Torch。常驻执行器不支持 CPU 版 Torch、
+与 Torch 的 CUDA 主次版本不同的工具链、显式禁用 NPT，也不支持跨 Torch
+版本或 C++ ABI 复用二进制。只满足基础依赖中的 Torch 最低版本无法保证
+LibTorch 兼容。重新构建后启动新解释器。比较 wheel 时请在源码树外
+[核对安装结果](../TESTING.md#verify-an-installed-wheel)。NEP 计算另需单独构建桥接库。
+
+缺少 `_native_npt` 时，符合条件的 NPT 步保留 CuPy 融合；缺少
+`_native_device` 时，显式请求 device 会在适用时采用混合执行或报告回退。
+以 `sim.prepare()` 的报告为准。显式使用 `CudaNeighborList` 需要
+`libneighbor`。所需二进制已安装却加载失败时，请在当前环境重新构建。
+比较性能前请确认实际执行路径一致。
+
+可编辑安装时将上述命令的 `.` 换成 `-e .`。已安装构建依赖时，也可以用相同
+的环境变量在源码目录原地重编译。先移走打算停用的旧扩展，或使用干净的源码目录。
+默认配置的重编译命令如下。
 
 ```bash
 python setup.py build_ext --inplace

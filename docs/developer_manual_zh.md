@@ -68,7 +68,21 @@ NEP 驻留循环与普通 Python 读取分别使用独立的引擎。`SharedNeig
 可能填充 Python 端的力缓存。单独统计额外的物理求值，保留已经提交的沉积前
 偏置结果供下一次动量更新使用。
 
-`_native_npt` 需设置 `PYDYN_BUILD_NATIVE_NPT=1` 和对应 GPU 的 `CUDA_ARCHES` 构建。`_native_device` 还需使用当前 Python/Torch 工具链，通过 `PYDYN_WITH_TORCH=ON` 单独 CMake 构建；源码变化后使用全新构建目录。二进制与测速结果不纳入版本库。默认安装不依赖 sampling 包。
+### 原生扩展构建和加载
+
+参见[构建选项](user_manual_zh.md#原生扩展构建选项)和
+[安装核验](../TESTING.md#verify-an-installed-wheel)。setuptools 按所选扩展组合
+隔离构建目录，每个 CMake 工程在本次构建中只配置一次，并使用全新缓存。
+直接使用 CMake 时也需指定新目录、当前 `Python_EXECUTABLE` 和目标
+`CUDA_ARCHES`，构建常驻执行器时再加 `-DPYDYN_WITH_TORCH=ON`。
+`libneighbor` 的 CUDA 设备链接需禁用 pybind11 隐式启用的链接时优化。
+源码包须包含原生构建所需文件。默认安装无需单独安装 sampling 包。
+
+在准备执行时查找可选模块。只有加载常驻扩展时才为它导入 Torch。
+在绑定常驻缓冲区或捕获图之前检查算子计划、Torch、CUDA 和 C++ ABI。
+安装损坏时保留原始导入错误。文件哈希校验留在独立工具中。工具记录
+Git 提交、实际编译器和目标架构、Python、依赖、相关 Torch ABI 及 SHA-256，
+用于识别受测产物，不保证重复构建逐字节相同。报告、二进制及测速结果不提交。
 
 ## 原生 NEP 后端约定
 

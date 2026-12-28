@@ -72,7 +72,26 @@ run outside operator request scopes and may fill the Python force cache.
 Count any extra physical evaluations separately and preserve the committed
 pre-deposition bias packet for the next kick.
 
-For `_native_npt`, build with `PYDYN_BUILD_NATIVE_NPT=1` and a GPU-specific `CUDA_ARCHES`. `_native_device` is an additional optional CMake build with `PYDYN_WITH_TORCH=ON`; use the active Python/Torch toolchain and a fresh build directory after source changes. Binaries and benchmark results stay untracked. Default installation does not require the sampling package.
+### Native build and discovery
+
+Follow the [build options](user_manual.md#native-build-options) and
+[installed wheel check](../TESTING.md#verify-an-installed-wheel).
+Setuptools selects the extensions, separates build directories by target
+set and runs each CMake project once with a new cache. Direct CMake builds
+also need a fresh directory, the active `Python_EXECUTABLE`, explicit
+`CUDA_ARCHES` and, for the resident runner, `-DPYDYN_WITH_TORCH=ON`.
+Keep the CUDA device link free of implicit pybind11 LTO for `libneighbor`.
+Include native build inputs in source archives. Default installation does
+not require a separate sampling package.
+
+Discover optional modules at preparation. Import Torch only when loading
+the resident extension. Check its operator plan, Torch, CUDA and C++ ABI
+before binding resident buffers or capturing graphs. Preserve import causes
+for broken installations. Keep file hashing out of execution. The audit
+records the Git revision, selected compilers and architectures, Python,
+dependencies, relevant Torch ABI and SHA-256 hashes. This identifies the
+tested artifacts without assuming identical bytes across builds. Keep
+reports, binaries and measurements untracked.
 
 ## Native NEP backend
 

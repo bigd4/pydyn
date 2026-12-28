@@ -32,6 +32,45 @@ energy, force and virial references. Keep Flash checks opt-in and separate
 from fast and TorchScript. Include numerical options in restart identity.
 Graph counts and runtime capacity stay transient.
 
+### Verify an installed wheel
+
+Use a clean Git revision, an active virtual environment with the
+[build and runtime dependencies](docs/user_manual.md#native-build-options)
+and a new directory outside the checkout. For a local Linux CUDA build,
+select the target architecture explicitly. This example targets sm_89.
+The device test uses a Si diamond NEP potential and the matching
+[external bridge](docs/developer_manual.md#native-nep-backend) with its
+JSON manifest. Set `SI_MODEL` and `NEP_LIBRARY` to their absolute paths.
+
+```bash
+repo="$PWD"
+out=$(mktemp -d)
+profile=device
+python tools/native_wheel.py build "$out/$profile" --profile "$profile" --arch 89
+python -m pip install --force-reinstall --no-deps "$out/$profile"/*.whl
+cd "$out"
+python -I -m pip check
+python -I "$repo/tools/native_wheel.py" verify "$out/$profile"
+python -I "$repo/tests/gpu_checks/native_wheel.py" "$profile" \
+  --model "$SI_MODEL" --library "$NEP_LIBRARY"
+```
+
+Repeat from the repository root for `neighbor` and `npt`. For these two
+profiles the last command also works without either NEP argument.
+Check the periodic neighbor edges and compare two Cu EMT NPT steps with
+checked execution. With the Si inputs also compare two Verlet steps and
+require `fallback`, `hybrid` and `resident` respectively for `neighbor`,
+`npt` and `device`. These short checks establish execution and agreement
+for the fixture only.
+
+The build uses a clean Git snapshot and the active environment. Keep
+`build.json`, the wheel and verification output together outside Git.
+The verifier checks the exact revision, wheel, installed files, loaded
+extension hashes and package root. An editable install fails this check.
+Rebuild and reinstall after changes. For source-tree pytest, first build
+the requested extensions in place in the checkout being tested. Exercise
+absent and broken installations with `python -m pytest tests/test_native_install.py -q`.
+
 ### Comparing revisions
 
 - Record the imported package root, source revision and native library hashes.

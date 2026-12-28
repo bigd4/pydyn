@@ -1,5 +1,6 @@
 """Build the CUDA neighbor extension and optional prepared execution modules."""
 import os
+from importlib.machinery import PathFinder
 from importlib.util import find_spec
 from pathlib import Path
 import shutil
@@ -48,11 +49,16 @@ class CMakeBuild(build_ext):
         # Editable builds expose the checkout directly. Never delete a user's
         # separately built module or silently keep it in a reduced profile.
         if self.inplace:
+            # setuptools otherwise skips copies if an old binary has a newer mtime.
+            self.force = True
             for name in (NPT, DEVICE):
-                path = Path(self.get_ext_fullpath(name))
-                if name not in targets and path.exists():
+                if name in targets:
+                    continue
+                parent = Path(self.get_ext_fullpath(name)).parent
+                spec = PathFinder.find_spec(name, [str(parent)])
+                if spec is not None:
                     raise RuntimeError(
-                        f"Disabled extension remains in the checkout: {path}. "
+                        f"Disabled extension remains in the checkout: {spec.origin}. "
                         "Use a clean checkout or move the old binary aside."
                     )
         super().run()

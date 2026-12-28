@@ -25,7 +25,7 @@ and verified by `tools/sync_pygas.py`.
 - Python 3.10 or higher
 - CUDA Toolkit 11.0 or later
 - NVIDIA GPU with compute capability 8.0 or higher (Ampere architecture and newer)
-- CMake 3.15 or later
+- CMake 3.20 or later, nvcc and a compatible C++17 host compiler
 - One CuPy package matching your CUDA runtime, for example `cupy-cuda12x`
 
 ## Dependencies
@@ -42,10 +42,10 @@ exactly one CuPy package for your environment before running PyDyn.
 
 ## Installation
 
-Clone the repository with its submodules:
+Use the same Python environment for installation and execution. Clone the repository:
 
 ```bash
-git clone --recursive https://github.com/bigd4/pydyn.git
+git clone https://github.com/bigd4/pydyn.git
 cd pydyn
 ```
 
@@ -53,15 +53,21 @@ Install in development mode:
 
 ```bash
 # CUDA 12.x example
-pip install cupy-cuda12x
-pip install -e .
+python -m pip install cupy-cuda12x
+python -m pip install -e .
 ```
 
 Alternatively, use the matching optional extra:
 
 ```bash
-pip install -e ".[cuda12]"
+python -m pip install -e ".[cuda12]"
 ```
+
+The default build compiles the CUDA neighbor extension. See
+[native build options](docs/user_manual.md#native-build-options)
+([中文](docs/user_manual_zh.md#原生扩展构建选项)) for optional NPT and
+LibTorch execution. [Verify a wheel](TESTING.md#verify-an-installed-wheel)
+outside the checkout before comparing native builds.
 
 Check that the environment contains a single CuPy package:
 
