@@ -72,6 +72,50 @@ def test_legacy_split_read_preserves_physical_diagnostic_after_rerouting():
     assert bias.runtime.model_calls == 1
 
 
+@pytest.mark.parametrize("fresh, first, forwarded", [
+    (True, True, True), (False, True, True), (True, False, True), (True, True, False),
+])
+def test_legacy_extra_survives_physical_invalidation(fresh, first, forwarded):
+    """A fresh sum invalidates the whole physical registry, including extra outputs.
+    强制刷新组合势会使物理注册表中的额外诊断量失效。
+    """
+    class BondLength(ForceModel):
+        implemented_properties = ["distance"]
+
+        def __init__(self):
+            super().__init__()
+            self.total = cp.zeros(())
+
+        def invalidate_results(self):
+            super().invalidate_results()
+            self.total.fill(0.)
+
+        def compute(self, state, context, properties=None):
+            if self.need_compute(state, context, properties):
+                self.total += cp.linalg.norm(state.local.r[1] - state.local.r[0])
+                self.results["distance"] = self.total
+
+    sim, bias, pair = make_sim(PairCV(), fixture_config('cvonly'))
+    diagnostic = BondLength()
+    base = ForceEvaluator.from_model(pair)
+    if forwarded:
+        base.registry.register("distance", diagnostic)
+    evaluator = BiasedForceEvaluator(base, bias)
+    if not forwarded:
+        evaluator.registry.register("distance", diagnostic)
+    sim.ensemble = VelocityVerlet(evaluator)
+    sim.run(1)
+    distance = sim.state.to_atoms().get_distance(0, 1, mic=True)
+    props = ["distance", POTENTIAL_ENERGY]
+    evaluate = evaluator.compute_fresh if fresh else evaluator.compute
+    packet = evaluate(sim.state, sim.conditions, props if first else props[::-1])
+    cp.testing.assert_allclose(packet["distance"], distance, rtol=0, atol=1e-12)
+    cp.testing.assert_allclose(packet[POTENTIAL_ENERGY], .5 * (distance - pair.r0)**2,
+                               rtol=0, atol=1e-12)
+    assert (packet["distance"] is not diagnostic.total) == (fresh and first and forwarded)
+    assert (bias.runtime.last_step, bias.runtime.model_calls, bias.runtime.revision) == (1, 2, 2)
+
+
 def test_legacy_registry_routing_changes_do_not_retain_stale_dependency_union():
     sim, bias, _ = make_sim(PairCV(), fixture_config('cvonly'))
     old = sim.ensemble.force_evaluator

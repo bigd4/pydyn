@@ -626,11 +626,13 @@ writes. PyDyn cannot detect private aliases between providers.
 
 A single request can ask A for forces and a sum containing A for energy.
 The sum can call A again, even through a nested sum or the legacy bias
-bridge. Before that call the evaluator copies the earlier requested CuPy
-arrays once per object, excluding lookahead-only values. Independent
-routes lend their outputs directly. Providers returning other types, such
-as differentiable Torch tensors, must keep them stable for the whole
-request. A custom wrapper is responsible for calls it makes internally.
+bridge. A fresh call through that bridge also invalidates the entire base
+registry, including diagnostic providers. Before a later call or invalidation,
+the evaluator copies the earlier requested CuPy arrays once per object,
+excluding lookahead-only values. Independent routes lend their outputs
+directly. Providers returning other types, such as differentiable Torch
+tensors, must keep them stable for the whole request. A custom wrapper
+is responsible for calls it makes internally.
 
 Provider capability declarations follow instance attributes, then Python's
 full MRO. `ForceModel.implemented_properties = []` is a compatibility placeholder

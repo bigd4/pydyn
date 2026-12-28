@@ -38,8 +38,8 @@
   differences need one provider for all terms. Expand requests only within
   explicit read-before-write operators and valid input lifetimes. Keep
   operator order, time coefficients and separate opaque predictor evaluations.
-  If a later sum or bias bridge can call the same provider again, retain
-  its earlier requested CuPy arrays once per object. Borrow independent
+  If a later sum or bias bridge can call or invalidate an earlier provider,
+  retain its requested CuPy arrays once per object. Borrow independent
   outputs directly. Providers isolate live results and order their own
   cross-stream reuse, including extra and lookahead writes.
 - Distinguish unknown (`None`) from explicitly empty declarations, including

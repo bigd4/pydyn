@@ -30,21 +30,21 @@ def _group_routes(registry, properties):
     return routes.values()
 
 
-def _component_ids(model):
+def _component_ids(model, fresh):
     children = getattr(type(model), "_unique_components", None)
     if children is not None:
-        for child in children(model):
+        for child in children(model, fresh=fresh):
             yield id(child)
-            yield from _component_ids(child)
+            yield from _component_ids(child, fresh)
 
 
-def _reused_providers(grouped):
-    """A direct provider can be called again inside a later sum or bias bridge."""
+def _reused_providers(grouped, fresh):
+    """Find earlier providers that a later group can call or invalidate."""
     earlier = set()
     reused = set()
     for model in grouped:
         if earlier:
-            for key in _component_ids(model):
+            for key in _component_ids(model, fresh):
                 if key in earlier:
                     reused.add(key)
         earlier.add(id(model))
@@ -52,7 +52,7 @@ def _reused_providers(grouped):
 
 
 def _retain_group(results, packet, properties):
-    """A later call to the same component may overwrite its CuPy buffers."""
+    """Keep requested arrays across a later call or invalidation."""
     import cupy as cp
 
     copies = {}
@@ -239,7 +239,7 @@ class ForceEvaluator:
         self.validate_properties(properties)
         grouped = self.registry.group_by_model(properties)
         results: Dict[str, Any] = {}
-        reused = _reused_providers(grouped) if len(grouped) > 1 else None
+        reused = _reused_providers(grouped, fresh) if len(grouped) > 1 else None
         for model, props in grouped.items():
             requested = props
             if self._request_scope is not None and self._request_scope[0] is state:

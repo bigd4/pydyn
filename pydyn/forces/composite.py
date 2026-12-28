@@ -154,7 +154,8 @@ class LinearCombinationForceModel(ForceModel):
         self.invalidate_components()
         self._weights = MappingProxyType(replacement)
 
-    def _unique_components(self):
+    def _unique_components(self, *, fresh=False):
+        # A sum visits the same components in ordinary and fresh evaluations.
         return iter(self._providers)
 
     def _common_properties(self):
