@@ -30,42 +30,6 @@ def _group_routes(registry, properties):
     return routes.values()
 
 
-def _component_ids(model, fresh):
-    children = getattr(type(model), "_unique_components", None)
-    if children is not None:
-        for child in children(model, fresh=fresh):
-            yield id(child)
-            yield from _component_ids(child, fresh)
-
-
-def _reused_providers(grouped, fresh):
-    """Find earlier providers that a later group can call or invalidate."""
-    earlier = set()
-    reused = set()
-    for model in grouped:
-        if earlier:
-            for key in _component_ids(model, fresh):
-                if key in earlier:
-                    reused.add(key)
-        earlier.add(id(model))
-    return reused
-
-
-def _retain_group(results, packet, properties):
-    """Keep requested arrays across a later call or invalidation."""
-    import cupy as cp
-
-    copies = {}
-    for prop in properties:
-        value = packet[prop]
-        if isinstance(value, cp.ndarray):
-            key = id(value)
-            if key not in copies:
-                copies[key] = value.copy()
-            value = copies[key]
-        results[prop] = value
-
-
 class ForceRegistry:
     """Map requested force properties to provider models.
     将请求的力属性映射到提供这些属性的模型。
@@ -239,22 +203,14 @@ class ForceEvaluator:
         self.validate_properties(properties)
         grouped = self.registry.group_by_model(properties)
         results: Dict[str, Any] = {}
-        reused = _reused_providers(grouped, fresh) if len(grouped) > 1 else None
         for model, props in grouped.items():
             requested = props
             if self._request_scope is not None and self._request_scope[0] is state:
                 planned = self._request_scope[1].get(model, ())
                 requested = list(dict.fromkeys((*props, *planned)))
             self._evaluate_model(model, state, context, requested, fresh)
-            if reused and id(model) in reused:
-                try:
-                    _retain_group(results, model.results, props)
-                except BaseException:
-                    self.results.clear()
-                    raise
-            else:
-                for prop in props:
-                    results[prop] = model.results[prop]
+            for prop in props:
+                results[prop] = model.results[prop]
         self.results = results
         return self.results
 

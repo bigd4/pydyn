@@ -395,11 +395,6 @@ class _RoutedForceModel(ForceModel):
         self.evaluator = evaluator
         self._refresh_routing()
 
-    def _unique_components(self, *, fresh=False):
-        # The fresh fallback calls invalidate_results() on the entire base
-        # registry, including diagnostics outside the physical E/F/virial routes.
-        return self.evaluator.providers() if fresh else iter(self._providers)
-
     def validate_neighbor_binding(self, properties, *, state=None):
         self.evaluator.validate_neighbor_binding(properties, state=state)
 
@@ -459,6 +454,11 @@ class _RoutedForceModel(ForceModel):
 
     def compute(self, state, context, properties=None):
         self.results = dict(self.evaluator.compute(
+            state, context, self.resolve_properties(properties)))
+
+    def compute_fresh(self, state, context, properties=None):
+        # Refresh only the selected routes. A full reset would discard unrelated diagnostics.
+        self.results = dict(self.evaluator.compute_fresh(
             state, context, self.resolve_properties(properties)))
 
     def invalidate_results(self):
@@ -541,8 +541,8 @@ class BiasedForceEvaluator(ForceEvaluator):
 
 
 _ROUTED_ORIGINALS = {name: getattr(_RoutedForceModel, name) for name in
-    ('_refresh_routing', '_refresh_force_properties', '_unique_components', 'validate_neighbor_binding',
-     'compute', 'cache_parameter_key', 'invalidate_results', 'begin_batch', 'end_batch')}
+    ('_refresh_routing', '_refresh_force_properties', 'validate_neighbor_binding',
+     'compute', 'compute_fresh', 'cache_parameter_key', 'invalidate_results', 'begin_batch', 'end_batch')}
 
 
 _LEGACY_EVALUATOR_ORIGINALS = dict(_BASE_EVALUATOR_ORIGINALS,

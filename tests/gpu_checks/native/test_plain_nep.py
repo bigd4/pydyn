@@ -43,8 +43,8 @@ def make_plain():
 
 
 def test_nep_reused_in_split_force_and_energy(make_plain):
-    """A fresh energy calculation writes the engine's force buffer again.
-    再次求能量会重写原生力缓冲区，先请求的力须独立保留。
+    """A fresh energy evaluation recomputes valid forces in the same engine slot.
+    同一输入下重新求能量时，原生力缓冲区仍提供正确的力。
     """
     from pydyn.forces import FORCES, POTENTIAL_ENERGY, ForceRegistry, LinearCombinationForceModel
 
@@ -64,7 +64,7 @@ def test_nep_reused_in_split_force_and_energy(make_plain):
             cp.testing.assert_allclose(packet[prop], independent.results[prop], rtol=0, atol=1e-10)
         if not fresh:
             engine_buffer = model.results[FORCES].data.ptr
-        assert packet[FORCES].data.ptr != engine_buffer
+        assert packet[FORCES].data.ptr == engine_buffer
 
 
 @pytest.mark.parametrize("kind", ["nve", "nhc"])

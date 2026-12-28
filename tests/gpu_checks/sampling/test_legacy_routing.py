@@ -38,46 +38,57 @@ class MassHarmonic(PositionHarmonic):
                             FORCES: -weighted, VIRIAL: -atoms.r.T @ weighted}
 
 
-def test_legacy_split_read_preserves_physical_diagnostic_after_rerouting():
-    """A diagnostic may share its provider with the newly registered energy.
-    补登记能量路径后，旧版偏置适配器仍须保留同一模型先返回的诊断量。
+@pytest.mark.parametrize('reroute', [FORCES, POTENTIAL_ENERGY])
+@pytest.mark.parametrize('fresh', [False, True])
+def test_legacy_split_read_preserves_physical_diagnostic_after_rerouting(reroute, fresh):
+    """A diagnostic may share a provider with a selected or unselected route.
+    诊断量可与本次读取的能量或未读取的力共用同一模型。
     """
     class Distance(HarmonicPair):
         implemented_properties = [*HarmonicPair.implemented_properties, "distance"]
 
-        def __init__(self):
-            super().__init__()
+        def __init__(self, r0):
+            super().__init__(r0)
             self.buffer = cp.empty(())
+            self.refreshes = []
+
+        def compute_fresh(self, state, context, properties=None):
+            self.refreshes.append(tuple(properties))
+            self.compute(state, context, properties)
 
         def compute(self, state, context, properties=None):
-            distance = cp.linalg.norm(state.local.r[1] - state.local.r[0])
             if properties == ["distance"]:
-                self.buffer[...] = distance
+                self.buffer[...] = cp.linalg.norm(state.local.r[1] - state.local.r[0])
                 self.results = {"distance": self.buffer}
             else:
                 super().compute(state, context, properties)
-                self.buffer[...] = self.results[POTENTIAL_ENERGY]
-                self.results[POTENTIAL_ENERGY] = self.buffer
 
-    sim, bias, _ = make_sim(PairCV(), fixture_config('cvonly'))
+    sim, bias, pair = make_sim(PairCV(), fixture_config('cvonly'))
     evaluator = sim.ensemble.force_evaluator
-    model = Distance()
+    model = Distance(r0=1.25)
     evaluator.registry.register("distance", model)
     sim.initialize()
-    evaluator.base.registry.register(POTENTIAL_ENERGY, model)
-    packet = evaluator.compute(sim.state, sim.conditions, ["distance", POTENTIAL_ENERGY])
+    evaluator.base.registry.register(reroute, model)
+    evaluate = evaluator.compute_fresh if fresh else evaluator.compute
+    packet = evaluate(sim.state, sim.conditions, ["distance", POTENTIAL_ENERGY])
     distance = cp.linalg.norm(sim.state.local.r[1] - sim.state.local.r[0])
+    assert packet["distance"] is model.buffer
     cp.testing.assert_allclose(packet["distance"], distance)
-    cp.testing.assert_allclose(packet[POTENTIAL_ENERGY], 0.5 * (distance - model.r0)**2)
+    physical = model if reroute == POTENTIAL_ENERGY else pair
+    cp.testing.assert_allclose(packet[POTENTIAL_ENERGY], 0.5 * (distance - physical.r0)**2)
+    expected = [("distance",)] if fresh else []
+    if fresh and reroute == POTENTIAL_ENERGY:
+        expected.append((POTENTIAL_ENERGY,))
+    assert model.refreshes == expected
     assert bias.runtime.model_calls == 1
 
 
 @pytest.mark.parametrize("fresh, first, forwarded", [
     (True, True, True), (False, True, True), (True, False, True), (True, True, False),
 ])
-def test_legacy_extra_survives_physical_invalidation(fresh, first, forwarded):
-    """A fresh sum invalidates the whole physical registry, including extra outputs.
-    强制刷新组合势会使物理注册表中的额外诊断量失效。
+def test_legacy_energy_request_leaves_other_diagnostics_alone(fresh, first, forwarded):
+    """Only an explicit reset should clear the unrelated bond diagnostic.
+    刷新能量时保留独立的键长诊断量，显式全量失效仍会清除它。
     """
     class BondLength(ForceModel):
         implemented_properties = ["distance"]
@@ -112,8 +123,11 @@ def test_legacy_extra_survives_physical_invalidation(fresh, first, forwarded):
     cp.testing.assert_allclose(packet["distance"], distance, rtol=0, atol=1e-12)
     cp.testing.assert_allclose(packet[POTENTIAL_ENERGY], .5 * (distance - pair.r0)**2,
                                rtol=0, atol=1e-12)
-    assert (packet["distance"] is not diagnostic.total) == (fresh and first and forwarded)
+    assert packet["distance"] is diagnostic.total
     assert (bias.runtime.last_step, bias.runtime.model_calls, bias.runtime.revision) == (1, 2, 2)
+    evaluator.invalidate()
+    assert not diagnostic.results and not pair.results
+    assert diagnostic.total.item() == 0.
 
 
 def test_legacy_registry_routing_changes_do_not_retain_stale_dependency_union():

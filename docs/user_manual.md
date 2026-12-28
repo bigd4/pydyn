@@ -789,14 +789,12 @@ instance for each one. Two instances that compare equal still receive separate
 requests and cache invalidations. After changing a prepared simulation's
 registrations, call `sim.prepare()` again.
 
-Treat the results of `ForceEvaluator.compute()` and `compute_fresh()` as
-borrowed. Copy arrays you want to keep before another evaluation, input
-change or invalidation. You can take forces directly from A and energy
-from a sum containing A in the same request. PyDyn protects A's borrowed
-CuPy results before the sum can call A again. Give separate providers
-independent writable outputs. Sharing a live output slot can silently
-change a force, energy or virial, even if the providers use different
-array libraries. See the [provider contract](developer_manual.md#force-property-protocol).
+`ForceEvaluator.compute()` and `compute_fresh()` return borrowed values.
+Copy arrays you want to keep before another evaluation, input change or
+invalidation. You can request forces from A and energy from a sum containing
+A together. If you supply A, keep its forces valid when the sum calls A for
+energy. Reusing a live force slot for another quantity can silently change
+the result. See the [provider contract](developer_manual.md#force-property-protocol).
 
 Only load HotPP model files from a trusted source: the optimized loader uses
 Python object deserialization (`torch.load(weights_only=False)`). A checksum

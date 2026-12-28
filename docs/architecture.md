@@ -342,10 +342,10 @@ advance according to the sampler.
   take precedence over the default. Discover other owners through the pure
   `force_evaluators()` query. Group by object identity, including during
   planning and invalidation. Distinct equal-valued providers stay distinct.
-- A provider must keep live outputs safe from other providers' writes and
-  order reuse on its own streams. When built-in composition can call the
-  same provider again or invalidate it within a request, preserve borrowed
-  results still needed. A custom wrapper owns this duty for its own calls.
+- For unchanged inputs, providers keep their outputs valid throughout one
+  evaluator request, including nested calls, fresh evaluations and internal
+  cache resets. Isolate live outputs and order reuse after consumer reads.
+  The evaluator borrows requested values directly without inspecting children.
 - Combine compatible requests to the same instance only within one input
   lifetime. Look ahead only across declared read-before-write operations
   whose effects permit it. Stop at an input change, opaque callback or
