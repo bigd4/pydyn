@@ -1,5 +1,7 @@
 """Real Torch results from a Python provider alongside a CuPy spin model."""
 
+from contextlib import nullcontext
+
 import cupy as cp
 import pytest
 import torch
@@ -30,9 +32,11 @@ class TorchPair(ForceModel):
 
     def compute(self, state, context, properties=None):
         self.calls += 1
-        r = torch.from_dlpack(state.local.r)
-        d = torch.linalg.vector_norm(r[1] - r[0])
-        energy = self.k * (d - 2.25)**2 / 2
+        # The provider can differentiate a parameter inside an inference loop.
+        with torch.inference_mode(False), torch.enable_grad():
+            r = torch.from_dlpack(state.local.r)
+            d = torch.linalg.vector_norm(r[1] - r[0])
+            energy = self.k * (d - 2.25)**2 / 2
         self.results = dict.fromkeys(self.resolve_properties(properties), energy)
 
 
@@ -47,7 +51,8 @@ def pair():
 
 
 @pytest.mark.parametrize("torch_first", [True, False])
-def test_mc_initializes_with_differentiable_energy(pair, torch_first):
+@pytest.mark.parametrize("mode", [nullcontext, torch.no_grad, torch.inference_mode])
+def test_mc_initializes_with_differentiable_energy(pair, torch_first, mode):
     state, spring, exchange = pair
     evaluator = ForceEvaluator(ForceRegistry({POTENTIAL_ENERGY: spring, MAGNETIC_ENERGY: exchange}))
     props = [POTENTIAL_ENERGY, MAGNETIC_ENERGY]
@@ -56,7 +61,10 @@ def test_mc_initializes_with_differentiable_energy(pair, torch_first):
         energy=ForceEvaluatorEnergy(evaluator, props if torch_first else props[::-1]),
     )
     mc = MonteCarlo(state, SimulationContext(target_temp=300.), sampler)
-    mc.initialize()
+    with mode():
+        mc.initialize()
+        assert torch.is_grad_enabled() == (mode is nullcontext)
+        assert torch.is_inference_mode_enabled() == (mode is torch.inference_mode)
     assert mc.step_count == mc.attempt_count == 0
     assert sampler.current_energy == -0.1875
     assert spring.calls == 1
@@ -66,7 +74,8 @@ def test_mc_initializes_with_differentiable_energy(pair, torch_first):
     assert torch.autograd.grad(energy, spring.k)[0].item() == 0.03125
 
 
-def test_ordinary_and_fresh_keep_tensor_aliases_and_gradients(pair):
+@pytest.mark.parametrize("mode", [nullcontext, torch.no_grad, torch.inference_mode])
+def test_ordinary_and_fresh_keep_tensor_aliases_and_gradients(pair, mode):
     state, spring, exchange = pair
     evaluator = ForceEvaluator(ForceRegistry({MAGNETIC_FORCES: exchange}, default_model=spring))
     props = [POTENTIAL_ENERGY, MAGNETIC_ENERGY]
@@ -74,7 +83,8 @@ def test_ordinary_and_fresh_keep_tensor_aliases_and_gradients(pair):
     assert single[POTENTIAL_ENERGY] is spring.results[POTENTIAL_ENERGY]
     for distance, method in [(2.5, evaluator.compute), (2.625, evaluator.compute_fresh)]:
         state.local.r[1, 0] = distance
-        packet = method(state, None, [*props, MAGNETIC_FORCES])
+        with mode():
+            packet = method(state, None, [*props, MAGNETIC_FORCES])
         energy = packet[POTENTIAL_ENERGY]
         original = spring.results[POTENTIAL_ENERGY]
         assert energy is packet[MAGNETIC_ENERGY]

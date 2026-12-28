@@ -705,6 +705,8 @@ force_evaluator = ForceEvaluator.from_model(EMTForceModel())
 失效之前复制。在单张 GPU 上，即使 CuPy 和 Torch 的当前流不同，各组提供器
 也可以在这两条流上复用同一工作区。使用私有流时，提供器需要自行协调
 私有流与所属框架当前流的读写顺序。
+如果模型在推理循环内显式开启自动求导，无论按哪种顺序请求属性，返回的
+Torch 能量都会保留梯度路径。
 
 HotPP 模型文件必须来自可信来源：优化加载器通过
 `torch.load(weights_only=False)` 反序列化 Python 对象。校验和只能确认文件身份，

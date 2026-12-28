@@ -43,6 +43,8 @@
   Keep the single and final groups borrowed. Order retained reads before
   reuse on either current CuPy or Torch stream without importing Torch,
   initializing CUDA in Torch or synchronizing the host. Skip equal-stream waits.
+  Preserve a provider's gradient path across outer inference scopes and
+  restore the caller's modes before dispatching the next group.
 - Distinguish unknown (`None`) from explicitly empty declarations, including
   mutations. Default caching requires complete state/context dependencies,
   parameter keys and exact equality. Use `CACHE_ALIASES` on capture and match.

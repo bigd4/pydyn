@@ -52,12 +52,21 @@ def _order_workspace_reuse(cp, device, *, torch_reader):
         writer.wait_event(done)
 
 
+def _clone_tensor(torch, value):
+    """Preserve gradients enabled by a provider inside an inference loop."""
+    if not value.requires_grad:
+        return value.clone()
+    with torch.inference_mode(False), torch.enable_grad():
+        return value.clone()
+
+
 def _retain_group(results, packet, properties):
     """Keep aliases within this group, even if later groups reuse the same buffer."""
     memo = {}
     cp = sys.modules.get("cupy")
     array_type = getattr(cp, "ndarray", ())
-    tensor_type = getattr(sys.modules.get("torch"), "Tensor", ())
+    torch = sys.modules.get("torch")
+    tensor_type = getattr(torch, "Tensor", ())
     torch_device = cupy_device = None
     try:
         for prop in properties:
@@ -69,10 +78,9 @@ def _retain_group(results, packet, properties):
                 cupy_device = value.device.id
                 results[prop] = memo[key] = value.copy()
             elif isinstance(value, tensor_type):
-                # Non-leaf tensors reject deepcopy. Keep the gradient path.
                 if value.is_cuda:
                     torch_device = value.device.index
-                results[prop] = memo[key] = value.clone()
+                results[prop] = memo[key] = _clone_tensor(torch, value)
             elif isinstance(value, Number):
                 results[prop] = value
             else:

@@ -797,6 +797,8 @@ input change or invalidation. On one GPU, providers can reuse a workspace
 across groups on the current CuPy and Torch streams, even when those
 streams differ. If a provider uses a private stream, it must order its
 reads and writes with the current stream of the framework it uses.
+If a model explicitly enables gradients inside an inference loop, the
+returned Torch energy keeps its gradient path in either request order.
 
 Only load HotPP model files from a trusted source: the optimized loader uses
 Python object deserialization (`torch.load(weights_only=False)`). A checksum

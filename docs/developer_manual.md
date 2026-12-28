@@ -623,8 +623,10 @@ group, retain only the requested return values. Keep numeric scalars and
 copy mutable values on the calling stream, preserving precision, device
 and same-object aliases within the group. For a Torch tensor returned by
 a Python provider, use `clone()` to keep its gradient path. Non-leaf tensors
-cannot be deep-copied. Reset the copy memo for each group. A reused buffer
-can hold a different value on the next call.
+cannot be deep-copied. If the tensor requires gradients, enable autograd
+only for its clone, even inside an outer `no_grad` or `inference_mode` scope.
+Restore the caller's modes before dispatch. Reset the copy memo for each
+group. A reused buffer can hold a different value on the next call.
 Exclude properties added only for lookahead. The final group, including
 a single group, needs no such copy. Publish only after all groups succeed.
 
@@ -1200,8 +1202,9 @@ pending --apply--> applied --commit--> committed
 `PatchProposal` stores only affected array entries. It never copies the full
 `State`. Repeated apply/commit/revert operations are errors. A rejection from
 the pending state performs no write; a rejection after apply restores patches
-in reverse order. Unexpected sampler errors attempt rollback, invalidate
-provider caches, do not increment counters, and re-raise. Non-finite trial
+in reverse order. On an unexpected trial error the sampler attempts both
+rollback and cache invalidation without incrementing counters. It re-raises
+the original error even if the provider also fails during cleanup. Non-finite trial
 energy is an ordinary deterministic rejection and cannot pollute the current
 state or energy cache.
 
