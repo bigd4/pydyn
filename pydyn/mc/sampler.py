@@ -1,5 +1,6 @@
 """Metropolis-Hastings sampling, move schedules, and statistics."""
 
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 import math
 from numbers import Real
@@ -253,8 +254,12 @@ class MetropolisSampler:
             return accepted
         except Exception:
             if proposal is not None:
-                self._rollback(proposal)
-                self.energy.invalidate()
+                # Attempt both cleanups. A disconnected provider can fail
+                # again here after the evaluator has reported the trial error.
+                with suppress(Exception):
+                    self._rollback(proposal)
+                with suppress(Exception):
+                    self.energy.invalidate()
             raise
 
     def run_attempts(
