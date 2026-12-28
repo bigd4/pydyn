@@ -1,62 +1,102 @@
+"""Build the CUDA neighbor extension and optional prepared execution modules."""
 import os
-import sys
+from importlib.util import find_spec
+from pathlib import Path
+import shutil
 import subprocess
-from setuptools import setup, find_packages
+import sys
+from tempfile import TemporaryDirectory
+
+from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
-from setuptools import Extension
+
+
+ROOT = Path(__file__).resolve().parent
+NEIGHBOR = "pydyn.neighbors.libneighbor"
+NPT = "pydyn.dynamics._native_npt"
+DEVICE = "pydyn.dynamics._native_device"
+
+
+def enabled(name, default=False):
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    if value.lower() not in {"0", "1", "off", "on", "false", "true"}:
+        raise ValueError(f"{name} must be 1/0, ON/OFF or true/false")
+    return value.lower() in {"1", "on", "true"}
+
+
+with_torch = enabled("PYDYN_WITH_TORCH")
+with_npt = enabled("PYDYN_BUILD_NATIVE_NPT", default=with_torch)
+if with_torch and not with_npt:
+    raise ValueError("PYDYN_WITH_TORCH requires PYDYN_BUILD_NATIVE_NPT=1")
+
+targets = [NEIGHBOR]
+if with_npt:
+    targets.append(NPT)
+if with_torch:
+    targets.append(DEVICE)
+
 
 class CMakeBuild(build_ext):
-    """
-    A custom build extension for running CMake in a subdirectory.
-    """
     def run(self):
-        # Make sure CMake is available
-        try:
-            subprocess.check_call(["cmake", "--version"])
-        except Exception:
-            raise RuntimeError("CMake must be installed to build the extensions")
+        if with_torch and find_spec("torch") is None:
+            raise RuntimeError(
+                "PYDYN_WITH_TORCH requires CUDA Torch in the build interpreter. "
+                "Install the build dependencies there and use --no-build-isolation."
+            )
+        # Editable builds expose the checkout directly. Never delete a user's
+        # separately built module or silently keep it in a reduced profile.
+        if self.inplace:
+            for name in (NPT, DEVICE):
+                path = Path(self.get_ext_fullpath(name))
+                if name not in targets and path.exists():
+                    raise RuntimeError(
+                        f"Disabled extension remains in the checkout: {path}. "
+                        "Use a clean checkout or move the old binary aside."
+                    )
+        super().run()
 
-        for ext in self.extensions:
-            self.build_cmake(ext)
+    def build_extensions(self):
+        self._build("pydyn/neighbors", NEIGHBOR)
+        if with_npt:
+            self._build("pydyn/dynamics/native", *targets[1:])
 
-    def build_cmake(self, ext):
-        extdir = os.path.abspath(os.path.dirname(self.get_ext_fullpath(ext.name)))
-        build_temp = os.path.join(self.build_temp, ext.name)
-        os.makedirs(build_temp, exist_ok=True)
+    def _build(self, source, *names):
+        # A CMake cache can retain an old interpreter, compiler or Torch_DIR.
+        # Build once per CMake project, including both dynamics targets.
+        temp = Path(self.build_temp).resolve()
+        temp.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=temp) as work:
+            output = Path(work) / "out"
+            args = [
+                "cmake", "-S", str(ROOT / source), "-B", work,
+                f"-DPython_EXECUTABLE={sys.executable}",
+                f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={output}",
+                f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_RELEASE={output}",
+                "-DCMAKE_BUILD_TYPE=Release",
+            ]
+            if os.environ.get("CUDA_ARCHES"):
+                args.append("-DCUDA_ARCHES=" + os.environ["CUDA_ARCHES"])
+            if NPT in names:
+                args.append("-DPYDYN_WITH_TORCH=" + ("ON" if with_torch else "OFF"))
+            subprocess.check_call(args)
+            subprocess.check_call([
+                "cmake", "--build", work, "--config", "Release", "--parallel",
+                os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL") or "8",
+            ])
+            # Retain the actual compiler selections for clean-wheel audits.
+            shutil.copyfile(Path(work) / "CMakeCache.txt", temp / (names[0] + ".cache"))
+            for name in names:
+                dest = Path(self.get_ext_fullpath(name))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(output / dest.name, dest)
 
-        cmake_args = [
-            f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={extdir}",
-            f"-DPython_EXECUTABLE={sys.executable}",
-        ]
-        if os.environ.get("CUDA_ARCHES"):
-            cmake_args.append(f"-DCUDA_ARCHES={os.environ['CUDA_ARCHES']}")
-
-        subprocess.check_call(["cmake", ext.cmake_source_dir] + cmake_args, cwd=build_temp)
-        subprocess.check_call(["cmake", "--build", ".", "--parallel", "8"] , cwd=build_temp)
-
-class CMakeExtension(Extension):
-    def __init__(self, name, cmake_source_dir=""):
-        super().__init__(name, sources=[])
-        self.cmake_source_dir = cmake_source_dir
-
-# Define the extension module
-ext_modules = [
-    CMakeExtension(
-        "pydyn.neighbors.libneighbor",  # Python module name
-        cmake_source_dir=os.path.abspath("pydyn/neighbors")  # CMakeLists.txt所在目录
-    )
-]
-
-# Native execution is optional and only used by explicitly prepared simulations.
-if os.environ.get("PYDYN_BUILD_NATIVE_NPT") == "1":
-    ext_modules.append(CMakeExtension("pydyn.dynamics._native_npt",
-        cmake_source_dir=os.path.abspath("pydyn/dynamics/native")))
 
 setup(
-    name="pydyn",
-    version="0.1.0",
-    packages=find_packages(),
-    ext_modules=ext_modules,
+    ext_modules=[Extension(name, sources=[]) for name in targets],
     cmdclass={"build_ext": CMakeBuild},
+    # Wheel assembly copies everything under build_lib, including old targets.
+    options={"build": {"build_base": "build/" + targets[-1]}},
     zip_safe=False,
 )

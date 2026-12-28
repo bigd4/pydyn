@@ -7,7 +7,19 @@ import cupy as cp
 import numpy as np
 
 from .._state_fields import model_atoms
-from .libneighbor import NeighborList as _CudaNeighborBackend
+
+try:
+    from .libneighbor import NeighborList as _CudaNeighborBackend
+except ImportError as exc:
+    if isinstance(exc, ModuleNotFoundError) and exc.name == __package__ + ".libneighbor":
+        raise ModuleNotFoundError(
+            "CudaNeighborList requires pydyn.neighbors.libneighbor. "
+            "Install a CUDA wheel or build the neighbor extension.", name=exc.name
+        ) from exc
+    raise ImportError(
+        "Cannot load installed pydyn.neighbors.libneighbor. "
+        f"Rebuild with the active Python and CUDA toolkit. {exc}"
+    ) from exc
 
 
 def _float32_multiply(left, right):

@@ -16,10 +16,27 @@ target_link_libraries(_native_npt PRIVATE CUDA::cudart CUDA::cublas)
 
 option(PYDYN_WITH_TORCH "Build the optional device runner against the active Python Torch" OFF)
 if(PYDYN_WITH_TORCH)
-    execute_process(COMMAND "${Python_EXECUTABLE}" -c "import torch; print(torch.utils.cmake_prefix_path)"
+    execute_process(COMMAND "${Python_EXECUTABLE}" -c
+        "import sys, torch
+if torch.version.cuda != sys.argv[1]:
+    sys.exit(f'Active Torch CUDA {torch.version.cuda} differs from toolkit {sys.argv[1]}')
+print(torch.utils.cmake_prefix_path)"
+        "${CUDAToolkit_VERSION_MAJOR}.${CUDAToolkit_VERSION_MINOR}"
         OUTPUT_VARIABLE PYDYN_TORCH_PREFIX OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    # The wheel in the chosen interpreter owns both configs. Cached Torch_DIR
+    # and unrelated system LibTorch installations must not win this lookup.
+    set(Torch_DIR "${PYDYN_TORCH_PREFIX}/Torch")
+    set(Caffe2_DIR "${PYDYN_TORCH_PREFIX}/Caffe2")
     list(PREPEND CMAKE_PREFIX_PATH "${PYDYN_TORCH_PREFIX}")
-    find_package(Torch REQUIRED CONFIG)
+    # Torch also supplies nvcc flags, independently of CUDA_ARCHITECTURES.
+    set(TORCH_CUDA_ARCH_LIST "")
+    foreach(arch IN LISTS CUDA_ARCHES)
+        if(NOT arch MATCHES "^([0-9]+)([0-9])$")
+            message(FATAL_ERROR "LibTorch requires numeric CUDA_ARCHES, e.g. 89 or 89;120")
+        endif()
+        list(APPEND TORCH_CUDA_ARCH_LIST "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}")
+    endforeach()
+    find_package(Torch REQUIRED CONFIG NO_DEFAULT_PATH PATHS "${Torch_DIR}")
     pybind11_add_module(_native_device torch_runner.cpp native_neighbors.cpp resident_program.cpp flow.cu chains.cu kinetic.cu)
     set_target_properties(_native_device PROPERTIES CUDA_ARCHITECTURES "${CUDA_ARCHES}" CXX_STANDARD 17 CUDA_STANDARD 17)
     target_compile_features(_native_device PRIVATE cxx_std_17)

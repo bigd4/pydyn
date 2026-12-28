@@ -456,18 +456,8 @@ class ResidentExecution:
 
 
 
-def compile_resident(sim,plan):
+def compile_resident(sim, plan, device):
     reason = native_support(sim, getattr(plan, "native_operator_program", None), program=plan.program)
     if reason:
         return None,reason
-    import importlib.util
-    if importlib.util.find_spec(__package__+'._native_device') is None:
-        return None,'Optional current-environment LibTorch extension is not installed'
-    import torch
-    from . import _native_device
-    cuda_major,cuda_minor=map(int,torch.version.cuda.split('.')[:2])
-    if (_native_device.cuda_version != cuda_major*1000+cuda_minor*10
-            or _native_device.torch_version != torch.__version__.split('+')[0]
-            or _native_device.cxx11_abi != torch._C._GLIBCXX_USE_CXX11_ABI):
-        raise RuntimeError('Native device extension Torch/ABI mismatch; rebuild in this environment')
-    return ResidentExecution(sim,plan,_native_device),None
+    return ResidentExecution(sim, plan, device), None
