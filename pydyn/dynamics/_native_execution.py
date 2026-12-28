@@ -18,28 +18,29 @@ def load_native():
     return _native_npt
 
 
-def prepare_native(sim, config):
+def prepare_native(state, config, dt):
     module=load_native()
-    if module is None or sim.state.local.n_owned > (2**31-1)//3:
+    if module is None or state.local.n_owned > (2**31-1)//3:
         return None
     if len(config.active_normal_components) < 3 and not getattr(module, 'active_axis_mtk', False):
         return None
     axes=[config.components.index(a) if a in config.components else -1 for a in ('x','y','z')]
-    executor=module.Executor(sim.state.n_global,axes,sim.dt,Constants.e_to_mv2)
+    executor=module.Executor(state.n_global,axes,dt,Constants.e_to_mv2)
     # Warm the kernels/allocator only on unrelated arrays, without force calls.
     from ..state import State
     dummy=State(r=cp.zeros((2,3)),p=cp.zeros((2,3)),m=cp.ones(2),box=cp.eye(3))
     chain=SimpleNamespace(box_p=cp.zeros(len(config.components)),W=cp.ones(len(config.components)))
-    warm=module.Executor(2,axes,sim.dt,Constants.e_to_mv2)
+    warm=module.Executor(2,axes,dt,Constants.e_to_mv2)
     forces=cp.zeros((2,3))
     warm.flow(dummy,chain,forces);warm.box(dummy,chain);warm.momentum(dummy,chain,forces)
     cp.cuda.get_current_stream().synchronize()
     return executor
 
 
-def remaining_nodes(sim, executor):
-    box_op=sim.ensemble.op_list[5][0]
-    momentum=sim.ensemble.op_list[6][0]
+def remaining_nodes(executor, cell, kick):
+    box_op = cell.operator
+    momentum = kick.operator
+    evaluator = kick.effects.force_evaluator
     def box(state,context,dt):
         chain=state.get_extension('mttk_barostat',required=True)
         result=executor.box(state,chain)
@@ -49,15 +50,14 @@ def remaining_nodes(sim, executor):
             state.box=result
     def second_momentum(state,context,dt):
         chain=state.get_extension('mttk_barostat',required=True)
-        forces=momentum.force_evaluator.compute(state,context,properties=[FORCES])[FORCES]
+        forces=evaluator.compute(state,context,properties=[FORCES])[FORCES]
         result=executor.momentum(state,chain,forces)
         if result is None:
             apply = lambda: momentum._apply_forces(state,context,dt,forces)
             retain_storage(state.local, ('p',), apply) if isinstance(executor, ResidentAffine) else apply()
         else:
             state.local.p=result
-    from ._native_chains import compile_nodes
-    return {5:box,6:second_momentum,**compile_nodes(sim,load_native())}
+    return {cell: box, kick: second_momentum}
 
 
 def retain_storage(owner, names, apply):

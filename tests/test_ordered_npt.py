@@ -40,3 +40,59 @@ def test_npt_substeps_with_readonly_probes(mock_state, backend):
     frames.append(snapshot(sim.state))
     for actual, reference in zip(frames, expected, strict=True):
         assert_frame(actual, reference)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_auto_npt_repeated_operators_at_dispatch_boundaries(monkeypatch, native):
+    """Use the same kick, drive and chain objects on both sides of the drift."""
+    from ase.calculators.emt import EMT
+    from pydyn import TargetStress
+    from pydyn.dynamics import BarostatConfig, _execution
+    from tests.test_npt_emt import make_copper_simulation
+    from tools._native_execution_reference import native_path
+
+    sim = make_copper_simulation(target_stress=TargetStress.constant(dict.fromkeys("xyz", 0.)),
+                                 barostat=BarostatConfig.aniso(.1))
+    sim.state.local.r[0, 0] += .015
+    ops = sim.ensemble.op_list
+    ops[0][0].ploop = ops[1][0].tloop = 2
+    ops[6:] = reversed(ops[:4])
+    sim.initialize()
+    atoms = sim.state.to_atoms()
+    atoms.calc = EMT()
+
+    def packet(r, box):
+        atoms.set_cell(box)
+        atoms.set_positions(r)
+        return atoms.get_forces(), -atoms.get_volume() * atoms.get_stress(voigt=False)
+
+    expected = reference_frames(sim.state, packet, split=False)
+    # Observe after selection. Inserting Probe operators would disable fusion.
+    frames = []
+    compile_executor = _execution.compile_executor
+
+    def trace(apply):
+        def record(state, context, dt):
+            apply(state, context, dt)
+            frames.append(snapshot(state))
+        return record
+
+    def observe(nodes, validate):
+        return compile_executor([(trace(call), *args) for call, *args in nodes], validate)
+
+    monkeypatch.setattr(_execution, "compile_executor", observe)
+    with native_path(native):
+        sim.prepare(backend="auto")
+    plan = sim._execution_plan
+    fragment = plan.nodes[3][0]
+    assert fragment.sources == plan.program[3:5]
+    if plan.native_executor is not None:
+        for i in (5, 6):
+            assert plan.nodes[i - 1][0] is fragment.native_nodes[plan.program[i]]
+    sim.step()
+    if plan.chain_executors:
+        assert [node.call_count for node in plan.chain_executors] == [1] * 4
+    # The fused drift publishes its kick momentum together with the new positions.
+    frames.append(snapshot(sim.state))
+    for actual, reference in zip(frames, expected[:3] + expected[4:], strict=True):
+        assert_frame(actual, reference)

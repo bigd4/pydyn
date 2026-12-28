@@ -152,8 +152,7 @@ def trusted_operator(op):
     if not base.original_effects(op):
         return False
     if cls in (nhc.MTTKNPTBarostatOp, nhc.NoseHooverChainThermostatOp):
-        return all(function(getattr(op, name, None)) is original
-                   for name, original in nhc._NATIVE_CHAIN_ORIGINALS[cls].items())
+        return nhc._original_chain_methods(op)
     if cls in npt._COMPILER_ORIGINALS:
         original = npt._COMPILER_ORIGINALS[cls][0]
         if cls is npt.MomentumOp and function(op._apply_forces) is not npt._COMPILER_MOMENTUM_FORCES:
@@ -277,7 +276,7 @@ class ExecutionPlan:
 
         from ._npt_fusion import compile_fragment
         fused = (None if getattr(self, "block_legacy_device", False) else
-                 compile_fragment(sim))
+                 compile_fragment(sim, self.program))
         self.native_executor = getattr(fused, "native_executor", None)
         native_nodes = getattr(fused, "native_nodes", {})
         self.chain_executors = tuple(node.chain_executor for node in native_nodes.values() if hasattr(node,"chain_executor"))
@@ -307,10 +306,10 @@ class ExecutionPlan:
             item = self.program[index]
             op = item.operator
             count = 1
-            apply = native_nodes.get(index, op.apply)
-            if fused is not None and index == fused.first_index:
+            apply = native_nodes.get(item, op.apply)
+            if fused is not None and item is fused.sources[0]:
                 apply = fused
-                count = 2
+                count = len(fused.sources)
                 self.optimized.append('NPT momentum half-step + position full-step')
             elif index in self.compiler_regions:
                 apply, count, _ = self.compiler_regions[index]

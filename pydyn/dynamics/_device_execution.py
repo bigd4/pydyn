@@ -3,31 +3,12 @@ from types import SimpleNamespace
 import cupy as cp
 from ._capture_guard import capture_guard
 import numpy as np
-from . import _native_chains
-from .ensembles import nhc
 
 _PARAMETERS = cp.RawKernel(r'''
 extern "C" __global__ void parameters(double* out, double dof, double kt, double units) {
     out[0]=dof; out[1]=kt; out[2]=units;
 }
 ''', 'parameters')
-
-
-def compile_nodes(sim, native_nodes):
-    from ._native_execution import load_native
-    module = load_native()
-    replacements, executors = {}, []
-    for index, node in native_nodes.items():
-        op, scale = sim.ensemble.op_list[index]
-        if type(op) is not nhc.NoseHooverChainThermostatOp or not hasattr(node, 'chain_executor'):
-            continue
-        times = [c*(sim.dt*scale)/op.tloop for _ in range(op.tloop) for c in nhc.FOURTH_ORDER_COEFFS]
-        executor = ResidentThermostatGraph(module, sim.state, sim.state.get_extension(op.thermostat_descriptor, required=True), op.tchain, times)
-        apply = _native_chains._thermostat(op, executor, times)
-        apply.chain_executor = executor
-        replacements[index] = apply
-        executors.append(executor)
-    return replacements, executors
 
 
 class ResidentThermostatGraph:

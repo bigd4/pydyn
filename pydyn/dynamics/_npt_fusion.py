@@ -61,24 +61,30 @@ def flow(config,state,barostat,forces,dtp,dtr):
     return _FLOW(state.local.p,state.local.r,forces,state.local.m,coefficients,dtp,dtr,Constants.e_to_mv2)
 
 
-_TYPES=(nhc.MTTKNPTBarostatOp,nhc.NoseHooverChainThermostatOp,npt.BoxMomentumOp,
-        npt.MomentumOp,npt.PositionOp,npt.BoxOp,npt.MomentumOp,npt.BoxMomentumOp,
-        nhc.NoseHooverChainThermostatOp,nhc.MTTKNPTBarostatOp)
+# Eligibility only. The native affine executor takes a single full timestep
+# and derives both half kicks from it. Other splittings keep normal dispatch.
+_STANDARD = (
+    (nhc.MTTKNPTBarostatOp, .5), (nhc.NoseHooverChainThermostatOp, .5),
+    (npt.BoxMomentumOp, .5), (npt.MomentumOp, .5), (npt.PositionOp, 1.),
+    (npt.BoxOp, 1.), (npt.MomentumOp, .5), (npt.BoxMomentumOp, .5),
+    (nhc.NoseHooverChainThermostatOp, .5), (nhc.MTTKNPTBarostatOp, .5),
+)
 _MOMENTUM_FORCES=npt._COMPILER_MOMENTUM_FORCES
-_SCALES=(.5,.5,.5,.5,1.,1.,.5,.5,.5,.5)
 
 
-def compile_fragment(sim, *, resident=False):
+def compile_fragment(sim, program, *, resident=False):
     from ._execution import trusted_hook, trusted_evaluator, function
     if type(sim.ensemble) is not npt.MTTKNPT:return None
-    ops=sim.ensemble.op_list
-    if len(ops)!=len(_TYPES) or any(type(op) is not cls or scale!=expected
-            or not original_effects(op) for (op,scale),cls,expected
-            in zip(ops,_TYPES,_SCALES)):
+    if len(program) != len(_STANDARD) or any(
+        type(item.operator) is not cls or item.scale != scale or not original_effects(item.operator)
+        for item, (cls, scale) in zip(program, _STANDARD)
+    ):
         return None
     if any(not trusted_hook(h) for h in sim.hooks):return None
-    momentum,position=ops[3][0],ops[4][0]
-    if not trusted_evaluator(momentum.force_evaluator):return None
+    kick, drift, cell, second = program[3:7]
+    momentum, position = kick.operator, drift.operator
+    evaluator = kick.effects.force_evaluator
+    if not trusted_evaluator(evaluator):return None
     config=momentum.config
     if position.config is not config or function(momentum._apply_forces) is not _MOMENTUM_FORCES:return None
     barostat=sim.state.get_extension('mttk_barostat',required=True)
@@ -93,25 +99,26 @@ def compile_fragment(sim, *, resident=False):
     cp.cuda.get_current_stream().synchronize()
     from ._native_execution import prepare_native, remaining_nodes
     native=None
-    if (ops[5][0].config is config and ops[6][0].config is config
-            and function(ops[6][0]._apply_forces) is _MOMENTUM_FORCES
-            and trusted_evaluator(ops[6][0].force_evaluator)):
-        native=prepare_native(sim,config)
+    position_dt = sim.dt * drift.scale
+    if (cell.operator.config is config and second.operator.config is config
+            and function(second.operator._apply_forces) is _MOMENTUM_FORCES
+            and trusted_evaluator(second.effects.force_evaluator)):
+        native = prepare_native(sim.state, config, position_dt)
         if native is not None and resident:
             from ._native_execution import ResidentAffine
             native=ResidentAffine(native)
-    position_dt=sim.dt
     axes=tuple(np.int32(config.components.index(a) if a in config.components else -1)
                for a in ('x','y','z'))
     count=np.int32(len(config.components))
     n_global = np.int64(sim.state.n_global)
     n_owned = sim.state.local.n_owned
-    half_dt=np.float64(sim.dt*.5); full_dt=np.float64(sim.dt)
+    half_dt = np.float64(sim.dt * kick.scale)
+    full_dt = np.float64(position_dt)
     shapes=((n_owned,3),(n_owned,3),(n_owned,), (3,3),
             (len(config.components),),(len(config.components),),(n_owned,3))
     def apply(state,context,dtp):
         chain=state.get_extension('mttk_barostat',required=True)
-        result=momentum.force_evaluator.compute(state,context,properties=[FORCES])
+        result=evaluator.compute(state,context,properties=[FORCES])
         forces=result[FORCES]
         if native is not None:
             output=native.flow(state,chain,forces)
@@ -148,6 +155,10 @@ def compile_fragment(sim, *, resident=False):
         state.local.p,state.local.r=_FLOW(state.local.p,state.local.r,forces,state.local.m,coefficients,
                              dtp,position_dt,Constants.e_to_mv2)
     apply.native_executor=native
-    apply.first_index=next(index for index, (op, _) in enumerate(ops) if op is momentum)
-    apply.native_nodes=remaining_nodes(sim,native) if native is not None else {}
+    apply.sources = (kick, drift)
+    apply.native_nodes = {}
+    if native is not None:
+        from ._native_chains import compile_nodes
+        apply.native_nodes = remaining_nodes(native, cell, second)
+        apply.native_nodes.update(compile_nodes(sim, program))
     return apply
