@@ -70,6 +70,14 @@ Start with an observable result and an independent way to check it. Work
 from the actual target revision. Link its guidance when handing off work
 across checkouts, especially when testing or review policy has changed.
 
+- **Justify added complexity and cost.** For each new abstraction, copy,
+  synchronization or runtime check, identify the supported workflow that
+  needs it and the concrete consequence of leaving it out. Explain the
+  reason once in the issue or PR for changes that serve the same purpose.
+  For example, an observer that stores a borrowed NEP force array would
+  lose the previous frame when NEP overwrites the buffer. Copy to retain a
+  frame. An integrator that finishes reading it before reuse can borrow it.
+  Reviewers should check that the work is confined to where it is needed.
 - **Reproducible defect.** Where feasible, reproduce the failure on the old
   revision through a supported interface before editing. Save the smallest
   useful regression, fix the cause and verify the same case and a nearby
