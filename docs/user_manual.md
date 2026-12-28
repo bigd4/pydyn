@@ -793,7 +793,10 @@ A single `ForceEvaluator.compute()` or `compute_fresh()` call returns all
 requested values together, even when the force comes directly from a model
 and the energy from a sum that includes that model. Treat these results as
 borrowed. Copy any arrays you need to keep before the next evaluation,
-input change or invalidation.
+input change or invalidation. On one GPU, providers can reuse a workspace
+across groups on the current CuPy and Torch streams, even when those
+streams differ. If a provider uses a private stream, it must order its
+reads and writes with the current stream of the framework it uses.
 
 Only load HotPP model files from a trusted source: the optimized loader uses
 Python object deserialization (`torch.load(weights_only=False)`). A checksum

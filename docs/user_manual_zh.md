@@ -702,7 +702,9 @@ force_evaluator = ForceEvaluator.from_model(EMTForceModel())
 一次 `ForceEvaluator.compute()` 或 `compute_fresh()` 调用会一并返回
 所有请求的值，即使力直接来自某个模型，而能量来自含该模型的组合。
 这些结果按借用方式使用。需要保留的数组请在下次求值、修改输入或使缓存
-失效之前复制。
+失效之前复制。在单张 GPU 上，即使 CuPy 和 Torch 的当前流不同，各组提供器
+也可以在这两条流上复用同一工作区。使用私有流时，提供器需要自行协调
+私有流与所属框架当前流的读写顺序。
 
 HotPP 模型文件必须来自可信来源：优化加载器通过
 `torch.load(weights_only=False)` 反序列化 Python 对象。校验和只能确认文件身份，

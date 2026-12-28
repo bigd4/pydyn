@@ -628,6 +628,16 @@ can hold a different value on the next call.
 Exclude properties added only for lookahead. The final group, including
 a single group, needs no such copy. Publish only after all groups succeed.
 
+On a single GPU, a Python provider can expose the same allocation through
+both CuPy and Torch. DLPack orders the original handoff. It cannot protect
+the later read that copies a borrowed result. After the copies for one group,
+record one CUDA event per framework stream that read a source and make the
+other current stream wait before it can overwrite that source. Skip this
+handoff for equal streams or an inactive peer. Do not initialize Torch CUDA
+or synchronize the host for this. A provider using private streams must
+order its own work with its framework's current stream and keep any values
+saved for backward valid through backward.
+
 Provider capability declarations follow instance attributes, then Python's
 full MRO. `ForceModel.implemented_properties = []` is a compatibility placeholder
 and does not declare an empty capability set; an explicit subclass empty list

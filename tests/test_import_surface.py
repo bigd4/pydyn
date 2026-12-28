@@ -47,6 +47,33 @@ def test_importing_force_routing_core_does_not_load_hotpp_backend():
     )
 
 
+def test_split_cupy_results_do_not_activate_torch():
+    """Keep CuPy-only providers independent of Torch and its CUDA context.
+    纯 CuPy 的分组求值无需导入 Torch，也不应初始化已导入的 Torch CUDA。
+    """
+    run_import_check(
+        """
+        import sys
+        import cupy as cp
+        from pydyn.forces import ForceEvaluator, ForceRegistry, POTENTIAL_ENERGY, MAGNETIC_ENERGY
+
+        class Energy:
+            def compute(self, state, context, properties):
+                self.results = {properties[0]: cp.asarray(1.0)}
+
+        props = [POTENTIAL_ENERGY, MAGNETIC_ENERGY]
+        evaluator = ForceEvaluator(ForceRegistry({p: Energy() for p in props}))
+        evaluator.compute(None, None, props)
+        assert "torch" not in sys.modules
+
+        import torch
+        assert not torch.cuda.is_initialized()
+        evaluator.compute(None, None, props)
+        assert not torch.cuda.is_initialized()
+        """
+    )
+
+
 def test_importing_neighbors_package_does_not_load_cuda_backend():
     run_import_check(
         """

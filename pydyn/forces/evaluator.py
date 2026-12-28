@@ -33,23 +33,57 @@ def _group_routes(registry, properties):
     return routes.values()
 
 
+def _order_workspace_reuse(cp, device, *, torch_reader):
+    """Let the other framework reuse the source only after the retained copy."""
+    cuda = sys.modules.get("torch.cuda")
+    if cp is None or cuda is None or not cuda.is_initialized():
+        return
+    cupy_stream = cp.cuda.get_current_stream(device)
+    ptr = cuda.current_stream(device).cuda_stream
+    if ptr == cupy_stream.ptr:
+        return
+    with cp.cuda.Device(device):
+        torch_stream = cp.cuda.ExternalStream(ptr)
+        reader, writer = torch_stream, cupy_stream
+        if not torch_reader:
+            reader, writer = writer, reader
+        done = cp.cuda.Event(disable_timing=True)
+        done.record(reader)
+        writer.wait_event(done)
+
+
 def _retain_group(results, packet, properties):
-    """Keep aliases within this call, even if later groups reuse the same buffer."""
+    """Keep aliases within this group, even if later groups reuse the same buffer."""
     memo = {}
-    # Python providers can return Torch energies without making Torch a core dependency.
+    cp = sys.modules.get("cupy")
+    array_type = getattr(cp, "ndarray", ())
     tensor_type = getattr(sys.modules.get("torch"), "Tensor", ())
-    for prop in properties:
-        value = packet[prop]
-        if isinstance(value, Number):
-            results[prop] = value
-        elif isinstance(value, tensor_type):
-            # Non-leaf tensors reject deepcopy. Clone once and keep the gradient path.
+    torch_device = cupy_device = None
+    try:
+        for prop in properties:
+            value = packet[prop]
             key = id(value)
-            if key not in memo:
-                memo[key] = value.clone()
-            results[prop] = memo[key]
-        else:
-            results[prop] = deepcopy(value, memo)
+            if key in memo:
+                results[prop] = memo[key]
+            elif isinstance(value, array_type):
+                cupy_device = value.device.id
+                results[prop] = memo[key] = value.copy()
+            elif isinstance(value, tensor_type):
+                # Non-leaf tensors reject deepcopy. Keep the gradient path.
+                if value.is_cuda:
+                    torch_device = value.device.index
+                results[prop] = memo[key] = value.clone()
+            elif isinstance(value, Number):
+                results[prop] = value
+            else:
+                results[prop] = deepcopy(value, memo)
+    finally:
+        # One trajectory device. Order all reads on each stream together, even
+        # if a later copy fails. DLPack only ordered the original handoff.
+        if torch_device is not None:
+            _order_workspace_reuse(cp, torch_device, torch_reader=True)
+        if cupy_device is not None:
+            _order_workspace_reuse(cp, cupy_device, torch_reader=False)
 
 
 class ForceRegistry:
