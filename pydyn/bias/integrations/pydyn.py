@@ -395,6 +395,10 @@ class _RoutedForceModel(ForceModel):
         self.evaluator = evaluator
         self._refresh_routing()
 
+    def _unique_components(self):
+        # Refreshed from the live physical E/F/virial routes before dispatch.
+        return iter(self._providers)
+
     def validate_neighbor_binding(self, properties, *, state=None):
         self.evaluator.validate_neighbor_binding(properties, state=state)
 

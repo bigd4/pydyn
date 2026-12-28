@@ -1,4 +1,4 @@
-"""A provider's scratch may be reused before the evaluator returns."""
+"""Split routes borrow independently unless a later sum reuses a provider."""
 
 import cupy as cp
 import pytest
@@ -44,12 +44,15 @@ class BorrowingSpring:
 
 
 @pytest.mark.parametrize("properties", [(FORCES, POTENTIAL_ENERGY), (POTENTIAL_ENERGY, FORCES)])
-def test_force_and_shifted_energy_share_a_spring(mock_state, properties):
+@pytest.mark.parametrize("nested", [False, True])
+def test_force_and_shifted_energy_share_a_spring(mock_state, properties, nested):
     r = mock_state.local.r
     spring = BorrowingSpring(cp.empty(r.size + 1))
     shifted = LinearCombinationForceModel({
         "spring": spring, "shift": HarmonicModel(0.0, offset=0.375),
     })
+    if nested:
+        shifted = LinearCombinationForceModel({"inner": shifted})
     evaluator = ForceEvaluator(ForceRegistry({POTENTIAL_ENERGY: shifted}, default_model=spring))
 
     for fresh in (False, True):
@@ -66,21 +69,45 @@ def test_force_and_shifted_energy_share_a_spring(mock_state, properties):
     assert len(spring.calls) == 4
 
 
-def test_separate_providers_reuse_one_workspace(mock_state):
+def test_independent_providers_lend_both_results(mock_state):
     r = mock_state.local.r
     work = cp.empty(r.size + 1, dtype=cp.float32)
     force = BorrowingSpring(work)
-    energy = BorrowingSpring(work)
+    energy = BorrowingSpring(cp.empty_like(work))
     evaluator = ForceEvaluator(ForceRegistry({FORCES: force}, default_model=energy))
 
     packet = evaluator.compute(mock_state, None, [FORCES])
     assert packet[FORCES] is force.results[FORCES]
     packet = evaluator.compute(mock_state, None, [POTENTIAL_ENERGY, MAGNETIC_ENERGY, FORCES])
+    assert packet[POTENTIAL_ENERGY] is energy.results[POTENTIAL_ENERGY]
     assert packet[POTENTIAL_ENERGY] is packet[MAGNETIC_ENERGY]
     assert packet[POTENTIAL_ENERGY].dtype == cp.float32
     cp.testing.assert_array_equal(packet[POTENTIAL_ENERGY], 0.5 * cp.sum(r**2))
     assert packet[FORCES] is force.results[FORCES]
     assert len(energy.calls) == 1 and len(force.calls) == 2
+
+
+def test_equal_but_distinct_component_does_not_require_a_copy(mock_state):
+    physical = HarmonicModel()
+    shifted = HarmonicModel(offset=0.375)
+    assert physical == shifted and physical is not shifted
+    total = LinearCombinationForceModel({"shifted": shifted})
+    evaluator = ForceEvaluator(ForceRegistry({POTENTIAL_ENERGY: total}, default_model=physical))
+    packet = evaluator.compute(mock_state, None, [FORCES, POTENTIAL_ENERGY])
+    assert packet[FORCES] is physical.results[FORCES]
+    assert packet[POTENTIAL_ENERGY] is total.results[POTENTIAL_ENERGY]
+
+
+def test_repeated_provider_keeps_one_copy_per_alias(mock_state):
+    r = mock_state.local.r
+    spring = BorrowingSpring(cp.empty(r.size + 1))
+    total = LinearCombinationForceModel({"physical": spring})
+    evaluator = ForceEvaluator(ForceRegistry({FORCES: total}, default_model=spring))
+    props = [POTENTIAL_ENERGY, MAGNETIC_ENERGY, FORCES]
+    packet = evaluator.compute(mock_state, None, props)
+    assert packet[POTENTIAL_ENERGY] is packet[MAGNETIC_ENERGY]
+    cp.testing.assert_array_equal(packet[POTENTIAL_ENERGY], 0.5 * cp.sum(r**2))
+    cp.testing.assert_array_equal(packet[FORCES], -r)
 
 
 def test_backend_disconnect_during_second_group(mock_state):

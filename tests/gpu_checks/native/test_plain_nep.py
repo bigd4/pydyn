@@ -42,6 +42,31 @@ def make_plain():
     cp.get_default_memory_pool().free_all_blocks()
 
 
+def test_nep_reused_in_split_force_and_energy(make_plain):
+    """A fresh energy calculation writes the engine's force buffer again.
+    再次求能量会重写原生力缓冲区，先请求的力须独立保留。
+    """
+    from pydyn.forces import FORCES, POTENTIAL_ENERGY, ForceRegistry, LinearCombinationForceModel
+
+    sim, model = make_plain("nve")
+    reference, independent = make_plain("nve")
+    total = LinearCombinationForceModel({"physical": model})
+    evaluator = ForceEvaluator(ForceRegistry({POTENTIAL_ENERGY: total}, default_model=model))
+    for fresh in (False, True):
+        if fresh:
+            for state in (sim.state, reference.state):
+                state.local.r[0, 0] += 0.01
+        independent.compute(reference.state)
+        evaluate = evaluator.compute_fresh if fresh else evaluator.compute
+        packet = evaluate(sim.state, None, [FORCES, POTENTIAL_ENERGY])
+        assert model.evaluation_count == (3 if fresh else 1)
+        for prop in (FORCES, POTENTIAL_ENERGY):
+            cp.testing.assert_allclose(packet[prop], independent.results[prop], rtol=0, atol=1e-10)
+        if not fresh:
+            engine_buffer = model.results[FORCES].data.ptr
+        assert packet[FORCES].data.ptr != engine_buffer
+
+
 @pytest.mark.parametrize("kind", ["nve", "nhc"])
 def test_plain_native_matches_unprepared_steps(make_plain, kind):
     (reference, _), (native, physical) = make_plain(kind), make_plain(kind)

@@ -617,28 +617,20 @@ Both ordinary and fresh requests group by identity. MC energy invalidation
 visits each selected instance once. A provider-local energy difference requires
 one instance to own every requested term.
 
-A later group can reuse an earlier group's workspace, even through a nested
-combination or a different Python provider. Before dispatching the next
-group, retain only the requested return values. Keep numeric scalars and
-copy mutable values on the calling stream, preserving precision, device
-and same-object aliases within the group. For a Torch tensor returned by
-a Python provider, use `clone()` to keep its gradient path. Non-leaf tensors
-cannot be deep-copied. If the tensor requires gradients, enable autograd
-only for its clone, even inside an outer `no_grad` or `inference_mode` scope.
-Restore the caller's modes before dispatch. Reset the copy memo for each
-group. A reused buffer can hold a different value on the next call.
-Exclude properties added only for lookahead. The final group, including
-a single group, needs no such copy. Publish only after all groups succeed.
+Each provider owns its writable outputs. Keep them ready on the calling
+stream and valid until the next call to that provider or invalidation.
+Isolate any shared scratch from live results and cached values. Order work
+on other streams against the caller's last read before reuse, including
+extra outputs and lookahead work. A DLPack view alone cannot order later
+writes. PyDyn cannot detect private aliases between providers.
 
-On a single GPU, a Python provider can expose the same allocation through
-both CuPy and Torch. DLPack orders the original handoff. It cannot protect
-the later read that copies a borrowed result. After the copies for one group,
-record one CUDA event per framework stream that read a source and make the
-other current stream wait before it can overwrite that source. Skip this
-handoff for equal streams or an inactive peer. Do not initialize Torch CUDA
-or synchronize the host for this. A provider using private streams must
-order its own work with its framework's current stream and keep any values
-saved for backward valid through backward.
+A single request can ask A for forces and a sum containing A for energy.
+The sum can call A again, even through a nested sum or the legacy bias
+bridge. Before that call the evaluator copies the earlier requested CuPy
+arrays once per object, excluding lookahead-only values. Independent
+routes lend their outputs directly. Providers returning other types, such
+as differentiable Torch tensors, must keep them stable for the whole
+request. A custom wrapper is responsible for calls it makes internally.
 
 Provider capability declarations follow instance attributes, then Python's
 full MRO. `ForceModel.implemented_properties = []` is a compatibility placeholder

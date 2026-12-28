@@ -2,11 +2,8 @@
 力属性路由和评估辅助工具。
 """
 
-import sys
 from collections.abc import Mapping
 from contextlib import contextmanager
-from copy import deepcopy
-from numbers import Number
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..protocols import ForceProviderLike
@@ -33,65 +30,40 @@ def _group_routes(registry, properties):
     return routes.values()
 
 
-def _order_workspace_reuse(cp, device, *, torch_reader):
-    """Let the other framework reuse the source only after the retained copy."""
-    cuda = sys.modules.get("torch.cuda")
-    if cp is None or cuda is None or not cuda.is_initialized():
-        return
-    cupy_stream = cp.cuda.get_current_stream(device)
-    ptr = cuda.current_stream(device).cuda_stream
-    if ptr == cupy_stream.ptr:
-        return
-    with cp.cuda.Device(device):
-        torch_stream = cp.cuda.ExternalStream(ptr)
-        reader, writer = torch_stream, cupy_stream
-        if not torch_reader:
-            reader, writer = writer, reader
-        done = cp.cuda.Event(disable_timing=True)
-        done.record(reader)
-        writer.wait_event(done)
+def _component_ids(model):
+    children = getattr(type(model), "_unique_components", None)
+    if children is not None:
+        for child in children(model):
+            yield id(child)
+            yield from _component_ids(child)
 
 
-def _clone_tensor(torch, value):
-    """Preserve gradients enabled by a provider inside an inference loop."""
-    if not value.requires_grad:
-        return value.clone()
-    with torch.inference_mode(False), torch.enable_grad():
-        return value.clone()
+def _reused_providers(grouped):
+    """A direct provider can be called again inside a later sum or bias bridge."""
+    earlier = set()
+    reused = set()
+    for model in grouped:
+        if earlier:
+            for key in _component_ids(model):
+                if key in earlier:
+                    reused.add(key)
+        earlier.add(id(model))
+    return reused
 
 
 def _retain_group(results, packet, properties):
-    """Keep aliases within this group, even if later groups reuse the same buffer."""
-    memo = {}
-    cp = sys.modules.get("cupy")
-    array_type = getattr(cp, "ndarray", ())
-    torch = sys.modules.get("torch")
-    tensor_type = getattr(torch, "Tensor", ())
-    torch_device = cupy_device = None
-    try:
-        for prop in properties:
-            value = packet[prop]
+    """A later call to the same component may overwrite its CuPy buffers."""
+    import cupy as cp
+
+    copies = {}
+    for prop in properties:
+        value = packet[prop]
+        if isinstance(value, cp.ndarray):
             key = id(value)
-            if key in memo:
-                results[prop] = memo[key]
-            elif isinstance(value, array_type):
-                cupy_device = value.device.id
-                results[prop] = memo[key] = value.copy()
-            elif isinstance(value, tensor_type):
-                if value.is_cuda:
-                    torch_device = value.device.index
-                results[prop] = memo[key] = _clone_tensor(torch, value)
-            elif isinstance(value, Number):
-                results[prop] = value
-            else:
-                results[prop] = deepcopy(value, memo)
-    finally:
-        # One trajectory device. Order all reads on each stream together, even
-        # if a later copy fails. DLPack only ordered the original handoff.
-        if torch_device is not None:
-            _order_workspace_reuse(cp, torch_device, torch_reader=True)
-        if cupy_device is not None:
-            _order_workspace_reuse(cp, cupy_device, torch_reader=False)
+            if key not in copies:
+                copies[key] = value.copy()
+            value = copies[key]
+        results[prop] = value
 
 
 class ForceRegistry:
@@ -267,24 +239,22 @@ class ForceEvaluator:
         self.validate_properties(properties)
         grouped = self.registry.group_by_model(properties)
         results: Dict[str, Any] = {}
-        last = len(grouped) - 1
-        for index, (model, props) in enumerate(grouped.items()):
+        reused = _reused_providers(grouped) if len(grouped) > 1 else None
+        for model, props in grouped.items():
             requested = props
             if self._request_scope is not None and self._request_scope[0] is state:
                 planned = self._request_scope[1].get(model, ())
                 requested = list(dict.fromkeys((*props, *planned)))
             self._evaluate_model(model, state, context, requested, fresh)
-            if index == last:
-                for prop in props:
-                    results[prop] = model.results[prop]
-            else:
-                # Even distinct providers can borrow the same scratch. Retain
-                # only caller-visible values, never the lookahead properties.
+            if reused and id(model) in reused:
                 try:
                     _retain_group(results, model.results, props)
                 except BaseException:
                     self.results.clear()
                     raise
+            else:
+                for prop in props:
+                    results[prop] = model.results[prop]
         self.results = results
         return self.results
 

@@ -342,6 +342,10 @@ advance according to the sampler.
   take precedence over the default. Discover other owners through the pure
   `force_evaluators()` query. Group by object identity, including during
   planning and invalidation. Distinct equal-valued providers stay distinct.
+- A provider must keep live outputs safe from other providers' writes and
+  order reuse on its own streams. When built-in composition can call the
+  same provider twice in one request, preserve borrowed results needed
+  across the second call. A custom wrapper owns this duty for its own calls.
 - Combine compatible requests to the same instance only within one input
   lifetime. Look ahead only across declared read-before-write operations
   whose effects permit it. Stop at an input change, opaque callback or

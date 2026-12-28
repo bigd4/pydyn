@@ -38,6 +38,40 @@ class MassHarmonic(PositionHarmonic):
                             FORCES: -weighted, VIRIAL: -atoms.r.T @ weighted}
 
 
+def test_legacy_split_read_preserves_physical_diagnostic_after_rerouting():
+    """A diagnostic may share its provider with the newly registered energy.
+    补登记能量路径后，旧版偏置适配器仍须保留同一模型先返回的诊断量。
+    """
+    class Distance(HarmonicPair):
+        implemented_properties = [*HarmonicPair.implemented_properties, "distance"]
+
+        def __init__(self):
+            super().__init__()
+            self.buffer = cp.empty(())
+
+        def compute(self, state, context, properties=None):
+            distance = cp.linalg.norm(state.local.r[1] - state.local.r[0])
+            if properties == ["distance"]:
+                self.buffer[...] = distance
+                self.results = {"distance": self.buffer}
+            else:
+                super().compute(state, context, properties)
+                self.buffer[...] = self.results[POTENTIAL_ENERGY]
+                self.results[POTENTIAL_ENERGY] = self.buffer
+
+    sim, bias, _ = make_sim(PairCV(), fixture_config('cvonly'))
+    evaluator = sim.ensemble.force_evaluator
+    model = Distance()
+    evaluator.registry.register("distance", model)
+    sim.initialize()
+    evaluator.base.registry.register(POTENTIAL_ENERGY, model)
+    packet = evaluator.compute(sim.state, sim.conditions, ["distance", POTENTIAL_ENERGY])
+    distance = cp.linalg.norm(sim.state.local.r[1] - sim.state.local.r[0])
+    cp.testing.assert_allclose(packet["distance"], distance)
+    cp.testing.assert_allclose(packet[POTENTIAL_ENERGY], 0.5 * (distance - model.r0)**2)
+    assert bias.runtime.model_calls == 1
+
+
 def test_legacy_registry_routing_changes_do_not_retain_stale_dependency_union():
     sim, bias, _ = make_sim(PairCV(), fixture_config('cvonly'))
     old = sim.ensemble.force_evaluator

@@ -75,7 +75,8 @@ class ForceProviderLike(Protocol):
 
     ``implemented_properties`` is intentionally not required here. Some
     providers declare capabilities up front, while others are validated by the
-    results they return from ``compute``.
+    results they return from ``compute``. Keep live outputs isolated from
+    other providers. Order storage reuse after reads on the calling stream.
     """
 
     results: Dict[str, Any]

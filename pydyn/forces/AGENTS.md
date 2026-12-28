@@ -38,13 +38,10 @@
   differences need one provider for all terms. Expand requests only within
   explicit read-before-write operators and valid input lifetimes. Keep
   operator order, time coefficients and separate opaque predictor evaluations.
-  Before dispatching another group, preserve the caller's requested mutable
-  results and their aliases within this group. Exclude lookahead-only values.
-  Keep the single and final groups borrowed. Order retained reads before
-  reuse on either current CuPy or Torch stream without importing Torch,
-  initializing CUDA in Torch or synchronizing the host. Skip equal-stream waits.
-  Preserve a provider's gradient path across outer inference scopes and
-  restore the caller's modes before dispatching the next group.
+  If a later sum or bias bridge can call the same provider again, retain
+  its earlier requested CuPy arrays once per object. Borrow independent
+  outputs directly. Providers isolate live results and order their own
+  cross-stream reuse, including extra and lookahead writes.
 - Distinguish unknown (`None`) from explicitly empty declarations, including
   mutations. Default caching requires complete state/context dependencies,
   parameter keys and exact equality. Use `CACHE_ALIASES` on capture and match.

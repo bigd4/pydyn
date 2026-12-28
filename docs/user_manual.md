@@ -789,16 +789,14 @@ instance for each one. Two instances that compare equal still receive separate
 requests and cache invalidations. After changing a prepared simulation's
 registrations, call `sim.prepare()` again.
 
-A single `ForceEvaluator.compute()` or `compute_fresh()` call returns all
-requested values together, even when the force comes directly from a model
-and the energy from a sum that includes that model. Treat these results as
-borrowed. Copy any arrays you need to keep before the next evaluation,
-input change or invalidation. On one GPU, providers can reuse a workspace
-across groups on the current CuPy and Torch streams, even when those
-streams differ. If a provider uses a private stream, it must order its
-reads and writes with the current stream of the framework it uses.
-If a model explicitly enables gradients inside an inference loop, the
-returned Torch energy keeps its gradient path in either request order.
+Treat the results of `ForceEvaluator.compute()` and `compute_fresh()` as
+borrowed. Copy arrays you want to keep before another evaluation, input
+change or invalidation. You can take forces directly from A and energy
+from a sum containing A in the same request. PyDyn protects A's borrowed
+CuPy results before the sum can call A again. Give separate providers
+independent writable outputs. Sharing a live output slot can silently
+change a force, energy or virial, even if the providers use different
+array libraries. See the [provider contract](developer_manual.md#force-property-protocol).
 
 Only load HotPP model files from a trusted source: the optimized loader uses
 Python object deserialization (`torch.load(weights_only=False)`). A checksum
