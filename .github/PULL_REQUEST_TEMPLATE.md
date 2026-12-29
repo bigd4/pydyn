@@ -2,6 +2,9 @@
 
 <!-- Link the issue, roadmap ID and relevant architecture sections if applicable.
 Describe a user operation and the result before and after this change.
+For each added abstraction, copy, synchronization or runtime check, explain
+which supported workflow needs it and what would happen without it.
+Group related changes or link the reasoning in the issue.
 Include exclusions and prerequisites.
 Credit source authors and commits for reused work. -->
 

@@ -54,10 +54,11 @@ or [GPUMD deployment](agents/skills/gpumd-gpu-sampling-wsl/SKILL.md).
   paths. Separate model definitions, trajectory bindings and individual
   results. Diagnostics, warmup and rejected trials must leave scientific
   history intact. Separate observation, control and output.
-- Validate where a supported operation introduces or changes inputs. Reuse
-  a check only while its assumptions hold. Justify extra work in the step
-  loop or GPU-to-host synchronization with a reachable failure. Unknown
-  providers and overrides retain checked execution.
+- For each new abstraction, copy, synchronization or runtime check, name
+  the [supported workflow and consequence of omitting it](CONTRIBUTING.md#design-and-defect-checks).
+  Apply the same test to other work added to the step loop.
+  Validate inputs where they enter or change. Reuse a check only while its
+  assumptions hold. Unknown providers and overrides retain checked execution.
 - Keep cached result validity, storage lifetime and neighbor safety separate.
   Protect borrowed data. A step number cannot certify geometry. Restore
   scientific state without serializing execution plans or device pointers.
@@ -79,8 +80,9 @@ or [GPUMD deployment](agents/skills/gpumd-gpu-sampling-wsl/SKILL.md).
   at every test level. Use different reviewers independent of implementation,
   fresh contexts and independent initial verdicts. Pass on the same
   [scope and stopping rule](CONTRIBUTING.md#review-scope-and-stopping-rule).
-  State the trigger, evidence and consequences. Distinguish observations
-  from inferences, blockers from pending verification and later work.
+  State the trigger, evidence and consequences for each finding. Weigh
+  the cost of a fix against its impact. Distinguish observations from
+  inferences, blockers from pending verification and later work.
 - Use GitHub `bigd4/pydyn` for new work. GitLab keeps historical discussions.
   For requested work agents may branch, commit, push and open PRs. Record
   tested revisions, evidence, gaps and next action in the linked issue and

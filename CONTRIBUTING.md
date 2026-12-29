@@ -70,6 +70,14 @@ Start with an observable result and an independent way to check it. Work
 from the actual target revision. Link its guidance when handing off work
 across checkouts, especially when testing or review policy has changed.
 
+- **Justify added complexity and cost.** For each new abstraction, copy,
+  synchronization or runtime check, identify the supported workflow that
+  needs it and the concrete consequence of leaving it out. Explain the
+  reason once in the issue or PR for changes that serve the same purpose.
+  For example, an observer that stores a borrowed NEP force array would
+  lose the previous frame when NEP overwrites the buffer. Copy to retain a
+  frame. An integrator that finishes reading it before reuse can borrow it.
+  Reviewers should check that the work is confined to where it is needed.
 - **Reproducible defect.** Where feasible, reproduce the failure on the old
   revision through a supported interface before editing. Save the smallest
   useful regression, fix the cause and verify the same case and a nearby
@@ -184,6 +192,23 @@ acceptance criteria due now and any agreed changes to existing guarantees.
 Use the issue, manuals and applicable [roadmap checks](TESTING.md#roadmap-acceptance).
 Follow the impact into shared callers. Apply the same scope and stopping
 rule to delegated reviews. A broader audit is a separate assignment.
+
+**Assess practical impact and repair cost.** Consider these questions
+before recommending a fix.
+
+- Can a supported built-in model or workflow trigger it in normal use?
+- Can a user encounter it through the documented API, including with a
+  custom model or a foreseeable configuration mistake?
+- Does it require multiple independent failures, incomplete recovery or
+  an unusual combination of otherwise supported operations?
+- Do the consequences justify the added complexity, runtime overhead and
+  long-term maintenance cost of the proposed fix?
+
+Fault injection is useful when it models a credible failure on a supported
+path. Rarity alone cannot excuse a broken guarantee, a silent error in
+scientific results or loss of committed state. Choose the simplest fix that
+preserves the required behavior. Where the current contract allows it,
+consider documenting a limitation or scheduling a follow-up.
 
 | Disposition | When to use it |
 | --- | --- |
