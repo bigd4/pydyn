@@ -482,7 +482,10 @@ binary with a different Torch version or C++ ABI are unsupported. The base
 Torch dependency alone does not guarantee LibTorch compatibility.
 Use a new interpreter after rebuilding. For wheel comparisons use the
 [installed wheel check](../TESTING.md#verify-an-installed-wheel) outside
-the checkout. Build the NEP bridge separately for NEP calculations.
+the checkout. Both audit commands need `cuobjdump` on `PATH`. Pass compute
+capabilities such as `--arch 89` or `--arch '86;89'`. Inherited compiler
+flags that add a GPU target can cause the audit to reject the wheel.
+Build the NEP bridge separately for NEP calculations.
 
 Without `_native_npt`, eligible NPT steps retain CuPy fusion. Without
 `_native_device`, an explicit device request reports hybrid execution

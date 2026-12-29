@@ -451,7 +451,10 @@ CUDA_ARCHES=89 PYDYN_WITH_TORCH=ON python -m pip install --no-build-isolation .
 与 Torch 的 CUDA 主次版本不同的工具链、显式禁用 NPT，也不支持跨 Torch
 版本或 C++ ABI 复用二进制。只满足基础依赖中的 Torch 最低版本无法保证
 LibTorch 兼容。重新构建后启动新解释器。比较 wheel 时请在源码树外
-[核对安装结果](../TESTING.md#verify-an-installed-wheel)。NEP 计算另需单独构建桥接库。
+[核对安装结果](../TESTING.md#verify-an-installed-wheel)。两条审计命令都需要在
+`PATH` 中找到 `cuobjdump`。请传入计算能力，例如 `--arch 89` 或
+`--arch '86;89'`。若继承的编译选项引入额外架构，审计会拒绝该 wheel。
+NEP 计算另需单独构建桥接库。
 
 缺少 `_native_npt` 时，符合条件的 NPT 步保留 CuPy 融合；缺少
 `_native_device` 时，显式请求 device 会在适用时采用混合执行或报告回退。

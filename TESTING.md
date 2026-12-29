@@ -37,7 +37,9 @@ Graph counts and runtime capacity stay transient.
 Use a clean Git revision, an active virtual environment with the
 [build and runtime dependencies](docs/user_manual.md#native-build-options)
 and a new directory outside the checkout. For a local Linux CUDA build,
-select the target architecture explicitly. This example targets sm_89.
+put the CUDA toolkit's `cuobjdump` on `PATH` for both audit commands.
+Pass numeric compute capabilities to `--arch`, for example `89` for
+sm_89 or `'86;89'` for two targets. GPU indices such as `0` are invalid.
 The device test uses a Si diamond NEP potential and the matching
 [external bridge](docs/developer_manual.md#native-nep-backend) with its
 JSON manifest. Set `SI_MODEL` and `NEP_LIBRARY` to their absolute paths.
@@ -63,13 +65,27 @@ require `fallback`, `hybrid` and `resident` respectively for `neighbor`,
 `npt` and `device`. These short checks establish execution and agreement
 for the fixture only.
 
-The build uses a clean Git snapshot and the active environment. Keep
-`build.json`, the wheel and verification output together outside Git.
-The verifier checks the exact revision, wheel, installed files, loaded
-extension hashes and package root. An editable install fails this check.
+The audit builds from a clean Git snapshot in the active environment.
+It checks each wheel extension with `cuobjdump --list-elf` before publishing.
+The cubin targets must exactly match the request. Any PTX targets listed by
+`cuobjdump --list-ptx` must be within that set. The verifier repeats these
+checks on the loaded libraries and compares the exact revision, wheel,
+installed files, extension hashes and package root. An editable install
+fails this check. Keep `build.json`, the wheel and verification output
+together outside Git.
+
+If the target check fails, inspect `CUDAFLAGS` and inherited nvcc options.
+For example, with a toolkit supporting both targets, an NPT audit for
+`--arch 89` with `CUDAFLAGS='-gencode=arch=compute_86,code=sm_86'` must
+reject the extra sm_86 cubin. Clear the conflicting flag and repeat with
+`--arch 89` and `--arch '86;89'` in separate directories. Compare each
+library's listing with `cuda_images` in the receipt. Compiling for a
+target does not demonstrate execution on that hardware.
+
 Rebuild and reinstall after changes. For source-tree pytest, first build
 the requested extensions in place in the checkout being tested. Exercise
-absent and broken installations with `python -m pytest tests/test_native_install.py -q`.
+absent and broken installations and the offline checks with
+`python -m pytest tests/test_native_install.py tests/test_native_wheel.py -q`.
 
 ### Comparing revisions
 

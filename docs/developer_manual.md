@@ -88,10 +88,14 @@ Discover optional modules at preparation. Import Torch only when loading
 the resident extension. Check its operator plan, Torch, CUDA and C++ ABI
 before binding resident buffers or capturing graphs. Preserve import causes
 for broken installations. Keep file hashing out of execution. The audit
-records the Git revision, selected compilers and architectures, Python,
-dependencies, relevant Torch ABI and SHA-256 hashes. This identifies the
-tested artifacts without assuming identical bytes across builds. Keep
-reports, binaries and measurements untracked.
+records the Git revision, compilers, CUDA flags, Python, dependencies,
+relevant Torch ABI and SHA-256 hashes. Treat `requested_arch` and the
+CMake cache as inputs. Capture each extension's cubin and PTX listings
+separately in `cuda_images` using `cuobjdump`. Require exactly the requested
+cubins, even when PTX is available. Recheck the installed libraries
+against the same request and receipt. This identifies the tested artifacts
+without assuming identical bytes across builds. Keep reports, binaries
+and measurements untracked.
 
 ## Native NEP backend
 
