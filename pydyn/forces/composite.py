@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import suppress
 from numbers import Real
 from types import MappingProxyType
 
@@ -11,7 +12,7 @@ import cupy as cp
 
 from .base import ForceModel
 from .checkpoint import model_identity
-from .cache import InputSnapshot
+from .cache import InputSnapshot, _invalidate_providers
 from .evaluator import _reject_nested_evaluator
 from ._validation import (
     declared_properties,
@@ -277,37 +278,11 @@ class LinearCombinationForceModel(ForceModel):
     def invalidate_results(self):
         self.invalidate_components()
 
-    @staticmethod
-    def _discard_provider(provider):
-        error = None
-        try:
-            invalidate = getattr(provider, "invalidate_results", None)
-            if callable(invalidate):
-                invalidate()
-        except BaseException as exc:
-            error = exc
-        finally:
-            results = getattr(provider, "results", None)
-            if isinstance(results, dict):
-                results.clear()
-            if hasattr(provider, "state"):
-                provider.state = None
-        if error is not None:
-            raise error
-
     def invalidate_components(self):
         """Discard the wrapper and every child packet after external edits."""
         super().invalidate_results()
         self._component_results.clear()
-        first_error = None
-        for provider in self._unique_components():
-            try:
-                self._discard_provider(provider)
-            except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
-        if first_error is not None:
-            raise first_error
+        _invalidate_providers(self._unique_components())
 
     def begin_batch(self):
         entered = []
@@ -395,14 +370,8 @@ class LinearCombinationForceModel(ForceModel):
             validate_physical_packet(combined, component_properties, state,
                                      provider_name="linear combination")
         except BaseException:
-            self.results.clear()
-            self._component_results.clear()
-            self.state = None
-            for provider in self._unique_components():
-                try:
-                    self._discard_provider(provider)
-                except BaseException:
-                    pass
+            with suppress(BaseException):
+                self.invalidate_components()
             raise
         finally:
             self._evaluating = False
@@ -425,7 +394,7 @@ _EXECUTION_ORIGINALS = {name: getattr(LinearCombinationForceModel, name) for nam
      'validate_neighbor_binding', '_component_properties', '_common_properties',
      '_bind_components', '_refresh_force_properties',
      'invalidate_results', 'invalidate_components', 'begin_batch', 'end_batch',
-     '_notify', '_unique_components', '_discard_provider')}
+     '_notify', '_unique_components')}
 
 
 __all__ = ["LinearCombinationForceModel"]

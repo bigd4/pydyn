@@ -4,6 +4,8 @@ import math
 from numbers import Real
 from typing import Any, Iterable, Optional, Tuple
 
+from ..forces.cache import _invalidate_providers
+
 
 class NonFiniteEnergyError(ValueError):
     """Signal a non-finite energy value that makes a trial rejectable."""
@@ -84,17 +86,6 @@ class ForceEvaluatorEnergy:
 
     def invalidate(self) -> None:
         """Clear cached results without changing force-property routing."""
-        providers = self.force_evaluator.registry.group_by_model(
-            self.properties
-        )
-        for provider in providers:
-            invalidate = getattr(provider, "invalidate_results", None)
-            if callable(invalidate):
-                invalidate()
-                continue
-            results = getattr(provider, "results", None)
-            if results is not None:
-                results.clear()
-            if hasattr(provider, "state"):
-                provider.state = None
+        providers = self.force_evaluator.registry.group_by_model(self.properties)
         self.force_evaluator.results.clear()
+        _invalidate_providers(providers)

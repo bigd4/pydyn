@@ -8,7 +8,7 @@ from pydyn.constants import Constants
 from pydyn.context import SimulationContext
 from pydyn.forces.base import ForceModel
 from pydyn.forces.evaluator import ForceEvaluator, ForceRegistry
-from pydyn.forces.properties import MAGNETIC_ENERGY, POTENTIAL_ENERGY
+from pydyn.forces.properties import FORCES, MAGNETIC_ENERGY, POTENTIAL_ENERGY
 from pydyn.mc.energy import ForceEvaluatorEnergy
 from pydyn.mc.proposal import ArrayPatch, PatchProposal
 from pydyn.mc.targets import CanonicalTarget
@@ -161,3 +161,32 @@ def test_force_evaluator_energy_invalidate_clears_provider_cache(mock_state):
     assert evaluator.results == {}
     assert model.results == {}
     assert model.state is None
+
+
+@pytest.mark.parametrize("through_mc", [False, True])
+def test_failed_release_still_invalidates_other_selected_providers(mock_state, through_mc):
+    failure = ConnectionError("cannot release remote energy")
+
+    class RemoteEnergy(ForceModel):
+        def compute(self, state, context, properties=None):
+            self.results = {POTENTIAL_ENERGY: cp.asarray(1.25)}
+
+        def invalidate_results(self):
+            raise failure
+
+    class Spring(ForceModel):
+        def compute(self, state, context, properties=None):
+            self.results = {FORCES: -state.local.r}
+
+    remote, spin, spring = RemoteEnergy(), QuadraticEnergyModel(), Spring()
+    evaluator = ForceEvaluator(ForceRegistry({
+        POTENTIAL_ENERGY: remote, MAGNETIC_ENERGY: spin, FORCES: spring,
+    }))
+    energy = ForceEvaluatorEnergy(evaluator, [POTENTIAL_ENERGY, MAGNETIC_ENERGY])
+    evaluator.compute(mock_state, None, [FORCES])
+    energy.total_energy(mock_state, SimulationContext())
+    with pytest.raises(ConnectionError) as error:
+        (energy if through_mc else evaluator).invalidate()
+    assert error.value is failure
+    assert not evaluator.results and not remote.results and not spin.results
+    assert bool(spring.results) is through_mc

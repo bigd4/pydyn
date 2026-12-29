@@ -9,7 +9,7 @@ from typing import Any, Dict, Iterable, List, Optional
 from ..protocols import ForceProviderLike
 from ._identity import IdentityMap
 from ._validation import declared_properties, refresh_force_properties, validate_provider_neighbors
-from .cache import fields_intersect, normalize_fields
+from .cache import _invalidate_providers, normalize_fields
 
 
 def _reject_nested_evaluator(model):
@@ -272,23 +272,7 @@ class ForceEvaluator:
         if fields == frozenset():
             return
         self.results.clear()
-        for model in self.providers():
-            # Full invalidation also covers parameters outside declared State inputs.
-            if fields is not None and not fields_intersect(
-                fields, getattr(model, "cache_state_fields", None)
-            ):
-                continue
-            # A committed MC trial may already have results for the final state.
-            matches = getattr(model, "cache_matches", None)
-            if fields is not None and state is not None and callable(matches) and matches(state, context):
-                continue
-            invalidate = getattr(model, "invalidate_results", None)
-            if callable(invalidate):
-                invalidate()
-            else:
-                model.results.clear()
-                if hasattr(model, "state"):
-                    model.state = None
+        _invalidate_providers(self.providers(), fields=fields, state=state, context=context)
 
     def begin_batch(self) -> None:
         """Notify unique providers that a multi-step evaluation batch starts."""

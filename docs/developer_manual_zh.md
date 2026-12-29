@@ -440,7 +440,8 @@ PIMD MTK 在为 `trajectory_seed` 包装初始化器列表之前检查是否缺�
 
 ## 力属性协议
 
-力提供器可以是 `ForceModel` 的子类，也可以是任何满足 `ForceProviderLike` 的对象。
+新模型推荐继承 `ForceModel`。普通求值也支持满足 `ForceProviderLike` 协议的
+普通 Python 对象，只需实现 `compute()` 并提供 `results` 字典。
 
 规则：
 
@@ -498,7 +499,6 @@ force_evaluator = ForceEvaluator.from_model(HarmonicForce(k=1.0))
 通过 `mapping`、`register()` 或任何一次 `default_model` 赋值设置提供器时，
 须在写入前拒绝 `ForceEvaluator` 及其子类的实例。此规则也适用于
 `ForceRegistry.from_model()` 和 `ForceEvaluator.from_model()`。
-继续支持实现提供器协议的普通 Python 对象。
 
 `group_by_model(properties)` 按首次使用顺序返回只读映射。
 可迭代 `.items()` 或直接用注册的实例查找。转换为 `dict` 可能合并比较相等的实例，
@@ -645,11 +645,21 @@ self.results = view.resolve(raw_results, scope)
 
 ### 可选加速力计算生命周期
 
-`ForceEvaluator.compute_fresh()` 优先使用 provider 的 fresh 方法，否则要求
-可靠的 `invalidate_results()`，先失效再普通计算；两种能力均没有时明确报错。
-`invalidate_results()` 清除结果和输入快照，保留独立管理的邻居表与 runtime。
-全量失效也必须清除无 State 依赖的 provider 结果。
-通过 evaluator 计算发生异常时清除失败 provider 的结果，不发布部分输出。
+普通失效时，`ForceEvaluator`、`LinearCombinationForceModel` 和 MC 适配器
+`ForceEvaluatorEnergy` 调用所选提供器的 `invalidate_results()`，成功后不再额外清理。
+若没有这个钩子，只清空公开的 `results` 字典，保留数组内容。调用方不会读写
+`provider.state`。全量失效也覆盖不依赖 `State` 的提供器。
+
+`ForceModel.invalidate_results()` 清空 `results` 和 `self.state` 中的输入快照，
+保留独立管理的邻居表和运行时资源。若私有结果缓存需要响应外部失效，
+提供器须在这个钩子中自行清理。部分失效时，若查询依赖或核对精确缓存命中出错，
+调用方仍会尝试使该提供器的结果失效。若钩子抛出异常，调用方会尽力清空其
+`results`。两种情况下都会继续通知其余选中的提供器，再抛出首个异常。
+再次使用私有缓存前，应先成功重置或重建出错的提供器。
+
+`ForceEvaluator.compute_fresh()` 优先调用提供器的 `compute_fresh()`，否则要求
+先通过可靠的 `invalidate_results()` 使结果失效，再调用 `compute()`。两种能力
+均没有时明确报错。求值失败时，求值器尝试清理出错提供器的结果，不发布部分结果。
 
 精确快照只复制声明字段，比较值、shape、dtype、设备、扩展类型、模型输入行数和参数键，
 不使用数值容差。扩展字段写作 `spin.spins` 等属性路径；context 字段是 context

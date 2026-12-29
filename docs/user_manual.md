@@ -771,6 +771,13 @@ from pydyn.forces.emt_force import EMTForceModel
 force_evaluator = ForceEvaluator.from_model(EMTForceModel())
 ```
 
+For new models, we recommend subclassing `ForceModel`, which reserves
+`self.state` for its input snapshot. For ordinary evaluation you can also
+supply a plain Python object with `compute()` and a `results` dictionary.
+Implement `invalidate_results()` to clear private caches on external edits.
+For a model without this method, `sim.invalidate_caches()` clears `results`
+and preserves other fields such as an electronic state label in `self.state`.
+
 More advanced setups can route different properties to different providers via
 `ForceRegistry`, for example atomic forces from an ML potential and spin torques
 from a magnetic model. Canonical property names live in
