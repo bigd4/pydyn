@@ -7,8 +7,8 @@ from .cache import InputSnapshot
 
 
 class ForceModel:
-    """Abstract base class for force models computing atomic interactions.
-    计算原子相互作用的力模型的抽象基类。
+    """Base class for force models with input snapshots and result caching.
+    提供输入快照与结果缓存的力模型基类。
 
     Defines the interface for force computation and result caching. Subclasses
     should implement the compute() method to provide specific force calculations.

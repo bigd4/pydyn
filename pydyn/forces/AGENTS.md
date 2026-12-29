@@ -45,6 +45,11 @@
   copy nested mutable inputs independently without changing container types.
   Invalidate even providers without State dependencies on a full reset.
   Notify optimized integrators of external edits. They own saved forces.
+- For [invalidation](../../docs/developer_manual.md#optional-accelerated-force-lifecycle),
+  never inspect or reset another provider's `state`. Call `invalidate_results()`
+  when available. Clear only public `results` if the hook is absent and try
+  to clear them if it raises. Providers own private cache invalidation.
+  Clearing `results` alone cannot authorize a fresh evaluation.
 - For [linear composition](../../docs/developer_manual.md#linear-force-composition-contract),
   keep nested groups and separate wrapper/child snapshots. Copy unscaled
   child outputs before the next call and own scaled totals. Component energy

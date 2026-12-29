@@ -684,6 +684,12 @@ from pydyn.forces.emt_force import EMTForceModel
 force_evaluator = ForceEvaluator.from_model(EMTForceModel())
 ```
 
+新模型推荐继承 `ForceModel`，该基类保留 `self.state` 用于存放输入快照。
+普通求值也可使用实现了 `compute()` 并提供 `results` 字典的普通 Python 对象。
+若外部修改需要清理私有结果缓存，请实现 `invalidate_results()`。没有此方法时，
+`sim.invalidate_caches()` 只清空模型的 `results`，保留其他字段，例如
+`self.state` 中的电子态标签。
+
 更高级的设置可以通过 `ForceRegistry` 将不同属性路由至不同的力提供器，
 例如由机器学习势提供原子力，由磁性模型提供自旋力矩。规范属性名称位于
 [`pydyn/forces/properties.py`](../pydyn/forces/properties.py)。

@@ -547,7 +547,8 @@ the simulation even when the initializer has drawn no momenta.
 
 ## Force Property Protocol
 
-A force provider can be a `ForceModel` subclass or any object satisfying
+For new models, we recommend subclassing `ForceModel`. For ordinary evaluation,
+a plain Python object with `compute()` and a `results` dictionary also satisfies
 `ForceProviderLike`.
 
 Rules:
@@ -608,7 +609,6 @@ For mixed providers, use `ForceRegistry.register(properties, model)`.
 Reject instances of `ForceEvaluator` or its subclasses before installing
 a provider via `mapping`, `register()` or any assignment to `default_model`.
 This includes both `ForceRegistry.from_model()` and `ForceEvaluator.from_model()`.
-Keep plain Python providers that implement the provider protocol.
 
 `group_by_model(properties)` returns a read-only mapping in first-use order.
 Iterate over `.items()` or look up the registered instance directly. Converting
@@ -771,12 +771,25 @@ as borrowed and copy any arrays an observer keeps for history.
 
 ### Optional accelerated force lifecycle
 
-`ForceEvaluator.compute_fresh()` uses the provider's fresh method or requires
-reliable `invalidate_results()` followed by ordinary compute. It raises when
-neither capability exists. Invalidation clears results and input snapshots,
-retaining independently managed neighbor/runtime resources. Full invalidation
-also reaches providers with no State dependencies. Failed evaluations
-through the evaluator discard the failing provider's partial results.
+`ForceEvaluator`, `LinearCombinationForceModel` and the MC adapter
+`ForceEvaluatorEnergy` delegate ordinary invalidation to the selected provider's
+`invalidate_results()`. If the hook succeeds, callers do no further cleanup.
+Without it they clear only the public `results` dictionary, leaving arrays intact.
+They never read or assign `provider.state`. Full invalidation includes providers
+with no `State` dependencies.
+
+`ForceModel.invalidate_results()` clears `results` and the input snapshot in
+`self.state`, retaining independently managed neighbor and runtime resources.
+Use this hook to clear private result caches that need external invalidation.
+If a hook fails, callers try to clear its `results`, finish notifying the
+remaining selected providers and propagate the first error. Reset or rebuild
+the failed provider before relying on its private cache again.
+
+`ForceEvaluator.compute_fresh()` uses the provider's `compute_fresh()` if
+available. Otherwise it requires a reliable `invalidate_results()` before
+calling `compute()`. It raises if neither capability is available. If evaluation
+fails, the evaluator attempts to invalidate the failing provider's results
+and publishes no partial output.
 
 Exact snapshots copy only declared inputs and compare values, shape, dtype,
 device, extension type, model input row count and parameter keys without

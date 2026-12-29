@@ -410,16 +410,22 @@ def test_reentrant_weight_update_fails_without_publishing_partial_packet(mock_st
 def test_failed_child_invalidation_does_not_publish_new_weights(mock_state):
     class FailingInvalidation(PacketModel):
         fail = False
+
         def invalidate_results(self):
-            super().invalidate_results()
             if self.fail:
-                raise RuntimeError("invalidation failed")
+                raise ConnectionError("release failed")
+            super().invalidate_results()
 
     provider = FailingInvalidation(1, 2, 3)
-    mixed = LinearCombinationForceModel({"base": provider})
+    standby = PacketModel(4, 5, 6)
+    weights = {"base": 1, "standby": 0}
+    mixed = LinearCombinationForceModel({"base": provider, "standby": standby}, weights)
     mixed.compute(mock_state, None, [FORCES])
+    before = standby.invalidations
     provider.fail = True
-    with pytest.raises(RuntimeError, match="invalidation failed"):
-        mixed.set_weights({"base": 2})
-    assert dict(mixed.weights) == {"base": 1}
-    assert not mixed.results and not mixed.component_results and not provider.results
+    with pytest.raises(ConnectionError, match="release failed"):
+        mixed.set_weights({"base": 0, "standby": 1})
+    assert dict(mixed.weights) == weights
+    assert standby.invalidations == before + 1
+    assert not mixed.results and not mixed.component_results
+    assert not provider.results and not standby.results
