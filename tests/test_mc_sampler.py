@@ -167,11 +167,14 @@ def test_sampler_rejects_uphill_move_and_restores_energy_cache():
     assert energy.invalidations == 2
 
 
-def test_sampler_exception_rolls_back_without_consuming_attempt():
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_sampler_exception_rolls_back_without_consuming_attempt(error):
+    failure = error("trial failed")
+
     class RaisingEnergy(SquareEnergy):
         def total_energy(self, state, conditions):
             if self.total_calls:
-                raise RuntimeError("trial failed")
+                raise failure
             return super().total_energy(state, conditions)
 
     state = ScalarArrayState(1.0)
@@ -179,8 +182,9 @@ def test_sampler_exception_rolls_back_without_consuming_attempt():
     sampler = scalar_sampler(new_value=0.0, energy=energy)
     sampler.initialize(state, scalar_conditions())
 
-    with pytest.raises(RuntimeError, match="trial failed"):
+    with pytest.raises(error) as caught:
         sampler.attempt(state, scalar_conditions())
+    assert caught.value is failure
 
     assert float(state.value[0]) == 1.0
     assert sampler.attempt_count == 0

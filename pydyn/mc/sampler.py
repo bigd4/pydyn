@@ -252,13 +252,13 @@ class MetropolisSampler:
                     self.energy.invalidate()
             self._record(move.name, accepted)
             return accepted
-        except Exception:
+        except BaseException:
             if proposal is not None:
-                # Attempt both cleanups. A disconnected provider can fail
-                # again here after the evaluator has reported the trial error.
-                with suppress(Exception):
+                # A user can interrupt a pending energy request. Try both
+                # cleanups even if one fails and preserve the trial error.
+                with suppress(BaseException):
                     self._rollback(proposal)
-                with suppress(Exception):
+                with suppress(BaseException):
                     self.energy.invalidate()
             raise
 
