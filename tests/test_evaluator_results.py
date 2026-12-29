@@ -134,18 +134,23 @@ def test_split_request_leaves_private_helpers_to_the_provider(mock_state):
 
 
 def test_backend_disconnect_during_second_group(mock_state):
+    truncated = EOFError("incomplete energy response")
+    disconnect = ConnectionError("energy service unavailable")
+
     class RemoteEnergy:
         connected = True
+        release_attempted = False
 
         def compute(self, state, context, properties=None):
             if not self.connected:
-                raise ConnectionError("energy service unavailable")
+                raise disconnect from truncated
             self.results = {POTENTIAL_ENERGY: 0.5 * cp.sum(state.local.r**2)}
 
         def invalidate_results(self):
-            self.results.clear()
             if not self.connected:
+                self.release_attempted = True
                 raise BrokenPipeError("could not release remote result")
+            self.results.clear()
 
     service = RemoteEnergy()
     force = BorrowingSpring(cp.empty(mock_state.local.r.size + 1))
@@ -156,8 +161,10 @@ def test_backend_disconnect_during_second_group(mock_state):
     mock_state.local.r[0, 0] += 0.25
     with pytest.raises(ConnectionError, match="energy service unavailable") as failure:
         evaluator.compute(mock_state, None, props)
-    assert isinstance(failure.value.__cause__, BrokenPipeError)
-    assert not evaluator.results
+    assert failure.value is disconnect
+    assert disconnect.__cause__ is truncated
+    assert service.release_attempted
+    assert not evaluator.results and not service.results
     service.connected = True
     packet = evaluator.compute(mock_state, None, props)
     r = mock_state.local.r
