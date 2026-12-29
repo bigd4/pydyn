@@ -781,7 +781,9 @@ with no `State` dependencies.
 `ForceModel.invalidate_results()` clears `results` and the input snapshot in
 `self.state`, retaining independently managed neighbor and runtime resources.
 Use this hook to clear private result caches that need external invalidation.
-If a hook fails, callers try to clear its `results`, finish notifying the
+During partial invalidation, if checking dependencies or an exact cache hit
+raises, callers still attempt to invalidate that provider. If a hook fails,
+they try to clear its `results`. In both cases they finish notifying the
 remaining selected providers and propagate the first error. Reset or rebuild
 the failed provider before relying on its private cache again.
 

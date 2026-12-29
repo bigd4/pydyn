@@ -5,7 +5,7 @@ import cupy as cp
 import pytest
 
 from pydyn.forces.base import ForceModel
-from pydyn.forces.evaluator import ForceEvaluator
+from pydyn.forces.evaluator import ForceEvaluator, ForceRegistry
 from pydyn.forces.properties import FORCES, POTENTIAL_ENERGY, VIRIAL
 
 
@@ -88,6 +88,41 @@ def test_failed_provider_does_not_leave_partial_results(mock_state):
     with pytest.raises(ValueError, match='failed after'):
         evaluator.compute(mock_state, None, [FORCES])
     assert not model.results
+
+
+@pytest.mark.parametrize('release_fails', [False, True])
+def test_partial_invalidation_continues_after_cache_match_failure(mock_state, release_fails):
+    release_error = ConnectionError('force release failed')
+    key_error = ConnectionError('energy parameter unavailable')
+    offline = False
+    notified = []
+
+    class Provider(CountingForceModel):
+        def cache_parameter_key(self):
+            if offline and self is energy:
+                raise key_error
+            return super().cache_parameter_key()
+
+        def invalidate_results(self):
+            if offline:
+                notified.append(self)
+                if self is force and release_fails:
+                    raise release_error
+            super().invalidate_results()
+
+    force, energy, virial = Provider(), Provider(), Provider()
+    evaluator = ForceEvaluator(ForceRegistry(
+        {POTENTIAL_ENERGY: energy, VIRIAL: virial}, default_model=force
+    ))
+    evaluator.compute(mock_state, None, [FORCES, POTENTIAL_ENERGY, VIRIAL])
+    mock_state.local.r[1, 0] += 0.02
+    offline = True
+    with pytest.raises(ConnectionError) as caught:
+        evaluator.invalidate({'local.r'}, state=mock_state, context=None)
+
+    assert caught.value is (release_error if release_fails else key_error)
+    assert notified == [force, energy, virial]
+    assert not evaluator.results and all(not model.results for model in notified)
 
 
 @pytest.mark.parametrize('changed, dependencies, expected', [

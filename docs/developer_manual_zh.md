@@ -641,9 +641,10 @@ self.results = view.resolve(raw_results, scope)
 
 `ForceModel.invalidate_results()` 清空 `results` 和 `self.state` 中的输入快照，
 保留独立管理的邻居表和运行时资源。若私有结果缓存需要响应外部失效，
-提供器须在这个钩子中自行清理。若钩子抛出异常，调用方会尽力清空该提供器的
-`results`，继续通知其余选中的提供器，再抛出首个异常。再次使用私有缓存前，
-应先成功重置或重建出错的提供器。
+提供器须在这个钩子中自行清理。部分失效时，若查询依赖或核对精确缓存命中出错，
+调用方仍会尝试使该提供器的结果失效。若钩子抛出异常，调用方会尽力清空其
+`results`。两种情况下都会继续通知其余选中的提供器，再抛出首个异常。
+再次使用私有缓存前，应先成功重置或重建出错的提供器。
 
 `ForceEvaluator.compute_fresh()` 优先调用提供器的 `compute_fresh()`，否则要求
 先通过可靠的 `invalidate_results()` 使结果失效，再调用 `compute()`。两种能力

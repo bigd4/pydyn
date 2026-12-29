@@ -44,12 +44,18 @@ def _invalidate_providers(providers, *, fields=None, state=None, context=None):
     first_error = None
     for provider in providers:
         if fields is not None:
-            if not fields_intersect(fields, getattr(provider, "cache_state_fields", None)):
-                continue
-            # A committed MC trial may already have results for the final state.
-            matches = getattr(provider, "cache_matches", None)
-            if state is not None and callable(matches) and matches(state, context):
-                continue
+            try:
+                if not fields_intersect(fields, getattr(provider, "cache_state_fields", None)):
+                    continue
+                # A committed MC trial may already have results for the final state.
+                matches = getattr(provider, "cache_matches", None)
+                if state is not None and callable(matches) and matches(state, context):
+                    continue
+            except BaseException as exc:
+                # A failed parameter lookup cannot establish a cache hit.
+                # Invalidate this provider too, then continue with the others.
+                if first_error is None:
+                    first_error = exc
         try:
             invalidate = getattr(provider, "invalidate_results", None)
             if callable(invalidate):
