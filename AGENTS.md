@@ -80,8 +80,9 @@ or [GPUMD deployment](agents/skills/gpumd-gpu-sampling-wsl/SKILL.md).
   at every test level. Use different reviewers independent of implementation,
   fresh contexts and independent initial verdicts. Pass on the same
   [scope and stopping rule](CONTRIBUTING.md#review-scope-and-stopping-rule).
-  State the trigger, evidence and consequences. Distinguish observations
-  from inferences, blockers from pending verification and later work.
+  State the trigger, evidence and consequences for each finding. Weigh
+  the cost of a fix against its impact. Distinguish observations from
+  inferences, blockers from pending verification and later work.
 - Use GitHub `bigd4/pydyn` for new work. GitLab keeps historical discussions.
   For requested work agents may branch, commit, push and open PRs. Record
   tested revisions, evidence, gaps and next action in the linked issue and

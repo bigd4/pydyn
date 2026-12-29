@@ -193,6 +193,23 @@ Use the issue, manuals and applicable [roadmap checks](TESTING.md#roadmap-accept
 Follow the impact into shared callers. Apply the same scope and stopping
 rule to delegated reviews. A broader audit is a separate assignment.
 
+**Assess practical impact and repair cost.** Consider these questions
+before recommending a fix.
+
+- Can a supported built-in model or workflow trigger it in normal use?
+- Can a user encounter it through the documented API, including with a
+  custom model or a foreseeable configuration mistake?
+- Does it require multiple independent failures, incomplete recovery or
+  an unusual combination of otherwise supported operations?
+- Do the consequences justify the added complexity, runtime overhead and
+  long-term maintenance cost of the proposed fix?
+
+Fault injection is useful when it models a credible failure on a supported
+path. Rarity alone cannot excuse a broken guarantee, a silent error in
+scientific results or loss of committed state. Choose the simplest fix that
+preserves the required behavior. Where the current contract allows it,
+consider documenting a limitation or scheduling a follow-up.
+
 | Disposition | When to use it |
 | --- | --- |
 | Block merge | A current requirement fails or the change regresses a supported workflow. This includes wrong scientific results, silent history loss and failures in affected callers. An existing defect also blocks if it defeats the task's acceptance criteria. |
