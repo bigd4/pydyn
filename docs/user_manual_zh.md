@@ -699,6 +699,12 @@ force_evaluator = ForceEvaluator.from_model(EMTForceModel())
 请为这些属性注册同一个实例。两个实例即使比较相等，也会分别接收计算请求和
 缓存失效通知。若在准备执行后更改了注册关系，请重新调用 `sim.prepare()`。
 
+`ForceEvaluator.compute()` 和 `compute_fresh()` 返回借用结果。需要长期保留的
+数组请在下次求值、修改输入或使缓存失效前复制。可以在同一次请求中直接向 A 取力，
+再从包含 A 的组合取能量。若自行接入 A，请确保组合再次调用 A 求能量时，
+先前返回的力仍然有效。把其他物理量写入仍在使用的力缓冲区可能悄悄改变结果。
+详见[提供器约定](developer_manual_zh.md#力属性协议)。
+
 HotPP 模型文件必须来自可信来源：优化加载器通过
 `torch.load(weights_only=False)` 反序列化 Python 对象。校验和只能确认文件身份，
 不能使不可信模型变得安全。

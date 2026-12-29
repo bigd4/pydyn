@@ -1,5 +1,6 @@
 """Metropolis-Hastings sampling, move schedules, and statistics."""
 
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 import math
 from numbers import Real
@@ -251,10 +252,14 @@ class MetropolisSampler:
                     self.energy.invalidate()
             self._record(move.name, accepted)
             return accepted
-        except Exception:
+        except BaseException:
             if proposal is not None:
-                self._rollback(proposal)
-                self.energy.invalidate()
+                # A user can interrupt a pending energy request. Try both
+                # cleanups even if one fails and preserve the trial error.
+                with suppress(BaseException):
+                    self._rollback(proposal)
+                with suppress(BaseException):
+                    self.energy.invalidate()
             raise
 
     def run_attempts(

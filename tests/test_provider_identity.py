@@ -135,6 +135,7 @@ def test_planned_reads_across_position_updates(mock_state, mock_context, model_t
     initial = mock_state.local.r.get()
     sim.run(1)
     for index, coordinates in enumerate((initial, initial + 16 * sim.dt)):
+        assert set(first.values[index]) == {FORCES, POTENTIAL_ENERGY}
         check_properties({**first.values[index], **virial.values[index]}, coordinates)
     assert default.calls == [(FORCES, VIRIAL)] * 2
     assert shifted.calls == [(POTENTIAL_ENERGY,)] * 2

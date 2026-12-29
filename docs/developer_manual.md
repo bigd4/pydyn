@@ -617,6 +617,23 @@ Both ordinary and fresh requests group by identity. MC energy invalidation
 visits each selected instance once. A provider-local energy difference requires
 one instance to own every requested term.
 
+A request can take forces from A and energy from a sum containing A. The
+sum can call A again. With unchanged inputs, A must keep the force valid
+throughout that request, including nested calls, lookahead and `compute_fresh`.
+This also covers the fresh fallback that calls `invalidate_results()` before
+`compute()`. Dropping a cache entry is safe if its borrowed value stays valid.
+NEP can recompute the same force in its force buffer. Writing energy into that
+buffer would corrupt the returned force. Use separate output slots or publish
+an owned result in the provider when necessary.
+
+The evaluator borrows values directly. It does not inspect provider internals
+or detect overlapping storage. Isolate live results and caches from other
+writes. Make outputs ready on the calling stream and order private streams
+against its last read before reuse, including writes to extra outputs. A DLPack
+view alone cannot order later writes. The legacy bias adapter forwards fresh
+requests to the selected physical routes. Explicit full invalidation still
+reaches the entire base registry.
+
 Provider capability declarations follow instance attributes, then Python's
 full MRO. `ForceModel.implemented_properties = []` is a compatibility placeholder
 and does not declare an empty capability set; an explicit subclass empty list
@@ -1179,8 +1196,9 @@ pending --apply--> applied --commit--> committed
 `PatchProposal` stores only affected array entries. It never copies the full
 `State`. Repeated apply/commit/revert operations are errors. A rejection from
 the pending state performs no write; a rejection after apply restores patches
-in reverse order. Unexpected sampler errors attempt rollback, invalidate
-provider caches, do not increment counters, and re-raise. Non-finite trial
+in reverse order. On an unexpected trial error the sampler attempts both
+rollback and cache invalidation without incrementing counters. It re-raises
+the original error even if the provider also fails during cleanup. Non-finite trial
 energy is an ordinary deterministic rejection and cannot pollute the current
 state or energy cache.
 
@@ -2107,8 +2125,8 @@ all coefficients and child parameter keys; updating coefficients invalidates
 wrapper and child packets. External invalidation and failures still reach every
 child. Exact component dependencies determine wrapper caching and geometry-only
 eligibility. Optional component-energy retention is fixed at construction.
-Snapshot each child's requested outputs before another provider can overwrite
-borrowed backend storage, then accumulate owned totals. Validate both children
+Keep an independent snapshot of each child's unscaled outputs for component
+reads and accumulate weighted totals in separate storage. Validate both children
 and totals for FP64 shape/device/finiteness. Fresh calls and batch notifications
 propagate to every unique child, including zero-weight ones. Unknown providers
 keep checked execution; no native or resident eligibility is inferred for this

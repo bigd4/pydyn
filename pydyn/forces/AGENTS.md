@@ -38,6 +38,11 @@
   differences need one provider for all terms. Expand requests only within
   explicit read-before-write operators and valid input lifetimes. Keep
   operator order, time coefficients and separate opaque predictor evaluations.
+  Borrow requested values directly without inspecting provider internals.
+  At unchanged inputs, providers keep each output valid throughout a joint
+  request, including nested calls, fresh fallback and lookahead. Isolate
+  live outputs and order cross-stream reuse. Forward legacy bias refreshes
+  to the selected physical routes. Reserve full resets for invalidation.
 - Distinguish unknown (`None`) from explicitly empty declarations, including
   mutations. Default caching requires complete state/context dependencies,
   parameter keys and exact equality. Use `CACHE_ALIASES` on capture and match.

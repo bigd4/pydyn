@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 
 from pydyn.forces.base import ForceModel
-from pydyn.forces.evaluator import ForceEvaluator
-from pydyn.forces.properties import MAGNETIC_ENERGY
+from pydyn.forces.evaluator import ForceEvaluator, ForceRegistry
+from pydyn.forces.properties import MAGNETIC_ENERGY, POTENTIAL_ENERGY
 from pydyn.mc.energy import ForceEvaluatorEnergy
 from pydyn.mc.proposal import ArrayPatch, PatchProposal
 from pydyn.mc.sampler import MetropolisSampler, MoveSchedule
@@ -167,11 +167,14 @@ def test_sampler_rejects_uphill_move_and_restores_energy_cache():
     assert energy.invalidations == 2
 
 
-def test_sampler_exception_rolls_back_without_consuming_attempt():
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_sampler_exception_rolls_back_without_consuming_attempt(error):
+    failure = error("trial failed")
+
     class RaisingEnergy(SquareEnergy):
         def total_energy(self, state, conditions):
             if self.total_calls:
-                raise RuntimeError("trial failed")
+                raise failure
             return super().total_energy(state, conditions)
 
     state = ScalarArrayState(1.0)
@@ -179,13 +182,57 @@ def test_sampler_exception_rolls_back_without_consuming_attempt():
     sampler = scalar_sampler(new_value=0.0, energy=energy)
     sampler.initialize(state, scalar_conditions())
 
-    with pytest.raises(RuntimeError, match="trial failed"):
+    with pytest.raises(error) as caught:
         sampler.attempt(state, scalar_conditions())
+    assert caught.value is failure
 
     assert float(state.value[0]) == 1.0
     assert sampler.attempt_count == 0
     assert sampler.statistics["scalar"].attempted == 0
     assert energy.invalidations == 2
+
+
+def test_split_trial_preserves_disconnect_after_repeated_cleanup():
+    """A failed second provider must not hide the trial error on rollback.
+    第二组断连且反复清理失败时，回滚应保留最初的试算异常。
+    """
+    timeout = TimeoutError("spin response timed out")
+    disconnect = ConnectionError("trial service disconnected")
+
+    class Spring(ForceModel):
+        def compute(self, state, context, properties=None):
+            self.results = {POTENTIAL_ENERGY: state.value[0] ** 2}
+
+    class RemoteSpin(ForceModel):
+        offline = False
+        failed_cleanups = 0
+
+        def compute(self, state, context, properties=None):
+            if state.value[0] == 0.0:
+                self.offline = True
+                raise disconnect from timeout
+            self.results = {MAGNETIC_ENERGY: -0.25}
+
+        def invalidate_results(self):
+            super().invalidate_results()
+            if self.offline:
+                self.failed_cleanups += 1
+                raise BrokenPipeError("release after disconnect")
+
+    state = ScalarArrayState(1.0)
+    spring, spin = Spring(), RemoteSpin()
+    routes = {POTENTIAL_ENERGY: spring, MAGNETIC_ENERGY: spin}
+    evaluator = ForceEvaluator(ForceRegistry(routes))
+    sampler = scalar_sampler(0.0, energy=ForceEvaluatorEnergy(evaluator, routes))
+    sampler.initialize(state, scalar_conditions())
+    with pytest.raises(ConnectionError) as failure:
+        sampler.attempt(state, scalar_conditions())
+    assert failure.value is disconnect
+    assert disconnect.__cause__ is timeout
+    assert spin.failed_cleanups > 0
+    assert not evaluator.results and not spring.results and not spin.results
+    assert state.value[0] == 1.0 and sampler.current_energy == 0.75
+    assert sampler.attempt_count == sampler.statistics["scalar"].attempted == 0
 
 
 @pytest.mark.parametrize(

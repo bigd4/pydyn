@@ -378,12 +378,9 @@ class LinearCombinationForceModel(ForceModel):
                     provider.results, component_properties, state,
                     provider_name=f"component {name!r}",
                 )
-                # A later provider can reuse the same borrowed backend storage.
-                # Preserve every public component result before invoking it.
+                # Component reads need independent, unscaled snapshots.
                 packet = {prop: value.copy() for prop, value in packet.items()}
                 packets[name] = packet
-                # Child force/virial arrays may borrow storage reused by a
-                # later provider. Accumulate while this child's packet is live.
                 weight = self.weights[name]
                 for prop in component_properties:
                     value = packet[prop]

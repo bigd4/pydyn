@@ -3,7 +3,7 @@
 """
 
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..protocols import ForceProviderLike
@@ -233,11 +233,16 @@ class ForceEvaluator:
                 self._validate_results(model, props)
         except BaseException:
             self.results.clear()
-            invalidate = getattr(model, "invalidate_results", None)
-            if callable(invalidate):
-                invalidate()
-            else:
-                model.results.clear()
+            try:
+                invalidate = getattr(model, "invalidate_results", None)
+                if callable(invalidate):
+                    invalidate()
+                else:
+                    model.results.clear()
+            except BaseException:
+                # A failed release must not replace the evaluation error or its cause.
+                with suppress(BaseException):
+                    model.results.clear()
             raise
 
     @staticmethod

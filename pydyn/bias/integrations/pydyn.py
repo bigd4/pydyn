@@ -456,6 +456,11 @@ class _RoutedForceModel(ForceModel):
         self.results = dict(self.evaluator.compute(
             state, context, self.resolve_properties(properties)))
 
+    def compute_fresh(self, state, context, properties=None):
+        # Refresh only the selected routes. A full reset would discard unrelated diagnostics.
+        self.results = dict(self.evaluator.compute_fresh(
+            state, context, self.resolve_properties(properties)))
+
     def invalidate_results(self):
         super().invalidate_results()
         self.evaluator.invalidate()
@@ -536,8 +541,8 @@ class BiasedForceEvaluator(ForceEvaluator):
 
 
 _ROUTED_ORIGINALS = {name: getattr(_RoutedForceModel, name) for name in
-    ('_refresh_routing', '_refresh_force_properties', 'validate_neighbor_binding', 'compute', 'cache_parameter_key',
-     'invalidate_results', 'begin_batch', 'end_batch')}
+    ('_refresh_routing', '_refresh_force_properties', 'validate_neighbor_binding',
+     'compute', 'compute_fresh', 'cache_parameter_key', 'invalidate_results', 'begin_batch', 'end_batch')}
 
 
 _LEGACY_EVALUATOR_ORIGINALS = dict(_BASE_EVALUATOR_ORIGINALS,
