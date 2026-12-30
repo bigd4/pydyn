@@ -32,6 +32,61 @@ energy, force and virial references. Keep Flash checks opt-in and separate
 from fast and TorchScript. Include numerical options in restart identity.
 Graph counts and runtime capacity stay transient.
 
+### Verify an installed wheel
+
+Use a clean Git revision, an active virtual environment with the
+[build and runtime dependencies](docs/user_manual.md#native-build-options)
+and a new directory outside the checkout. For a local Linux CUDA build,
+put the CUDA toolkit's `cuobjdump` on `PATH` for both audit commands.
+Pass numeric compute capabilities to `--arch`, for example `89` for
+sm_89 or `'86;89'` for two targets. GPU indices such as `0` are invalid.
+The device test uses a Si diamond NEP potential and the matching
+[external bridge](docs/developer_manual.md#native-nep-backend) with its
+JSON manifest. Set `SI_MODEL` and `NEP_LIBRARY` to their absolute paths.
+
+```bash
+repo="$PWD"
+out=$(mktemp -d)
+profile=device
+python tools/native_wheel.py build "$out/$profile" --profile "$profile" --arch 89
+python -m pip install --force-reinstall --no-deps "$out/$profile"/*.whl
+cd "$out"
+python -I -m pip check
+python -I "$repo/tools/native_wheel.py" verify "$out/$profile"
+python -I "$repo/tests/gpu_checks/native_wheel.py" "$profile" \
+  --model "$SI_MODEL" --library "$NEP_LIBRARY"
+```
+
+Repeat from the repository root for `neighbor` and `npt`. For these two
+profiles the last command also works without either NEP argument.
+Check the periodic neighbor edges and compare two Cu EMT NPT steps with
+checked execution. With the Si inputs also compare two Verlet steps and
+require `fallback`, `hybrid` and `resident` respectively for `neighbor`,
+`npt` and `device`. These short checks establish execution and agreement
+for the fixture only.
+
+The audit builds from a clean Git snapshot in the active environment.
+It checks each wheel extension with `cuobjdump --list-elf` before publishing.
+The cubin targets must exactly match the request. Any PTX targets listed by
+`cuobjdump --list-ptx` must be within that set. The verifier repeats these
+checks on the loaded libraries and compares the exact revision, wheel,
+installed files, extension hashes and package root. An editable install
+fails this check. Keep `build.json`, the wheel and verification output
+together outside Git.
+
+If the target check fails, inspect `CUDAFLAGS` and inherited nvcc options.
+For example, with a toolkit supporting both targets, an NPT audit for
+`--arch 89` with `CUDAFLAGS='-gencode=arch=compute_86,code=sm_86'` must
+reject the extra sm_86 cubin. Clear the conflicting flag and repeat with
+`--arch 89` and `--arch '86;89'` in separate directories. Compare each
+library's listing with `cuda_images` in the receipt. Compiling for a
+target does not demonstrate execution on that hardware.
+
+Rebuild and reinstall after changes. For source-tree pytest, first build
+the requested extensions in place in the checkout being tested. Exercise
+absent and broken installations and the offline checks with
+`python -m pytest tests/test_native_install.py tests/test_native_wheel.py -q`.
+
 ### Comparing revisions
 
 - Record the imported package root, source revision and native library hashes.

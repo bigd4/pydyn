@@ -6,7 +6,9 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 from nep_device_patch import patch_device_box
 
 
@@ -54,8 +56,13 @@ def main():
     command = [args.nvcc, "-std=c++17", "-O3", "-shared", "-Xcompiler", "-fPIC",
                "-include", "stdexcept", f"-arch=sm_{args.arch}", "-I", str(snapshot),
                str(bridge), *[str(snapshot / unit) for unit in units], "-o", str(output)]
+    nvcc = shutil.which(args.nvcc)
+    if not nvcc:
+        raise FileNotFoundError(f"CUDA compiler not found: {args.nvcc}")
+    nvcc_version = subprocess.check_output([nvcc, "--version"], text=True).strip()
     subprocess.run(command, check=True)
     manifest = {"source": str(source), "sha256": hashes, "command": command,
+                "python": sys.version, "nvcc": nvcc, "nvcc_version": nvcc_version,
                 "bridge_sha256": hashlib.sha256(bridge.read_bytes()).hexdigest(),
                 "device_box_sha256": hashlib.sha256(bridge.with_name("nep_device_box.cuh").read_bytes()).hexdigest(),
                 "external_neighbors_sha256": hashlib.sha256(bridge.with_name("nep_external_neighbors.cuh").read_bytes()).hexdigest(),

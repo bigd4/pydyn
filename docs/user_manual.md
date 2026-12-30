@@ -457,7 +457,47 @@ pip freeze | grep -i cupy
 python -c "import cupy as cp; print(cp.__version__); print(cp.cuda.runtime.runtimeGetVersion())"
 ```
 
-Build the CUDA neighbor extension when needed:
+### Native build options
+
+Use Python 3.10+ with its development headers, a compatible C++17 compiler,
+nvcc and a driver that supports the target GPU. The default install builds
+`libneighbor`. The build environment supplies CMake 3.20+, setuptools 61+,
+wheel and pybind11 2.11+. Choose one build from a clean checkout. These Linux
+examples target sm_89. Set `CUDA_ARCHES` for your hardware and toolkit.
+
+```bash
+# Default neighbor build
+CUDA_ARCHES=89 python -m pip install .
+# Add native NPT
+CUDA_ARCHES=89 PYDYN_BUILD_NATIVE_NPT=1 python -m pip install .
+# Add both NPT and the resident runner, using the active CUDA Torch
+python -m pip install "setuptools>=61" wheel "cmake>=3.20" "pybind11>=2.11"
+CUDA_ARCHES=89 PYDYN_WITH_TORCH=ON python -m pip install --no-build-isolation .
+```
+
+Install a compatible CUDA Torch in that environment before the last build.
+CPU-only Torch, a toolkit with a different CUDA major/minor version,
+disabling NPT with the resident runner enabled, and reusing a resident
+binary with a different Torch version or C++ ABI are unsupported. The base
+Torch dependency alone does not guarantee LibTorch compatibility.
+Use a new interpreter after rebuilding. For wheel comparisons use the
+[installed wheel check](../TESTING.md#verify-an-installed-wheel) outside
+the checkout. Both audit commands need `cuobjdump` on `PATH`. Pass compute
+capabilities such as `--arch 89` or `--arch '86;89'`. Inherited compiler
+flags that add a GPU target can cause the audit to reject the wheel.
+Build the NEP bridge separately for NEP calculations.
+
+Without `_native_npt`, eligible NPT steps retain CuPy fusion. Without
+`_native_device`, an explicit device request reports hybrid execution
+where supported or a fallback. Inspect the report from `sim.prepare()`.
+An explicit `CudaNeighborList` requires `libneighbor`. If a requested
+binary is installed but fails to load, rebuild it in this environment.
+Do not compare timings across different execution paths as if they matched.
+
+For editable installs use `-e .` with the same options. To rebuild in
+place with the build dependencies already installed, set the same flags
+as for your installation. Move disabled extensions out of the checkout
+first or use a clean checkout. The default rebuild is
 
 ```bash
 python setup.py build_ext --inplace

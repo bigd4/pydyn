@@ -164,18 +164,15 @@ def prepare(plan, sim):
     if reason:
         plan.fallbacks.append(reason)
         return False
-    from .._native_execution import load_native
+    from .._native_execution import load_device, load_native
     module = load_native()
-    import importlib.util
-    if module is None or importlib.util.find_spec('pydyn.dynamics._native_device') is None:
+    device = load_device() if module is not None else None
+    if device is None:
         plan.fallbacks.append('Native operator plan requires optional current-environment extensions')
         return False
-    from .. import _native_device
-    if getattr(_native_device, 'operator_plan_abi', None) != 4:
-        raise RuntimeError('Native operator-plan ABI mismatch; rebuild the device extensions')
     config = pressure_config(plan.program)
     if (config is not None and len(config.active_normal_components) < 3
-            and not getattr(_native_device, 'active_axis_mtk', False)):
+            and not getattr(device, 'active_axis_mtk', False)):
         plan.fallbacks.append('Native device extension requires a rebuild for partial-axis MTK momentum')
         return False
     from .._resident_state import ResidentState
@@ -197,7 +194,7 @@ def prepare(plan, sim):
                 parameters=parameters)
             graph.operator_index = node.indices[0]
             plan.device_executors.append(graph)
-        plan.resident_execution, reason = compile_resident(sim, plan)
+        plan.resident_execution, reason = compile_resident(sim, plan, device)
         if plan.resident_execution is None:
             raise RuntimeError(reason)
     except BaseException:

@@ -1,0 +1,4 @@
+include pydyn/neighbors/CMakeLists.txt
+include pydyn/neighbors/*.cpp pydyn/neighbors/*.cu pydyn/neighbors/*.cuh
+include pydyn/forces/native/*.cu pydyn/forces/native/*.cuh
+include tools/build_nep_backend.py tools/nep_device_patch.py

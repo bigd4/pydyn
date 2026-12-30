@@ -1,21 +1,57 @@
 """Optional native affine NPT fragments; all public/callback boundaries stay live."""
+from importlib import import_module
+from importlib.util import find_spec
 from types import SimpleNamespace
 import cupy as cp
 from ..constants import Constants
 from ..forces.properties import FORCES
 
 
-def load_native():
-    try:
-        from . import _native_npt
-    except ImportError as error:
-        # A missing optional extension is a fallback; an installed but broken
-        # binary is an actionable build error, not a silent performance change.
-        import importlib.util
-        if importlib.util.find_spec(__package__+'._native_npt') is not None:
-            raise
+def _extension(name, entry):
+    """Only an absent module permits fallback. Never hide a missing dependency."""
+    fullname = f"{__package__}.{name}"
+    spec = find_spec(fullname)
+    if spec is None:
         return None
-    return _native_npt
+    try:
+        if name == "_native_device":
+            import torch  # Load the active LibTorch before resolving the extension.
+        module = import_module(fullname)
+        if not hasattr(module, entry):
+            raise ImportError(f"missing required entry point {entry}")
+    except (ImportError, OSError, RuntimeError) as exc:
+        raise ImportError(
+            f"Cannot load installed {fullname} at {spec.origin}. "
+            f"Rebuild in the active Python environment. {exc}", name=fullname, path=spec.origin
+        ) from exc
+    return module
+
+
+def load_native():
+    return _extension("_native_npt", "Executor")
+
+
+def load_device():
+    """Check the resident binary before allocating buffers or capturing graphs."""
+    module = _extension("_native_device", "ResidentProgram")
+    if module is None:
+        return None
+    import torch
+    if getattr(module, "operator_plan_abi", None) != 4:
+        raise RuntimeError("Native operator-plan ABI mismatch; rebuild the device extensions")
+    cuda = torch.version.cuda
+    if not cuda:
+        raise RuntimeError("Installed _native_device requires a CUDA build of Torch")
+    major, minor = map(int, cuda.split(".")[:2])
+    expected = (torch.__version__.split("+")[0], major * 1000 + minor * 10,
+                torch._C._GLIBCXX_USE_CXX11_ABI)
+    found = tuple(getattr(module, key, None) for key in ("torch_version", "cuda_version", "cxx11_abi"))
+    if found != expected:
+        raise RuntimeError(
+            f"Installed _native_device Torch/CUDA/C++ ABI mismatch at {module.__file__}. "
+            f"Built for {found}, active {expected}. Rebuild in this environment."
+        )
+    return module
 
 
 def prepare_native(state, config, dt):

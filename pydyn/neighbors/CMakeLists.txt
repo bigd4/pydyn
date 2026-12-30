@@ -37,10 +37,11 @@ if (NOT CUDA_ARCHES)
             OUTPUT_STRIP_TRAILING_WHITESPACE
         )
 
+        string(REGEX MATCHALL "[0-9]+[.][0-9]+" GPU_CC "${GPU_CC}")
         if (GPU_CC)
-            string(REPLACE "." "" GPU_ARCH "${GPU_CC}")
-            set(CUDA_ARCHES "${GPU_ARCH}")
-            message(STATUS "Detected actual GPU arch: sm_${GPU_ARCH}")
+            string(REPLACE "." "" CUDA_ARCHES "${GPU_CC}")
+            list(REMOVE_DUPLICATES CUDA_ARCHES)
+            message(STATUS "Detected CUDA architectures: ${CUDA_ARCHES}")
         else()
             message(WARNING "Failed to detect compute capability, defaulting to sm_80")
             set(CUDA_ARCHES 80)
@@ -75,7 +76,8 @@ target_link_libraries(neighbor_cuda
 # ------------------------------
 # 5. Build Python extension
 # ------------------------------
-pybind11_add_module(libneighbor binding.cpp)
+# pybind11's implicit LTO can discard fatbinData from the CUDA device link.
+pybind11_add_module(libneighbor NO_EXTRAS binding.cpp)
 
 target_link_libraries(libneighbor PRIVATE
     neighbor_cuda

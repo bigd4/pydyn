@@ -1,5 +1,10 @@
 # Neighbor search and consumers
 
+Keep the CUDA neighbor sources in the sdist. Verify the
+[installed wheel](../../TESTING.md#verify-an-installed-wheel) with a
+periodic image pair after build changes. A successful link can still
+leave unresolved CUDA device symbols at import.
+
 ## Coverage and reuse
 
 - Follow [external and shared neighbor contracts](../../docs/developer_manual.md#external-and-shared-neighbor-contracts)
